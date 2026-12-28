@@ -385,23 +385,40 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let t_build = std::time::Instant::now();
     let env_compilers: std::collections::HashMap<ComponentId, Vec<(String, String)>> = pipelines.iter().map(|(id, _, c)| (id.clone(), c.clone())).collect();
     let env_tasks: std::collections::HashMap<ComponentId, Vec<String>> = pipelines.into_iter().map(|(id, t, _)| (id, t)).collect();
+    // every version in one dependency order across how each builds (`local_build::in_dependency_order`): natively with
+    // its env's compiler (0), with its own build script (1), through Bit's runtime (2), by its core env (3) - a version
+    // builds after the ones it depends on, whichever way they build, and isn't built when one of them failed. Bit's
+    // runtime's snap/tag pipeline runs once every version built, never while a later build can still fail the sign.
     let built = (|| -> Result<crate::local_build::BuildReport> {
-        let pairs: Vec<(ComponentId, String)> = native_versions.iter().chain(&scripted_versions).map(|(id, _, h)| (id.clone(), h.clone())).collect();
-        let mut build = if pairs.is_empty() { crate::local_build::BuildReport::default() } else { crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks, env_compilers })? };
-        if !runtime_versions.is_empty() {
-            let runtime = runtime_build(&ws, repo, &runtime_versions, &unsupported)?;
-            build.built.extend(runtime.built);
-            build.failed.extend(runtime.failed);
-            build.tasks.extend(runtime.tasks);
+        let mut order: Vec<(ComponentId, String)> = Vec::new();
+        let mut kinds: Vec<usize> = Vec::new();
+        for (kind, list) in [&native_versions, &scripted_versions, &runtime_versions, &core_versions].into_iter().enumerate() {
+            for (id, _, h) in list {
+                order.push((id.clone(), h.clone()));
+                kinds.push(kind);
+            }
         }
-        if !core_versions.is_empty() {
-            let items: Vec<(ComponentId, String, String)> = core_versions.iter().filter_map(|(id, _, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
-            let core = crate::local_build::build_core(&ws, &items, &opts.tasks)?;
-            build.built.extend(core.built);
-            build.failed.extend(core.failed);
-            build.tasks.extend(core.tasks);
+        if order.is_empty() {
+            return Ok(crate::local_build::BuildReport::default());
         }
-        Ok(build)
+        let deps = crate::local_build::version_dependencies(&ws, repo, &order);
+        let native = crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks, env_compilers };
+        let runtime_of = |items: &[(ComponentId, String)]| -> Vec<(ComponentId, String, String)> { runtime_versions.iter().filter(|(id, _, _)| items.iter().any(|(i, _)| i == id)).cloned().collect() };
+        crate::local_build::in_dependency_order(
+            &order,
+            &deps,
+            &kinds,
+            |kind, items, inline| match kind {
+                0 | 1 => Ok((crate::local_build::build(&ws, items, &native)?, false)),
+                2 => Ok((runtime_build(&ws, repo, &runtime_of(items), &unsupported, inline)?, inline)),
+                _ => {
+                    let items: Vec<(ComponentId, String, String)> = items.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
+                    Ok((crate::local_build::build_core(&ws, &items, &opts.tasks)?, false))
+                }
+            },
+            // (Bit's runtime's builds again, then their snap/tag pipeline: it runs on the build's own results)
+            |kind, items| if kind == 2 { runtime_build(&ws, repo, &runtime_of(items), &unsupported, true) } else { Ok(crate::local_build::BuildReport::default()) },
+        )
     })();
     let build = match built {
         Ok(b) => b,
@@ -468,7 +485,8 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
 /// build), built through Bit's runtime as legacy's sign builds them (`tagListener`): the env's build pipeline, then
 /// the snap pipeline for a snap or the tag pipeline for a tag - each version's build data recorded on it
 /// (`local_build::sign_pipeline`, what `ci merge --build` stores on a tag), a failed one's too.
-fn runtime_build(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String, String)], unsupported: &[(ComponentId, Vec<String>)]) -> Result<crate::local_build::BuildReport> {
+/// `deploy`: with the snap/tag pipeline (else the build pipeline only: the sign runs it once every build passed).
+fn runtime_build(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String, String)], unsupported: &[(ComponentId, Vec<String>)], deploy: bool) -> Result<crate::local_build::BuildReport> {
     use crate::build_pipeline::Deploy;
     let mut snaps: Vec<(ComponentId, String)> = Vec::new();
     let mut tags: Vec<(ComponentId, String)> = Vec::new();
@@ -477,13 +495,13 @@ fn runtime_build(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
         if tagged { &mut tags } else { &mut snaps }.push((id.clone(), hash.clone()));
     }
     let mut out = crate::local_build::BuildReport::default();
-    for (deploy, group) in [(Deploy::Snap, snaps), (Deploy::Tag, tags)] {
+    for (deploy_kind, group) in [(Deploy::Snap, snaps), (Deploy::Tag, tags)] {
         if group.is_empty() {
             continue;
         }
         // (the components' own aspects loaded first, as legacy's sign loads them: an app type an aspect of theirs
         // registers, which the sign's workspace doesn't configure)
-        let pipeline = crate::build_pipeline::PipelineOptions { deploy: Some(deploy), load_component_aspects: true, ..Default::default() };
+        let pipeline = crate::build_pipeline::PipelineOptions { deploy: Some(deploy_kind).filter(|_| deploy), load_component_aspects: true, ..Default::default() };
         let r = crate::local_build::sign_pipeline(ws, &group, &pipeline).with_context(|| {
             let lines: Vec<String> = unsupported.iter().filter(|(id, _)| group.iter().any(|(g, _)| g == id)).map(|(id, tasks)| format!("  {id}: {}", tasks.join(", "))).collect();
             format!("{BIT} sign builds these components through Bit's runtime (their pipelines have tasks it doesn't run natively), and that build couldn't run:\n{}", lines.join("\n"))

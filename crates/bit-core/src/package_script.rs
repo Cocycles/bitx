@@ -198,8 +198,13 @@ pub fn jobs() -> usize {
 /// Runs `work` for each of `dirs`, up to `jobs` at once, a package starting once the workspace packages it depends on
 /// are done (a failure doesn't hold back the others: their own build reports what's missing); `done` gets each result
 /// as it finishes, in this thread
-pub fn run_parallel<T: Send>(dirs: &[std::path::PathBuf], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, mut done: impl FnMut(&std::path::Path, T)) {
-    let deps = workspace_deps(dirs);
+pub fn run_parallel<T: Send>(dirs: &[std::path::PathBuf], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, done: impl FnMut(&std::path::Path, T)) {
+    run_parallel_with(dirs, &workspace_deps(dirs), jobs, work, done)
+}
+
+/// [`run_parallel`] with each package's dependencies given (`deps[i]`: indices into `dirs`) - a component's, which
+/// its imports decide, not only its package.json
+pub fn run_parallel_with<T: Send>(dirs: &[std::path::PathBuf], deps: &[Vec<usize>], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, mut done: impl FnMut(&std::path::Path, T)) {
     let n = dirs.len();
     let mut finished = vec![false; n];
     let mut started = vec![false; n];

@@ -448,3 +448,166 @@ fn a_dependents_own_build_is_skipped_when_its_dependency_fails() {
     assert!(r.out.contains("its dependency acme/math failed to build"), "{}", r.out);
     assert!(!h.path("format-built.txt").exists(), "{}", r.out);
 }
+
+/// A pnpm-style monorepo of `packages/<dir>` with these package.jsons and files, committed.
+fn packages(pkgs: &[(&str, serde_json::Value, &[(&str, &str)])]) -> Helper {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(".gitignore", "node_modules\n.bit/\ndist/\n");
+    for (dir, pj, files) in pkgs {
+        h.write(&format!("packages/{dir}/package.json"), &serde_json::to_string_pretty(pj).unwrap());
+        for (f, c) in *files {
+            h.write(&format!("packages/{dir}/{f}"), c);
+        }
+    }
+    h.git(&["init", "-q"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+    h
+}
+
+/// a build script line appending the package's name to `order.txt` at the repo's root
+const MARK: &str = "require('fs').appendFileSync('../../order.txt', require('./package.json').name + '\\n');";
+
+/// An app building itself on an env-built workspace package (no build script of its own): `tag --build` builds the
+/// package first, so the app's build finds it.
+#[test]
+fn an_app_building_itself_builds_after_the_env_built_package_it_uses() {
+    let h = packages(&[
+        ("lib", json!({ "name": "@acme/lib", "private": true, "version": "1.0.0", "main": "index.js" }), &[("index.js", "module.exports = 41;\n")]),
+        (
+            "app",
+            json!({ "name": "@acme/app", "private": true, "version": "1.0.0", "main": "dist/index.js", "dependencies": { "@acme/lib": "workspace:*" },
+                "scripts": { "build": format!("node -e \"{MARK} require('@acme/lib'); require('fs').mkdirSync('dist',{{recursive:true}}); require('fs').writeFileSync('dist/index.js','1')\"") } }),
+            &[("src/index.js", "module.exports = require('@acme/lib') + 1;\n")],
+        ),
+    ]);
+    h.bit("install");
+    let r = h.run("tag --build -m first");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(std::fs::read_to_string(h.path("order.txt")).unwrap_or_default(), "@acme/app\n", "{}", r.out);
+}
+
+/// A package building itself that fails: an env-built package depending on it isn't built, naming it.
+#[test]
+fn an_env_built_dependent_of_a_failed_own_build_is_not_built() {
+    let h = packages(&[
+        ("lib", json!({ "name": "@acme/lib", "private": true, "version": "1.0.0", "main": "dist/index.js", "scripts": { "build": "node -e \"process.exit(3)\"" } }), &[("src/index.js", "module.exports = 1;\n")]),
+        ("site", json!({ "name": "@acme/site", "private": true, "version": "1.0.0", "main": "index.js", "dependencies": { "@acme/lib": "workspace:*" } }), &[("index.js", "module.exports = require('@acme/lib');\n")]),
+        ("free", json!({ "name": "@acme/free", "private": true, "version": "1.0.0", "main": "index.js" }), &[("index.js", "module.exports = 2;\n")]),
+    ]);
+    h.bit("install");
+    let r = h.run("tag --build -m first");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("its dependency acme/lib failed to build"), "{}", r.out);
+}
+
+/// A dependency whose test script fails: its dependents aren't built - with `--loose` (tests left out of the verdict)
+/// they are.
+#[test]
+fn a_failed_test_script_skips_dependents_unless_loose() {
+    let mk = || {
+        let built = |n: &str| format!("node -e \"{MARK} require('fs').mkdirSync('dist',{{recursive:true}});require('fs').writeFileSync('dist/index.js','{n}')\"");
+        packages(&[
+            (
+                "a",
+                json!({ "name": "@acme/a", "private": true, "version": "1.0.0", "main": "dist/index.js", "scripts": { "build": "node -e \"require('fs').mkdirSync('dist',{recursive:true});require('fs').writeFileSync('dist/index.js','module.exports=1')\"", "test": "node -e \"process.exit(1)\"" } }),
+                &[("src/index.js", "module.exports = 1;\n")],
+            ),
+            ("b", json!({ "name": "@acme/b", "private": true, "version": "1.0.0", "main": "dist/index.js", "dependencies": { "@acme/a": "workspace:*" }, "scripts": { "build": built("2") } }), &[("src/index.js", "module.exports = 2;\n")]),
+            ("c", json!({ "name": "@acme/c", "private": true, "version": "1.0.0", "main": "dist/index.js", "dependencies": { "@acme/b": "workspace:*" }, "scripts": { "build": built("3") } }), &[("src/index.js", "module.exports = 3;\n")]),
+        ])
+    };
+    let h = mk();
+    h.bit("install");
+    let r = h.run("tag --build -m first");
+    let order = std::fs::read_to_string(h.path("order.txt")).unwrap_or_default();
+    assert!(!r.ok && order.is_empty(), "b and c built after a's tests failed: {order:?}\n{}", r.out);
+    let h = mk();
+    h.bit("install");
+    let r = h.run("tag --build --loose -m first");
+    let order = std::fs::read_to_string(h.path("order.txt")).unwrap_or_default();
+    assert!(r.ok && order.contains("@acme/b") && order.contains("@acme/c"), "{order:?}\n{}", r.out);
+}
+
+/// A cycle across the two kinds (an env-built package dev-depending on an app building itself, which depends on it)
+/// still builds: the env-built one first.
+#[test]
+fn a_cycle_across_the_kinds_builds() {
+    let h = packages(&[
+        ("lib", json!({ "name": "@acme/lib", "private": true, "version": "1.0.0", "main": "index.js", "devDependencies": { "@acme/app": "workspace:*" } }), &[("index.js", "module.exports = 1;\n")]),
+        (
+            "app",
+            json!({ "name": "@acme/app", "private": true, "version": "1.0.0", "main": "dist/index.js", "dependencies": { "@acme/lib": "workspace:*" },
+                "scripts": { "build": "node -e \"require('fs').mkdirSync('dist',{recursive:true});require('fs').writeFileSync('dist/index.js','1')\"" } }),
+            &[("src/index.js", "module.exports = 2;\n")],
+        ),
+    ]);
+    h.bit("install");
+    let r = h.run("tag --build -m first");
+    assert!(r.ok, "{}", r.out);
+}
+
+/// A published env-built package (`@ci/lib`, its own name: the env's tag pipeline publishes it, to the case's
+/// registry) and an app building itself on it.
+fn published_lib_and_app(app_build: &str) -> (Helper, common::NpmRegistry) {
+    let h = packages(&[
+        ("lib", json!({ "name": "@ci/lib", "version": "1.0.0", "main": "index.js" }), &[("index.js", "module.exports = 1;\n")]),
+        (
+            "app",
+            json!({ "name": "@acme/app", "private": true, "version": "1.0.0", "main": "dist/index.js", "dependencies": { "@ci/lib": "workspace:*" }, "scripts": { "build": app_build } }),
+            &[("src/index.js", "module.exports = require('@ci/lib');\n")],
+        ),
+    ]);
+    let reg = h.npm_registry(&["@ci"]);
+    h.bit("install");
+    (h, reg)
+}
+
+/// The tag pipeline (PublishComponents among its tasks) never runs after an env-built wave while a later wave can
+/// still fail: the app building itself after the package fails, so nothing is published and no tag pipeline task ran.
+#[test]
+fn no_tag_pipeline_runs_when_a_later_wave_fails() {
+    let (h, reg) = published_lib_and_app("node -e \"process.exit(4)\"");
+    let r = h.run("tag --build -m first");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("build script"), "{}", r.out);
+    // (PreparePackages is the build pipeline's; PublishComponents the tag pipeline's)
+    assert!(!r.out.contains("PublishComponents"), "a tag pipeline task ran:\n{}", r.out);
+    assert!(reg.packument("@ci/lib").is_none(), "@ci/lib was published before the app's build failed");
+}
+
+/// When every wave built, the tag pipeline runs once, after them: the env-built package is published.
+#[test]
+fn the_tag_pipeline_runs_once_every_wave_built() {
+    let (h, reg) = published_lib_and_app("node -e \"require('fs').mkdirSync('dist',{recursive:true});require('fs').writeFileSync('dist/index.js','1')\"");
+    let r = h.run("tag --build -m first");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("PublishComponents"), "{}", r.out);
+    assert!(reg.packument("@ci/lib").is_some(), "@ci/lib wasn't published:\n{}", r.out);
+}
+
+/// Packages building themselves build in the component graph's order: one importing another it doesn't declare in its
+/// package.json still builds after it.
+#[test]
+fn own_builds_follow_the_component_graph_not_only_package_json() {
+    let h = packages(&[
+        (
+            "a",
+            json!({ "name": "@acme/a", "private": true, "version": "1.0.0", "main": "dist/index.js",
+                "scripts": { "build": format!("node -e \"setTimeout(() => {{ {MARK} require('fs').mkdirSync('dist',{{recursive:true}}); require('fs').writeFileSync('dist/index.js','module.exports=1') }}, 1500)\"") } }),
+            &[("src/index.js", "module.exports = 1;\n")],
+        ),
+        (
+            "b",
+            json!({ "name": "@acme/b", "private": true, "version": "1.0.0", "main": "dist/index.js",
+                "scripts": { "build": format!("node -e \"{MARK} if (!require('fs').existsSync('../a/dist/index.js')) process.exit(5); require('fs').mkdirSync('dist',{{recursive:true}}); require('fs').writeFileSync('dist/index.js','1')\"") } }),
+            &[("src/index.js", "module.exports = require('@acme/a');\n")],
+        ),
+    ]);
+    h.bit("install");
+    let r = h.run("tag --build -m first");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(std::fs::read_to_string(h.path("order.txt")).unwrap_or_default(), "@acme/a\n@acme/b\n", "{}", r.out);
+}

@@ -49,8 +49,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   recorded once (no duplicate artifacts, tasks or aspect data). `sign --push` names each version as it was given.
 - A package that builds itself (its own build script, in manifest mode) is built the same way by every build path:
   `tag --build`, `snap --build`, `ci merge --build` and `bitx sign` run its own build and test scripts, dependencies
-  first (env-built workspace packages it depends on included; a package whose dependency failed to build isn't built),
-  and record its build output and package as its artifacts - a plain `tag` / `snap` compiles and packs it as before (they ran the env's compiler, which failed on a
+  first (in the component graph's order, env-built workspace packages and, for `bitx sign`, Bit-runtime and core env
+  builds included; a package whose dependency failed to build isn't built), and record its build output and package
+  as its artifacts. The snap/tag pipeline (PublishComponents) runs once every build passed, never before a later
+  build can still fail. A plain `tag` / `snap` compiles and packs it as before (they ran the env's compiler, which failed on a
   Vite app's tsconfig `paths` aliases). `install` links it as pnpm links a `workspace:*` dependency - its own
   `package.json` entry points and version - so its dependents resolve its build output (they got Bit's generated
   layout, `dist/src/index.js`, and failed with TS2307). `tag` and `export` say Ripple doesn't run its own script.
