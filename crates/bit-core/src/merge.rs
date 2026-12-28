@@ -467,6 +467,13 @@ pub(crate) fn plan_merge(
                     None => Vec::new(),
                 };
                 let (cur, oth) = (read(c)?, read(o)?);
+                // binary (git merge-file refuses it): legacy's binaryConflict - a conflict, the workspace's file left
+                // as is (manual), or the side the strategy picks
+                if binary_for_merge(&base_content, &cur, &oth) {
+                    plan.conflicts.push(p.clone());
+                    text_merges.push((p.clone(), cur));
+                    continue;
+                }
                 match merge_text(&base_content, &cur, &oth, &current_label, &other_label) {
                     Ok(merged) => {
                         plan.merged.push(p.clone());
@@ -643,6 +650,12 @@ pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: b
         unmerged.write(&repo)?;
     }
     Ok(out)
+}
+
+/// Whether `git merge-file` refuses these as binary ("Cannot merge binary files", which legacy reports as a
+/// binaryConflict): git's `buffer_is_binary` - a NUL in the first 8000 bytes - of any of the three.
+pub(crate) fn binary_for_merge(base: &[u8], current: &[u8], other: &[u8]) -> bool {
+    [base, current, other].iter().any(|b| b[..b.len().min(8000)].contains(&0))
 }
 
 /// A file's 3-way merge, like legacy (`git merge-file -L <current> -L "Base File" -L <other> … -p`): the merged

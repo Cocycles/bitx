@@ -278,6 +278,26 @@ pub fn http_as(base: &str, method: &str, path: &str, body: &[u8], token: Option<
     (status, body)
 }
 
+/// Answer a request on `out` with a build log as server-sent events (bit.cloud's Ripple CI log stream), then close
+/// the connection as a server does: the whole response in one write, the write side shut down once it's sent, and
+/// what the client still sends read before the socket is dropped. A close with unread input is a reset, and on
+/// Windows a reset discards what the client hasn't read yet - a log's last few dozen KB (what was in flight)
+/// would be lost; nor is the stream sent as thousands of tiny writes, each one a packet on Windows' loopback.
+pub fn serve_sse_log(mut out: TcpStream, lines: &[String]) {
+    let mut resp = String::from("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+    for l in lines {
+        resp.push_str(&format!("data: {}\n\n", json!({ "message": l })));
+    }
+    let _ = out.set_nodelay(true);
+    if out.write_all(resp.as_bytes()).and_then(|_| out.flush()).is_err() {
+        return;
+    }
+    let _ = out.shutdown(std::net::Shutdown::Write);
+    // (until the client closes its side, which it does once it has read to the end)
+    let _ = out.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = std::io::copy(&mut out, &mut std::io::sink());
+}
+
 fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

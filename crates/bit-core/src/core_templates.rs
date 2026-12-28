@@ -60,11 +60,40 @@ impl Names {
 /// main file first.
 /// `dir`: where it goes (workspace-relative), for paths back to the root (a Maven parent's `relativePath`).
 pub fn files(root: &Path, t: &CoreTemplate, n: &Names, dir: &str) -> Vec<(String, String)> {
-    match t.toolchain {
+    let mut out = match t.toolchain {
         Toolchain::Python => python_files(root, t.name, n),
         Toolchain::Cargo => rust_files(root, t.name, n),
         Toolchain::Java => java_files(root, t.name, n, dir),
+    };
+    // its docs page (bitx start, bit.cloud): what it is, and how to test and run it
+    if !out.iter().any(|(p, _)| p.eq_ignore_ascii_case("README.md")) {
+        out.push(("README.md".into(), readme(t, n)));
     }
+    out
+}
+
+fn readme(t: &CoreTemplate, n: &Names) -> String {
+    let app = t.name.ends_with("-app") || t.name.ends_with("-service");
+    let what = match t.name {
+        "python-lib" => "A Python library.",
+        "python-app" => "A Python command-line app.",
+        "python-service" => "A FastAPI service, run with uvicorn.",
+        "rust-lib" => "A Rust library crate.",
+        "rust-app" => "A Rust binary crate.",
+        "java-lib" => "A Java library module.",
+        "java-app" => "A Java application module.",
+        _ => t.description,
+    };
+    let run = if app { format!("bitx run {}
+", n.package) } else { String::new() };
+    format!("# {}
+
+{what}
+
+```sh
+bitx test
+{run}```
+", n.package)
 }
 
 // ---- python --------------------------------------------------------------------------------------------------------
@@ -89,7 +118,7 @@ fn python_files(root: &Path, name: &str, n: &Names) -> Vec<(String, String)> {
             format!("\"\"\"{pkg}: a FastAPI service.\"\"\"\n\nfrom {module}.app import app\n\n__all__ = [\"app\"]\n"),
             vec![
                 (format!("src/{module}/app.py"), "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/health\")\ndef health() -> dict[str, str]:\n    return {\"status\": \"ok\"}\n".to_string()),
-                (format!("src/{module}/main.py"), format!("import uvicorn\n\n\ndef run() -> None:\n    uvicorn.run(\"{module}.app:app\", host=\"0.0.0.0\", port=8000)\n\n\nif __name__ == \"__main__\":\n    run()\n")),
+                (format!("src/{module}/main.py"), format!("import os\n\nimport uvicorn\n\n\ndef run() -> None:\n    uvicorn.run(\"{module}.app:app\", host=\"0.0.0.0\", port=int(os.environ.get(\"PORT\", \"8000\")))\n\n\nif __name__ == \"__main__\":\n    run()\n")),
             ],
             format!("from fastapi.testclient import TestClient\n\nfrom {module}.app import app\n\n\ndef test_health() -> None:\n    response = TestClient(app).get(\"/health\")\n    assert response.status_code == 200\n    assert response.json() == {{\"status\": \"ok\"}}\n"),
         ),
@@ -147,6 +176,18 @@ fn gradle_settings(root: &Path) -> Option<std::path::PathBuf> {
     ["settings.gradle.kts", "settings.gradle"].iter().map(|f| root.join(f)).find(|p| p.is_file())
 }
 
+/// `my-scope.pricing` → `myscope.pricing`: each part a Java package name as the conventions write them - lowercase
+/// letters and digits only (Google's style, checkstyle's PackageName), a leading digit prefixed.
+fn java_package(dotted: &str) -> String {
+    dotted
+        .split('.')
+        .map(|p| p.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect::<String>())
+        .filter(|p| !p.is_empty())
+        .map(|p| if p.chars().next().is_some_and(|c| c.is_ascii_digit()) { format!("p{p}") } else { p })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 fn java_files(root: &Path, name: &str, n: &Names, dir: &str) -> Vec<(String, String)> {
     let root_pom = crate::java::read_pom(root);
     // the group: the parent's, else the Gradle build's, else from the package name
@@ -156,7 +197,8 @@ fn java_files(root: &Path, name: &str, n: &Names, dir: &str) -> Vec<(String, Str
         .or_else(|| crate::java::gradle_group_of(root, root))
         .or_else(|| (!n.scope.is_empty()).then(|| n.scope.replace(['/', '-'], ".")))
         .unwrap_or_else(|| "com.example".into());
-    let java_pkg = format!("{group}.{}", n.module.replace('_', ""));
+    // (a Java package from the group: `my-scope` is a fine groupId but not a package - each part an identifier)
+    let java_pkg = java_package(&format!("{group}.{}", n.module.replace('_', "")));
     let pkg_path = java_pkg.replace('.', "/");
     let class = &n.class;
     let app = name == "java-app";

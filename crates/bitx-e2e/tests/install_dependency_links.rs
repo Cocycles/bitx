@@ -296,3 +296,142 @@ fn root_components_link_a_components_own_version_next_to_it() {
     let again = h.bit("install");
     assert!(again.contains("already up to date"), "{again}");
 }
+
+fn set_root_components(h: &Helper) {
+    let src = h.read("workspace.jsonc");
+    let mut v: Value = serde_json::from_str(&strip_comments(&src)).unwrap();
+    v["teambit.dependencies/dependency-resolver"]["rootComponents"] = json!(true);
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+}
+
+/// The version a component's own `node_modules/<name>` link resolves to (None: no link of its own).
+fn own_version(h: &Helper, comp: &str, name: &str) -> Option<String> {
+    let at = h.path(&format!("{comp}/node_modules/{name}"));
+    fs::symlink_metadata(&at).ok()?;
+    serde_json::from_str::<Value>(&fs::read_to_string(at.join("package.json")).ok()?).ok()?["version"].as_str().map(String::from)
+}
+
+/// Two components pin `provider-ish` 1.0.0 (the root's); the app has no dependency on it. Then the app starts
+/// declaring 2.0.0 (a lane switch brought that version of it): the install over the existing node_modules links the
+/// app's own 2.0.0 in its dir - Node would otherwise find the root's 1.0.0 - and an install after it keeps it.
+fn a_component_declaring_another_version_than_the_root_gets_its_own_link(root_components: bool) {
+    let h = Helper::new();
+    registry(&h, &[pkg("provider-ish", "1.0.0", json!({})), pkg("provider-ish", "2.0.0", json!({})), pkg("other-ish", "1.0.0", json!({}))]);
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/index.js"), "require('provider-ish');\n");
+        h.bit(&format!("add {c}"));
+    }
+    h.write("app/index.js", "require('other-ish');\n");
+    h.bit("add app");
+    if root_components {
+        set_root_components(&h);
+    }
+    h.bit("deps set comp1 provider-ish@1.0.0");
+    h.bit("deps set comp2 provider-ish@1.0.0");
+    h.bit("deps set app other-ish@1.0.0");
+    h.bit("install");
+    assert_eq!(own_version(&h, "app", "provider-ish"), None);
+    assert_eq!(resolves_from(&h.path("app"), "provider-ish").as_deref(), Some("1.0.0"));
+    // the app now declares provider-ish 2.0.0
+    h.write("app/index.js", "require('other-ish');\nrequire('provider-ish');\n");
+    h.bit("deps set app provider-ish@2.0.0");
+    let out = h.bit("install");
+    assert_eq!(own_version(&h, "app", "provider-ish").as_deref(), Some("2.0.0"), "{out}");
+    assert_eq!(resolves_from(&h.path("comp1"), "provider-ish").as_deref(), Some("1.0.0"));
+    let again = h.bit("install");
+    assert_eq!(own_version(&h, "app", "provider-ish").as_deref(), Some("2.0.0"), "{again}");
+}
+
+/// Every component pins `provider-ish` 2.0.0 (the root's, so the app has no link of its own). Then the others move to
+/// 1.0.0 (a lane switch brought their older versions): the root moves to 1.0.0, and the app - still on 2.0.0 - gets its
+/// own link to 2.0.0.
+fn the_root_moving_away_from_a_components_version_links_it_next_to_it(root_components: bool) {
+    let h = Helper::new();
+    registry(&h, &[pkg("provider-ish", "1.0.0", json!({})), pkg("provider-ish", "2.0.0", json!({}))]);
+    for c in ["comp1", "comp2", "comp3", "app"] {
+        h.write(&format!("{c}/index.js"), "require('provider-ish');\n");
+        h.bit(&format!("add {c}"));
+    }
+    if root_components {
+        set_root_components(&h);
+    }
+    for c in ["comp1", "comp2", "comp3", "app"] {
+        h.bit(&format!("deps set {c} provider-ish@2.0.0"));
+    }
+    h.bit("install");
+    assert_eq!(resolves_from(&h.path("app"), "provider-ish").as_deref(), Some("2.0.0"));
+    assert_eq!(own_version(&h, "app", "provider-ish"), None);
+    for c in ["comp1", "comp2", "comp3"] {
+        h.bit(&format!("deps set {c} provider-ish@1.0.0"));
+    }
+    let out = h.bit("install");
+    assert_eq!(resolves_from(&h.path("comp1"), "provider-ish").as_deref(), Some("1.0.0"), "{out}");
+    assert_eq!(resolves_from(&h.path("app"), "provider-ish").as_deref(), Some("2.0.0"), "{out}");
+    let again = h.bit("install");
+    assert_eq!(resolves_from(&h.path("app"), "provider-ish").as_deref(), Some("2.0.0"), "{again}");
+}
+
+/// The version the app starts declaring is one the install already lays out (another package depends on it), so the
+/// packages - and the plan's nodes - stay as they were: the app's own link to it is made all the same.
+fn a_component_declaring_an_installed_version_gets_its_own_link(root_components: bool) {
+    let h = Helper::new();
+    registry(
+        &h,
+        &[
+            pkg("provider-ish", "1.0.0", json!({})),
+            pkg("provider-ish", "2.0.0", json!({})),
+            pkg("uses-provider", "1.0.0", json!({ "dependencies": { "provider-ish": "2.0.0" } })),
+        ],
+    );
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/index.js"), "require('provider-ish');\nrequire('uses-provider');\n");
+        h.bit(&format!("add {c}"));
+    }
+    h.write("app/index.js", "require('uses-provider');\n");
+    h.bit("add app");
+    if root_components {
+        set_root_components(&h);
+    }
+    h.bit("deps set comp1 provider-ish@1.0.0 uses-provider@1.0.0");
+    h.bit("deps set comp2 provider-ish@1.0.0 uses-provider@1.0.0");
+    h.bit("deps set app uses-provider@1.0.0");
+    h.bit("install");
+    assert_eq!(own_version(&h, "app", "provider-ish"), None);
+    h.write("app/index.js", "require('uses-provider');\nrequire('provider-ish');\n");
+    h.bit("deps set app provider-ish@2.0.0");
+    let out = h.bit("install");
+    assert_eq!(own_version(&h, "app", "provider-ish").as_deref(), Some("2.0.0"), "{out}");
+    assert_eq!(resolves_from(&h.path("comp1"), "provider-ish").as_deref(), Some("1.0.0"));
+    let again = h.bit("install");
+    assert_eq!(own_version(&h, "app", "provider-ish").as_deref(), Some("2.0.0"), "{again}");
+}
+
+#[test]
+fn a_component_declaring_an_installed_version_gets_its_own_link_isolated() {
+    a_component_declaring_an_installed_version_gets_its_own_link(false);
+}
+
+#[test]
+fn root_components_a_component_declaring_an_installed_version_gets_its_own_link() {
+    a_component_declaring_an_installed_version_gets_its_own_link(true);
+}
+
+#[test]
+fn the_root_moving_away_from_a_components_version_links_it_next_to_it_isolated() {
+    the_root_moving_away_from_a_components_version_links_it_next_to_it(false);
+}
+
+#[test]
+fn root_components_the_root_moving_away_from_a_components_version_links_it_next_to_it() {
+    the_root_moving_away_from_a_components_version_links_it_next_to_it(true);
+}
+
+#[test]
+fn a_component_declaring_another_version_than_the_root_gets_its_own_link_on_the_next_install() {
+    a_component_declaring_another_version_than_the_root_gets_its_own_link(false);
+}
+
+#[test]
+fn root_components_a_component_declaring_another_version_than_the_root_gets_its_own_link_on_the_next_install() {
+    a_component_declaring_another_version_than_the_root_gets_its_own_link(true);
+}

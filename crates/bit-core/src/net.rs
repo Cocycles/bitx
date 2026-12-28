@@ -16,8 +16,9 @@
 //! - a client certificate: `network.cert`, `proxy.cert` and `network.key`, `proxy.key` (PEM, or a PEM file's path).
 //!
 //! Without a proxy in Bit's config, the environment's (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, either case, and
-//! `NO_PROXY`) is used, as bitx's clients always did - legacy (Node) ignores it for scope requests. The settings are
-//! read again when Bit's config file changes.
+//! `NO_PROXY`) is used, as bitx's clients always did - legacy (Node) ignores it for scope requests, so the Node
+//! processes bitx starts get the same https proxy through a preload (node_env.rs). The settings are read again when
+//! Bit's config file changes.
 
 use std::sync::{Arc, OnceLock};
 
@@ -208,8 +209,13 @@ fn split_host_port(s: &str) -> (&str, Option<u16>) {
 }
 
 /// Whether `host` (port `port`) bypasses the proxy: legacy's (pnpm's `checkNoProxy`) trailing-label match, plus `*`
-/// for every host, a leading `*.`, an entry's port, and a prefix (`10.*`, `192.168.`: ureq's reading of `NO_PROXY`).
+/// for every host, a leading `*.`, an entry's port, and a prefix (`10.*`, `intranet*`, and an IP address's leading
+/// octets `192.168.`: ureq's reading of `NO_PROXY`). A fully qualified name (`example.com.`, as entry or host) is the
+/// name. No CIDR ranges (`10.0.0.0/8`). The entry matching is kept identical to the Node preload's `matches`
+/// (proxy_preload.cjs); loopback is not: the preload always sends it direct, bitx's own clients only when NO_PROXY
+/// names it.
 pub fn no_proxy_matches(entries: &[String], host: &str, port: u16) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
     let host_labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).rev().collect();
     entries.iter().any(|entry| {
         let entry = entry.trim().to_ascii_lowercase();
@@ -220,12 +226,14 @@ pub fn no_proxy_matches(entries: &[String], host: &str, port: u16) -> bool {
         if entry_port.is_some_and(|p| p != port) {
             return false;
         }
-        // a prefix: up to a trailing `*` or `.`
-        if !name.starts_with(['*', '.']) && name.ends_with(['*', '.']) {
+        // a prefix: up to a trailing `*`, or an IP address's leading octets (`192.168.`)
+        let octets = name.ends_with('.') && name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !name.starts_with(['*', '.']) && (name.ends_with('*') || octets) {
             let prefix = name.trim_end_matches('*');
             return !prefix.is_empty() && host.starts_with(prefix);
         }
         let name = name.trim_start_matches('*');
+        let name = name.strip_suffix('.').unwrap_or(name);
         let labels: Vec<&str> = name.split('.').filter(|l| !l.is_empty()).rev().collect();
         !labels.is_empty() && labels.iter().enumerate().all(|(i, l)| host_labels.get(i) == Some(l))
     })
@@ -571,6 +579,12 @@ mod tests {
         assert!(no_proxy_matches(&l("10.*:8080"), "10.0.0.1", 8080) && !no_proxy_matches(&l("10.*:8080"), "10.0.0.1", 80));
         // suffixes as before
         assert!(no_proxy_matches(&l(".corp"), "a.corp", 443) && no_proxy_matches(&l("*.corp"), "a.corp", 443));
+        // a fully qualified name is the name, never a prefix
+        assert!(!no_proxy_matches(&l("internal."), "internal.attacker.example", 443));
+        assert!(!no_proxy_matches(&l("internal."), "internalfoo", 443));
+        assert!(no_proxy_matches(&l("internal."), "a.internal", 443));
+        assert!(no_proxy_matches(&l("example.com."), "example.com", 443) && no_proxy_matches(&l("example.com."), "api.example.com", 443));
+        assert!(no_proxy_matches(&l("example.com"), "api.example.com.", 443));
         let n = resolve(&[], &[("HTTPS_PROXY", "http://env:3"), ("NO_PROXY", "localhost,10.*")]);
         assert_eq!(proxy(&n, "http://10.20.30.40:3000/x"), None);
         assert!(proxy(&n, "http://11.0.0.1/x").is_some());

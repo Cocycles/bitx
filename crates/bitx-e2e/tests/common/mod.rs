@@ -14,10 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub use serde_json::{json, Value};
 
 mod deps_cache;
+mod registry_proxy;
 mod serve;
 mod standins;
 #[allow(unused_imports)]
 pub use deps_cache::*;
+#[allow(unused_imports)]
+pub use registry_proxy::registry_proxy;
 #[allow(unused_imports)]
 pub use serve::*;
 #[allow(unused_imports)]
@@ -42,6 +45,14 @@ pub struct Run {
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// The cases (by their directory) that reach the real registries, not the suite's caching proxy (`real_registry`).
+static REAL_REGISTRY: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether bit.cloud is off for the suite (`BITX_BIT_CLOUD=off`, as CI runs it).
+fn suite_bit_cloud_off() -> bool {
+    std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off")
+}
+
 /// The workspaces of this test process's live cases ([`settle_all`] waits on each).
 static LIVE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -57,6 +68,29 @@ pub fn wait_for_background(ws: &Path) {
             assert!(started.elapsed() < std::time::Duration::from_secs(120), "bitx background work in {} still running after 2 minutes", ws.display());
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+}
+
+/// `cp -a src dst` (`dst` new) without bitx's lock files (`.bitx-*.lock`, in a scope directory: `src` itself or any
+/// `.bit` in it): a copy never reads a lock some bitx process still holds - Windows locks are mandatory, so `cp`
+/// fails on one - and a copy of a held lock means nothing anyway.
+pub fn copy_dir_skipping_locks(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap_or_else(|e| panic!("mkdir {}: {e}", dst.display()));
+    let mut entries: Vec<_> = fs::read_dir(src).unwrap_or_else(|e| panic!("read {}: {e}", src.display())).map(|e| e.unwrap()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let name = e.file_name();
+        let n = name.to_string_lossy();
+        if n.starts_with(".bitx-") && n.ends_with(".lock") {
+            continue;
+        }
+        let (from, to) = (e.path(), dst.join(&name));
+        if n == ".bit" && e.file_type().unwrap().is_dir() {
+            copy_dir_skipping_locks(&from, &to);
+            continue;
+        }
+        let ok = Command::new(posix_tool("cp")).arg("-a").arg(&from).arg(&to).status().unwrap().success();
+        assert!(ok, "cp -a {}", from.display());
     }
 }
 
@@ -152,6 +186,33 @@ pub fn python() -> Command {
     }
 }
 
+/// An interpreter on PATH of another minor version than the default `python3`'s: (its `3.14`, the default's
+/// `3.13`); None when the machine has only one.
+pub fn other_python() -> Option<(String, String)> {
+    let minor = |cmd: &mut Command| -> Option<String> {
+        let out = cmd.arg("--version").output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        let v = text.split_whitespace().nth(1)?;
+        let mut parts = v.split('.');
+        Some(format!("{}.{}", parts.next()?, parts.next()?))
+    };
+    let default = minor(&mut python())?;
+    let mut others: Vec<String> = Vec::new();
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.strip_prefix("python3.").is_some_and(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit())) {
+                if let Some(m) = minor(&mut Command::new(e.path())).filter(|m| *m != default && !others.contains(m)) {
+                    others.push(m);
+                }
+            }
+        }
+    }
+    let key = |m: &str| m.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    others.sort_by_key(|m| key(m));
+    others.pop().map(|m| (m, default))
+}
+
 /// A program printing the SHA-1 of its stdin (`<hex>  -`): `shasum`, which macOS has; `sha1sum` from Git on
 /// Windows, which has no `shasum`.
 pub fn sha1_tool() -> PathBuf {
@@ -171,6 +232,66 @@ pub fn unlink(p: &Path) {
 /// backslashes of `C:\…` as escapes).
 pub fn shell_path(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
+}
+
+/// How long one bitx command of a case may run (`Helper::run`): `BITX_E2E_COMMAND_TIMEOUT` seconds (`0`: no limit),
+/// else 20 minutes - far past any command's normal time, even on CI's Windows runners. A command that hangs fails its
+/// case with what it printed, instead of holding its test file (and the CI shard running it) until the job's limit.
+pub fn command_timeout() -> Option<std::time::Duration> {
+    let secs = std::env::var("BITX_E2E_COMMAND_TIMEOUT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(20 * 60);
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+/// `cmd.output()` (stdin from nowhere, stdout and stderr read whole), bounded by `limit`: past it the command `bit
+/// <line>` is killed - its process tree on Windows, where a killed process's children live on, holding its pipes - and
+/// the case fails with the output it had so far.
+pub fn output_within(mut cmd: Command, line: &str, limit: Option<std::time::Duration>) -> Output {
+    use std::io::Read;
+    use std::sync::{mpsc, Arc, Mutex};
+    let Some(limit) = limit else { return cmd.output().unwrap() };
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let (done, ended) = mpsc::channel::<()>();
+    // (each pipe read to its end on a thread of its own, into a buffer the case can still read when it's never closed)
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (into, done) = (buf.clone(), done.clone());
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    into.lock().unwrap().extend_from_slice(&chunk[..n]);
+                }
+            }
+            let _ = done.send(());
+        });
+        buf
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    drop(done);
+    let deadline = std::time::Instant::now() + limit;
+    let mut open = 2;
+    while open > 0 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match ended.recv_timeout(left) {
+            Ok(()) => open -= 1,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                #[cfg(windows)]
+                let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                let _ = child.kill();
+                let _ = child.wait();
+                // (what the readers got by now: a pipe a leftover process holds never ends)
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let out = format!("{}{}", String::from_utf8_lossy(&stdout.lock().unwrap()), String::from_utf8_lossy(&stderr.lock().unwrap()));
+                panic!("`bit {line}` still running after {}s (BITX_E2E_COMMAND_TIMEOUT): stopped. Its output so far:\n{}", limit.as_secs(), strip_ansi(&out));
+            }
+        }
+    }
+    let status = child.wait().unwrap();
+    let take = |b: Arc<Mutex<Vec<u8>>>| std::mem::take(&mut *b.lock().unwrap());
+    Output { status, stdout: take(stdout), stderr: take(stderr) }
 }
 
 /// Whether Jest's output `out` has the result line `line` (`✓ name` / `✕ name`): on Windows Jest prints its fallback
@@ -260,8 +381,15 @@ impl Helper {
     /// A fresh case with an initialized workspace whose default scope is `scope`.
     pub fn new_with_scope(scope: &str) -> Self {
         lazy_runtime_by_default();
-        let root = std::env::temp_dir().join(format!("bitx-e2e-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let _ = fs::remove_dir_all(&root);
+        // a directory no case uses: Windows reuses process ids, and an earlier test binary's case under this one's id
+        // can outlive its removal (a file still open in it) - the next name, rather than a case on top of its files
+        let root = loop {
+            let root = std::env::temp_dir().join(format!("bitx-e2e-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let _ = fs::remove_dir_all(&root);
+            if !root.exists() {
+                break root;
+            }
+        };
         let home = root.join("home");
         fs::create_dir_all(home.join(".bitx")).unwrap();
         let real = PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).expect("HOME")).join(".bitx");
@@ -389,13 +517,19 @@ impl Helper {
             .env("BITX_RUNTIME", "lazy")
             // snaps record dependency graphs (opt-in in bitx): the cases cover them; one checks the default
             .env("BITX_DEPS_GRAPH", "1")
+            // an install plan that breaks its invariants (a package without a dependency it declares) fails the case
+            .env("BITX_STRICT_PLAN", "1")
+            // a Version bit.cloud would refuse to store, about to be written by any command, fails the case (recorded
+            // for `Drop` too: whatever the command was expected to do)
+            .env("BITX_STRICT_VERSIONS", "1")
+            .env("BITX_STRICT_VERSIONS_LOG", self.root.join(INVALID_VERSIONS_LOG))
             // (the case running it - the test's name - for bitx's debug records: `scripts/api-verdict-diff.sh`)
             .env("BITX_E2E_CASE", std::thread::current().name().unwrap_or_default())
             .env_remove("BITX_DEBUG")
             // run as bitx (`bin()`), whatever name a shim passed down to the suite
             .env_remove("BITX_INVOKED_AS");
         // the machine's own bit.cloud token and CI identity never reach a case (one that needs them passes them)
-        for k in ["BIT_CLOUD_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
+        for k in ["BIT_CLOUD_TOKEN", "BIT_CONFIG_USER_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
             c.env_remove(k);
         }
         // the CI the suite itself runs in doesn't change bitx's output format (a case sets one with `run_with`)
@@ -403,25 +537,47 @@ impl Helper {
             c.env_remove(k);
         }
         isolate_npm_config(&mut c, &self.root.join("home"));
+        // the registries through the suite's caching proxy (see `registry_proxy`), unless the case needs the real ones
+        if !REAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).contains(&self.root) {
+            c.envs(registry_proxy::proxy_env(suite_bit_cloud_off()));
+        }
+        c
+    }
+
+    /// This case's bitx reaches the real registries (npm's, bit.cloud's), not the suite's caching proxy: a case
+    /// watching which hosts bitx asks.
+    pub fn real_registry(&self) {
+        REAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).push(self.root.clone());
+    }
+
+    /// `command(line)` with `env` set: bit.cloud turned off by `env` (`BITX_BIT_CLOUD=off`) takes the proxy's stand-in
+    /// for bit.cloud's registry away too, unless `env` names one - with it, the stand-in would be the default registry.
+    /// (A case turning bit.cloud off sets it here, not on `command`'s result.)
+    pub fn command_with(&self, line: &str, env: &[(&str, &str)]) -> Command {
+        let mut c = self.command(line);
+        if env.iter().any(|(k, v)| *k == "BITX_BIT_CLOUD" && *v == "off") && !env.iter().any(|(k, _)| *k == "BITX_BIT_REGISTRY_URL") {
+            c.env_remove("BITX_BIT_REGISTRY_URL");
+        }
+        c.envs(env.iter().copied());
         c
     }
 
     /// Run `bit <line>`; the output is stdout and stderr together, without colors.
     pub fn run(&self, line: &str) -> Run {
-        let Output { status, stdout, stderr } = self.command(line).output().unwrap();
+        let Output { status, stdout, stderr } = output_within(self.command(line), line, command_timeout());
         Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() }
     }
 
     /// `run` with extra environment variables (e.g. a registry URL override).
     pub fn run_with(&self, line: &str, env: &[(&str, &str)]) -> Run {
-        let Output { status, stdout, stderr } = self.command(line).envs(env.iter().copied()).output().unwrap();
+        let Output { status, stdout, stderr } = output_within(self.command_with(line, env), line, command_timeout());
         Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() }
     }
 
     /// Start `bit <line>` with extra environment variables, its stdout and stderr piped: a command that runs while the
     /// case does something else.
     pub fn spawn_with(&self, line: &str, env: &[(&str, &str)]) -> std::process::Child {
-        self.command(line).envs(env.iter().copied()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+        self.command_with(line, env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
     }
 
     /// Run `bit <line>`, which must succeed.
@@ -584,11 +740,19 @@ impl Drop for Helper {
         for ws in &mine {
             wait_for_background(ws);
         }
+        // a Version bit.cloud would refuse, written (attempted) by any of the case's commands, fails the case
+        let invalid = self.owned.then(|| fs::read_to_string(self.root.join(INVALID_VERSIONS_LOG)).ok()).flatten();
         if self.owned && std::env::var_os("BITX_E2E_KEEP").is_none() {
             let _ = fs::remove_dir_all(&self.root);
         }
+        if let Some(log) = invalid.filter(|_| !std::thread::panicking()) {
+            panic!("bitx was about to write Versions bit.cloud would refuse to store (BITX_STRICT_VERSIONS):\n{log}");
+        }
     }
 }
+
+/// Where a case's bitx records each Version it refused to write as invalid (`BITX_STRICT_VERSIONS_LOG`)
+const INVALID_VERSIONS_LOG: &str = "invalid-versions.log";
 
 /// Arguments as a shell would split them: whitespace, and double quotes around one argument.
 fn split(line: &str) -> Vec<String> {
