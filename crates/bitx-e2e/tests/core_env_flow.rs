@@ -719,9 +719,11 @@ fn the_env_crates_build_locally_each_with_its_own_crate() {
         assert_eq!(v["buildStatus"], "succeed", "cocycles.envs/{c}");
         let builder = v["extensions"].as_array().unwrap().iter().find(|x| x["name"] == "teambit.pipelines/builder").unwrap_or_else(|| panic!("cocycles.envs/{c}: no build data"));
         let tasks: Vec<&str> = builder["data"]["pipeline"].as_array().unwrap().iter().filter_map(|t| t["taskName"].as_str()).collect();
-        assert_eq!(tasks, ["fetch", "build", "test", "crate"], "cocycles.envs/{c}");
+        // (the crate's own tasks, then the API schema and the overview every core env component's build records;
+        // its artifacts: the crate, its tests' JUnit report, the schema, the API model and the overview page)
+        assert_eq!(tasks, ["fetch", "build", "test", "crate", "ExtractSchema", "ExtractApi", "GeneratePreview"], "cocycles.envs/{c}");
         let files: Vec<&str> = builder["data"]["artifacts"].as_array().unwrap().iter().flat_map(|a| a["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str())).collect();
         let krate = if c == "env" { "bitx-env".to_string() } else { format!("bitx-env-{c}") };
-        assert_eq!(files, [format!("crate/{krate}-{}.crate", env_version(c))], "cocycles.envs/{c}'s artifact");
+        assert_eq!(files, [format!("crate/{krate}-{}.crate", env_version(c)), "artifacts/__bit_junit.xml".to_string(), "artifacts/schema.json".to_string(), "artifacts/api.json".to_string(), "artifacts/preview/index.html".to_string()], "cocycles.envs/{c}'s artifacts");
     }
 }
