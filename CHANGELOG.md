@@ -68,6 +68,25 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the way out.
 - After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
   background, instead of waiting for every env to answer first.
+- `lane merge` works in a manifest-mode workspace (bit.lock, no .bitmap). It failed with "No such file or
+  directory" because it saved .bitmap for `lane merge-abort` without checking it was there. It now saves bit.lock and
+  the local lane state, and `lane merge-abort` puts them back. Before writing, the merge backs up every file it
+  will overwrite or delete. merge-abort puts back exactly those files, removes the files and directories the merge
+  created, and touches nothing else: packages and files you added before or after the merge stay. A file changed
+  since the merge, or a created directory holding files the merge didn't write, stays, and merge-abort says so. A
+  merge that would overwrite files of a package Bit doesn't version here, where they differ from the merged ones
+  and from the version they were checked out at, stops before writing anything.
+- `reset` in a manifest-mode workspace puts back the versions the reset tags wrote into the manifests: each
+  package's version in pyproject.toml, package.json, Cargo.toml or pom.xml, the pins other packages have on it, and
+  Cargo.lock. It used to leave them at the tag's versions and say "your files are unchanged". A manifest still as
+  the tag left it goes back whole. In a file edited since, only the lines the tag wrote that are still as it left
+  them go back: versions, pins and lock entries, also when they moved or a key was added next to them. A reset of
+  some of the tagged packages undoes only their versions, even on a line shared with another package. A pin or
+  version changed since the tag, or a line whose twin elsewhere leaves its place unclear (Cargo.lock, where a
+  registry crate of the same name is a different crate), stays as it is, and reset says so. The files are written in
+  the same transaction as the reset itself. The message now names the files it put back. `reset --soft` does the
+  same for the versions `tag --soft` wrote. Once `tag --persist` makes a soft tag real, a reset of that tag puts
+  back what the soft tag wrote.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

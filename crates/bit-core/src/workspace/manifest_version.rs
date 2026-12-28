@@ -54,6 +54,8 @@ pub fn bases(root: &Path, bitmap: &BitMap) -> HashMap<ComponentId, Semver> {
 pub struct Written {
     /// absolute path → new content, for the files that change
     pub files: Vec<(PathBuf, String)>,
+    /// absolute path → content before, for the same files (what `bitx reset` puts back)
+    pub before: Vec<(PathBuf, String)>,
     /// what wasn't written, and why
     pub notes: Vec<String>,
 }
@@ -100,9 +102,18 @@ pub struct VersionWrite<'a> {
 /// workspace's packages have on it that the new version leaves (`workspace:` and path-only references follow
 /// on their own). npm packages' here; a crate's, a Python project's, a Java module's by its core env.
 pub fn write(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)]) -> Result<Written> {
+    write_over(root, bitmap, tagged, &BTreeMap::new())
+}
+
+/// [`write`] on the files as `overlay` has them (absolute path → content; the others as on disk): what `bitx reset`
+/// computes before writing anything. `Written.before` is the overlay's content where it has the file.
+pub fn write_over(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)], overlay: &BTreeMap<PathBuf, String>) -> Result<Written> {
     let mut out = Written::default();
     let dirs: HashMap<ComponentId, String> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
     let mut edits = Edits::default();
+    for (p, c) in overlay {
+        edits.files.insert(p.clone(), (c.clone(), c.clone()));
+    }
     // the directories whose packages (and the root's) may pin what was tagged
     let mut dirs_all: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     dirs_all.push(".".into());
@@ -167,7 +178,9 @@ pub fn write(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)]) -> 
             edits.set(&p, src);
         }
     }
-    out.files = edits.files.into_iter().filter(|(_, (a, b))| a != b).map(|(p, (_, b))| (p, b)).collect();
+    let changed: Vec<(PathBuf, (String, String))> = edits.files.into_iter().filter(|(_, (a, b))| a != b).collect();
+    out.before = changed.iter().map(|(p, (a, _))| (p.clone(), a.clone())).collect();
+    out.files = changed.into_iter().map(|(p, (_, b))| (p, b)).collect();
     Ok(out)
 }
 
@@ -195,8 +208,12 @@ pub(crate) fn cargo_write(w: VersionWrite) -> Result<()> {
             crate_names.insert(name.clone(), v.clone());
         }
         match cargo_package_version(&src) {
-            Some(CargoVersion::Own(old, span)) if old != version => {
-                edits.set(&cargo_path, format!("{}{version}{}", &src[..span.0], &src[span.1..]));
+            // (Cargo.lock follows even when the Cargo.toml already says it: a reset puts back a Cargo.toml whole,
+            // then the lock entry in a Cargo.lock edited since)
+            Some(CargoVersion::Own(old, span)) => {
+                if old != version {
+                    edits.set(&cargo_path, format!("{}{version}{}", &src[..span.0], &src[span.1..]));
+                }
                 locked.extend(name.map(|n| (n, version.clone())));
             }
             Some(CargoVersion::Inherited) => {
@@ -222,8 +239,8 @@ pub(crate) fn cargo_write(w: VersionWrite) -> Result<()> {
                 let version = versions.into_iter().next().unwrap();
                 if let Some((_, span)) = cargo_workspace_version(&src).filter(|(old, _)| old != version) {
                     edits.set(&root_toml, format!("{}{version}{}", &src[..span.0], &src[span.1..]));
-                    locked.extend(inherited_names.iter().map(|n| (n.clone(), version.clone())));
                 }
+                locked.extend(inherited_names.iter().map(|n| (n.clone(), version.clone())));
             }
             _ => notes.push(format!(
                 "Cargo.toml [workspace.package] version not changed: {} inherit it, and the tag gave them different versions (set version in each crate's Cargo.toml to version them apart)",
