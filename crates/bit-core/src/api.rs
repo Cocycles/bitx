@@ -5330,7 +5330,23 @@ fn classify_interface_additions(out: &mut [ApiChange], new: &[ApiItem]) {
                 // gone and none added - they must return less
                 let members = |t: &str| split_top(&canon_type(t), '|').into_iter().map(|m| m.trim().to_string()).collect::<HashSet<String>>();
                 let (o, n) = (members(&or), members(&nr));
-                if o == n && op != np {
+                // (what they receive: each parameter the same type, or one with fewer or more union members - an
+                // implementation's parameter still relates to it; one now of an unrelated type (`{a: string}` →
+                // `{b: number}`), or a required one no longer passed, is left for TypeScript to judge)
+                // (an object type's members likewise: `{a: string}` and `{a: string; b: number}` relate)
+                let fields = |t: &str| {
+                    let t = t.trim();
+                    (t.starts_with('{') && t.ends_with('}')).then(|| split_top(&t[1..t.len() - 1], ';').into_iter().flat_map(|f| split_top(&f, ',')).map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect::<HashSet<String>>())
+                };
+                let related = (0..op.len().max(np.len())).all(|i| match (op.get(i), np.get(i)) {
+                    (Some(a), Some(b)) => a.rest == b.rest && {
+                        let (x, y) = (members(&a.ty), members(&b.ty));
+                        x.is_subset(&y) || y.is_subset(&x) || matches!((fields(&a.ty), fields(&b.ty)), (Some(x), Some(y)) if x.is_subset(&y) || y.is_subset(&x))
+                    },
+                    (Some(a), None) => a.optional || a.rest,
+                    _ => true,
+                });
+                if o == n && op != np && related {
                     c.verdict = COMPATIBLE.into();
                     c.reason = Some(format!("what implementations of `{owner}` receive changed: they still compile"));
                 } else if o != n && o.is_subset(&n) {

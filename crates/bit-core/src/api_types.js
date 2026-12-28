@@ -178,6 +178,12 @@ function shareIdentical(ts, opts, host, group) {
     for (const name of a.modules) augmented.push({ file, name });
     return a;
   };
+  // a workspace file's imports, read once: asked by the scan below and again by each augmentation's walk
+  const targetsMemo = new Map();
+  const newTargets = (f, text) => {
+    if (!targetsMemo.has(f)) targetsMemo.set(f, targets(f, text));
+    return targetsMemo.get(f);
+  };
   // (the workspace's files the new entries reach, in the workspace and out of its installed packages: one added in the
   // new version may augment too)
   {
@@ -194,7 +200,7 @@ function shareIdentical(ts, opts, host, group) {
       if (!bytes) continue;
       const text = bytes.toString('utf8');
       if (!note(f, text)) return shared;
-      for (const t of targets(f, text)) if (t.file && inNew(t.file) && !oldTreeOf(t.file)) queue.push(t.file);
+      for (const t of newTargets(f, text)) if (t.file && inNew(t.file) && !oldTreeOf(t.file)) queue.push(t.file);
     }
   }
   // the old trees' files reached from their entries, each with its counterpart and the old tree files it imports
@@ -238,8 +244,9 @@ function shareIdentical(ts, opts, host, group) {
   const oldOfTwin = new Map();
   for (const [f, n] of nodes) if (n.twin) oldOfTwin.set(n.twin, f);
   // an old file and every old file it imports or re-exports, transitively: not shared
+  const unsharedOld = new Set();
   const unshareFrom = (start) => {
-    const seen = new Set();
+    const seen = unsharedOld;
     const stack = [start];
     while (stack.length) {
       const f = stack.pop();
@@ -252,8 +259,11 @@ function shareIdentical(ts, opts, host, group) {
   };
   // a workspace file and every workspace file it imports or re-exports, transitively: the old files they're the
   // counterparts of aren't shared (false: too many to follow - nothing is shared then)
+  // (one set for every augmentation's walk, and one for every old file's: unsharing only adds, so a file walked once
+  // needn't be again - many augmentations of one entry each walked it all otherwise)
+  const walkedNew = new Set();
   const unshareNewFrom = (start) => {
-    const seen = new Set();
+    const seen = walkedNew;
     const stack = [start];
     while (stack.length) {
       const f = stack.pop();
@@ -261,9 +271,9 @@ function shareIdentical(ts, opts, host, group) {
       if (seen.size >= MAX_SHARED_FILES) return false;
       seen.add(f);
       if (oldOfTwin.has(f)) unshareFrom(oldOfTwin.get(f));
-      const bytes = read(f);
-      if (!bytes) continue;
-      for (const t of targets(f, bytes.toString('utf8'))) if (t.file && !oldTreeOf(t.file) && !seen.has(t.file) && trees.some(([, n]) => t.file.startsWith(`${n}/`) && !t.file.slice(n.length).includes('/node_modules/'))) stack.push(t.file);
+      const bytes = targetsMemo.has(f) ? null : read(f);
+      if (!targetsMemo.has(f) && !bytes) continue;
+      for (const t of targetsMemo.has(f) ? targetsMemo.get(f) : newTargets(f, bytes.toString('utf8'))) if (t.file && !oldTreeOf(t.file) && !seen.has(t.file) && trees.some(([, n]) => t.file.startsWith(`${n}/`) && !t.file.slice(n.length).includes('/node_modules/'))) stack.push(t.file);
     }
     return true;
   };
@@ -430,7 +440,11 @@ function judge(ts, item, program) {
     if (!t) return false;
     let r = answered.get(t);
     if (r === undefined) {
-      r = walkTreeTypes(t) === true;
+      const walked = walkTreeTypes(t);
+      // (an answer the budget cut short isn't the type's: not kept - a later item asks again, and its cheap cases
+      // still answer once the budget is spent)
+      if (walked === 'exhausted') return false;
+      r = walked === true;
       answered.set(t, r);
     }
     return r;
@@ -445,7 +459,6 @@ function judge(ts, item, program) {
     while (stack.length) {
       const t = stack.pop();
       if (!t || seen.has(t)) continue;
-      if (--left < 0 || --itemBudget.left < 0) return 'exhausted';
       seen.add(t);
       // a unique symbol, or a type parameter (`V` and a renamed `Value` are two declarations' parameters: never equal)
       if (t.flags & ts.TypeFlags.UniqueESSymbol) return true;
@@ -458,6 +471,8 @@ function judge(ts, item, program) {
       for (const sym of [t.aliasSymbol, t.symbol]) {
         if (sym && sym.flags & NAMED && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName))) return true;
       }
+      // (the checks above are cheap, and run before the budget is charged: only looking inside costs it)
+      if (--left < 0 || --itemBudget.left < 0) return 'exhausted';
       // (`keyof D`, `D[K]`: the type parameter inside an index or indexed-access type counts too - two declarations'
       // `keyof D` never match, `keyof D no longer accepted (now keyof D)`)
       stack.push(...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : []), ...[t.type, t.objectType, t.indexType].filter((x) => x && typeof x === 'object' && 'flags' in x));
@@ -775,10 +790,18 @@ function judge(ts, item, program) {
       const [oc, nc] = [calls(o), calls(n)];
       if (oc.length && nc.length) {
         const [oRet, nRet] = [checker.getReturnTypeOfSignature(oc[0]), checker.getReturnTypeOfSignature(nc[0])];
-        if (nRet.flags & ts.TypeFlags.Void || checker.isTypeAssignableTo(oRet, nRet)) {
-          out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: `what implementations of \`${owner}\` receive changed, what they return still fits (TypeScript)`, before: short(ot), after: short(nt) });
-        } else {
+        if (!(nRet.flags & ts.TypeFlags.Void || checker.isTypeAssignableTo(oRet, nRet))) {
           out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: what it returns must now be narrower (TypeScript): ${pair(text(oRet), text(nRet))}`, before: short(ot), after: short(nt) });
+        } else if (takes) {
+          // an implementation written to the old member is still one of the new: what it receives got wider or
+          // narrower (a method's parameters are compared both ways, as \`implements\` and an object literal are)
+          out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: `what implementations of \`${owner}\` receive changed, what they return still fits (TypeScript)`, before: short(ot), after: short(nt) });
+        } else if (namesTreeTypes(o) || namesTreeTypes(n)) {
+          out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols, type parameters): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
+        } else {
+          // what it receives is unrelated to what it did (\`{a: string}\` → \`{b: number}\`), or it now gets fewer
+          // arguments than an implementation needs: \`class P implements X\` and an object literal stop compiling
+          out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: an implementation of the old member no longer fits (TypeScript): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
         }
       } else if (takes) {
         out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: `implementations of \`${owner}\` still fit (TypeScript)`, before: short(ot), after: short(nt) });

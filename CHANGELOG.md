@@ -25,7 +25,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
   changed class is compared member by member - protected and static members and its constructor's parameters too.
   A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
-  narrowed is compared through the public exports naming it.
+  narrowed is compared through the public exports naming it. A method of an interface consumers implement, its
+  parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
+  implementations stop compiling. One widened or narrowed is still compatible.
 - `bitx sign --push` no longer leaves a tagged version's build "pending" on Bit Cloud: it named each component to
   bit.cloud by its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a
   tag's. A version is named as legacy names it - as it was asked for, else its tag, a snap by its hash. When bit.cloud's

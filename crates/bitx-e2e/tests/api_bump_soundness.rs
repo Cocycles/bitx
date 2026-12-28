@@ -621,3 +621,65 @@ fn an_augmentation_of_a_reexporting_module_is_a_major() {
     let Some((v, out)) = bump_files_with_typescript(&[("opts.ts", opts), ("aug.ts", &aug("./index", "string | number")), ("index.ts", &index("string"))], &[("aug.ts", &aug("./index", "string")), ("index.ts", &index("string | number"))]) else { return };
     assert_eq!(v, "3.0.0", "the entry: {out}");
 }
+
+/// A method of an interface consumers implement, its parameter now a type unrelated to the old one (a shape, or a class
+/// declared in a file both versions share): `class P implements Plugin` and an object literal stop compiling - a major.
+/// A parameter widened or narrowed still takes the old implementations - not a major.
+#[test]
+fn a_consumer_implemented_method_taking_an_unrelated_type_is_a_major() {
+    let plugin = |p: &str| format!("import type {{ Ctx, Other }} from './ctx';\nexport type {{ Ctx, Other }} from './ctx';\nexport interface Plugin {{ run(ctx: {p}): void }}\nexport function use(p: Plugin): void {{}}\n");
+    let ctx = "export class Ctx { private k = 1; name(): string { return ''; } }\nexport class Other { private j = 1; id(): number { return 1; } }\n";
+    for (what, before, after, major) in [
+        ("a shape", "{ a: string }", "{ b: number }", true),
+        ("a class", "Ctx", "Other", true),
+        ("fewer arguments than an implementation needs", "Ctx, extra: string", "Ctx", true),
+        ("widened", "{ a: string }", "{ a: string | number }", false),
+        ("narrowed", "{ a: string | number }", "{ a: string }", false),
+    ] {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", ctx), ("index.ts", &plugin(before))], &[("index.ts", &plugin(after))]) else { return };
+        if major {
+            assert_eq!(v, "3.0.0", "{what}: {out}");
+        } else {
+            assert_ne!(v, "3.0.0", "{what}: {out}");
+        }
+    }
+}
+
+/// Many files augmenting the entry that re-exports many more (a plugin registry's shape), and plugin-style ones
+/// augmenting an installed package (`declare module 'some-lib'`): each file walked once, not once per augmentation -
+/// and sharing stays on for the installed package's
+#[test]
+fn many_augmentations_of_a_reexporting_entry_are_judged_quickly() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let (n, m) = (600usize, 150usize);
+    let h = Helper::new();
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+    h.write("node_modules/some-lib/package.json", r#"{ "name": "some-lib", "version": "1.0.0", "types": "index.d.ts" }"#);
+    h.write("node_modules/some-lib/index.d.ts", "export interface Theme {}\n");
+    let mut idx = String::new();
+    for i in 0..n {
+        let next = (i + 1) % n;
+        h.write(&format!("ui/schema/f{i}.ts"), &format!("import type {{ T{next} }} from './f{next}';\nexport interface T{i} {{ a: string; n?: T{next} }}\n"));
+        idx.push_str(&format!("export * from './f{i}';\n"));
+    }
+    for j in 0..m {
+        h.write(&format!("ui/schema/aug{j}.ts"), &format!("export {{}};\ndeclare module './index' {{\n  interface T{j} {{ x{j}?: string }}\n}}\n"));
+        h.write(&format!("ui/schema/plugin{j}.ts"), &format!("export {{}};\ndeclare module 'some-lib' {{\n  interface Theme {{ p{j}?: string }}\n}}\n"));
+        idx.push_str(&format!("import './aug{j}';\nimport './plugin{j}';\n"));
+    }
+    let ix = |y: &str| format!("{idx}export function g(y: {y}): void {{}}\n");
+    h.write("ui/schema/index.ts", &ix("string"));
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    h.write("ui/schema/index.ts", &ix("string | number"));
+    let started = std::time::Instant::now();
+    let out = h.bit("tag -m changed --skip-build");
+    let took = started.elapsed();
+    assert_eq!(h.bitmap()["schema"]["version"], "2.1.0", "{out}");
+    // (well under a minute on a debug build; minutes when each augmentation walked every file again)
+    assert!(took < std::time::Duration::from_secs(150), "took {took:?}: {out}");
+}
