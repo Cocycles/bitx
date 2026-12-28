@@ -2681,8 +2681,24 @@ pub fn reset(ids: &[String], all: bool, head: bool, force: bool) -> Result<()> {
         let to = to.as_deref().map(short_version).unwrap_or("new");
         println!("   {} {}  {}", st.magenta("↺"), id, st.dim(&format!("{} → {to}", short_version(from))));
     }
-    println!("   {}", st.dim("your files are unchanged: snap or tag again when ready"));
+    print_reset_files(&st, &r.manifests);
     Ok(())
+}
+
+/// What a reset did to the workspace's files: none, except (manifest mode) the versions the reset tags had written
+/// into the manifests, put back - and those changed since, kept.
+pub(crate) fn print_reset_files(st: &Style, m: &bit_core::workspace::tag_manifests::Restored) {
+    for (id, v) in &m.kept {
+        println!("   {} {}", st.yellow("⚠"), st.dim(&format!("{id}: its manifest says {v}, changed since the tag: left as is")));
+    }
+    for (file, line) in &m.kept_lines {
+        println!("   {} {}", st.yellow("⚠"), st.dim(&format!("{file}: `{line}` changed since the tag: left as is")));
+    }
+    if m.files.is_empty() {
+        println!("   {}", st.dim("your files are unchanged: snap or tag again when ready"));
+    } else {
+        println!("   {}", st.dim(&format!("the versions the tag wrote are back as they were in {}; your other files are unchanged: snap or tag again when ready", m.files.join(", "))));
+    }
 }
 
 /// `bitx reset --never-exported`: every never-exported component with local snaps goes back to new (no prompt, like legacy).
@@ -2699,7 +2715,7 @@ pub fn reset_never_exported(force: bool) -> Result<()> {
     for (id, from, _) in &r.reset {
         println!("   {} {}  {}", st.magenta("↺"), id, st.dim(&format!("{} → new", short_version(from))));
     }
-    println!("   {}", st.dim("your files are unchanged: snap or tag again when ready"));
+    print_reset_files(&st, &r.manifests);
     Ok(())
 }
 

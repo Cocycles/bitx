@@ -230,6 +230,7 @@ mod manifest_hoisted;
 mod manifest_lifecycle;
 mod manifest_own_files;
 mod manifest_release_cycle;
+mod manifest_reset_merge;
 mod manifest_tag;
 mod merge_aspect_version_conflicts;
 mod merge_config_legacy;
