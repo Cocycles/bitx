@@ -26,6 +26,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- Python, Java and Rust components get Bit Cloud's API Reference: `tag --build` and `sign` record their API schema
+  (`artifacts/schema.json`, legacy's ExtractSchema artifact) from the language's own API reader - functions with their
+  parameters and defaults, classes, structs and records with their members, interfaces, Protocols and traits, enums,
+  constants, type aliases, doc comments - with the language's own signatures. What the schema has no node for (a
+  Rust variant's fields, trait impls, macros, decorators, annotations) is kept in fields Bit Cloud ignores today
+  (`docs/api-reference-languages.md`). Beside it, bitx's own API model (`artifacts/api.json`, task ExtractApi), for
+  JavaScript and TypeScript builds too. Both are compact and capped (`BITX_API_SCHEMA_MAX_MB`, default 16): past it,
+  members are left out with a warning. A reader that fails or times out (`BITX_PYTHON_API_TIMEOUT`, default 60 s) is a
+  warning, never a failed build. In a build, each component's Python API read has its own time limit: one that
+  runs past it no longer skips the reads of the components after it.
 - A build of Python, Java/Kotlin and Rust components (`sign`, as Ripple runs it) records each component's test results
   as Bit records them - the tester's builder data and a `junit` artifact - so the component's Tests tab on Bit Cloud
   and in `bitx start` lists its tests, file by file, with their failures. Read from each language's own tools: pytest's

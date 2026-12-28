@@ -63,6 +63,10 @@ pub struct ApiItem {
     /// an exported object literal's value at a glance, for reading (never compared)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// what the API reference shows beyond what's compared (its declaration as written, its parameters): the core
+    /// envs' readers fill it in, never part of a verdict
+    #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
+    pub reference: ApiReference,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -84,9 +88,59 @@ pub struct ApiMember {
     pub release: Option<String>,
     /// its doc comment's text, as an item's (never compared)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doc: Option<String>,    /// an exported object literal's value at a glance (`{ name: 'x', fields: [6] }`), for reading (never compared)
+    pub doc: Option<String>,
+    /// an exported object literal's value at a glance (`{ name: 'x', fields: [6] }`), for reading (never compared)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// what the API reference shows beyond what's compared (`ApiItem::reference`)
+    #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
+    pub reference: ApiReference,
+}
+
+/// An item's or member's API reference: what Bit Cloud's API tab shows (the schema artifact, `api_schema`), read
+/// with the rest by the language's own reader - nothing here is compared or decides a verdict.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiReference {
+    /// the declaration as the language writes it (`def fmt(amount: int, *, sep: str = '.') -> str`, `public static
+    /// String fmt(int amount)`) where `signature` is bitx's comparison form; none: `signature` is already it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
+    /// the line it's declared on in `file` (1-based)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// a function's, method's or constructor's parameters as declared
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ApiParam>,
+    /// a function's return type, a field's or variable's type, as written (none: not written)
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub ty: Option<String>,
+    /// its decorators or annotations as written (`@dataclass`, `@Override`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorators: Vec<String>,
+}
+
+impl ApiReference {
+    pub fn is_empty(&self) -> bool {
+        *self == ApiReference::default()
+    }
+}
+
+/// One declared parameter (`ApiReference::params`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiParam {
+    pub name: String,
+    /// its type as written (none: not written)
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub ty: Option<String>,
+    /// its default value as written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// callers may leave it out (a default, a keyword-only one with a default)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    /// `*args`, `**kwargs`, `T... rest`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -186,7 +240,12 @@ pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::syn
     }
     // (on a stack of its own: reading follows the module graph recursively)
     let (id, dir, main_file, packages) = (id.to_string(), dir.to_path_buf(), main_file.to_string(), packages.clone());
-    let read = move || typescript_package_api(&id, &dir, &main_file, &packages);
+    // (a caller catching its panics catches them on this stack too: `diag::caught`)
+    let caught = crate::diag::in_caught();
+    let read = move || {
+        let _section = caught.then(crate::diag::Caught::enter);
+        typescript_package_api(&id, &dir, &main_file, &packages)
+    };
     match std::thread::Builder::new().name("api".into()).stack_size(EXTRACT_STACK).spawn(read.clone()) {
         Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
         Err(_) => read(),

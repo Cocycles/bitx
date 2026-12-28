@@ -493,6 +493,37 @@ fn push_over_http_records_the_build_on_the_scope_server() {
     assert_eq!(v["buildStatus"], "failed", "{v}");
 }
 
+/// A reader that panics (`BITX_FAULT=api-panic`: injected in the caught section) is the ExtractApi task's warning:
+/// the sign succeeds, says no crash, and bitx.log ends with its normal exit line.
+#[test]
+fn a_panicking_api_reader_is_a_warning_not_a_crash() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let home = h.root.join("home");
+    let report = h.root.join("report.json");
+    let run = |extra: &str| {
+        let line = format!("sign {id} --partial --always-succeed {extra}");
+        let out = Command::new(bin()).current_dir(&scope).args(line.split_whitespace()).env("HOME", &home).env("USERPROFILE", &home).env("LOCALAPPDATA", home.join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env("BITX_FAULT", "api-panic").env_remove("BITX_DEBUG").output().unwrap();
+        (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    };
+    let (ok, out) = run(&format!("--save-report-file {}", report.display()));
+    assert!(ok, "{out}");
+    assert!(!out.contains("bitx crashed") && !out.contains("panicked at"), "{out}");
+    let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    let api = r["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "teambit.semantics/schema:ExtractApi").unwrap_or_else(|| panic!("{r}"));
+    let warnings = api["components"][0]["warnings"].to_string();
+    assert!(warnings.contains("its API reader failed: injected fault: api-panic"), "{r}");
+    let log = fs::read_to_string(home.join(".bitx/logs/bitx.log")).unwrap();
+    assert!(log.contains("warning: a caught panic") && log.contains("injected fault: api-panic"), "{log}");
+    assert!(!log.contains("exit 101 (panic)"), "{log}");
+    let last_exit = log.lines().rev().find(|l| l.contains("exit ") && l.contains(" after ")).unwrap_or_default();
+    assert!(last_exit.contains("exit 0 after"), "{log}");
+    // (Ripple's lines: legacy's tasks, ExtractApi's warning on a line of its own)
+    let (ok, out) = run("--rebuild --legacy-output");
+    assert!(ok, "{out}");
+    assert!(out.contains("⚠ [Schema: ExtractApi]") && out.contains("injected fault: api-panic") && out.contains("total 3 tasks"), "{out}");
+}
+
 /// The default view: each env's steps (✓ native, ◐ ran but not legacy's yet, ○ skipped) and one verdict;
 /// `--save-report-file` writes every step and task as JSON; `--legacy-output` prints legacy's task lines.
 #[test]
@@ -562,11 +593,27 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
+    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel", "teambit.semantics/schema:ExtractSchema", "teambit.semantics/schema:ExtractApi"], "{data}");
     let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
     // the wheel only: not the `.gitignore` `uv build` leaves beside it
     let files = wheel["files"].as_array().unwrap();
     assert!(!files.is_empty() && files.iter().all(|f| f["relativePath"].as_str().unwrap().ends_with(".whl")), "{wheel}");
+    assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
+    // its API schema, recorded as legacy's ExtractSchema records it: what Bit Cloud's API reference reads
+    let schema = data["artifacts"].as_array().unwrap().iter().find(|a| a["task"]["id"] == "teambit.semantics/schema" && a["task"]["name"] == "ExtractSchema").unwrap_or_else(|| panic!("no schema artifact: {data}"));
+    assert_eq!((schema["name"].as_str(), schema["generatedBy"].as_str(), schema["files"][0]["relativePath"].as_str()), (Some("schema"), Some("teambit.semantics/schema"), Some("artifacts/schema.json")), "{schema}");
+    let api = cat(&h, &scope, &format!("cat-object {}", schema["files"][0]["file"].as_str().unwrap()));
+    assert_eq!(api["__schema"], "APISchema", "{api}");
+    assert_eq!(api["componentId"]["name"], "money", "{api}");
+    let fmt = &api["module"]["exports"][0];
+    assert_eq!((fmt["__schema"].as_str(), fmt["name"].as_str(), fmt["signature"].as_str()), (Some("FunctionLikeSchema"), Some("fmt"), Some("def fmt(amount: int) -> str")), "{api}");
+    assert_eq!(fmt["location"]["filePath"], "src/acme_money/__init__.py", "{api}");
+    // and bitx's own API model beside it, under its own task name (legacy reads the schema task's first file)
+    let model = data["artifacts"].as_array().unwrap().iter().find(|a| a["task"]["id"] == "teambit.semantics/schema" && a["task"]["name"] == "ExtractApi").unwrap_or_else(|| panic!("no api artifact: {data}"));
+    assert_eq!((model["name"].as_str(), model["files"][0]["relativePath"].as_str()), (Some("api"), Some("artifacts/api.json")), "{model}");
+    let model = cat(&h, &scope, &format!("cat-object {}", model["files"][0]["file"].as_str().unwrap()));
+    assert_eq!((model["format"].as_str(), model["language"].as_str()), (Some("bitx-api/1"), Some("python")), "{model}");
+    assert_eq!((model["items"][0]["name"].as_str(), model["items"][0]["kind"].as_str(), model["items"][0]["signature"].as_str()), (Some("fmt"), Some("function"), Some("fmt(amount: int): str")), "{model}");
 }
 
 /// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
@@ -681,7 +728,7 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate"], "{data}");
+    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate", "teambit.semantics/schema:ExtractSchema", "teambit.semantics/schema:ExtractApi"], "{data}");
     let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }

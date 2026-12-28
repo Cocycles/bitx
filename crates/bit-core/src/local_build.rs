@@ -81,6 +81,8 @@ pub struct TaskRun {
     pub skipped: Option<String>,
     /// bitx ran it natively (else: the task's own code, through Bit's runtime)
     pub native: bool,
+    /// the components it warned about, each with its warnings (legacy's `warnings`: recorded, the build goes on)
+    pub warnings: Vec<(ComponentId, Vec<String>)>,
 }
 
 impl TaskRun {
@@ -91,6 +93,11 @@ impl TaskRun {
             None if self.aspect == OWN_SCRIPT_TASK.0 => "own build scripts".into(),
             None => "(no env)".into(),
         }
+    }
+
+    /// Its warnings about `id` (none: it had none).
+    pub fn warnings_of(&self, id: &ComponentId) -> Vec<String> {
+        self.warnings.iter().find(|(c, _)| c == id).map(|(_, w)| w.clone()).unwrap_or_default()
     }
 
     /// `<aspect>:<name>`, as legacy names a task in its errors
@@ -267,7 +274,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         let items: Vec<(ComponentId, String, String)> = core.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
         // (a pipeline skipping tests: every task but the tests)
         let only: Vec<String> = match &opts.pipeline {
-            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate"].iter().map(|s| s.to_string()).collect(),
+            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate", "schema"].iter().map(|s| s.to_string()).collect(),
             _ => Vec::new(),
         };
         let mut core_report = build_core(ws, &items, &only)?;
@@ -345,6 +352,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         components: versions.iter().map(|(id, _)| (id.clone(), compile_errors.iter().filter(|(f, _)| f == id).map(|(_, e)| e.clone()).collect())).collect(),
         skipped: None,
         native: true,
+        warnings: Vec::new(),
     });
     // 1a. the lint (env-compiler builds, components whose env pipeline lints): the env's own linter in the env host,
     // as `bitx lint` runs it; its errors fail the component, as legacy's LinterTask fails it, warnings don't
@@ -378,7 +386,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                     components.push((id.clone(), errors));
                 }
                 let (aspect, name) = task.split_once(':').unwrap_or(("teambit.defender/linter", "EslintLint"));
-                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "linting components".into(), env: None, start, end: now(), components, skipped: None, native: true });
+                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "linting components".into(), env: None, start, end: now(), components, skipped: None, native: true, warnings: Vec::new() });
             }
         }
     }
@@ -472,13 +480,15 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                     components.push((id.clone(), errs));
                 }
                 let (aspect, name) = task.split_once(':').unwrap_or(("teambit.defender/tester", "JestTest"));
-                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "testing components".into(), env: None, start, end: now(), components, skipped: None, native: true });
+                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "testing components".into(), env: None, start, end: now(), components, skipped: None, native: true, warnings: Vec::new() });
             }
         }
     }
     // 1b. the schema (env-compiler builds: what legacy's ExtractSchema records), bitx's native extractor on each
     // component's own files - a schema that can't be extracted is a warning, as legacy's task reports it
     let mut schemas: std::collections::HashMap<ComponentId, Vec<u8>> = std::collections::HashMap::new();
+    // (and bitx's API model beside it: its native reader on the component's files, as `bitx api` reads them)
+    let mut apis: std::collections::HashMap<ComponentId, Vec<u8>> = std::collections::HashMap::new();
     if opts.env_compiler {
         crate::progress::phase("building (schema)", 0);
         let start = now();
@@ -486,6 +496,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         let bitmap = ws.bitmap()?;
         let mut results = Vec::new();
         let mut formatters: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        let mut schema_warnings = Vec::new();
         for (id, hash) in &versions {
             let warning = (|| -> Result<Vec<u8>> {
                 let v = Version::load(repo_ref, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
@@ -513,17 +524,52 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             match warning {
                 Ok(bytes) => {
                     schemas.insert(id.clone(), bytes);
-                    results.push((id.clone(), Vec::new()));
                 }
                 Err(e) => {
                     // (a warning in legacy's report, not an error: the component's build doesn't fail)
                     crate::progress::log(&format!("schema of {id}: {e:#}"));
-                    results.push((id.clone(), Vec::new()));
+                    schema_warnings.push((id.clone(), vec![format!("{e:#}")]));
                 }
             }
+            results.push((id.clone(), Vec::new()));
         }
         let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
-        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: None, start, end: now(), components: results, skipped: None, native: true });
+        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: None, start, end: now(), components: results, skipped: None, native: true, warnings: schema_warnings });
+        // bitx's API model (ExtractApi): its reader on each component's own files - one failing, a panic included,
+        // is a warning on its task, never a failed sign
+        let start = now();
+        let mut api_results = Vec::new();
+        let mut api_warnings = Vec::new();
+        for (id, hash) in &versions {
+            let read = (|| -> Result<(Vec<u8>, Vec<String>)> {
+                let v = Version::load(repo_ref, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+                let entry = bitmap.entries.iter().find(|e| e.id() == *id).ok_or_else(|| anyhow!("{id} isn't checked out"))?;
+                let main = v.main_file().unwrap_or("index.ts").to_string();
+                let root = ws.root.join(entry.root_dir());
+                let api = crate::diag::caught(|| {
+                    crate::diag::fault("api-panic");
+                    crate::api::package_api(&id.to_string(), &root, &main)
+                })
+                .map_err(|p| anyhow!("its API reader failed: {}", crate::diag::panic_message(&*p)))?;
+                let language = if [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| main.ends_with(e)) { "typescript" } else { "javascript" };
+                Ok(crate::api_schema::model_artifact(language, &api.main_file, &api.items, &api.problems, crate::api_schema::size_cap()))
+            })();
+            match read {
+                Ok((bytes, warnings)) => {
+                    apis.insert(id.clone(), bytes);
+                    if !warnings.is_empty() {
+                        api_warnings.push((id.clone(), warnings));
+                    }
+                }
+                Err(e) => api_warnings.push((id.clone(), vec![format!("{e:#}")])),
+            }
+            for w in api_warnings.iter().filter(|(i, _)| i == id).flat_map(|(_, w)| w) {
+                crate::progress::log(&format!("api of {id}: {w}"));
+            }
+            api_results.push((id.clone(), Vec::new()));
+        }
+        let (_, api_task, _) = crate::api_schema::API_ARTIFACT;
+        report.tasks.push(TaskRun { aspect: aspect.into(), name: api_task.into(), description: crate::api_schema::API_TASK_DESCRIPTION.into(), env: None, start, end: now(), components: api_results, skipped: None, native: true, warnings: api_warnings });
     }
     // 1c. the preview (env-compiler builds: legacy's GeneratePreview), the env's own bundler from its package
     let mut previews: std::collections::HashMap<ComponentId, Vec<(String, Vec<u8>)>> = std::collections::HashMap::new();
@@ -548,25 +594,25 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         // (only the components it built or failed: an env whose preview isn't native has no result)
         let results: Vec<(ComponentId, Vec<String>)> = results.into_iter().filter(|(id, _)| built.contains_key(id)).collect();
         if !results.is_empty() {
-            report.tasks.push(TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: "Bundling components for preview".into(), env: None, start, end: now(), components: results, skipped: None, native: true });
+            report.tasks.push(TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: "Bundling components for preview".into(), env: None, start, end: now(), components: results, skipped: None, native: true, warnings: Vec::new() });
         }
     }
     // 2. pack and store
     crate::progress::phase("building (pack)", 0);
     let (aspect, task, _) = PACK_ARTIFACT;
-    let mut pack = TaskRun { aspect: aspect.into(), name: task.into(), description: PACK_DESCRIPTION.into(), env: None, start: now(), end: 0, components: Vec::new(), skipped: None, native: true };
+    let mut pack = TaskRun { aspect: aspect.into(), name: task.into(), description: PACK_DESCRIPTION.into(), env: None, start: now(), end: 0, components: Vec::new(), skipped: None, native: true, warnings: Vec::new() };
     for (id, hash) in &versions {
         if report.failed.iter().any(|(f, _)| f == id) {
             // a failed build is recorded too in an env-compiler build (sign), as legacy records it: the pipeline report
             // with its errors and the artifacts of the tasks that ran - no package
             if opts.env_compiler {
-                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), tests_recorded.get(id), true, false, opts.env_compilers.get(id).map(Vec::as_slice)) {
+                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), apis.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), tests_recorded.get(id), true, false, opts.env_compilers.get(id).map(Vec::as_slice)) {
                     crate::progress::log(&format!("recording the failed build of {id}: {e:#}"));
                 }
             }
             continue;
         }
-        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), tests_recorded.get(id), opts.env_compiler, true, opts.env_compilers.get(id).map(Vec::as_slice)) {
+        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), apis.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), tests_recorded.get(id), opts.env_compiler, true, opts.env_compilers.get(id).map(Vec::as_slice)) {
             Ok(pkg) => {
                 report.built.push((id.clone(), pkg));
                 pack.components.push((id.clone(), Vec::new()));
@@ -1132,7 +1178,7 @@ pub(crate) fn remove_types_prop(pj: &mut Value, env: &crate::env_aspects::EnvPac
 /// `.npmignore` leaves out) and stores the tarball and the dist as its builder artifacts, with the pipeline report
 /// of the tasks that ran on it. Returns the package's `name@version`.
 #[allow(clippy::too_many_arguments)]
-fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, tests: Option<&TestsRecord>, as_capsule: bool, pack_it: bool, env_compile: Option<&[(String, String)]>) -> Result<String> {
+fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, api: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, tests: Option<&TestsRecord>, as_capsule: bool, pack_it: bool, env_compile: Option<&[(String, String)]>) -> Result<String> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let model = crate::models::ModelComponent::load(repo, id)?;
     let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| format!("0.0.0-{hash}"));
@@ -1216,11 +1262,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         repo.write(&obj)?;
     }
     if let Some(bytes) = schema {
-        let obj = RawObject::source(crate::workspace::files::normalize_eol(bytes.to_vec()));
-        let (aspect, task) = crate::build_pipeline::SCHEMA_TASK;
-        let (artifact, path) = crate::build_pipeline::SCHEMA_ARTIFACT;
-        artifacts.push(json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": path, "file": obj.hash }] }));
-        repo.write(&obj)?;
+        artifacts.extend(schema_artifacts(repo, bytes.to_vec(), api.map(<[u8]>::to_vec))?);
     }
     if let Some(files) = preview.filter(|f| !f.is_empty()) {
         let mut list = Vec::new();
@@ -1244,7 +1286,8 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .flat_map(|(t, errors)| {
             // the compile step reports as each of the env's compilers' tasks
             let names: Vec<(String, String)> = if t.aspect == COMPILER.0 { compilers.iter().map(|c| (c.task.clone(), c.description())).collect() } else { vec![(t.name.clone(), t.description.clone())] };
-            names.into_iter().map(move |(name, description)| json!({ "taskId": t.aspect, "taskName": name, "taskDescription": description, "startTime": t.start, "endTime": t.end, "errors": errors, "warnings": [] }))
+            let warnings = t.warnings_of(id);
+            names.into_iter().map(move |(name, description)| json!({ "taskId": t.aspect, "taskName": name, "taskDescription": description, "startTime": t.start, "endTime": t.end, "errors": errors, "warnings": warnings }))
         })
         .collect();
     if pack_it {
@@ -1514,8 +1557,8 @@ fn build_own_scripts(ws: &Workspace, repo: &Repository, versions: &[(ComponentId
     let paths: Vec<PathBuf> = dirs.iter().map(|(_, _, d)| d.clone()).collect();
     let (aspect, build_name, test_name) = OWN_SCRIPT_TASK;
     let start = now();
-    let mut build_task = TaskRun { aspect: aspect.into(), name: build_name.into(), description: "the package's own build script".into(), env: None, start, end: 0, components: Vec::new(), skipped: None, native: true };
-    let mut test_task = TaskRun { aspect: aspect.into(), name: test_name.into(), description: "the package's own test script".into(), env: None, start, end: 0, components: Vec::new(), skipped: None, native: true };
+    let mut build_task = TaskRun { aspect: aspect.into(), name: build_name.into(), description: "the package's own build script".into(), env: None, start, end: 0, components: Vec::new(), skipped: None, native: true, warnings: Vec::new() };
+    let mut test_task = TaskRun { aspect: aspect.into(), name: test_name.into(), description: "the package's own test script".into(), env: None, start, end: 0, components: Vec::new(), skipped: None, native: true, warnings: Vec::new() };
     let root = ws.root.clone();
     type Ran = (Result<crate::package_script::ScriptRun>, Option<Result<crate::package_script::ScriptRun>>);
     let passed = |(built, tested): &Ran| built.as_ref().is_ok_and(|r| r.ok) && (opts.loose() || tested.as_ref().is_none_or(|t| t.as_ref().is_ok_and(|r| r.ok)));
@@ -2282,7 +2325,7 @@ mod tests {
     #[test]
     fn build_errors_name_the_failed_task_and_env_and_loose_leaves_tests_out() {
         let id = ComponentId::new("s", "bar");
-        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: Some("teambit.harmony/node".into()), start: 0, end: 5, components: vec![(id.clone(), errors)], skipped: None, native: false };
+        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: Some("teambit.harmony/node".into()), start: 0, end: 5, components: vec![(id.clone(), errors)], skipped: None, native: false, warnings: Vec::new() };
         let mut r = BuildReport::default();
         r.tasks = vec![task(COMPILER.0, COMPILER.1, vec![]), task(TESTER, "JestTest", vec!["foo.spec.js ✕ should fail".into()])];
         let msg = r.error_message(false).unwrap();
@@ -2372,6 +2415,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             components: list.iter().map(|(id, _, d)| (id.clone(), failed.iter().filter(|(fd, _)| fd == d).map(|(_, why)| why.clone()).collect())).collect(),
             skipped,
             native: true,
+            warnings: Vec::new(),
         };
         let out = out_root.join(lang);
         // each component's test results (by its dir), recorded for Bit's Tests tab
@@ -2551,6 +2595,36 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 build_how = build_how_other;
             }
         }
+        // the API schema (legacy's ExtractSchema): each component's API as its env's reader reads it, for Bit Cloud's
+        // API reference - one that can't be read is a warning, as legacy's task reports it, never a failed build
+        let mut schemas: std::collections::HashMap<ComponentId, (Vec<u8>, Vec<u8>)> = std::collections::HashMap::new();
+        if wants("schema") {
+            let start = now();
+            let mut warnings = Vec::new();
+            for (id, hash, dir) in &list {
+                match core_schema(&repo, env, id, hash, &ws.root.join(dir)) {
+                    Ok(a) => {
+                        for w in &a.warnings {
+                            crate::progress::log(&format!("schema of {id}: {w}"));
+                        }
+                        if !a.warnings.is_empty() {
+                            warnings.push((id.clone(), a.warnings));
+                        }
+                        schemas.insert(id.clone(), (a.schema, a.api));
+                    }
+                    Err(e) => {
+                        crate::progress::log(&format!("schema of {id}: {e:#}"));
+                        warnings.push((id.clone(), vec![format!("{e:#}")]));
+                    }
+                }
+            }
+            let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
+            let components: Vec<(ComponentId, Vec<String>)> = list.iter().map(|(id, _, _)| (id.clone(), Vec::new())).collect();
+            report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: task_env.clone(), start, end: now(), components: components.clone(), skipped: None, native: true, warnings: warnings.clone() });
+            // (bitx's API model, from the same read: its own pipeline entry, as its artifact has its own task)
+            let (_, api_task, _) = crate::api_schema::API_ARTIFACT;
+            report.tasks.push(TaskRun { aspect: aspect.into(), name: api_task.into(), description: crate::api_schema::API_TASK_DESCRIPTION.into(), env: task_env.clone(), start, end: now(), components, skipped: None, native: true, warnings });
+        }
         // each Version: its pipeline report and artifact
         for (id, hash, dir) in &list {
             let mut v = Version::load(&repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
@@ -2566,7 +2640,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             }
             let pipeline: Vec<Value> = report.tasks[tasks_from..].iter().map(|t| {
                 let errs: Vec<String> = t.components.iter().find(|(c, _)| c == id).map(|(_, e)| e.clone()).unwrap_or_default();
-                json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errs, "warnings": [] })
+                json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errs, "warnings": t.warnings_of(id) })
             }).collect();
             let mut artifacts = Vec::new();
             let name = id.name.replace('/', "-");
@@ -2596,6 +2670,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 let obj = RawObject::source(tests.junit_xml(&full).into_bytes());
                 repo.write(&obj)?;
                 artifacts.push(json!({ "name": "junit", "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": "test" }, "files": [{ "relativePath": crate::tests_result::JUNIT_ARTIFACT, "file": obj.hash }] }));
+            }
+            // its schema, where legacy's task records it, and bitx's API model beside
+            if let Some((schema, api)) = schemas.remove(id) {
+                artifacts.extend(schema_artifacts(&repo, schema, Some(api))?);
             }
             set_build_data(&mut v, artifacts, pipeline, aspects_data);
             if !failed_why.is_empty() {
@@ -2696,6 +2774,50 @@ fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::
     }
     let lines = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
     Ok((status?.success(), lines))
+}
+
+/// The schema artifact (legacy's ExtractSchema: `artifacts/schema.json`) and, when there's one, bitx's API model
+/// (`api_schema::API_ARTIFACT`: `artifacts/api.json`, its own task name - legacy reads the schema task's first
+/// file), their files written to the scope.
+fn schema_artifacts(repo: &Repository, schema: Vec<u8>, api: Option<Vec<u8>>) -> Result<Vec<Value>> {
+    let (aspect, task) = crate::build_pipeline::SCHEMA_TASK;
+    let (artifact, path) = crate::build_pipeline::SCHEMA_ARTIFACT;
+    let obj = RawObject::source(crate::workspace::files::normalize_eol(schema));
+    let mut out = vec![json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": path, "file": obj.hash }] })];
+    repo.write(&obj)?;
+    if let Some(api) = api {
+        let (artifact, task, path) = crate::api_schema::API_ARTIFACT;
+        let obj = RawObject::source(crate::workspace::files::normalize_eol(api));
+        out.push(json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": path, "file": obj.hash }] }));
+        repo.write(&obj)?;
+    }
+    Ok(out)
+}
+
+/// A core env component's API schema (`api_schema`) and API model (`api_model`): its API read from its directory by
+/// its env's reader, under its id at the version being built. A reader that couldn't run (no Python) gives none: an
+/// error, not an empty API.
+fn core_schema(repo: &Repository, env: &dyn crate::core_envs::CoreEnv, id: &ComponentId, hash: &str, dir: &Path) -> Result<crate::api_schema::Artifacts> {
+    let v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+    let main = v.main_file().unwrap_or_default().to_string();
+    let model = crate::models::ModelComponent::load(repo, id)?;
+    let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| hash.to_string());
+    // (a reader that panics is a warning too: the build goes on without the schema)
+    let (items, problems) = crate::diag::caught(|| {
+        crate::diag::fault("api-panic");
+        let mut problems = Vec::new();
+        // (each component's read its own limit: one slow project doesn't skip the reads after it)
+        let items = crate::api_python::each_read_on_its_own(|| env.api(dir, &main, &mut problems));
+        (items, problems)
+    })
+    .map_err(|p| anyhow!("its API reader failed: {}", crate::diag::panic_message(&*p)))?;
+    if items.is_empty() {
+        if let Some((file, why)) = problems.first() {
+            return Err(anyhow!("{file}: {why}"));
+        }
+    }
+    let language = env.toolchain().language().to_lowercase();
+    Ok(crate::api_schema::artifacts(&json!({ "scope": id.scope, "name": id.name, "version": version }), &main, &language, &items, &problems, crate::api_schema::size_cap()))
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,
