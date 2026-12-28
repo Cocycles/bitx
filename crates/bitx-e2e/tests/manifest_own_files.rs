@@ -149,8 +149,9 @@ fn a_folder_named_like_a_package_is_not_an_alias() {
     assert!(st["componentsWithIssues"].to_string().contains("lodash"), "{st}");
 }
 
-/// A package whose tests import it by its own name (as a type test imports the package): no dependency on itself and
-/// no issue in manifest mode, and imported fresh into a .bitmap workspace it's clean, with the dependencies it had.
+/// A package whose tests import it by its own name (as a type test imports the package, through its `exports`): no
+/// dependency on itself and no issue in manifest mode, and imported fresh into a .bitmap workspace it's clean, with the
+/// dependencies it had.
 #[test]
 fn a_package_testing_itself_by_name_imports_clean() {
     let h = Helper::with_remote(R);
@@ -159,7 +160,7 @@ fn a_package_testing_itself_by_name_imports_clean() {
     h.write(".gitignore", "node_modules\n.bit/\n");
     h.write(
         "packages/self/package.json",
-        &serde_json::to_string_pretty(&json!({ "name": "@acme/self", "version": "1.0.0", "main": "index.js" })).unwrap(),
+        &serde_json::to_string_pretty(&json!({ "name": "@acme/self", "version": "1.0.0", "main": "index.js", "exports": { ".": "./index.js" } })).unwrap(),
     );
     h.write("packages/self/index.js", "module.exports = 1;\n");
     h.write("packages/self/test/self.test.js", "const self = require('@acme/self');\nmodule.exports = self;\n");
@@ -357,4 +358,93 @@ fn a_packages_description_and_keywords_are_its_docs() {
     let p = doc["props"].as_array().cloned().unwrap_or_default();
     assert!(p.contains(&json!({ "name": "description", "value": "From the docs" })) && p.contains(&json!({ "name": "labels", "value": ["x"] })), "{doc}");
     assert!(!doc.to_string().contains("From the manifest"), "{doc}");
+}
+
+/// A plain .bitmap component (no package.json of its own recorded) whose spec file imports it by its package name is
+/// legacy's SelfReference, a tag blocker - tests included.
+#[test]
+fn a_bitmap_components_test_importing_itself_is_a_self_reference() {
+    let h = Helper::new();
+    h.write("comp/index.js", "module.exports = 1;\n");
+    h.write("comp/index.spec.js", "module.exports = 1;\n");
+    h.bit("add comp");
+    h.bit("tag -m first");
+    h.bit("install");
+    h.write("comp/index.spec.js", "const c = require('@my-scope/comp');\nmodule.exports = c;\n");
+    let st = h.json("status");
+    assert!(st["componentsWithIssues"].to_string().contains("SelfReference"), "{st}");
+}
+
+/// A plain `tag` (no `--build`) in a workspace with a file:// remote compiles and packs as before: it never runs a
+/// package's own build or test script - `--build` does.
+#[test]
+fn a_plain_tag_runs_no_own_scripts() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(".gitignore", "node_modules\n.bit/\ndist/\n");
+    h.write(
+        "packages/app/package.json",
+        &serde_json::to_string_pretty(&json!({ "name": "@acme/app", "version": "1.0.0", "main": "dist/index.js",
+            "scripts": { "build": "node -e \"require('fs').mkdirSync('dist',{recursive:true});require('fs').writeFileSync('dist/index.js','1');require('fs').appendFileSync('../../build-ran.txt','b')\"",
+                         "test": "node -e \"require('fs').appendFileSync('../../test-ran.txt','t')\"" } }))
+        .unwrap(),
+    );
+    h.write("packages/app/src/index.js", "module.exports = 1;\n");
+    h.git(&["init", "-q"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+    let out = h.bit("tag -m first");
+    assert!(out.contains("tagged"), "{out}");
+    let (b, t) = (h.path("build-ran.txt").exists(), h.path("test-ran.txt").exists());
+    assert!(!b && !t, "a plain tag ran the package's own scripts: build={b} test={t}\n{out}");
+    h.write("packages/app/src/index.js", "module.exports = 2;\n");
+    h.bit("tag --build -m second");
+    assert!(h.path("build-ran.txt").exists() && h.path("test-ran.txt").exists());
+}
+
+/// The order of a package.json's `exports` conditions is how Node and TypeScript resolve it (`types` first): a
+/// reordered `exports` is a modified package, not a release-only difference.
+#[test]
+fn reordered_exports_conditions_are_a_change() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(".gitignore", "node_modules\n.bit/\n");
+    h.write(
+        "packages/lib/package.json",
+        &serde_json::to_string_pretty(&json!({ "name": "@acme/lib", "version": "1.0.0", "main": "index.js", "exports": { ".": { "default": "./index.js", "types": "./index.d.ts" } } })).unwrap(),
+    );
+    h.write("packages/lib/index.js", "module.exports = 1;\n");
+    h.write("packages/lib/index.d.ts", "declare const x: number; export = x;\n");
+    h.git(&["init", "-q"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+    h.bit("tag -m first");
+    assert_eq!(h.json("status")["modifiedComponents"], json!([]), "clean after the tag");
+    // (its own version bumped, as a release writes it: still clean)
+    let pj = h.read("packages/lib/package.json");
+    let mut v: serde_json::Value = serde_json::from_str(&pj).unwrap();
+    v["version"] = json!("1.0.1");
+    h.write("packages/lib/package.json", &serde_json::to_string_pretty(&v).unwrap());
+    assert_eq!(h.json("status")["modifiedComponents"], json!([]), "a release-only difference");
+    v["exports"]["."] = json!({ "types": "./index.d.ts", "default": "./index.js" });
+    h.write("packages/lib/package.json", &serde_json::to_string_pretty(&v).unwrap());
+    let st = h.json("status");
+    assert!(st["modifiedComponents"].to_string().contains("lib"), "{st}");
+}
+
+/// Builds with the packages' own scripts skip a package whose dependency's build failed, naming it.
+#[test]
+fn a_dependents_own_build_is_skipped_when_its_dependency_fails() {
+    let h = monorepo();
+    h.write("packages/math/build.cjs", "process.exit(1);\n");
+    h.write("packages/format/build.cjs", "require('fs').writeFileSync('../../format-built.txt', 'x');\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "math fails"]);
+    h.bit("install");
+    let r = h.run("tag --build -m first");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("its dependency acme/math failed to build"), "{}", r.out);
+    assert!(!h.path("format-built.txt").exists(), "{}", r.out);
 }

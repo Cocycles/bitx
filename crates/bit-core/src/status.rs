@@ -1337,7 +1337,9 @@ fn only_release_fields_differ(repo: &Repository, root: &std::path::Path, root_di
             }
         }
     }
-    ours == theirs
+    // (in order: the order of `exports` / `imports` conditions is how Node and TypeScript resolve, and a reordered
+    // file is a changed one - only the release's values are blanked)
+    serde_json::to_string(&ours).ok() == serde_json::to_string(&theirs).ok()
 }
 
 /// `status --quick` (legacy's `statusMini`): the components whose files differ from their versions, and the new ones

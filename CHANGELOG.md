@@ -49,7 +49,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   recorded once (no duplicate artifacts, tasks or aspect data). `sign --push` names each version as it was given.
 - A package that builds itself (its own build script, in manifest mode) is built the same way by every build path:
   `tag --build`, `snap --build`, `ci merge --build` and `bitx sign` run its own build and test scripts, dependencies
-  first, and record its build output and package as its artifacts (they ran the env's compiler, which failed on a
+  first (env-built workspace packages it depends on included; a package whose dependency failed to build isn't built),
+  and record its build output and package as its artifacts - a plain `tag` / `snap` compiles and packs it as before (they ran the env's compiler, which failed on a
   Vite app's tsconfig `paths` aliases). `install` links it as pnpm links a `workspace:*` dependency - its own
   `package.json` entry points and version - so its dependents resolve its build output (they got Bit's generated
   layout, `dist/src/index.js`, and failed with TS2307). `tag` and `export` say Ripple doesn't run its own script.
@@ -60,13 +61,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A manifest-mode package's package.json `description` and `keywords` are recorded as its docs' description and
   labels (Bit Cloud showed no description), unless its docs file sets them.
 - A manifest-mode package whose package.json differs from its version's only where a release writes (its own
-  `version`, the ranges on the workspace's packages) isn't modified: a branch forked before a release no longer
+  `version`, the ranges on the workspace's packages; anything else, the order of `exports` conditions included, is a
+  change) isn't modified: a branch forked before a release no longer
   snaps the released packages it doesn't change. `bitx recover` sets a recovered package.json's version to the
-  deleted head's, as bit.lock records it.
+  deleted head's (on a lane, the lane's), as bit.lock records it.
 - `bitx sign` through Bit's runtime records a tested component's `junit` artifact: the env's tester task writes the
   report but declares the artifact under a doubled path, so the builder never stored it.
 - A test importing its own package by name (a package's type tests) is no longer a SelfReference issue once the
-  package is imported into a `.bitmap` workspace; a runtime file reaching itself by its package name still is.
+  package is imported into a `.bitmap` workspace with its own package.json and its `exports`; a runtime file reaching
+  itself by its package name still is, and so is any other `.bitmap` component's test.
 - Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
   the way out.
 - After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the

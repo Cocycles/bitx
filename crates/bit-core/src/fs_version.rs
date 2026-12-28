@@ -1568,6 +1568,15 @@ pub fn from_filesystem(
         }
         false
     };
+    // a .bitmap component whose Version recorded its own package.json with `exports` (a package from a manifest-mode
+    // repository): its tests may import it by its name, as Node resolves a package's self-reference through its exports
+    let mut own_exports: Option<bool> = None;
+    let mut self_reference_resolves = || -> bool {
+        *own_exports.get_or_insert_with(|| {
+            crate::workspace::files::recorded_root_files(&ctx.root, root_dir).contains("package.json")
+                && std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| !v["exports"].is_null())
+        })
+    };
     for f in walk {
         if manifest_mode && in_nested_package(&f.relative_path) {
             continue;
@@ -1611,9 +1620,9 @@ pub fn from_filesystem(
                 Import::MissingFile => issues.missing_files.entry(f.relative_path.clone()).or_default().push(spec.clone()),
                 Import::Untracked => issues.untracked.entry(f.relative_path.clone()).or_default().push(spec.clone()),
                 // (manifest mode: a package importing its own name - Node resolves it through its exports)
-                // (and a test importing its own package by name - a type test of a package imports it so: legacy's
-                // issue is for a runtime file reaching itself through its package)
-                Import::SelfReference if manifest_mode || is_dev => {}
+                // (and, in a .bitmap workspace, a test of a package that recorded its own package.json with `exports`
+                // importing it by name - its type tests do; any other component keeps legacy's issue, tests included)
+                Import::SelfReference if manifest_mode || (is_dev && self_reference_resolves()) => {}
                 Import::SelfReference => issues.self_reference = true,
                 Import::RelativeComponent(other, ver) => {
                     file_comps.push(other.clone());

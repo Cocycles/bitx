@@ -283,19 +283,13 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         return Ok(rest);
     }
     // packages that build themselves (their own build script, as `bitx build` runs it): built by it, never by their
-    // env's pipeline - then the rest
-    let (scripted, versions): (Vec<(ComponentId, String)>, Vec<(ComponentId, String)>) =
-        versions.into_iter().partition(|(id, _)| dir_of(id).is_some_and(|d| crate::package_script::builds_itself(&ws.root, &d)));
-    if !scripted.is_empty() {
-        let mut own = build_own_scripts(ws, &repo, &scripted, opts)?;
-        if !versions.is_empty() {
-            let rest = build(ws, &versions, opts)?;
-            own.built.extend(rest.built);
-            own.failed.extend(rest.failed);
-            own.warnings.extend(rest.warnings);
-            own.dependencies_failed.extend(rest.dependencies_failed);
-            own.tasks.extend(rest.tasks);
-        }
+    // env's pipeline - when a build pipeline was asked for (`--build`, `ci merge --build`) or for a sign. A plain
+    // tag/snap (a file:// remote builds its versions by default) compiles and packs them as before: it never runs a
+    // package's own scripts.
+    let own_scripts = opts.pipeline.is_some() || opts.env_compiler;
+    let scripted: Vec<bool> = versions.iter().map(|(id, _)| own_scripts && dir_of(id).is_some_and(|d| crate::package_script::builds_itself(&ws.root, &d))).collect();
+    if scripted.iter().any(|s| *s) {
+        let mut own = build_in_dependency_order(ws, &repo, &versions, &scripted, opts)?;
         own.ms = t0.elapsed().as_millis();
         return Ok(own);
     }
@@ -1267,6 +1261,125 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     Ok(format!("{name}@{version}"))
 }
 
+/// Each version's dependencies among `versions` (their indices): the components its Version records, and the
+/// workspace packages its own package.json names (a package building itself names its dependencies there).
+fn version_dependencies(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)]) -> Vec<Vec<usize>> {
+    let bitmap = ws.bitmap().ok();
+    let dir_of = |id: &ComponentId| bitmap.as_ref().and_then(|b| b.entries.iter().find(|e| e.id() == *id).map(|e| ws.root.join(e.root_dir())));
+    let loaded: Vec<(Option<Version>, Value)> = versions
+        .iter()
+        .map(|(id, h)| (Version::load(repo, h).ok().flatten(), dir_of(id).and_then(|d| std::fs::read(d.join("package.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)))
+        .collect();
+    // the names each version is known by: its own package.json's, its recorded package name, its id's package
+    let names: Vec<Vec<String>> = versions
+        .iter()
+        .zip(&loaded)
+        .map(|((id, _), (v, pj))| {
+            let mut n: Vec<String> = pj["name"].as_str().map(String::from).into_iter().collect();
+            n.extend(v.as_ref().and_then(crate::install::recorded_package_name));
+            n.push(crate::deps::detect::component_package_name(id));
+            n
+        })
+        .collect();
+    loaded
+        .iter()
+        .enumerate()
+        .map(|(i, (v, pj))| {
+            let mut deps: Vec<usize> = Vec::new();
+            let mut add = |j: Option<usize>| {
+                if let Some(j) = j.filter(|j| *j != i && !deps.contains(j)) {
+                    deps.push(j);
+                }
+            };
+            if let Some(v) = v {
+                let (runtime, dev) = v.component_dependencies();
+                for d in runtime.iter().chain(&dev) {
+                    let base = match d.rsplit_once('@') {
+                        Some((b, _)) if !b.is_empty() => b,
+                        _ => d.as_str(),
+                    };
+                    add(versions.iter().position(|(id, _)| id.to_string() == base));
+                }
+            }
+            for f in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+                for k in pj[f].as_object().into_iter().flat_map(|o| o.keys()) {
+                    add(names.iter().position(|n| n.iter().any(|n| n == k)));
+                }
+            }
+            deps
+        })
+        .collect()
+}
+
+/// The builds in waves, in dependency order across the two kinds: packages building themselves (`scripted`, their
+/// own scripts) and the rest (their env's pipeline / bitx's compile). Each wave is the largest group of one kind
+/// whose dependencies are all built or in the wave - the env-built ones first - so an app building itself after an
+/// env-compiled workspace package it depends on finds its output, and the other way around. A version whose
+/// dependency in the build failed isn't built (it fails naming it), as a pipeline stops on a failed dependency.
+fn build_in_dependency_order(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], scripted: &[bool], opts: &BuildOptions) -> Result<BuildReport> {
+    let deps = version_dependencies(ws, repo, versions);
+    in_dependency_order(versions, &deps, scripted, |kind, items| if kind { build_own_scripts(ws, repo, items, opts) } else { build(ws, items, opts) })
+}
+
+/// [`build_in_dependency_order`]'s scheduling: `deps` (each version's dependencies, by index), `run(scripted, batch)`
+/// builds one wave of one kind.
+fn in_dependency_order(versions: &[(ComponentId, String)], deps: &[Vec<usize>], scripted: &[bool], mut run: impl FnMut(bool, &[(ComponentId, String)]) -> Result<BuildReport>) -> Result<BuildReport> {
+    let n = versions.len();
+    let mut done = vec![false; n];
+    let mut failed = vec![false; n];
+    let mut report = BuildReport::default();
+    while done.iter().any(|d| !d) {
+        // what can't build: a dependency in the build failed
+        let mut skipped = false;
+        for i in 0..n {
+            if done[i] {
+                continue;
+            }
+            if let Some(j) = deps[i].iter().copied().find(|j| failed[*j]) {
+                report.failed.push((versions[i].0.clone(), format!("not built: its dependency {} failed to build", versions[j].0)));
+                done[i] = true;
+                failed[i] = true;
+                skipped = true;
+            }
+        }
+        if skipped {
+            continue;
+        }
+        let wave = |kind: bool| -> Vec<usize> {
+            let mut wave: Vec<usize> = (0..n).filter(|i| !done[*i] && scripted[*i] == kind).collect();
+            loop {
+                let before = wave.len();
+                let keep: Vec<usize> = wave.iter().copied().filter(|i| deps[*i].iter().all(|j| done[*j] || wave.contains(j))).collect();
+                wave = keep;
+                if wave.len() == before {
+                    return wave;
+                }
+            }
+        };
+        let (mut batch, mut kind) = (wave(false), false);
+        if batch.is_empty() {
+            (batch, kind) = (wave(true), true);
+        }
+        if batch.is_empty() {
+            // a cycle across the two kinds: the env-built ones first, then the rest
+            kind = !(0..n).any(|i| !done[i] && !scripted[i]);
+            batch = (0..n).filter(|i| !done[*i] && scripted[*i] == kind).collect();
+        }
+        let items: Vec<(ComponentId, String)> = batch.iter().map(|i| versions[*i].clone()).collect();
+        let r = run(kind, &items)?;
+        for i in &batch {
+            done[*i] = true;
+            failed[*i] = !r.built.iter().any(|(id, _)| *id == versions[*i].0);
+        }
+        report.built.extend(r.built);
+        report.failed.extend(r.failed);
+        report.warnings.extend(r.warnings);
+        report.dependencies_failed.extend(r.dependencies_failed);
+        report.tasks.extend(r.tasks);
+    }
+    Ok(report)
+}
+
 /// The task a package's own script runs as, in a Version's build data: (aspect, build task, test task)
 pub const OWN_SCRIPT_TASK: (&str, &str, &str) = ("bitx.package/script", "build", "test");
 
@@ -1289,14 +1402,27 @@ fn build_own_scripts(ws: &Workspace, repo: &Repository, versions: &[(ComponentId
     let mut build_task = TaskRun { aspect: aspect.into(), name: build_name.into(), description: "the package's own build script".into(), env: None, start, end: 0, components: Vec::new(), skipped: None, native: true };
     let mut test_task = TaskRun { aspect: aspect.into(), name: test_name.into(), description: "the package's own test script".into(), env: None, start, end: 0, components: Vec::new(), skipped: None, native: true };
     let root = ws.root.clone();
-    let run = |dir: &Path| -> (Result<crate::package_script::ScriptRun>, Option<Result<crate::package_script::ScriptRun>>) {
+    type Ran = (Result<crate::package_script::ScriptRun>, Option<Result<crate::package_script::ScriptRun>>);
+    let passed = |(built, tested): &Ran| built.as_ref().is_ok_and(|r| r.ok) && (opts.loose() || tested.as_ref().is_none_or(|t| t.as_ref().is_ok_and(|r| r.ok)));
+    // (a package whose workspace dependency here failed isn't built: Err(that dependency's folder))
+    let ws_deps = crate::package_script::workspace_deps(&paths);
+    let failed_dirs: std::sync::Mutex<std::collections::HashSet<PathBuf>> = std::sync::Mutex::new(std::collections::HashSet::new());
+    let run = |dir: &Path| -> std::result::Result<Ran, PathBuf> {
+        let i = paths.iter().position(|p| p == dir);
+        let failed_dep = i.and_then(|i| ws_deps[i].iter().map(|j| &paths[*j]).find(|d| failed_dirs.lock().unwrap().contains(*d)).cloned());
+        if let Some(d) = failed_dep {
+            return Err(d);
+        }
         let built = crate::package_script::run(&root, dir, "build");
         let ok = built.as_ref().is_ok_and(|r| r.ok);
         let tested = (ok && tests && crate::package_script::script(dir, "test").is_some()).then(|| crate::package_script::run(&root, dir, "test"));
-        (built, tested)
+        Ok((built, tested))
     };
-    let mut results: std::collections::HashMap<PathBuf, (Result<crate::package_script::ScriptRun>, Option<Result<crate::package_script::ScriptRun>>)> = std::collections::HashMap::new();
+    let mut results: std::collections::HashMap<PathBuf, std::result::Result<Ran, PathBuf>> = std::collections::HashMap::new();
     crate::package_script::run_parallel(&paths, crate::package_script::jobs(), run, |dir, r| {
+        if !r.as_ref().is_ok_and(passed) {
+            failed_dirs.lock().unwrap().insert(dir.to_path_buf());
+        }
         results.insert(dir.to_path_buf(), r);
     });
     let why = |r: &Result<crate::package_script::ScriptRun>| -> Option<String> {
@@ -1307,7 +1433,15 @@ fn build_own_scripts(ws: &Workspace, repo: &Repository, versions: &[(ComponentId
         }
     };
     for (id, hash, dir) in &dirs {
-        let Some((built, tested)) = results.remove(dir) else { continue };
+        let (built, tested) = match results.remove(dir) {
+            None => continue,
+            Some(Ok(r)) => r,
+            Some(Err(dep)) => {
+                let dep = dirs.iter().find(|(_, _, d)| *d == dep).map(|(d, _, _)| d.to_string()).unwrap_or_else(|| dep.display().to_string());
+                report.failed.push((id.clone(), format!("not built: its dependency {dep} failed to build")));
+                continue;
+            }
+        };
         let build_err = why(&built);
         build_task.components.push((id.clone(), build_err.iter().cloned().collect()));
         if let Some(e) = build_err {
@@ -1764,6 +1898,51 @@ mod tests {
         let other = json!({ "components": [{ "componentId": "acme.shop/button-group", "results": results }] });
         assert!(tests_record(Some(&other), &g, &c, &files, root, "teambit.defender/tester:JestTest", None).is_none());
         assert!(tests_record(None, &g, &c, &files, root, "teambit.defender/tester:JestTest", None).is_none());
+    }
+
+    /// Builds of the two kinds (own scripts, the env's) run in dependency order across them - an env-built package
+    /// before the app building itself on it, and the other way around - and a version whose dependency failed isn't
+    /// built.
+    #[test]
+    fn builds_run_in_dependency_order_across_kinds() {
+        let id = |n: &str| ComponentId { scope: "acme".into(), name: n.into() };
+        let versions: Vec<(ComponentId, String)> = ["lib", "app", "tool", "site", "other"].iter().map(|n| (id(n), format!("h-{n}"))).collect();
+        // app (own script) on lib (env); site (env) on app; tool (own script) on nothing; other (own script) on lib
+        let deps = vec![vec![], vec![0], vec![], vec![1], vec![0]];
+        let scripted = [false, true, true, false, true];
+        let mut waves: Vec<(bool, Vec<String>)> = Vec::new();
+        let r = in_dependency_order(&versions, &deps, &scripted, |kind, items| {
+            waves.push((kind, items.iter().map(|(i, _)| i.name.clone()).collect()));
+            let mut r = BuildReport::default();
+            for (i, _) in items {
+                r.built.push((i.clone(), format!("{}@1.0.0", i.name)));
+            }
+            Ok(r)
+        })
+        .unwrap();
+        let w = |k: bool, n: &[&str]| (k, n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(waves, vec![w(false, &["lib"]), w(true, &["app", "tool", "other"]), w(false, &["site"])]);
+        assert_eq!(r.built.len(), 5);
+        // lib fails: app, other and site (on app) aren't built; tool is
+        let mut waves: Vec<Vec<String>> = Vec::new();
+        let r = in_dependency_order(&versions, &deps, &scripted, |_, items| {
+            waves.push(items.iter().map(|(i, _)| i.name.clone()).collect());
+            let mut r = BuildReport::default();
+            for (i, _) in items {
+                if i.name == "lib" {
+                    r.failed.push((i.clone(), "compile".into()));
+                } else {
+                    r.built.push((i.clone(), String::new()));
+                }
+            }
+            Ok(r)
+        })
+        .unwrap();
+        assert_eq!(waves, vec![vec!["lib".to_string()], vec!["tool".to_string()]]);
+        let failed: Vec<(&str, &str)> = r.failed.iter().map(|(i, w)| (i.name.as_str(), w.as_str())).collect();
+        assert!(failed.contains(&("app", "not built: its dependency acme/lib failed to build")), "{failed:?}");
+        assert!(failed.contains(&("site", "not built: its dependency acme/app failed to build")), "{failed:?}");
+        assert!(failed.iter().any(|(n, _)| *n == "other") && !failed.iter().any(|(n, _)| *n == "tool"), "{failed:?}");
     }
 
     /// A failed run's output tail: its last 30 lines, all of a shorter one.

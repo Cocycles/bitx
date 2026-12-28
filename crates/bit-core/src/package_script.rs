@@ -169,7 +169,7 @@ pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Dur
 
 /// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any
 /// dependency field)
-fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
+pub(crate) fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
     let read = |d: &std::path::PathBuf| std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
     let pjs: Vec<Value> = dirs.iter().map(read).collect();
     let names: Vec<Option<&str>> = pjs.iter().map(|p| p["name"].as_str()).collect();
