@@ -3194,6 +3194,47 @@ mod tests {
         assert_eq!(breaking(&d), vec!["on removed: overload removed: calls that used it match no remaining overload".to_string()], "{d:#?}");
     }
 
+    /// a const typed by its call signatures (Effect's `dual`: data-last and data-first) is compared as a set of
+    /// overloads: reordered or with one added it isn't breaking; one whose calls no other takes is
+    #[test]
+    fn dual_const_overloads_compare_as_a_set() {
+        let v = |a: &str, b: &str| diff(&api(&[("index.ts", a)]), &api(&[("index.ts", b)]));
+        let verdict = |d: &[ApiChange]| d.iter().find(|c| c.name == "bodyJson").map(|c| (c.verdict.clone(), c.reason.clone().unwrap_or_default()));
+        let dual = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (body: unknown): (self: Req) => Req\n  (self: Req, body: unknown): Req\n}\n";
+        // reordered, an optional parameter added to each (HttpClientRequest.bodyJson in effect 4.2.2)
+        let reordered = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (self: Req, body: unknown, options?: { readonly contentType?: string }): Req\n  (body: unknown, options?: { readonly contentType?: string }): (self: Req) => Req\n}\n";
+        let d = v(dual, reordered);
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(FEATURE.to_string()), "{d:#?}");
+        // the same overloads, in another order
+        let swapped = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (self: Req, body: unknown): Req\n  (body: unknown): (self: Req) => Req\n}\n";
+        assert_eq!(verdict(&v(dual, swapped)), Some((COMPATIBLE.to_string(), "the same overloads, in another order".to_string())));
+        // a single signature made dual (KeyValueStore.toSchemaStore): its calls are still taken
+        let single = "export interface Req { url: string }\nexport declare const bodyJson: (self: Req, body: unknown) => Req\n";
+        let d = v(single, swapped);
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(FEATURE.to_string()), "{d:#?}");
+        // an optional parameter split into overloads (Effect.catchReasons): every argument count still taken
+        let optional = "export declare const bodyJson: {\n  (tag: string, orElse?: () => void): number\n  (self: number, tag: string, orElse?: () => void): number\n}\n";
+        let split = "export declare const bodyJson: {\n  (tag: string, orElse: () => void): number\n  (tag: string): number\n  (self: number, tag: string, orElse: () => void): number\n  (self: number, tag: string): number\n}\n";
+        assert!(breaking(&v(optional, split)).is_empty(), "{:#?}", v(optional, split));
+        // the data-first form removed: its two-argument calls match nothing now
+        let d = v(dual, "export interface Req { url: string }\nexport declare const bodyJson: {\n  (body: unknown): (self: Req) => Req\n}\n");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(BREAKING.to_string()), "{d:#?}");
+        assert!(verdict(&d).unwrap().1.starts_with("overload removed: calls matching `(self: Req, body: unknown) : Req`"), "{d:#?}");
+    }
+
+    #[test]
+    fn const_call_signatures_reads_function_types_and_call_signature_literals() {
+        assert_eq!(const_call_signatures("export declare const f: { (a: A): B; <T>(a: A, t: T): B }"), Some(vec!["(a: A): B".to_string(), "<T>(a: A, t: T): B".to_string()]));
+        assert_eq!(const_call_signatures("const f: <T = never>(a: T) => T"), Some(vec!["<T = never>(a: T) => T".to_string()]));
+        // an object with a property, a construct signature, or a parenthesized type isn't a set of call signatures
+        assert_eq!(const_call_signatures("const f: { (a: A): B; name: string }"), None);
+        assert_eq!(const_call_signatures("const f: { new (a: A): B }"), None);
+        assert_eq!(const_call_signatures("const f: (A | B)[]"), None);
+        assert_eq!(const_call_signatures("function f(a: A): B"), None);
+    }
+
     /// an export moved into a sibling package the package now re-exports (`export * from '@scope/core'`) is still
     /// exported; one the sibling doesn't export is removed
     #[test]
@@ -4337,6 +4378,10 @@ pub fn args_breaking_from(before: &str, after: &str) -> Option<usize> {
     if before.trim().contains('\n') || after.trim().contains('\n') {
         return None;
     }
+    // (a const typed by its overloads: none of them alone says which calls break)
+    if [before, after].iter().any(|s| const_call_signatures(s).is_some_and(|sigs| sigs.len() > 1)) {
+        return None;
+    }
     let (og, op, _) = callable(before)?;
     let (ng, np, _) = callable(after)?;
     let (op, np): (Vec<Param>, Vec<Param>) = (op.into_iter().filter(|p| p.name != "this").collect(), np.into_iter().filter(|p| p.name != "this").collect());
@@ -5357,11 +5402,88 @@ fn call_shapes_accepted(old: &str, new: &[String]) -> Option<bool> {
     if unsure { None } else { Some(true) }
 }
 
+/// A const's call signatures, when its declared type is a function type (`const f: (a: A) => R`) or a type literal
+/// of call signatures only - overloads, as Effect's `dual` APIs declare them (`const f: { (b: B): (self: A) => R;
+/// (self: A, b: B): R }`): each one as `callable` reads it. None for any other const.
+pub fn const_call_signatures(summary: &str) -> Option<Vec<String>> {
+    let s = one_line(summary);
+    let mut rest = s.as_str();
+    for m in ["export ", "declare "] {
+        rest = rest.strip_prefix(m).unwrap_or(rest);
+    }
+    let rest = ["const ", "let ", "var "].iter().find_map(|k| rest.strip_prefix(k))?;
+    let name_end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))?;
+    let ty = rest[name_end..].trim_start().strip_prefix(':')?.trim().trim_end_matches(';').trim();
+    if ty.starts_with('{') {
+        let end = closing(ty, 0)?;
+        // (an initializer after the type isn't part of it)
+        let after = ty[end + 1..].trim();
+        if !(after.is_empty() || after.starts_with('=') && !after.starts_with("=>")) {
+            return None;
+        }
+        let sigs: Vec<String> = split_top(&ty[1..end], ';').into_iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+        // (call signatures only: a property, a `new (…)`, an index signature make it an object, not a function)
+        return (!sigs.is_empty() && sigs.iter().all(|m| (m.starts_with('(') || m.starts_with('<')) && callable(m).is_some())).then_some(sigs);
+    }
+    // a function type: its parameter list followed by `=>` (not a parenthesized type: `(A | B)[]`)
+    let open = if ty.starts_with('<') { closing(ty, 0).map(|g| g + 1)? } else { 0 };
+    if !ty[open..].starts_with('(') {
+        return None;
+    }
+    let close = closing(ty, open)?;
+    ty[close + 1..].trim_start().starts_with("=>").then(|| vec![ty.to_string()])
+}
+
+/// The verdict on a callable whose overloads changed (`old` and `new`, each a signature as `callable` reads it, one
+/// side at least with several): breaking only when some old signature's calls match no new one - an overload added
+/// or the overloads reordered (a dual API's data-first and data-last forms) aren't. A pair whose types differ is left
+/// to TypeScript (review), which compares each old signature with every new one.
+fn overload_set_verdict(old: &[String], new: &[String]) -> (&'static str, String) {
+    let norm = |s: &String| one_line(s).replace(' ', "");
+    let (mut o, mut n): (Vec<String>, Vec<String>) = (old.iter().map(norm).collect(), new.iter().map(norm).collect());
+    o.sort();
+    n.sort();
+    if o == n {
+        return (COMPATIBLE, "the same overloads, in another order".into());
+    }
+    let mut unsure = false;
+    for sig in old {
+        match call_shapes_accepted(sig, new) {
+            Some(true) => {}
+            Some(false) => {
+                let shown = one_line(sig);
+                let shown = if shown.chars().count() > 60 { format!("{}…", shown.chars().take(59).collect::<String>()) } else { shown };
+                return (BREAKING, format!("overload removed: calls matching `{shown}` match no remaining overload"));
+            }
+            None => unsure = true,
+        }
+    }
+    let overloads = if new.len() > 1 { format!("by its {} overloads", new.len()) } else { "by the new signature".into() };
+    // (every old call still accepted, and the signatures differ: calls the old ones didn't take are new)
+    match () {
+        _ if unsure => (REVIEW, "overloads changed: each old signature's calls are for TypeScript to match against the new ones".into()),
+        _ if new.len() > old.len() => (FEATURE, format!("overload added: every call it took is still accepted ({overloads})")),
+        _ => (FEATURE, format!("every call it took is still accepted ({overloads})")),
+    }
+}
+
 /// A signature split into overloads, or overloads merged: a breaking change, or an overload removed, whose every
 /// old call is still accepted by the new overloads is compatible; an overload removed whose argument count no
 /// overload takes any more breaks those calls.
 fn settle_call_shapes(out: &mut [ApiChange], new: &[ApiItem]) {
     for c in out.iter_mut() {
+        // a const typed by its overloads (a dual API): compared as a set, not first signature against first
+        if c.kind == "variable" && c.change == "changed" {
+            let sigs = |s: &Option<String>| s.as_deref().and_then(const_call_signatures);
+            if let (Some(b), Some(a)) = (sigs(&c.before), sigs(&c.after)) {
+                if b.len() > 1 || a.len() > 1 {
+                    let (v, r) = overload_set_verdict(&b, &a);
+                    c.verdict = v.into();
+                    c.reason = Some(r);
+                }
+            }
+            continue;
+        }
         let removed_overload = c.change == "removed" && c.kind == "overload";
         let broken_call = c.change == "changed" && c.verdict == BREAKING && matches!(c.kind.as_str(), "overload" | "function" | "method" | "constructor");
         if !removed_overload && !broken_call {

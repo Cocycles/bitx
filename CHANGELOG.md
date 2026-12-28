@@ -127,6 +127,36 @@ version this file doesn't describe, and the section becomes the GitHub release's
   one isn't (a Python, Java or Rust component before its env is released), instead of passing.
 - A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
   with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+- `impact` and `api --diff` no longer call a type that reads the same in both versions breaking ("`SpanOptions |
+  undefined` no longer accepted (now `SpanOptions | undefined`)", "`T` no longer accepted (now `T`)"). TypeScript
+  compares unique symbols by identity, so a type holding a member keyed by one anywhere inside it (Effect's
+  `[NodeInspectSymbol]`) never fit its other version's copy, changed or not. Each unique symbol is now one key in
+  both versions, a type that reads the same is compared by its shape when TypeScript still can't relate the two
+  copies, and a signature's own type parameter is matched by its position and name.
+- A const typed by several call signatures (Effect's `dual` APIs: data-last and data-first) is compared as a set of
+  overloads, by syntax and by TypeScript: reordered, with an overload added, or with an optional parameter split into
+  overloads, it's a feature, not "required parameter `self` inserted". It's breaking only when an old signature's
+  calls match no new one. Before, only the first signature of each version was compared.
+- `impact --repo` reports only the type errors the change introduces. A consumer's error that the old version gives
+  too is no longer a "breaks": at the same place, with the same code and message elsewhere in the file, or in the
+  same statement under another code (TypeScript names one failure TS2322, TS2375 or TS2719 by how it elaborates).
+- `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
+  names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
+  tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
+  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source
+  (the build's output directory found through the tsconfig, its `extends` and its build configs too), and the
+  files a version has byte for byte - with everything they import - are one declaration for both versions, so an
+  unchanged class with private members compares as itself. A file that a module augmentation reaches stays each
+  version's own, as does one adding to the globals; an augmentation of an installed package doesn't matter.
+- API verdicts no longer miss breaking changes next to a class with private members: a type that only reads the
+  same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
+  changed class is compared member by member - protected and static members and its constructor's parameters too.
+  A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
+  narrowed is compared through the public exports naming it. A method of an interface consumers implement, its
+  parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
+  implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
+  written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
+  `strictFunctionTypes`, so widening what it receives is breaking.
 - `lane merge` works in a manifest-mode workspace (bit.lock, no .bitmap). It failed with "No such file or
   directory" because it saved .bitmap for `lane merge-abort` without checking it was there. It now saves bit.lock and
   the local lane state, and `lane merge-abort` puts them back. Before writing, the merge backs up every file it
@@ -312,23 +342,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A test importing its own package by name (a package's type tests) is no longer a SelfReference issue once the
   package is imported into a `.bitmap` workspace with its own package.json and its `exports`; a runtime file reaching
   itself by its package name still is, and so is any other `.bitmap` component's test.
-- `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
-  names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
-  tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
-  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source
-  (the build's output directory found through the tsconfig, its `extends` and its build configs too), and the
-  files a version has byte for byte - with everything they import - are one declaration for both versions, so an
-  unchanged class with private members compares as itself. A file that a module augmentation reaches stays each
-  version's own, as does one adding to the globals; an augmentation of an installed package doesn't matter.
-- API verdicts no longer miss breaking changes next to a class with private members: a type that only reads the
-  same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
-  changed class is compared member by member - protected and static members and its constructor's parameters too.
-  A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
-  narrowed is compared through the public exports naming it. A method of an interface consumers implement, its
-  parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
-  implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
-  written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
-  `strictFunctionTypes`, so widening what it receives is breaking.
 - A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
   no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
   which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),
