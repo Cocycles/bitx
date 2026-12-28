@@ -131,6 +131,20 @@ pub fn enabled(root: &Path, t: Toolchain) -> bool {
     t == Toolchain::Cargo || languages(root).is_none_or(|l| l.iter().any(|x| x == t.name()))
 }
 
+/// The workspace at `root` takes `t`'s components from now on: `languages` in workspace.jsonc gets it (what `bitx
+/// create` from its template and `bitx import` of one of its components do). Whether it had to.
+pub fn enable(root: &Path, t: Toolchain) -> anyhow::Result<bool> {
+    if enabled(root, t) {
+        return Ok(false);
+    }
+    let file = root.join(crate::workspace::WORKSPACE_JSONC);
+    let src = std::fs::read_to_string(&file)?;
+    let mut langs = languages(root).unwrap_or_default();
+    langs.push(t.name().to_string());
+    std::fs::write(&file, crate::workspace::jsonc::set_value(&src, &["teambit.workspace/workspace", "languages"], &serde_json::json!(langs))?)?;
+    Ok(true)
+}
+
 /// Whether a workspace whose config is `ws_config` takes `t`'s components (crates always; None: not a workspace yet).
 pub fn enabled_in_config(ws_config: Option<&serde_json::Value>, t: Toolchain) -> bool {
     t == Toolchain::Cargo || enabled_in(ws_config, t.name())

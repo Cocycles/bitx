@@ -57,6 +57,8 @@ pub struct ToolchainInstall {
     pub ok: bool,
     /// nothing changed since its last install: nothing ran
     pub up_to_date: bool,
+    /// why it failed, when it did
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -84,6 +86,9 @@ pub struct InstallReport {
     /// can't be installed (`bitx import` fetches it)
     pub components_without_version: Vec<String>,
     pub failures: Vec<String>,
+    /// who asks for each failed or unresolved package (`name@version` → the packages depending on it, the workspace
+    /// components declaring it, the stored dependency graphs recording it)
+    pub requested_by: BTreeMap<String, Vec<String>>,
     /// packages the registry couldn't resolve (not published, a component package of a scope with no registry):
     /// reported; the rest is installed
     pub unresolved: Vec<String>,
@@ -207,6 +212,28 @@ fn failure_id(f: &str) -> &str {
     f.split(": ").next().unwrap_or(f)
 }
 
+/// Who asks for package `id` (`name@version`): the planned packages depending on it, the workspace components
+/// declaring its package, the stored dependency graphs recording it. What `install --verbose` names for a package that
+/// couldn't be fetched.
+fn requesters(id: &str, edges: &BTreeMap<String, BTreeSet<String>>, graphs: &[(ComponentId, Value)], components: &[crate::status::ComponentStatus]) -> Vec<String> {
+    let Some((name, _)) = parse_node_id(id) else { return Vec::new() };
+    let mut packages: BTreeSet<String> = BTreeSet::new();
+    for (k, deps) in edges {
+        if deps.iter().any(|d| peers::split_node_id(d).0 == id) {
+            let base = peers::split_node_id(k).0;
+            if base != id {
+                packages.insert(base.to_string());
+            }
+        }
+    }
+    let components = components.iter().filter(|st| st.issues.ordered.packages.iter().any(|p| p.name == name) || st.issues.ordered.components.iter().any(|d| d.package_name == name)).map(|st| format!("component {}", st.id));
+    let graphs = graphs
+        .iter()
+        .filter(|(_, g)| g["packages"].as_object().is_some_and(|p| p.keys().any(|k| k == id || k.starts_with(&format!("{id}(")))))
+        .map(|(cid, _)| format!("{cid}'s stored dependency graph"));
+    components.chain(graphs).chain(packages).collect()
+}
+
 /// Drops the given `name@version`s from the plan: their nodes and the edges to them (a root vote for one links
 /// nothing: the root links take planned nodes only).
 fn prune_unfetchable(gone: &HashSet<(String, String)>, nodes: &mut BTreeSet<String>, edges: &mut BTreeMap<String, BTreeSet<String>>, versions: &mut BTreeMap<(String, String), String>) {
@@ -233,6 +260,16 @@ pub fn parse_node_id(id: &str) -> Option<(String, String)> {
 /// workspace component as pnpm links or injects it. Never a version to ask a registry for.
 pub fn is_local_version(version: &str) -> bool {
     ["file:", "link:", "workspace:"].iter().any(|p| version.starts_with(p))
+}
+
+/// A component version as its package's version (legacy's snapToSemver): a snap's hash is `0.0.0-<hash>`, a tag (or
+/// anything else) stays as it is. What a registry is asked for - it never has a raw hash.
+pub fn package_version(version: &str) -> std::borrow::Cow<'_, str> {
+    if crate::hash::is_hash(version) {
+        std::borrow::Cow::Owned(format!("0.0.0-{version}"))
+    } else {
+        std::borrow::Cow::Borrowed(version)
+    }
 }
 
 /// Whether a node id (`name@version(peers)`) is a [local version](is_local_version)'s.
@@ -552,11 +589,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         if (plan_only || lockfile_only) && !env.installs_when_planning() {
             continue;
         }
-        let outcome = env.install(ws, &dirs, force == Force::Repair).unwrap_or_else(|e| {
-            report.failures.push(format!("{}: {e:#}", env.install_command()));
-            crate::toolchain::Installed::Failed
-        });
-        report.toolchains.push(ToolchainInstall { toolchain: t, components: dirs.len(), ok: outcome != crate::toolchain::Installed::Failed, up_to_date: outcome == crate::toolchain::Installed::UpToDate });
+        let (outcome, error) = match env.install(ws, &dirs, force == Force::Repair) {
+            Ok(crate::toolchain::Installed::Failed) => (crate::toolchain::Installed::Failed, Some(format!("{} failed (see its output above)", env.install_command()))),
+            Ok(o) => (o, None),
+            Err(e) => {
+                report.failures.push(format!("{}: {e:#}", env.install_command()));
+                (crate::toolchain::Installed::Failed, Some(format!("{e:#}")))
+            }
+        };
+        report.toolchains.push(ToolchainInstall { toolchain: t, components: dirs.len(), ok: outcome != crate::toolchain::Installed::Failed, up_to_date: outcome == crate::toolchain::Installed::UpToDate, error });
     }
     // nothing for node_modules (e.g. a Cargo-only workspace) - unless the workspace policy declares packages
     // (they're the root's, components or not, as legacy installs them)
@@ -699,6 +740,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         && state["plan"].is_string()
         && links_intact(&ws.root, &nm_dir, &state)
         && components_linked_here(&ws.root, &nm_dir, &comps)
+        && own_links_current(ws, &nm_dir, &comps)
         && still_unpublished(&ws.root, &recorded_unresolved);
     // ...and the links it planned are there, at their targets (one deleted or repointed since is linked again)
     let relinked = if up_to_date { relink_planned(&ws.root, &state) } else { None };
@@ -2835,9 +2877,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         .filter(|d| parse_node_id(d).is_some_and(|(name, _)| !aspect_rule.is_aspect(&name)) || app_nodes.contains(*d))
         .cloned()
         .collect();
-    nodes.retain(|n| {
-        parse_node_id(n).is_some_and(|(name, ver)| (!ws_packages.contains_key(&name) || published_ws.contains(n) || app_nodes.contains(n)) && !foreign.contains(&format!("{name}@{ver}")))
-    });
+    // (a workspace component's node that is its link: never laid out from the store, never looked up in a registry -
+    // whatever version form it has, a snap's raw hash included)
+    let workspace_link = |n: &str| parse_node_id(peers::split_node_id(n).0).is_some_and(|(name, _)| ws_packages.contains_key(&name)) && !published_ws.contains(n) && !app_nodes.contains(n);
+    nodes.retain(|n| !workspace_link(n) && parse_node_id(n).is_some_and(|(name, ver)| !foreign.contains(&format!("{name}@{ver}"))));
     report.skipped_other_platforms = foreign.len();
     // every package laid out with its own dependencies (pnpm's invariant): a node the plan left without one its recorded
     // entry lists - a peer variant whose edges went to another version, a node only a later step named - gets it, at the
@@ -3148,7 +3191,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         for (id, deps) in new_nodes {
             nodes.insert(id.clone());
-            nodes.extend(deps.iter().cloned());
+            // (a dependency on a workspace component stays its link: the variant's edge to it is kept, its node isn't
+            // planned - a registry package's variant depending on a workspace aspect snapped on a lane, `name@<hash>`,
+            // was looked up in the registry and failed the install)
+            nodes.extend(deps.iter().filter(|d| !workspace_link(d)).cloned());
             edges.insert(id, deps);
         }
     }
@@ -3602,6 +3648,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // every failure a stored graph's entry to resolve again (see `install_passes`): nothing changes in this pass,
         // the next one resolves them from the registry. (Not in that pass itself: what it resolved is the registry's)
         let to_reresolve = regs.reresolve();
+        // (who asks for each package that couldn't be fetched: before a prune drops its edges)
+        for f in meta_failures.iter().chain(download_failed.iter()) {
+            let id = failure_id(f);
+            let by = requesters(id, &edges, &graphs, &status_report.components);
+            if !by.is_empty() {
+                crate::progress::log(&format!("install: {id} couldn't be fetched, requested by {}", by.join(", ")));
+                report.requested_by.insert(id.to_string(), by);
+            }
+        }
         if fetch_failed && reresolve.is_empty() && meta_failures.is_empty() && download_failed.iter().all(|f| to_reresolve.contains_key(failure_id(f))) {
             let failed: HashSet<&str> = download_failed.iter().map(|f| failure_id(f)).collect();
             report.reresolve = to_reresolve.into_iter().filter(|(k, _)| failed.contains(k.as_str())).collect();
@@ -6418,6 +6473,16 @@ fn laid_out_nodes(nm: &Path, nodes: &BTreeSet<String>) -> Vec<String> {
 /// Every component's package in node_modules links its files in this workspace: a workspace moved or copied elsewhere
 /// (an install before it recorded where it was, see [`links_intact`]) links the files where it was - dangling, or
 /// another copy's. One file link per component is looked at.
+/// Each package that builds itself is linked by its own entry points (an earlier bitx linked it by the env layout's,
+/// `dist/src/index.js`): one that isn't is linked again
+fn own_links_current(ws: &Workspace, nm: &Path, comps: &[WsComponent]) -> bool {
+    comps.iter().filter(|c| crate::package_script::builds_itself(&ws.root, &c.root_dir)).all(|c| {
+        let read = |p: &Path| fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+        let (own, linked) = (read(&ws.root.join(&c.root_dir).join("package.json")), read(&nm.join(&c.package_name).join("package.json")));
+        ["main", "types", "exports"].iter().all(|k| own[*k] == linked[*k])
+    })
+}
+
 fn components_linked_here(root: &Path, nm: &Path, comps: &[WsComponent]) -> bool {
     let Ok(here) = root.canonicalize() else { return true };
     comps.par_iter().all(|c| {
@@ -8099,7 +8164,7 @@ fn link_bins_with(nm: &Path, name: &str, keep_taken: bool) -> Result<()> {
 
 /// The top-level folders a package.json's path fields point into (`main`, `module`, `types`, `exports`, `files`,
 /// `bin`): `build/legacy/index.cjs` → `build`. Not `.`, `..`, `node_modules` or a pattern's wildcard part.
-fn manifest_output_dirs(pj: &Value) -> Vec<String> {
+pub(crate) fn manifest_output_dirs(pj: &Value) -> Vec<String> {
     fn paths(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::String(s) => out.push(s.clone()),
@@ -8155,17 +8220,23 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     }
     // manifest mode: the build output the package's own manifest points at (`build/modern/index.js`, `lib/`),
     // ignored by git and so not among its files, linked from its folder - before the build makes it too - as npm
-    // links the whole folder: a workspace package importing it finds what its build script produced
-    if ws.is_manifest_mode() {
+    // links the whole folder: a workspace package importing it finds what its build script produced (a .bitmap
+    // component building itself as well)
+    if ws.is_manifest_mode() || crate::package_script::builds_itself(&ws.root, &c.root_dir) {
         let src_dir = ws.root.join(&c.root_dir);
         if let Some(own) = fs::read(src_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
             for top in manifest_output_dirs(&own) {
                 let link = dir.join(&top);
-                // (Windows: a junction to a folder that exists - the next install links one the build made since)
-                let ready = cfg!(unix) || src_dir.join(&top).is_dir();
                 // dist/ too when the package builds itself (its build script's output, never bitx's compile): what
                 // bitx compiled there before goes
                 let own_build = crate::package_script::script(&src_dir, "build").is_some();
+                // (Windows: a junction to a folder that exists - the next install links one the build made since. A
+                // package building itself gets its output folder made now: the junction, by path, finds what the
+                // build writes there, a build after it in the same run resolving it - as a symlink does elsewhere)
+                if cfg!(windows) && own_build && !src_dir.join(&top).exists() {
+                    let _ = fs::create_dir_all(src_dir.join(&top));
+                }
+                let ready = cfg!(unix) || src_dir.join(&top).is_dir();
                 if top == "dist" && own_build {
                     if let Ok(m) = fs::symlink_metadata(&link) {
                         if m.is_dir() && !m.file_type().is_symlink() {
@@ -8183,7 +8254,15 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     let mut pj = component_package_json(c, env_pkg);
     // manifest mode, a package that builds itself: its types are what its build emits, as its own package.json says
     // (pointed at the source, TypeScript compiles a dependency's .tsx under the importer's options)
-    let own_build = ws.is_manifest_mode() && crate::package_script::script(&ws.root.join(&c.root_dir), "build").is_some();
+    let own_build = crate::package_script::builds_itself(&ws.root, &c.root_dir);
+    // a package that builds itself resolves as pnpm links a `workspace:*` dependency: by its own package.json - its
+    // own entry points into its own build output (`dist/index.js`, not the env layout's `dist/src/index.js`), its own
+    // version and module type
+    if own_build {
+        if let Some(own) = fs::read(ws.root.join(&c.root_dir).join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            own_entry_fields(&mut pj, &own);
+        }
+    }
     if !own_build {
         // declarations the local compile doesn't emit (the build does): editors resolve types from the source
         for key in ["types", "typings"] {
@@ -8198,6 +8277,24 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     crate::platform::write_replacing(&pj_path, format!("{}\n", crate::json::stringify_indent(&pj, 2)?).as_bytes())?;
     let _ = ws;
     Ok(())
+}
+
+/// The fields a package resolves by, taken from its own package.json into its workspace link's: each of them as the
+/// package has it, or none when it has none (the generated one's env-layout paths never stay)
+pub(crate) fn own_entry_fields(pj: &mut Value, own: &Value) {
+    const FIELDS: &[&str] = &["main", "module", "types", "typings", "exports", "imports", "browser", "bin", "type", "version"];
+    let Some(o) = pj.as_object_mut() else { return };
+    for k in FIELDS {
+        match own.get(*k).filter(|v| !v.is_null()) {
+            Some(v) => {
+                o.insert((*k).to_string(), v.clone());
+            }
+            None if *k != "version" => {
+                o.shift_remove(*k);
+            }
+            None => {}
+        }
+    }
 }
 
 /// With `exports`, TypeScript's node16/nodenext/bundler resolution ignores the top-level `types` and only looks for
@@ -8791,6 +8888,29 @@ mod tests {
         assert_eq!(drop_local_entries(&mut g), 0);
         assert!(is_local_version("file:ws/a") && is_local_version("link:../a") && is_local_version("workspace:*"));
         assert!(!is_local_version("1.0.0") && !is_local_version("0.0.0-6e507bfb"));
+    }
+
+    #[test]
+    fn package_version_of_a_snap_is_0_0_0_hash() {
+        let snap = "98b9b78fe0020ccca786b43f66e65c66645c320a";
+        assert_eq!(package_version(snap), format!("0.0.0-{snap}"));
+        // already a package version, a tag, a range: as they are
+        assert_eq!(package_version(&format!("0.0.0-{snap}")), format!("0.0.0-{snap}"));
+        assert_eq!(package_version("0.0.349"), "0.0.349");
+        assert_eq!(package_version("^1.2.0"), "^1.2.0");
+        assert_eq!(package_version("98b9b78f"), "98b9b78f");
+    }
+
+    #[test]
+    fn requesters_names_dependents_and_graphs() {
+        let id = "@acme/ws.a@0.0.0-98b9b78fe0020ccca786b43f66e65c66645c320a";
+        let edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([
+            ("@acme/lib@1.0.0(react@18.3.1)".to_string(), BTreeSet::from([id.to_string(), "react@18.3.1".to_string()])),
+            ("@acme/other@2.0.0".to_string(), BTreeSet::from(["react@18.3.1".to_string()])),
+        ]);
+        let cid = ComponentId { scope: "acme.ws".into(), name: "b".into() };
+        let graphs = vec![(cid, json!({ "packages": { id: {} } }))];
+        assert_eq!(requesters(id, &edges, &graphs, &[]), vec!["acme.ws/b's stored dependency graph".to_string(), "@acme/lib@1.0.0".to_string()]);
     }
 
     /// Two copies of one version (vitest-tester recorded with two peer contexts), as many root votes each: the root links

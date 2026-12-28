@@ -87,6 +87,15 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
     if let Some(e) = bitmap.entries.iter().find(|e| e.id() == id || e.id().to_string() == bare).or_else(|| bitmap.entries.iter().find(|e| id.scope.is_empty() && e.id().name == bare)) {
         return Ok(e.id().to_string());
     }
+    // one of bitx's envs: at the version given, else this bitx's - as a new component records it (a bare id names no
+    // version its scope can be checked for)
+    if crate::env_policy::is_bitx_env(&bare) {
+        return Ok(match (version, crate::core_envs::descriptor_of(&bare)) {
+            (Some(v), _) => format!("{bare}@{v}"),
+            (None, Some(d)) => d.id_at_version(),
+            (None, None) => bail!("\"{bare}\" isn't one of bitx's envs: {}", crate::core_envs::all().iter().map(|e| crate::core_envs::descriptor(e.toolchain()).id).collect::<Vec<_>>().join(", ")),
+        });
+    }
     if crate::env_policy::is_core_env(&bare) {
         return Ok(bare);
     }

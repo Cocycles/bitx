@@ -44,6 +44,8 @@ pub struct WsConfigReport {
     pub envs_failed: Vec<(String, String)>,
     /// nothing changed since the last write
     pub up_to_date: bool,
+    /// every file this write generated (changed or already up to date; with `dry_run`, would have)
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -280,6 +282,7 @@ pub fn write(ws: &Workspace, opts: &WsConfigOptions) -> Result<WsConfigReport> {
         let fingerprint = if failed.is_empty() { Value::from(ctx.fingerprint.as_str()) } else { Value::Null };
         fs::write(state_path(ws), serde_json::to_vec_pretty(&json!({ "fingerprint": fingerprint, "files": files, "envsFailed": failed }))?)?;
     }
+    report.files = written.into_iter().map(|(p, _)| p).collect();
     Ok(report)
 }
 

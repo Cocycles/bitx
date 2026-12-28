@@ -454,6 +454,22 @@ fn importing_root_elsewhere_writes_no_nested_bitmap() {
     assert_eq!(len(&w.status()["modifiedComponents"]), 0);
 }
 
+/// A JavaScript workspace's root component imported into a folder of another workspace: its files are parsed for
+/// what they import as any component's (only a Java build's root is not: its docs and site aren't npm code).
+#[test]
+fn a_js_root_imported_elsewhere_still_has_its_imports_read() {
+    let h = Helper::with_remote(REMOTE);
+    comp1(&h);
+    h.write("scripts/run.js", "require('left-pad-not-installed');\n");
+    add_root(&h);
+    h.bit("snap --ignore-issues *");
+    h.bit("export");
+    let w = h.another_workspace("ws2", REMOTE);
+    w.bit("import remote-scope/ws-root -x");
+    let status = w.run("status").out;
+    assert!(status.contains("left-pad-not-installed"), "{status}");
+}
+
 /// Every file named `name` under `dir` (no node_modules, no .bit), relative to `base`.
 fn find_named(base: &Path, dir: &Path, name: &str, out: &mut Vec<String>) {
     for e in fs::read_dir(dir).unwrap().flatten() {
