@@ -57,6 +57,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
+  list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
+  `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in
+  an enclosing Cargo workspace, is left as before: no lock is written or rewritten. `tag --soft` doesn't touch the
+  lock.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.
