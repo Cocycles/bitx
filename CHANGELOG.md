@@ -38,6 +38,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `lane merge <lane> "a/x, b/y"` (or `"**, !scope/z"`) merges the components the pattern matches. It used to read the
+  pattern as a single id, match nothing and report "nothing to merge … already has" its changes. Every command
+  that takes a component pattern (`lane merge`, `_merge-lane`, `pattern`, `export`, `reset`, `remove`, `switch
+  --pattern`, `lane diff`, `fork`, `checkout`, `test`, `lint`, …) now reads it the same way: a
+  comma-separated list, with `!` exclusions (exclusions alone mean everything but them), ` AND ` between
+  conditions, and `{a,b}` braces that keep their commas. A pattern that matches nothing is an error (`unable to
+  find any component matching the "<p>" pattern`) in `lane merge`, `lane diff`, `switch --pattern`, `fork`,
+  `export` and `test`, rather than a silent success. `remove`, `delete` and `reset` refuse a pattern of only
+  exclusions (`"!x"`), which would match every component: add what to include, e.g. `"**, !x"`.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes

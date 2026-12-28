@@ -755,33 +755,28 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             Some(_) => crate::models::matches_pattern(&s.id, o),
         }
     };
-    // legacy's component patterns: ids or globs, state filters (`$new`, `$modified`, `$localOnly`, …) and `AND`
-    // between terms (`$modified AND bar/*`)
-    let term_matches = |s: &ComponentStatus, o: &str| -> bool {
-        o.split(" AND ").map(str::trim).filter(|t| !t.is_empty()).all(|t| match t.strip_prefix('$') {
-                    Some(state) => match state {
-                        "new" => s.is_new,
-                        "modified" => s.is_modified() && !s.is_new,
-                        "localOnly" => s.local_only,
-                        "softTagged" => s.soft_tagged,
-                        "codeModified" => s.has_own_changes() && !s.is_new,
-                        _ => false,
-                    },
-                    None => by_id_or_pattern(s, t),
-                })
-    };
-    // comma-separated terms (a union) and `!term` exclusions
-    let wanted = |s: &ComponentStatus| -> bool {
-        if only.is_empty() {
-            return true;
+    // legacy's component patterns (`crate::pattern`, every argument's terms together): ids or globs, state filters
+    // (`$new`, `$modified`, `$localOnly`, …), `AND` between conditions (`$modified AND bar/*`), comma-separated
+    // terms and `!term` exclusions
+    let condition = |s: &ComponentStatus, t: &str| -> bool {
+        match t.strip_prefix('$') {
+            Some(state) => match state {
+                "new" => s.is_new,
+                "modified" => s.is_modified() && !s.is_new,
+                "localOnly" => s.local_only,
+                "softTagged" => s.soft_tagged,
+                "codeModified" => s.has_own_changes() && !s.is_new,
+                _ => false,
+            },
+            None => by_id_or_pattern(s, t),
         }
-        let terms: Vec<&str> = only.iter().flat_map(|o| o.split(',')).map(str::trim).filter(|t| !t.is_empty()).collect();
-        let (excluded, included): (Vec<&str>, Vec<&str>) = terms.into_iter().partition(|t| t.starts_with('!'));
-        (included.is_empty() || included.iter().any(|t| term_matches(s, t))) && !excluded.iter().any(|t| term_matches(s, &t[1..]))
     };
+    let only_pattern = only.join(", ");
+    let only_parsed = crate::pattern::Pattern::parse(&only_pattern);
+    let wanted = |s: &ComponentStatus| -> bool { only.is_empty() || only_parsed.matches_with(|c| Ok(condition(s, c))).unwrap_or(false) };
     // a tag pattern that matches no workspace component is a mistake, not "nothing to tag" (legacy); internal snaps
     // (merges) keep "nothing to snap"
-    if tagging.is_some() && !only.is_empty() && !report.components.iter().any(|s| wanted(s)) {
+    if tagging.is_some() && !only.is_empty() && !report.components.iter().any(&wanted) {
         bail!("no workspace component matches {}", only.join(", "));
     }
     // what legacy tags: new and modified components and, on main, those whose head is a snap
