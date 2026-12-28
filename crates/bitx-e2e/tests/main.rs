@@ -339,6 +339,7 @@ mod tag_harmony_legacy;
 mod tag_legacy;
 mod tag_manifest;
 mod tag_more;
+mod templates_cache;
 mod test_harmony_legacy;
 mod track_directories_legacy;
 mod tsconfig_env_mismatch_legacy;
