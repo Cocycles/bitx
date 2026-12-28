@@ -21,10 +21,16 @@ fn exported_unbuilt() -> (Helper, String) {
     h.write("comp1/index.ts", "export const answer: number = 42;\n");
     h.bit("add comp1");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/comp1"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/comp1@{head}"))
+}
+
+/// `bitx export`, its core envs' scope not checked (they're built into bitx; no `cocycles.envs` scope in these cases).
+fn export_without_envs(h: &Helper) {
+    let r = h.run_with("export", &[("BITX_EXPORT_BITX_ENVS", "1")]);
+    assert!(r.ok, "bit export failed:\n{}", r.out);
 }
 
 /// A fresh bare scope (Ripple's `/tmp/scope-fs`) connected to the remote.
@@ -303,6 +309,53 @@ fn canonical_home(h: &Helper) -> PathBuf {
     }
 }
 
+/// The tests a native build runs are recorded as legacy's TesterTask records them (what Bit Cloud's Tests tab shows):
+/// per tested component, the builder's aspects data `{ aspectId: <tester task's aspect>, data: { tests: { testFiles:
+/// [{ file, tests: [{ ancestor, name, status, … }], pass, failed, pending, … }], success, start } } }` and the
+/// `junit` artifact (`artifacts/__bit_junit.xml`) - a failing test's too; a component without spec files gets neither.
+#[test]
+fn a_native_sign_records_each_components_test_results() {
+    let passing = "describe('passing', () => {\n  it('adds', () => {\n    expect(1 + 1).toBe(2);\n  });\n});\n";
+    let failing = "describe('failing', () => {\n  it('breaks', () => {\n    expect(1 + 1).toBe(3);\n  });\n});\n";
+    let (h, ids, _reg) = on_getter_env_with(&[("passing", Some(passing)), ("failing", Some(failing)), ("untested", None)]);
+    let scope = signer(&h, "signer");
+    // (--partial: the env's preview isn't built natively yet; its Jest - the React env's - is)
+    let (ok, out) = bitx(&h, &scope, &format!("sign {} --multiple --partial --always-succeed --save-locally", ids.join(" ")));
+    assert!(ok, "{out}");
+    let tester = |data: &Value| data["aspectsData"].as_array().into_iter().flatten().find(|d| d["aspectId"] == "teambit.defender/tester").cloned();
+    let junit = |data: &Value| data["artifacts"].as_array().into_iter().flatten().find(|a| a["name"] == "junit").cloned();
+
+    let data = builder_data(&version(&h, &scope, &ids[0]));
+    let tests = tester(&data).unwrap_or_else(|| panic!("no tests recorded: {data}\n{out}"))["data"]["tests"].clone();
+    let files = tests["testFiles"].as_array().unwrap_or_else(|| panic!("{tests}"));
+    assert_eq!(files.len(), 1, "{tests}");
+    assert_eq!(files[0]["file"], "passing.spec.js", "{tests}");
+    assert_eq!((files[0]["pass"].as_u64(), files[0]["failed"].as_u64(), files[0]["pending"].as_u64()), (Some(1), Some(0), Some(0)), "{tests}");
+    let case = &files[0]["tests"][0];
+    assert_eq!((case["ancestor"].clone(), case["name"].clone(), case["status"].clone()), (json!(["passing"]), json!("adds"), json!("passed")), "{tests}");
+    assert!(tests["start"].is_u64() && tests["success"].is_boolean(), "{tests}");
+    // (before the pkg task's, in the pipeline's order)
+    let order: Vec<&str> = data["aspectsData"].as_array().unwrap().iter().filter_map(|d| d["aspectId"].as_str()).collect();
+    assert_eq!(order, ["teambit.defender/tester", "teambit.pkg/pkg"], "{data}");
+    let j = junit(&data).unwrap_or_else(|| panic!("no junit artifact: {data}"));
+    assert_eq!((j["generatedBy"].clone(), j["task"]["id"].clone(), j["files"][0]["relativePath"].clone()), (json!("teambit.defender/tester"), json!("teambit.defender/tester"), json!("artifacts/__bit_junit.xml")), "{j}");
+    let hash = j["files"][0]["file"].as_str().unwrap();
+    assert!(scope.join("objects").join(&hash[..2]).join(&hash[2..]).exists(), "{j}");
+
+    // a failing test: recorded too, its failure in the case
+    let data = builder_data(&version(&h, &scope, &ids[1]));
+    let tests = tester(&data).unwrap_or_else(|| panic!("no tests recorded: {data}\n{out}"))["data"]["tests"].clone();
+    let file = &tests["testFiles"][0];
+    assert_eq!((file["file"].clone(), file["pass"].clone(), file["failed"].clone()), (json!("failing.spec.js"), json!(0), json!(1)), "{tests}");
+    assert_eq!(file["tests"][0]["status"], "failed", "{tests}");
+    assert!(file["tests"][0]["failureErrOrStr"].as_str().is_some_and(|f| f.contains("toBe")), "{tests}");
+    assert!(junit(&data).is_some(), "{data}");
+
+    // no spec files: nothing of the tester's
+    let data = builder_data(&version(&h, &scope, &ids[2]));
+    assert!(tester(&data).is_none() && junit(&data).is_none(), "{data}");
+}
+
 /// `--partial` (benchmarks, tests): the tasks bitx runs natively, the rest named as skipped and the build recorded
 /// as failed - on the Version as legacy records a sign: the builder data, `buildStatus`, the `modified` entry.
 #[test]
@@ -344,7 +397,7 @@ fn an_already_built_version_is_skipped_unless_rebuild() {
     h.write("comp1/index.ts", "export const answer: number = 42;\n");
     h.bit("add comp1");
     h.bit("snap -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     let id = format!("{R}/comp1@{head}");
     let scope = signer(&h, "signer");
@@ -489,7 +542,7 @@ fn exported_unbuilt_python_files(source: &str, lock: Option<&str>, files: &[(&st
     }
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/money@{head}"))
@@ -605,7 +658,7 @@ fn exported_unbuilt_crates() -> (Helper, String) {
     h.bit("add core --main src/lib.rs");
     h.bit("add cli --main src/lib.rs");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/cli"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/cli@{head}"))
@@ -665,7 +718,7 @@ fn an_imported_python_project_joins_the_importing_uv_workspace() {
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("add billing --main src/billing/__init__.py");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     // a consumer with its own uv workspace imports billing: acme-money comes along, both join its members
     let b = h.another_workspace("consumer", "acme.consumer");
     b.write("pyproject.toml", "[tool.uv.workspace]\nmembers = []\n");
@@ -705,7 +758,7 @@ fn sign_installs_once_with_the_envs_peers_and_the_components_dependencies() {
     h.bit(&format!("env set comp1 {R}/my-env"));
     h.bit("install");
     h.bit("snap comp1 --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     let scope = signer(&h, "signer");
     let (_, out) = bitx(&h, &scope, &format!("sign {R}/comp1@{head} --partial --always-succeed --keep-workspace --log=info"));
@@ -767,6 +820,13 @@ AspectExtension.dependencies = [AspectAspect, EnvsAspect, TypescriptAspect, Reac
 /// comp1 on the getter-API aspect env (`ci.envs/aspect-env@0.0.1`, from the case's registry), snapped without its
 /// build and exported.
 fn on_getter_env() -> (Helper, String, NpmRegistry) {
+    let (h, mut ids, reg) = on_getter_env_with(&[("comp1", None)]);
+    (h, ids.remove(0), reg)
+}
+
+/// Components on the getter-API aspect env (see [`on_getter_env`]), each with its spec file (`<name>.spec.js`) when
+/// it has one: (the case, their `id@hash`es, the registry).
+fn on_getter_env_with(components: &[(&str, Option<&str>)]) -> (Helper, Vec<String>, NpmRegistry) {
     let h = Helper::with_remote(R);
     let reg = h.npm_registry(&["@ci"]);
     let env = Package::new("@ci/envs.aspect-env", "0.0.1")
@@ -776,14 +836,21 @@ fn on_getter_env() -> (Helper, String, NpmRegistry) {
         .file("dist/aspect.env.js", GETTER_ENV_CLASS)
         .file("dist/aspect.main.runtime.js", GETTER_ENV_MAIN);
     reg.publish(&h, &env);
-    h.write("comp1/index.ts", "export const answer: number = 42;\n");
-    h.bit("add comp1");
+    for (name, spec) in components {
+        h.write(&format!("{name}/index.ts"), "export const answer: number = 42;\n");
+        if let Some(spec) = spec {
+            h.write(&format!("{name}/{name}.spec.js"), spec);
+        }
+        h.bit(&format!("add {name}"));
+    }
     h.bit("install @ci/envs.aspect-env@0.0.1");
-    h.bit("env set comp1 ci.envs/aspect-env@0.0.1");
+    for (name, _) in components {
+        h.bit(&format!("env set {name} ci.envs/aspect-env@0.0.1"));
+    }
     h.bit("snap --skip-build -m first");
-    h.bit("export");
-    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
-    (h, format!("{R}/comp1@{head}"), reg)
+    export_without_envs(&h);
+    let ids = components.iter().map(|(name, _)| format!("{R}/{name}@{}", cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"].as_str().unwrap())).collect();
+    (h, ids, reg)
 }
 
 /// The getter-API env's pipeline is read (the React env's TypeScript compile and Jest, as Bit 2.2.164 builds it), not
@@ -831,7 +898,7 @@ fn report_dir_writes_a_report_per_component() {
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("add ledger --main src/acme_ledger/__init__.py");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = |name: &str| cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"].as_str().unwrap().to_string();
     let (money, ledger) = (format!("{R}/money@{}", head("money")), format!("{R}/ledger@{}", head("ledger")));
     let scope = signer(&h, "signer");
@@ -921,7 +988,7 @@ fn exported_unbuilt_maven() -> (Helper, String) {
     h.bit("add money");
     h.bit("add billing");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/billing"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/billing@{head}"))
@@ -959,7 +1026,7 @@ fn exported_unbuilt_gradle() -> (Helper, String) {
     h.bit("add money");
     h.bit("add billing");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/billing"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/billing@{head}"))

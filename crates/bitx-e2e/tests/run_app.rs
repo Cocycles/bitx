@@ -611,3 +611,43 @@ exports.loadBit = async (ws) => {
     assert!(r.ok, "{}\n{log}", r.out);
     assert_eq!(log, "loadAspects acme.edge/edge-host@1.0.0\nran portal\n", "{}", r.out);
 }
+
+/// Bit's runtime gets the token `bitx login` saved (as BIT_CONFIG_USER_TOKEN, the variable Bit reads), instead of
+/// falling back to the classic CLI's own login - an expired one, or none, which bit.cloud refuses with "the remote
+/// scope … was not found". A token from the environment wins; with bit.cloud off nothing is passed. The refusal ends
+/// with a hint to log in again. The stand-in runtime records the token it got, then fails as a refused fetch does.
+#[test]
+fn the_runtime_gets_the_saved_login_and_a_refusal_hints_at_it() {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return;
+    }
+    let h = Helper::new();
+    stand_in_bit(&h);
+    h.write(
+        "node_modules/@teambit/bit/dist/load-bit.js",
+        r#"exports.loadBit = async (ws) => {
+  require('fs').writeFileSync(require('path').join(ws, 'token.txt'), process.env.BIT_CONFIG_USER_TOKEN || '(none)');
+  throw new Error('the remote scope "acme.design" was not found');
+};
+"#,
+    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
+    h.bit("add my-app");
+    h.bit("config set user.token fake-login-token");
+    // (bit.cloud is never reached: its API at a closed port)
+    h.bit("config set symphony_url http://127.0.0.1:9");
+    let token = || std::fs::read_to_string(h.ws.join("token.txt")).unwrap_or_default();
+
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "on")]);
+    assert!(!r.ok, "{}", r.out);
+    assert_eq!(token(), "fake-login-token", "{}", r.out);
+    assert!(r.out.contains("the remote scope \"acme.design\" was not found"), "{}", r.out);
+    assert!(r.out.contains("hint: bit.cloud may have refused access") && r.out.contains("bitx login --refresh-token"), "{}", r.out);
+
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "on"), ("BIT_CLOUD_TOKEN", "fake-env-token")]);
+    assert_eq!(token(), "fake-env-token", "the environment's token wins: {}", r.out);
+
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
+    assert_eq!(token(), "(none)", "bit.cloud off: no login passed on: {}", r.out);
+}
