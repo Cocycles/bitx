@@ -25,7 +25,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (`@cocycles/envs.python`), never their crate's. Language components need bitx; the classic CLI doesn't support them.
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
-  of a version recorded with a newer core env than the bitx running it says so.
+  of a version recorded with a newer core env than the bitx running it says so, and so does `status` (a warning:
+  built with this bitx's own env until bitx is upgraded). An env version deleted on its scope doesn't count.
 - `bitx impact --fail-on breaking|review|never` exits 1 when the report reaches the level: `breaking` on a breaking
   API change or a consumer (`--repo`, `--package`) that breaks; `review` also on a change or consumer to review, a
   consumer TypeScript checked none of (`not-checked`), or one that couldn't be read (`unknown`). An API that couldn't
@@ -34,10 +35,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `--json` or `--markdown` so stdout stays the document. `bitx ci`'s check run reads `--impact-repo` consumers the
   same way: under `--fail-on review` a not-checked or unknown consumer fails the check, and a consumer that breaks
   fails it under `breaking`.
-- `export` of components on a core env checks that the very env version they record is on its scope (through
-  any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
-  of a version recorded with a newer core env than the bitx running it says so, and so does `status` (a warning:
-  built with this bitx's own env until bitx is upgraded). An env version deleted on its scope doesn't count.
 
 ### Changed
 
