@@ -52,7 +52,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   first (in the component graph's order, env-built workspace packages and, for `bitx sign`, Bit-runtime and core env
   builds included; a package whose dependency failed to build isn't built), and record its build output and package
   as its artifacts. The snap/tag pipeline (PublishComponents) runs once every build passed, never before a later
-  build can still fail. A plain `tag` / `snap` compiles and packs it as before (they ran the env's compiler, which failed on a
+  build can still fail; when it doesn't run, no version counts as built (`--ignore-build-errors` keeps them as the tag
+  left them, without build data, for a later build). A plain `tag` / `snap` compiles and packs it as before (they ran the env's compiler, which failed on a
   Vite app's tsconfig `paths` aliases). `install` links it as pnpm links a `workspace:*` dependency - its own
   `package.json` entry points and version - so its dependents resolve its build output (they got Bit's generated
   layout, `dist/src/index.js`, and failed with TS2307). `tag` and `export` say Ripple doesn't run its own script.

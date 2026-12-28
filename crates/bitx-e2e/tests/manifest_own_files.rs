@@ -611,3 +611,40 @@ fn own_builds_follow_the_component_graph_not_only_package_json() {
     assert!(r.ok, "{}", r.out);
     assert_eq!(std::fs::read_to_string(h.path("order.txt")).unwrap_or_default(), "@acme/a\n@acme/b\n", "{}", r.out);
 }
+
+/// `id@latest`'s buildStatus and its artifacts' files (`<artifact name>:<path>`)
+fn build_record(h: &Helper, id: &str) -> (String, Vec<String>) {
+    let v = h.json(&format!("cat-component {id}@latest"));
+    let files = v["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["data"]["artifacts"].as_array().cloned().unwrap_or_default())
+        .flat_map(|a| a["files"].as_array().cloned().unwrap_or_default().into_iter().map(move |f| format!("{}:{}", a["name"].as_str().unwrap_or(""), f["relativePath"].as_str().unwrap_or(""))))
+        .collect();
+    (v["buildStatus"].as_str().unwrap_or("").to_string(), files)
+}
+
+/// `--ignore-build-errors` keeps the versions when an app building itself fails after an env-built wave: the
+/// env-built package's tag pipeline never ran, so it isn't recorded as built (no `succeed` without its package) - its
+/// Version is as the tag left it, for a later build - and the command counts it among the unbuilt.
+#[test]
+fn a_kept_version_whose_tag_pipeline_never_ran_is_not_recorded_as_built() {
+    let h = packages(&[
+        ("lib", json!({ "name": "@acme/lib", "private": true, "version": "1.0.0", "main": "index.js" }), &[("index.js", "module.exports = 41;\n")]),
+        (
+            "app",
+            json!({ "name": "@acme/app", "private": true, "version": "1.0.0", "main": "dist/index.js", "dependencies": { "@acme/lib": "workspace:*" }, "scripts": { "build": "node -e \"process.exit(4)\"" } }),
+            &[("src/index.js", "module.exports = 1;\n")],
+        ),
+    ]);
+    h.bit("install");
+    let r = h.run("tag --build --ignore-build-errors -m first");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("--ignore-build-errors: the versions are kept"), "{}", r.out);
+    assert!(!r.out.contains("built 1 component locally"), "lib reported as built:\n{}", r.out);
+    assert!(r.out.contains("acme/lib") && r.out.contains("the tag pipeline didn't run"), "{}", r.out);
+    let (status, files) = build_record(&h, "acme/lib");
+    assert_ne!(status, "succeed", "lib recorded as built with no package: {files:?}");
+    assert!(files.is_empty(), "lib keeps build artifacts from a build whose tag pipeline never ran: {files:?}");
+}

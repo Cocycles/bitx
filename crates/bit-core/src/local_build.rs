@@ -1322,12 +1322,15 @@ fn build_in_dependency_order(ws: &Workspace, repo: &Repository, versions: &[(Com
     const ENV: usize = 0;
     let deps = version_dependencies(ws, repo, versions);
     let kinds: Vec<usize> = scripted.iter().map(|s| usize::from(*s)).collect();
-    let deploys = opts.pipeline.as_ref().is_some_and(|p| p.deploy.is_some());
+    let deploy = opts.pipeline.as_ref().and_then(|p| p.deploy);
+    let deploys = deploy.is_some();
     let mut without_deploy = opts.clone();
     if let Some(p) = without_deploy.pipeline.as_mut() {
         p.deploy = None;
     }
-    in_dependency_order(
+    // (each Version as the snap left it: a build whose snap/tag pipeline didn't run puts the ones a wave built back)
+    let originals: Vec<(String, Option<Vec<u8>>)> = if deploys { versions.iter().map(|(_, h)| Ok((h.clone(), repo.read_compressed(h)?))).collect::<Result<_>>()? } else { Vec::new() };
+    let mut report = in_dependency_order(
         versions,
         &deps,
         &kinds,
@@ -1343,7 +1346,24 @@ fn build_in_dependency_order(ws: &Workspace, repo: &Repository, versions: &[(Com
         // (the env-built versions' build pipeline again, then the snap/tag pipeline: legacy's runs on the build's own
         // results, so it can't follow a build pipeline that ran before the other waves)
         |kind, items| if kind == ENV && deploys { build(ws, items, opts) } else { Ok(BuildReport::default()) },
-    )
+    )?;
+    // legacy's tag fails as a whole: when anything failed, the snap/tag pipeline didn't run (or failed) for the
+    // versions the waves built - they aren't built either, as when one pipeline's build fails ([`full_pipeline`]).
+    // Their Versions go back to what the snap left (no build data, its buildStatus), so a version kept by
+    // `--ignore-build-errors` is still built later (Ripple builds the pending ones), never recorded as built with no package.
+    if deploys && !report.failed.is_empty() {
+        let pipeline = if deploy == Some(crate::build_pipeline::Deploy::Snap) { "snap" } else { "tag" };
+        // (every one: a version the deferred pipeline failed was stored by its wave too)
+        for (hash, bytes) in &originals {
+            if let Some(bytes) = bytes {
+                repo.write_compressed(hash, bytes)?;
+            }
+        }
+        for (id, _) in std::mem::take(&mut report.built) {
+            report.failed.push((id, format!("not built: the {pipeline} pipeline didn't run, the build failed")));
+        }
+    }
+    Ok(report)
 }
 
 /// `items`' dependencies among themselves (indices into `items`), from `deps` (each of `versions`' dependencies)
