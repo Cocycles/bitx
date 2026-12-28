@@ -1414,16 +1414,21 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         st.dim(&format!("{}{}", duration(total), if r.pnpm { " · pnpm" } else { "" }))
     );
 
-    // what happened to the packages, then bit.lock
+    // where the installed packages came from - adding up to the count above: each version from the store, downloaded or
+    // kept as an earlier install laid it out, and a version's copies for other peers; then bit.lock
     let mut packages: Vec<String> = Vec::new();
-    if r.resolved > 0 {
-        packages.push(format!("{} new from the registry", thousands(r.resolved)));
+    if r.packages_cached > 0 {
+        packages.push(format!("{} from the store", thousands(r.packages_cached)));
     }
     if r.packages_downloaded > 0 {
         packages.push(format!("{} downloaded ({:.1} MB)", thousands(r.packages_downloaded), r.bytes_downloaded as f64 / 1_000_000.0));
     }
-    if r.packages_cached > 0 {
-        packages.push(format!("{} from the cache", thousands(r.packages_cached)));
+    if r.packages_kept > 0 {
+        packages.push(format!("{} kept as installed", thousands(r.packages_kept)));
+    }
+    // (not alone: an install that laid out nothing itself - pnpm did - has no versions for them to be copies of)
+    if r.peer_variants > 0 && !packages.is_empty() {
+        packages.push(format!("{} peer variants", thousands(r.peer_variants)));
     }
     let mut cleanup: Vec<String> = Vec::new();
     if r.pruned > 0 {
@@ -1489,6 +1494,10 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         println!("   {} {}", label(if r.overridden.is_empty() { "overrides" } else { "" }), st.yellow(&format!("not applied: {w}")));
     }
     let mut lock: Vec<String> = Vec::new();
+    // (versions looked up on the registry: what bit.lock didn't settle)
+    if r.resolved > 0 {
+        lock.push(format!("{} {} resolved from the registry", thousands(r.resolved), plural(r.resolved, "version", "versions")));
+    }
     if let (Some(from), true) = (r.seeded_from, r.pnpm) {
         lock.push(format!("written by bitx from the {from} you had, with the same versions"));
     } else if let (Some(from), false) = (r.seeded_from, r.adopted_pnpm_edits) {

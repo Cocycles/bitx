@@ -337,7 +337,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         bail!("installing the components' dependencies left {} package{} unresolved - the build can't run without them:\n{}", names.len(), plural(names.len()), lines.join("\n"));
     }
     let thousands = |n: usize| n.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(",");
-    phases.push(("install".into(), t_install.elapsed().as_millis(), format!("{} packages · {} from the cache", thousands(installed.packages), thousands(installed.packages_cached))));
+    phases.push(("install".into(), t_install.elapsed().as_millis(), format!("{} packages · {} from the store · {} downloaded", thousands(installed.packages), thousands(installed.packages_cached), thousands(installed.packages_downloaded))));
     // crates, Python projects, Java modules: built by their core env (compile, tests, the isolated build), not the
     // JavaScript pipeline
     let bitmap = ws.bitmap()?;
