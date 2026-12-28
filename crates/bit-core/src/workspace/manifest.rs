@@ -1153,7 +1153,7 @@ pub fn pinned_env(ws_config: Option<&Value>, env: &str) -> Option<String> {
     ws_config?.as_object()?.keys().find(|k| k.split('@').next() == Some(env) && k.contains('@')).cloned()
 }
 
-fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec<(String, Value)> {
+fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, ws_config: Option<&Value>, new: bool) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     // a Java build's workspace-root component: legacy's root env (its files are built by its modules' builds)
     if d.source == JAVA_ROOT {
@@ -1162,14 +1162,21 @@ fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec
         return out;
     }
     let pj: Value = fs::read_to_string(root.join(&d.path).join("package.json")).ok().and_then(|s| serde_json::from_str(strip_bom(&s)).ok()).unwrap_or(Value::Null);
-    // (a Python project, a Java module: its core env, built into bitx. Crates keep what they recorded before bitx
-    // had core envs until `cocycles.envs` is on Bit Cloud: switching them now would mark every existing crate
-    // modified and stop their exports)
-    let core = crate::core_envs::all()
-        .into_iter()
-        .find(|e| e.toolchain().name() == d.source && e.toolchain() != crate::toolchain::Toolchain::Cargo)
-        .map(|e| crate::core_envs::env_id(e.toolchain()));
-    let env = core.or_else(|| pj["bit"]["env"].as_str().map(String::from)).or_else(|| {
+    let core_t = crate::core_envs::all().into_iter().map(|e| e.toolchain()).find(|t| t.name() == d.source);
+    // a crate, a Python project, a Java module never versioned: its core env, built into bitx, at this bitx's version
+    // (core_envs::implied_env_config). A versioned one is configured as before: a Python project or a Java module its
+    // core env, a crate what it recorded before bitx had core envs - its version's env stays as it was
+    // (not over an env its component.json or a variant aimed at it sets: as before core envs had versions, then)
+    // (an env set elsewhere is left to it: neither the implied env nor the bare core id written over it)
+    let elsewhere = core_t.is_some() && crate::core_envs::env_configured_elsewhere(root, ws_config, id, &d.path);
+    let implied_core = if new && core_t.is_some() && !elsewhere { Some(crate::core_envs::implied_env_config(root, &root.join(&d.path), true)).filter(|c| !c.is_empty()) } else { None };
+    let core = core_t.filter(|t| *t != crate::toolchain::Toolchain::Cargo && !elsewhere).map(crate::core_envs::env_id);
+    let env = if implied_core.is_some() { None } else { core.or_else(|| pj["bit"]["env"].as_str().map(String::from)) };
+    out.extend(implied_core.unwrap_or_default());
+    let env = env.or_else(|| {
+        if out.iter().any(|(k, _)| k == ENVS_ASPECT) {
+            return None;
+        }
         let kind = default_env_kind(root, d)?;
         ws_config?[ENVS_ASPECT]["defaultEnvs"][kind].as_str().map(String::from)
     });
@@ -1446,9 +1453,35 @@ pub fn uncertain_gone(root: &Path, ws_config: Option<&Value>) -> Vec<(String, St
     out
 }
 
+/// `discover`, plus the tracked paths (`tracked`) it didn't find that a core env's manifest declares: outside a git
+/// repository Python projects aren't searched for (a walk of a home folder), but one bit.lock tracks is still a
+/// Python project - not an npm package with an `index.ts` it doesn't have.
+fn discover_tracked(root: &Path, ws_config: Option<&Value>, tracked: &[&String]) -> Result<Vec<Discovered>> {
+    let mut discovered = discover(root, ws_config)?;
+    let known: HashSet<String> = discovered.iter().map(|d| d.path.clone()).collect();
+    let envs: Vec<&'static dyn crate::core_envs::CoreEnv> = crate::core_envs::all().into_iter().filter(|e| crate::toolchain::enabled_in_config(ws_config, e.toolchain())).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for path in tracked.iter().filter(|p| !known.contains(p.as_str()) && root.join(p.as_str()).is_dir()) {
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
+        for env in &envs {
+            // (a folder with a package.json is npm's, unless a crate: as discovery decides)
+            if !env.discovers_before_npm() && root.join(path.as_str()).join("package.json").is_file() {
+                continue;
+            }
+            if let Some(d) = env.component(root, path)? {
+                discovered.push(d);
+                break;
+            }
+        }
+    }
+    Ok(discovered)
+}
+
 pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config: Option<&Value>) -> Result<BitMap> {
     let mut lock = read_lock(root)?;
-    let discovered = discover(root, ws_config)?;
+    let discovered = discover_tracked(root, ws_config, &lock.keys().collect::<Vec<_>>())?;
     // tracked paths whose directory is gone: moved (the entry goes with the package), deleted (soft-removed, legacy
     // `bit delete`), or uncertain (left out here, bit.lock keeps it)
     // (a directory with only what git ignores left in it - a package manager's node_modules - is gone too)
@@ -1563,7 +1596,9 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     // what the package's own manifest implies (its package name, its env), as component config
     for d in &discovered {
         let Some(e) = entries.get_mut(&d.path) else { continue };
-        let implied = implied_config(root, d, ws_config);
+        let new = e.value["version"].as_str().is_none_or(|v| v.is_empty()) && e.value["scope"].as_str().is_none_or(|v| v.is_empty());
+        let new = new && !crate::core_envs::is_env_component(&e.id());
+        let implied = implied_config(root, d, &e.id(), ws_config, new);
         if implied.is_empty() {
             continue;
         }
@@ -1602,11 +1637,11 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
         .map(|l| l.components.into_keys().collect())
         .unwrap_or_default();
     let lane_has = |id: &crate::models::ComponentId| lane_components.contains(id);
-    let discovered = discover(root, ws_config)?;
     let lock = read_lock(root)?;
     let mut paths: Vec<&String> = lock.keys().collect();
     let entry_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     paths.extend(entry_dirs.iter());
+    let discovered = discover_tracked(root, ws_config, &paths)?;
     let absent = super::gone::absent(root, &paths);
     let mut components = Map::new();
     let mut sorted: Vec<&BitMapEntry> = bitmap.entries.iter().collect();
@@ -1623,7 +1658,7 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
         let implied: Vec<(String, Value)> = discovered
             .iter()
             .find(|d| d.path == e.root_dir())
-            .map(|d| implied_config(root, d, ws_config))
+            .map(|d| implied_config(root, d, &e.id(), ws_config, e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id())))
             .unwrap_or_default()
             .into_iter()
             .map(|(k, mut v)| {
