@@ -150,6 +150,7 @@ mod import_package_json_legacy;
 mod import_resolves_missing_deps_from_model_legacy;
 mod imported_component_deps_legacy;
 mod init_agents_legacy;
+mod init_gitignore;
 mod init_harmony_legacy;
 mod init_legacy;
 mod install_and_compile_legacy;
