@@ -127,6 +127,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
   same statement under another code (TypeScript names one failure TS2322, TS2375 or TS2719 by how it elaborates).
 - An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
   followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
+- `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
+  names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
+  tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
+  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source
+  (the build's output directory found through the tsconfig, its `extends` and its build configs too), and the
+  files a version has byte for byte - with everything they import - are one declaration for both versions, so an
+  unchanged class with private members compares as itself. A file that a module augmentation reaches stays each
+  version's own, as does one adding to the globals; an augmentation of an installed package doesn't matter.
+- API verdicts no longer miss breaking changes next to a class with private members: a type that only reads the
+  same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
+  changed class is compared member by member - protected and static members and its constructor's parameters too.
+  A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
+  narrowed is compared through the public exports naming it. A method of an interface consumers implement, its
+  parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
+  implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
+  written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
+  `strictFunctionTypes`, so widening what it receives is breaking.
 
 ## [0.1.0-beta.6] - 2026-12-27
 
