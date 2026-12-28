@@ -90,8 +90,8 @@ function Shell() {
   const toExport = list.filter((u) => u.status.staged > 0 && !u.status.change && !u.status.new).length;
   const unit = route ? list.find((u) => u.id === route.id) : undefined;
   const section = path === '/graph' ? 'Graph' : path.startsWith('/review') ? 'Review' : unit ? unit.scope : '';
-  // the tab's title: the page first, so a row of tabs tells them apart - "button · API · my-workspace",
-  // "Review (3) · my-workspace", the workspace alone on its home
+  // the tab's title: the page first, so a row of tabs tells them apart, then the workspace and bitx -
+  // "button · API · my-workspace · bitx", "Review (3) · my-workspace · bitx", "my-workspace · bitx" on its home
   const wsName = ws.data?.name;
   const tab = route?.tab.split('/')[0];
   const page = route
@@ -103,7 +103,7 @@ function Shell() {
         : path.startsWith('/units')
           ? 'Units'
           : '';
-  const title = [page, wsName].filter(Boolean).join(' · ') || 'bitx';
+  const title = [page, wsName, 'bitx'].filter(Boolean).join(' · ');
   useEffect(() => {
     document.title = title;
   }, [title]);
