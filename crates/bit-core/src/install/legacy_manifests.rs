@@ -153,11 +153,7 @@ fn spread(first: &Map<String, Value>, second: &Map<String, Value>) -> Map<String
 
 /// legacy snapToSemver: a snap's hash as `0.0.0-<hash>`
 fn snap_to_semver(v: &str) -> String {
-    if crate::hash::is_hash(v) {
-        format!("0.0.0-{v}")
-    } else {
-        v.to_string()
-    }
+    super::package_version(v).into_owned()
 }
 
 /// `+`, `+^`, `+~`: "the version the workspace has"

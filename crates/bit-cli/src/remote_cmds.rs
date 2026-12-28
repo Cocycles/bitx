@@ -1371,6 +1371,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             for f in r.failures.iter().take(shown) {
                 // (the URLs and digests behind a failure: --verbose)
                 println!("   {}", st.red(if verbose || tool { f } else { bit_core::install::registry::failure_brief(f) }));
+                // (who asks for it: every requester with --verbose, the first few otherwise; not in Bit's runtime's
+                // install, whose output is parsed for a summary)
+                if let Some(by) = r.requested_by.get(f.split(": ").next().unwrap_or(f)).filter(|_| !tool) {
+                    let max = if verbose { usize::MAX } else { 3 };
+                    let more = if by.len() > max { format!(" (+{} more, --verbose)", by.len() - max) } else { String::new() };
+                    println!("     {}", st.dim(&format!("requested by {}{more}", by.iter().take(max).cloned().collect::<Vec<_>>().join(", "))));
+                }
             }
             if n > shown {
                 println!("   {}", st.dim(&format!("+ {} more", n - shown)));

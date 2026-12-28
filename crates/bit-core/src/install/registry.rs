@@ -414,6 +414,7 @@ impl Registries {
     /// `{registry}/{name}/-/{unscoped-name}-{version}.tgz`
     pub fn tarball_url(&self, name: &str, version: &str) -> String {
         let unscoped = name.rsplit('/').next().unwrap_or(name);
+        let version = super::package_version(version);
         format!("{}/{name}/-/{unscoped}-{version}.tgz", self.registry_for(name))
     }
 
@@ -1691,11 +1692,15 @@ impl Downloader {
     fn dist_integrity_uncached(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.packument_with_version(regs, &registry, &url, version, Duration::from_secs(120)).with_context(|| format!("fetching metadata of {name}"))?;
-        let dist = &v["versions"][version]["dist"];
+        // (a component's snap is asked for as its package version, `0.0.0-<hash>`; its tarball remembered for the
+        // version as the plan has it)
+        let asked = super::package_version(version);
+        let v = self.packument_with_version(regs, &registry, &url, &asked, Duration::from_secs(120)).with_context(|| format!("fetching metadata of {name}"))?;
+        let dist = &v["versions"][asked.as_ref()]["dist"];
         if let Some(t) = dist["tarball"].as_str() {
             regs.remember_tarball(name, version, t);
         }
+        let version = asked.as_ref();
         dist["integrity"]
             .as_str()
             .map(String::from)
