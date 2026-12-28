@@ -48,6 +48,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   A package's own `node_modules` links its workspace dependencies to their source folders, which Vite followed to a
   `dist/` nothing compiled there ("Failed to resolve entry for package"). Workspace components' packages now resolve
   to the packages bitx links and compiles at the workspace root, wherever they're imported from.
+- `bitx run` says the port the app is served on. When the port was taken, Vite moved to the next free one while
+  the app type returned the port it asked for, and bitx printed that one ("running on http://localhost:3001" for a
+  server on 3002). bitx now reads the port from the servers still listening when the app has started.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
