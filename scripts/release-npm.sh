@@ -139,6 +139,8 @@ else
     rm -rf "$SRC" && mkdir -p "$SRC"
     git archive HEAD | tar -x -C "$SRC"
   fi
+  # the workspace UI (`start --next`) is embedded in the binary: built once, for every target (it's platform-free)
+  "$ROOT/scripts/build-ui.sh" "$SRC"
   for p in $TARGETS; do
     plan=$(build_plan "$p")
     [ -n "$plan" ] || { skipped+=("$p (needs a $p runner or cargo-zigbuild)"); continue; }
@@ -146,7 +148,7 @@ else
     rustup target add "$triple" >/dev/null 2>&1 || true
     cmd=(cargo build); [ "$tool" = zigbuild ] && cmd=(cargo zigbuild)
     echo "== $p: ${cmd[*]} --target $triple ($REV)"
-    if ! (cd "$SRC" && BITX_BUILD_ID="$BUILD_ID" CARGO_TARGET_DIR="$ROOT/target/npm-build" "${cmd[@]}" --release --locked -p bit-cli --target "$triple"); then
+    if ! (cd "$SRC" && BITX_BUILD_ID="$BUILD_ID" BITX_REQUIRE_UI=1 CARGO_TARGET_DIR="$ROOT/target/npm-build" "${cmd[@]}" --release --locked -p bit-cli --target "$triple"); then
       skipped+=("$p (build failed)"); continue
     fi
     src=$ROOT/target/npm-build/$triple/release/bit; [ "$p" = win32-x64 ] && src=$src.exe
