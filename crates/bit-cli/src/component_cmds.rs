@@ -1645,10 +1645,20 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             "breaks" => st.red(&format!("breaks{tier} · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
             "review" => st.yellow(&format!("review · {} to check, in {}", plural(reviews, "use"), plural(files_of("review"), "file"))),
             "unknown" => st.yellow("unknown"),
+            // (nothing found, but nothing type-checked either: never "safe")
+            bit_core::consumers::NOT_CHECKED => st.yellow(&format!("not checked · {} {} {}, none of {} type-checked", plural(c.files_using, "file"), if c.files_using == 1 { "imports" } else { "import" }, c.the_packages(), if c.files_using == 1 { "it" } else { "them" })),
             _ if c.imports_nothing() => st.dim("doesn't import what changed"),
             _ => st.green("safe"),
         };
-        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} {} safely", if findings.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages())) } else { String::new() };
+        // (files with nothing found are "safe" only as far as TypeScript checked them)
+        let typed = c.typescript.as_ref().is_some_and(|t| t.ran && t.checked > 0);
+        let safe = if c.files_safe > 0 && c.verdict() != bit_core::consumers::NOT_CHECKED {
+            let files = if findings.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) };
+            let how = if typed { " safely" } else { ": nothing found by syntax" };
+            st.dim(&format!(" · {files} {} {}{how}", if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages()))
+        } else {
+            String::new()
+        };
         section(&c.kind, String::new(), c.target.clone());
         // the type check failed: said first - what follows is syntax's, and none of it is a "breaks"
         if let Some(t) = c.typescript.as_ref().filter(|t| !t.ran) {
@@ -1668,6 +1678,8 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                 }
             }
             Some(_) => {}
+            // (no TypeScript pass at all - turned off: what the verdict rests on, said)
+            None if c.unchecked() => println!("   {} {}", st.yellow("⚠"), st.yellow("TypeScript didn't run · syntax only: can't tell what breaks")),
             None => {}
         }
         if let Some(t) = &c.types_from {
@@ -2035,10 +2047,13 @@ pub(crate) fn default_base(ws: &bit_core::workspace::Workspace) -> Option<(Strin
 }
 
 /// Why the TypeScript pass didn't run, in a reader's terms: the worker's own error (a Node stack, `ENOENT … lstat`)
-/// says the workspace has no TypeScript, which is all that needs saying
+/// says the workspace has no TypeScript, which is all that needs saying (a consumer's - `--repo` - says where it
+/// looked for the repository's own, as is)
 pub(crate) fn typescript_why(w: &str) -> String {
     let lower = w.to_lowercase();
-    if lower.contains("typescript isn't installed") || lower.contains("cannot find module 'typescript'") {
+    if lower.contains("isn't installed for this repository") {
+        w.lines().next().unwrap_or(w).to_string()
+    } else if lower.contains("typescript isn't installed") || lower.contains("cannot find module 'typescript'") {
         "TypeScript isn't installed in the workspace".into()
     } else if lower.contains("node isn't installed") {
         "Node.js isn't installed".into()
