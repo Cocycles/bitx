@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.acme.CalcTest$Inner" tests="1" skipped="0" failures="0" errors="0" timestamp="2026-12-24T11:08:25.654Z" hostname="Rans-MBP-2" time="0.001">
+  <properties/>
+  <testcase name="nestedOk()" classname="com.acme.CalcTest$Inner" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
