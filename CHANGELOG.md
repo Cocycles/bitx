@@ -101,6 +101,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   one isn't (a Python, Java or Rust component before its env is released), instead of passing.
 - A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
   with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+- `impact` and `api --diff` no longer call a type that reads the same in both versions breaking ("`SpanOptions |
+  undefined` no longer accepted (now `SpanOptions | undefined`)", "`T` no longer accepted (now `T`)"). TypeScript
+  compares unique symbols by identity, so a type holding a member keyed by one anywhere inside it (Effect's
+  `[NodeInspectSymbol]`) never fit its other version's copy, changed or not. Each unique symbol is now one key in
+  both versions, a type that reads the same is compared by its shape when TypeScript still can't relate the two
+  copies, and a signature's own type parameter is matched by its position and name.
+- A const typed by several call signatures (Effect's `dual` APIs: data-last and data-first) is compared as a set of
+  overloads, by syntax and by TypeScript: reordered, with an overload added, or with an optional parameter split into
+  overloads, it's a feature, not "required parameter `self` inserted". It's breaking only when an old signature's
+  calls match no new one. Before, only the first signature of each version was compared.
+- `impact --repo` reports only the type errors the change introduces. A consumer's error that the old version gives
+  too is no longer a "breaks": at the same place, with the same code and message elsewhere in the file, or in the
+  same statement under another code (TypeScript names one failure TS2322, TS2375 or TS2719 by how it elaborates).
 
 ## [0.1.0-beta.6] - 2026-12-27
 
