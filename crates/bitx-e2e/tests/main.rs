@@ -140,6 +140,7 @@ mod impact_inferred;
 mod impact_precision;
 mod impact_repo;
 mod impact_repo_accuracy;
+mod impact_repo_subpaths;
 mod impact_repo_typescript;
 mod import_all_legacy;
 mod import_harmony_legacy;

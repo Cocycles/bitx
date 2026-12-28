@@ -38,6 +38,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `impact --repo` no longer reports a real break as safe in four cases:
+  - An import of a subpath through a wildcard export (`@modelcontextprotocol/sdk/server/index.js`, `/types.js`, from
+    `"./*": "./dist/esm/*"` or `typesVersions`) is resolved to the library's source, so TypeScript checks it. Before,
+    it read "safe", "0 files reaching the changes" and "its imports find another copy".
+  - The API diff includes the modules a wildcard export serves (`./types.js:isJSONRPCError`, export removed:
+    breaking). A file an explicit subpath also serves (`./server/index.js` for `./server`) is listed once.
+  - A repository that imports what changed, where nothing was found but TypeScript checked none of it (TypeScript
+    didn't run, or couldn't reach the changed code), is "not checked", never "safe", in the terminal and markdown.
+    The JSON's consumers get a `verdict` field: `breaks`, `review`, `safe`, `not-checked` or `unknown`. No existing
+    field changed. Files where syntax found nothing aren't said to use the package "safely" unless TypeScript
+    checked them.
+  - The repository's own TypeScript is found in pnpm's store (`node_modules/.pnpm/typescript@x/…`) and in the
+    directories above it. When none is found, the message names the repository, not a path in the library's
+    repository. The TypeScript worker's heap scales with the repository's files and the machine's memory (8 GB at
+    least, as before). `BITX_IMPACT_TS_HEAP_MB` sets it. Running out of memory says at what heap and how to raise it.
 - `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
   (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
   the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and

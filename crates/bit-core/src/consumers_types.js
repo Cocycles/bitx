@@ -19,29 +19,68 @@ const path = require('path');
 // `typescript` is 7 gives way to its JavaScript compiler installed beside it (`@typescript/typescript6`), then to the
 // next root's
 const TS_API = ['typescript', '@typescript/typescript6', 'typescript6'];
-function loadTypeScript(roots) {
-  let last;
-  for (const root of roots) {
+// The consumer's TypeScript first - node's resolution from its root (its node_modules and those above), then pnpm's
+// store (`node_modules/.pnpm/typescript@x/node_modules/typescript`: a dependency of a workspace package, or one pnpm
+// didn't hoist, is only there), then its Bit's - and only then the workspace's (`fallbacks`). None found: said of the
+// consumer, never as the last fallback's error (a path in the library's repository).
+function loadTypeScript(root, fallbacks) {
+  let tooNew;
+  for (const r of [root, ...fallbacks]) {
     for (const name of TS_API) {
       try {
-        const ts = createRequire(path.join(root, 'package.json'))(name);
+        const ts = createRequire(path.join(r, 'package.json'))(name);
         if (ts && typeof ts.createProgram === 'function') return ts;
-        if (name === 'typescript') last = new Error(`${root}'s typescript ${(ts && ts.version) || ''} has no compiler API (TypeScript 7 is native)`);
-      } catch (e) {
-        if (name === 'typescript') last = e;
-      }
+        if (name === 'typescript' && r === root) tooNew = tooNew || `its typescript ${(ts && ts.version) || ''} has no compiler API (TypeScript 7 is native)`;
+      } catch {}
     }
-  }
-  for (const root of roots) {
+    for (const dir of pnpmTypeScripts(r)) {
+      try {
+        const ts = require(dir);
+        if (ts && typeof ts.createProgram === 'function') return ts;
+      } catch {}
+    }
     try {
-      const bit = fs.realpathSync(path.join(root, 'node_modules', '@teambit', 'bit'));
+      const bit = fs.realpathSync(path.join(r, 'node_modules', '@teambit', 'bit'));
       const tsAspect = require.resolve('@teambit/typescript', { paths: [bit] });
       return require(require.resolve('typescript', { paths: [path.dirname(tsAspect)] }));
-    } catch (e) {
-      last = e;
-    }
+    } catch {}
   }
-  throw last || new Error('no typescript');
+  throw new Error(tooNew || 'not in its `node_modules`, the pnpm store (`node_modules/.pnpm`) or the directories above');
+}
+
+// The TypeScript packages in pnpm's stores at `dir` and the directories above it, the newest first: the store's own
+// (`.pnpm/typescript@5.9.2/node_modules/typescript`, `.pnpm/@typescript+typescript6@…`) and its hidden hoisting
+// (`.pnpm/node_modules/typescript`)
+function pnpmTypeScripts(dir) {
+  const found = [];
+  const num = (s) => s.split('.').map((x) => parseInt(x, 10) || 0);
+  for (let d = dir; ; ) {
+    const store = path.join(d, 'node_modules', '.pnpm');
+    let names = [];
+    try {
+      names = fs.readdirSync(store);
+    } catch {}
+    for (const n of names) {
+      const m = /^(typescript|@typescript\+typescript6|typescript6)@(\d+\.\d+\.\d+)/.exec(n);
+      if (m) found.push({ dir: path.join(store, n, 'node_modules', ...m[1].split('+')), v: num(m[2]) });
+    }
+    const hoisted = path.join(store, 'node_modules', 'typescript');
+    if (names.length && fs.existsSync(path.join(hoisted, 'package.json'))) {
+      let v = [0];
+      try {
+        v = num(JSON.parse(fs.readFileSync(path.join(hoisted, 'package.json'), 'utf8')).version || '0');
+      } catch {}
+      found.push({ dir: hoisted, v });
+    }
+    const up = path.dirname(d);
+    if (up === d) break;
+    d = up;
+  }
+  const cmp = (a, b) => {
+    for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] || 0) !== (b[i] || 0)) return (b[i] || 0) - (a[i] || 0);
+    return 0;
+  };
+  return found.sort((a, b) => cmp(a.v, b.v)).map((f) => f.dir);
 }
 
 const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
@@ -62,15 +101,39 @@ function real(p) {
 }
 const under = (p, dir) => p === dir || p.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
 
+// The source file in a package's directory that builds `sub` (a subpath of build output: `dist/esm/server/index.js`,
+// `types.js`, `shared/auth`): its build folder and format folder dropped, its extension mapped back to source
+// (`.js` → `.ts`/`.tsx`, `.mjs` → `.mts`, `.d.ts` → `.ts`), under `src/`, `source/` or the directory itself
+function sourceOfBuilt(dir, sub) {
+  const parts = sub.split('/');
+  if (parts.length > 1 && /^(dist|build|lib|out|esm|cjs|distribution)$/.test(parts[0])) {
+    parts.shift();
+    if (parts.length > 1 && /^(esm|cjs|es|mjs|module|types|node|browser)$/.test(parts[0])) parts.shift();
+  }
+  const rest = parts.join('/');
+  const m = /^(.*?)(\.d)?\.(js|jsx|mjs|cjs|ts|mts|cts)$/.exec(rest);
+  const stem = m ? m[1] : rest;
+  const exts = m && (m[3] === 'mjs' || m[3] === 'mts') ? ['.mts', '.mjs', '.d.mts'] : m && (m[3] === 'cjs' || m[3] === 'cts') ? ['.cts', '.cjs', '.d.cts'] : ['.ts', '.tsx', '.d.ts', '.js', '.jsx'];
+  for (const root of ['src', 'source', '']) {
+    for (const base of [stem, stem + '/index']) {
+      for (const x of exts) {
+        const f = path.join(dir, root, base + x);
+        if (fs.existsSync(f) && fs.statSync(f).isFile()) return f;
+      }
+    }
+  }
+  return undefined;
+}
+
 let input = '';
 process.stdin.on('data', (d) => (input += d));
 process.stdin.on('end', () => {
   const req = JSON.parse(input);
   let ts;
   try {
-    ts = loadTypeScript([req.root, req.wsRoot]);
+    ts = loadTypeScript(req.root, [req.wsRoot]);
   } catch (e) {
-    process.stdout.write(JSON.stringify({ error: `typescript isn't installed: ${e.message}` }));
+    process.stdout.write(JSON.stringify({ error: `TypeScript isn't installed for this repository: ${e.message}` }));
     return;
   }
   try {
@@ -236,6 +299,10 @@ function run(ts, req) {
             } else {
               const a = ts.resolveModuleName(sub === '.' ? '.' : './' + sub, path.join(pkg.dir, '__bitx_consumer__.ts'), { ...options, moduleResolution: node10 }, resolutionHost);
               if (a.resolvedModule && ours(real(a.resolvedModule.resolvedFileName))) alt = a;
+              // (a deep import of build output the package's manifest doesn't map - `pkg/dist/esm/x.js`, or `pkg/x.js`
+              // built from `src/x.ts`: the source that builds it)
+              const src = !alt && sub !== '.' ? sourceOfBuilt(pkg.dir, sub) : undefined;
+              if (src) alt = { resolvedModule: { resolvedFileName: src, extension: extensionOf(src), isExternalLibraryImport: false } };
             }
           }
           if (alt && alt.resolvedModule) {

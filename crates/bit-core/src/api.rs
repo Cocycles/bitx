@@ -110,12 +110,16 @@ pub struct PackageApi {
     pub locals: Vec<ApiItem>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct EntryApi {
     /// the `exports` subpath (`./v4`), how consumers import it (`<package>/v4`)
     pub subpath: String,
     pub main_file: String,
     pub items: Vec<ApiItem>,
+    /// the other subpaths serving the same file through a wildcard pattern (`./server/index.js` for `./server`, from
+    /// `"./*": "./dist/esm/*"`): the same entry point - still served while this one is
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// The workspace's packages, for following a re-export of one from another (`export * from '@tanstack/query-core'`
@@ -147,6 +151,10 @@ pub fn workspace_packages_at(root: &Path, entries: &[crate::workspace::BitMapEnt
         out.entries.insert(name.clone(), dir.join(main));
         for (sub, file) in crate::workspace::manifest::npm_subpath_entries(&dir, &pj) {
             out.entries.insert(format!("{name}/{}", sub.trim_start_matches("./")), dir.join(file));
+        }
+        // (what a wildcard subpath serves: `name/types.js`)
+        for (sub, file) in crate::workspace::manifest::npm_wildcard_entries(&dir, &pj) {
+            out.entries.entry(format!("{name}/{}", sub.trim_start_matches("./"))).or_insert_with(|| dir.join(file));
         }
         out.dirs.push((name, dir));
     }
@@ -200,13 +208,27 @@ fn typescript_package_api(id: &str, dir: &Path, main_file: &str, packages: &std:
     // .d.ts): the declarations are its API - what TypeScript consumers compile against
     let main = typed_entry(dir, main_file, &pj);
     let mut items = x.sorted_exports(&dir.join(&main));
-    let mut entries: Vec<EntryApi> = crate::workspace::manifest::npm_subpath_entries(dir, &pj)
-        .into_iter()
+    let explicit = crate::workspace::manifest::npm_subpath_entries(dir, &pj);
+    let mut entries: Vec<EntryApi> = explicit
+        .iter()
         .map(|(subpath, file)| {
-            let file = typed_entry(dir, &file, &Value::Null);
-            EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath, main_file: file }
+            let file = typed_entry(dir, file, &Value::Null);
+            EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath: subpath.clone(), main_file: file, ..Default::default() }
         })
         .collect();
+    // what a wildcard subpath serves (`"./*": "./dist/esm/*"` → `./types.js`): an entry point of its own, unless it's a
+    // file an entry above already is (`./server/index.js` for `./server`: an alias of it, not its changes twice)
+    for (subpath, file) in crate::workspace::manifest::npm_wildcard_entries(dir, &pj) {
+        if file == main_file || file == main {
+            continue;
+        }
+        if let Some(at) = explicit.iter().position(|(_, f)| *f == file) {
+            entries[at].aliases.push(subpath);
+            continue;
+        }
+        let file = typed_entry(dir, &file, &Value::Null);
+        entries.push(EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath, main_file: file, ..Default::default() });
+    }
     // the interfaces the package's own code implements: a required member added to one breaks implementers
     if items.iter().chain(entries.iter().flat_map(|e| e.items.iter())).any(|i| i.kind == "interface") {
         let mut implemented = implemented_names(dir);
@@ -2513,7 +2535,7 @@ mod tests {
     #[test]
     fn internal_apis_probes_are_listed_as_internal() {
         let item = |name: &str| ApiItem { name: name.into(), kind: "variable".into(), signature: "const x = make()".into(), ..Default::default() };
-        let pkg = |items: Vec<ApiItem>, entry: Vec<ApiItem>| PackageApi { id: "x".into(), items, entries: vec![EntryApi { subpath: "./internal".into(), main_file: "i.ts".into(), items: entry }], ..Default::default() };
+        let pkg = |items: Vec<ApiItem>, entry: Vec<ApiItem>| PackageApi { id: "x".into(), items, entries: vec![EntryApi { subpath: "./internal".into(), main_file: "i.ts".into(), items: entry, ..Default::default() }], ..Default::default() };
         let probes = inferred_probes(&pkg(vec![item("_hidden"), item("open")], vec![item("helper")]), &pkg(vec![item("_hidden"), item("open")], vec![item("helper")]));
         let why = |n: &str| probes.iter().find(|c| c.name == n).and_then(|c| c.reason.clone()).unwrap();
         assert_eq!(why("open"), PROBE_REASON);
@@ -3280,7 +3302,7 @@ mod tests {
         assert_eq!((flush.verdict.as_str(), flush.reason.as_deref()), (INTERNAL, Some("internal API: export removed")));
         assert!(breaking(&d).is_empty(), "{d:#?}");
         assert!(d.iter().filter(|c| c.name.starts_with("StrategyContext.")).all(|c| c.verdict == REVIEW && c.reason.as_deref().unwrap().contains("no longer declared as an interface")), "{d:#?}");
-        let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items };
+        let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items, ..Default::default() };
         let pkg = |entries: Vec<EntryApi>| PackageApi { id: "x".into(), main_file: "index.ts".into(), entries, ..Default::default() };
         let gone = api(&[("index.ts", "export const a = 1;\n")]);
         let d = package_diff(&pkg(vec![entry("./utilities/internal", gone.clone()), entry("./internal", gone.clone())]), &pkg(vec![entry("./utilities/internal", vec![])]));
@@ -3655,7 +3677,7 @@ mod tests {
     fn an_inferred_const_merged_with_an_interface_in_a_subpath_is_probed() {
         let entry = |src: &str| {
             let items = api(&[("index.ts", src)]);
-            PackageApi { id: "x".into(), entries: vec![EntryApi { subpath: "./sub".into(), main_file: "sub.ts".into(), items }], ..Default::default() }
+            PackageApi { id: "x".into(), entries: vec![EntryApi { subpath: "./sub".into(), main_file: "sub.ts".into(), items, ..Default::default() }], ..Default::default() }
         };
         // (the interface's own line changed: a change named `./sub:X`)
         let before = entry("function makeX() { return { a: 1 }; }\nexport interface A { run(): void }\nexport interface B { run(): void }\nexport interface X extends A {}\nexport const X = makeX();\n");
@@ -6297,8 +6319,11 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
         }
         c
     };
+    // (a subpath served as another's alias through a wildcard is that entry: compared with it, never added or removed
+    // while it's served)
+    let served = |entries: &[EntryApi], sub: &str| entries.iter().any(|e| e.subpath == sub || e.aliases.iter().any(|a| a == sub));
     for n in &now.entries {
-        match before.entries.iter().find(|b| b.subpath == n.subpath) {
+        match before.entries.iter().find(|b| b.subpath == n.subpath).or_else(|| before.entries.iter().find(|b| b.aliases.contains(&n.subpath))) {
             Some(b) => {
                 let mut changes = diff(&b.items, &n.items);
                 let taken: HashSet<String> = changes.iter().map(|c| c.name.clone()).collect();
@@ -6309,7 +6334,7 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
             None => out.push(mark(entry(&n.subpath, "added"), &n.subpath)),
         }
     }
-    for b in before.entries.iter().filter(|b| !now.entries.iter().any(|n| n.subpath == b.subpath)) {
+    for b in before.entries.iter().filter(|b| !served(&now.entries, &b.subpath)) {
         out.push(mark(entry(&b.subpath, "removed"), &b.subpath));
     }
     // a private package (never published): its API has no consumers outside the repository - its changes are

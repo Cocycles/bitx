@@ -42,12 +42,19 @@ pub const SYNTAX_ONLY: &str = "syntax-only";
 /// A use's verdict where the code touches what changed and nothing there breaks: listed, so who uses a changed export
 /// can be told (not a finding: `ConsumerReport::findings`)
 pub const SAFE: &str = "safe";
+/// A consumer's verdict where it imports what changed and nothing breaks or is left to review, but TypeScript checked
+/// none of it (it didn't run, or reached none of the changed code from there): syntax finding nothing isn't "safe"
+pub const NOT_CHECKED: &str = "not-checked";
 
 /// What the changes do to one consumer
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConsumerReport {
     /// as given: a path or a git URL, or `name@version` for a package
     pub target: String,
+    /// `ConsumerReport::verdict` as it was settled: breaks, review, safe, not-checked or unknown (added to the JSON
+    /// with not-checked; absent before)
+    #[serde(rename = "verdict", skip_serializing_if = "String::is_empty")]
+    pub settled: String,
     /// repo or package
     pub kind: String,
     pub uses: Vec<Use>,
@@ -81,6 +88,9 @@ pub struct ConsumerReport {
     /// how many changed packages it was checked for (0: not said)
     #[serde(skip)]
     pub packages: usize,
+    /// no changed code to type-check against (no API change, and no source that differs): syntax's "safe" stands
+    #[serde(skip)]
+    pub nothing_to_check: bool,
     /// what the verdict rests on - the weakest of its uses' (`Use::confidence`), or for a safe one, the check it
     /// passed: a public count of breaks takes only `type-checked`
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -168,7 +178,8 @@ impl ConsumerReport {
         };
     }
 
-    /// breaks, else review, else safe (or unknown when the consumer couldn't be read)
+    /// breaks, else review, else safe - or not-checked when TypeScript checked none of the files importing what
+    /// changed (`NOT_CHECKED`), unknown when the consumer couldn't be read
     pub fn verdict(&self) -> &'static str {
         if self.error.is_some() {
             "unknown"
@@ -176,9 +187,23 @@ impl ConsumerReport {
             "breaks"
         } else if self.uses.iter().any(|u| u.verdict == "review" || u.verdict == REEXPORTS) {
             "review"
+        } else if self.unchecked() {
+            NOT_CHECKED
         } else {
             "safe"
         }
+    }
+
+    /// Whether it imports what changed and TypeScript checked none of those files: it didn't run (no TypeScript, out
+    /// of memory, turned off) or reached none of the changed code from there - unless there was nothing to check
+    pub fn unchecked(&self) -> bool {
+        !self.imports_nothing() && !self.nothing_to_check && !self.typescript.as_ref().is_some_and(|t| t.ran && t.checked > 0)
+    }
+
+    /// The verdict, settled into the report (its JSON's `verdict`)
+    fn settle(mut self) -> Self {
+        self.settled = self.verdict().to_string();
+        self
     }
 }
 
@@ -241,6 +266,9 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
     let mut out = Targets::default();
     let mut packages: Vec<JudgePackage> = Vec::new();
     let mut names: HashMap<String, String> = HashMap::new();
+    // a wildcard subpath serving the file of the main entry or of an explicit subpath (`pkg/server/index.js` for
+    // `pkg/server`): its specifier, and the one whose changes it has
+    let mut aliases: Vec<(String, String)> = Vec::new();
     for e in &bitmap.entries {
         let id = e.id().to_string();
         match package_name(&ws.root, e) {
@@ -248,7 +276,16 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
                 if !e.is_workspace_root() {
                     let dir = ws.root.join(e.root_dir());
                     let pj: serde_json::Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
-                    let subpaths = crate::workspace::manifest::npm_subpath_entries(&dir, &pj).into_iter().map(|(sub, file)| (sub.trim_start_matches("./").to_string(), file)).collect();
+                    let mut subpaths: Vec<(String, String)> = crate::workspace::manifest::npm_subpath_entries(&dir, &pj).into_iter().map(|(sub, file)| (sub.trim_start_matches("./").to_string(), file)).collect();
+                    // (what a wildcard serves - `./types.js` from `"./*": "./dist/esm/*"` - reached at its source too)
+                    for (sub, file) in crate::workspace::manifest::npm_wildcard_entries(&dir, &pj) {
+                        let sub = sub.trim_start_matches("./").to_string();
+                        let canonical = if file == e.main_file() { Some(n.clone()) } else { subpaths.iter().find(|(_, f)| *f == file).map(|(s, _)| format!("{n}/{s}")) };
+                        if let Some(c) = canonical {
+                            aliases.push((format!("{n}/{sub}"), c));
+                        }
+                        subpaths.push((sub, file));
+                    }
                     packages.push(JudgePackage { name: n.clone(), main: e.main_file().to_string(), dir, subpaths });
                 }
                 names.insert(id, n);
@@ -276,6 +313,12 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
             // for the bump, reviewed where it's used)
             let verdict = if c.verdict == BREAKING && c.reason.as_deref().is_some_and(|r| r.contains(crate::api::MAY_STILL_BE_THERE)) { REVIEW.to_string() } else { c.verdict.clone() };
             out.changes.entry(spec).or_default().push(ApiChange { name, verdict, ..c.clone() });
+        }
+    }
+    // (an alias imports what the subpath it serves the file of exports: its changes too)
+    for (alias, canonical) in aliases {
+        if let Some(list) = out.changes.get(&canonical).filter(|l| !l.is_empty()).cloned() {
+            out.changes.entry(alias).or_default().extend(list);
         }
     }
     if typescript_off() {
@@ -474,7 +517,7 @@ pub fn check_repo(spec: &str, targets: &Targets) -> ConsumerReport {
         let (commit, web) = git_identity(Path::new(spec));
         return ConsumerReport { commit, web, ..check_dir(Path::new(spec), spec, targets) };
     }
-    let fail = |e: String| ConsumerReport { target: spec.to_string(), kind: "repo".into(), error: Some(e), ..Default::default() };
+    let fail = |e: String| ConsumerReport { target: spec.to_string(), kind: "repo".into(), error: Some(e), ..Default::default() }.settle();
     // `github.com/org/repo` is `https://github.com/org/repo`
     let url = if spec.contains("://") || spec.starts_with("git@") { spec.to_string() } else { format!("https://{spec}") };
     let dir = crate::platform::bitx_dir().join("cache").join("repos").join(crate::hash::sha1_hex(url.as_bytes()));
@@ -520,7 +563,7 @@ pub fn check_repo(spec: &str, targets: &Targets) -> ConsumerReport {
 /// type-checked, else a matching `@types/<name>`'s; its JavaScript is checked as JavaScript (`INFERRED_FROM_JS`).
 /// Its `repository`, when the verdict isn't wholly type-checked, is named: `--repo` it for one that is.
 pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerReport {
-    let fail = |e: String| ConsumerReport { target: spec.to_string(), kind: "package".into(), error: Some(e), ..Default::default() };
+    let fail = |e: String| ConsumerReport { target: spec.to_string(), kind: "package".into(), error: Some(e), ..Default::default() }.settle();
     // `name`, `name@version`, `@scope/name@version`
     let (name, wanted) = match spec.rsplit_once('@').filter(|(n, _)| !n.is_empty()) {
         Some((n, v)) => (n.to_string(), Some(v.to_string())),
@@ -546,7 +589,7 @@ pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerR
             report.settle_confidence();
         }
     }
-    report
+    report.settle()
 }
 
 /// Whether a package has declarations of its own: a `types`/`typings` entry, or a .d.ts anywhere in it
@@ -610,6 +653,10 @@ fn fetch_package(ws_root: &Path, name: &str, wanted: Option<&str>) -> Result<(Pa
 pub const REEXPORTS: &str = "re-exports";
 
 fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> ConsumerReport {
+    check_tree_unsettled(dir, label, targets, whole).settle()
+}
+
+fn check_tree_unsettled(dir: &Path, label: &str, targets: &Targets, whole: bool) -> ConsumerReport {
     let mut report = ConsumerReport { target: label.to_string(), kind: if whole { "package".into() } else { "repo".into() }, ..Default::default() };
     if let Some(e) = &targets.error {
         report.error = Some(e.clone());
@@ -619,7 +666,8 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         report.error = Some(format!("{} isn't a directory", dir.display()));
         return report;
     }
-    report.packages = targets.changes.len();
+    // (a package's subpaths - `pkg/sub`, `pkg/types.js` - are the package's, not packages of their own)
+    report.packages = targets.changes.keys().filter(|k| !targets.changes.keys().any(|p| k.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('/')))).count();
     if targets.is_empty() {
         return report;
     }
@@ -671,6 +719,8 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
     let mut typed: Vec<Use> = Vec::new();
     // the files TypeScript checked whole (none of their packages unreached): their safe uses are as sure as that check
     let mut checked_files: BTreeSet<String> = BTreeSet::new();
+    // (no source differs and no API change: nothing for TypeScript to find, so syntax's "safe" stands)
+    report.nothing_to_check = targets.judge.as_ref().is_some_and(|j| j.overlays.is_empty()) && targets.changes.values().all(Vec::is_empty);
     if let Some(j) = targets.judge.as_ref().filter(|j| !j.overlays.is_empty()) {
         let started = std::time::Instant::now();
         match run_judge(j, dir, &files) {
@@ -816,9 +866,13 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
     let script = std::env::temp_dir().join(format!("bitx-consumer-types-{}-{nanos}.js", std::process::id()));
     std::fs::write(&script, CONSUMER_TYPES_SCRIPT).map_err(|e| format!("{}: {e}", script.display()))?;
     let mut cmd = crate::env_host::node_command(&node);
-    // (a large repository's program needs more than node's default heap)
-    if std::env::var_os("NODE_OPTIONS").is_none() {
-        cmd.arg("--max-old-space-size=8192");
+    // (a large repository's program needs more than node's default heap: scaled to its files, the machine's memory
+    // permitting - `BITX_IMPACT_TS_HEAP_MB` sets it, else a `--max-old-space-size` in NODE_OPTIONS stands)
+    let set = std::env::var(HEAP_ENV).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
+    let heap = set.or_else(|| (!std::env::var("NODE_OPTIONS").is_ok_and(|o| o.contains("max-old-space-size"))).then(|| judge_heap_mb(ts_files.len(), total_memory_mb())));
+    if let Some(mb) = heap {
+        cmd.arg(format!("--max-old-space-size={mb}"));
+        crate::progress::log(&format!("impact --repo: the TypeScript worker's heap: {mb} MB for {} files", ts_files.len()));
     }
     let mut child = cmd.arg(&script).current_dir(&root).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("node: {e}"))?;
     let feed = input.to_string();
@@ -832,7 +886,12 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         crate::progress::log(&format!("impact --repo: the TypeScript worker exited with {}: {err}", out.status));
-        return Err(worker_failure(&err, out.status.code()));
+        let why = worker_failure(&err, out.status.code());
+        // (out of memory: at what heap, and how to give it more)
+        return Err(match heap {
+            Some(mb) if why.contains("ran out of memory") => format!("{why} at a {mb} MB heap · {HEAP_ENV}=<MB> raises it"),
+            _ => why,
+        });
     }
     let mut r: JudgeOut = serde_json::from_slice(&out.stdout).map_err(|e| format!("TypeScript's answer couldn't be read: {e}"))?;
     if let Some(e) = &r.error {
@@ -846,6 +905,32 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
     }
     crate::progress::log(&format!("impact --repo: TypeScript {} checked {} of {} files ({} errors from the changes): {}", r.version, r.checked.len(), ts_files.len(), r.diags.len(), r.ms));
     Ok(r)
+}
+
+/// The TypeScript worker's heap in MB, when set: `BITX_IMPACT_TS_HEAP_MB=16384`
+const HEAP_ENV: &str = "BITX_IMPACT_TS_HEAP_MB";
+
+/// The TypeScript worker's heap for a consumer of `files` code files: 2 GB and 3 MB a file (a 4,760-file repository
+/// needed 16 GB), never below the 8 GB it always had, nor above three quarters of the machine's memory (`total_mb`;
+/// 16 GB when it isn't known) unless that's below 8 GB.
+fn judge_heap_mb(files: usize, total_mb: Option<u64>) -> u64 {
+    const FLOOR: u64 = 8192;
+    let cap = total_mb.map(|t| t / 4 * 3).unwrap_or(16384).max(FLOOR);
+    (2048 + files as u64 * 3).clamp(FLOOR, cap)
+}
+
+/// The machine's physical memory in MB, when it can be read
+fn total_memory_mb() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf reads system configuration and has no preconditions
+        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        (pages > 0 && size > 0).then(|| (pages as u64).saturating_mul(size as u64) / (1024 * 1024))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// Why the TypeScript worker died, in a reader's terms: Node's own fatal line (`FATAL ERROR: … heap out of memory`,
@@ -2176,6 +2261,33 @@ mod tests {
         let thrown = "/tmp/w.js:120\n    target: ts.ScriptTarget.ES2022,\nTypeError: Cannot read properties of undefined (reading 'ES2022')\n    at run (/tmp/w.js:120:29)\n";
         assert_eq!(worker_failure(thrown, Some(1)), "the TypeScript worker crashed: TypeError: Cannot read properties of undefined (reading 'ES2022')");
         assert_eq!(worker_failure("", Some(3)), "the TypeScript worker exited with code 3");
+    }
+
+    /// the worker's heap grows with the consumer (a 4,760-file repository needed 16 GB), within the machine's memory,
+    /// never below the 8 GB it always had
+    #[test]
+    fn the_workers_heap_scales_with_the_files_and_the_machine() {
+        assert_eq!(judge_heap_mb(10, Some(65536)), 8192);
+        assert_eq!(judge_heap_mb(4760, Some(65536)), 16328);
+        assert_eq!(judge_heap_mb(4760, Some(16384)), 12288, "three quarters of the machine's memory");
+        assert_eq!(judge_heap_mb(4760, Some(8192)), 8192, "never below what it always had");
+        assert_eq!(judge_heap_mb(50_000, None), 16384, "16 GB when the memory isn't known");
+    }
+
+    /// a consumer importing what changed in which nothing was found is safe only when TypeScript checked some of it:
+    /// else (it didn't run, or reached none of the changed code) "not checked" - and it doesn't import anything, or
+    /// there was nothing to check, as before
+    #[test]
+    fn nothing_found_without_a_type_check_is_not_checked() {
+        let report = |typescript: Option<ConsumerTypes>| ConsumerReport { files_using: 2, files_safe: 2, typescript, ..Default::default() };
+        assert_eq!(report(None).verdict(), NOT_CHECKED);
+        assert_eq!(report(Some(ConsumerTypes { skipped: Some("out of memory".into()), ..Default::default() })).verdict(), NOT_CHECKED);
+        assert_eq!(report(Some(ConsumerTypes { ran: true, checked: 0, unreached: vec!["pkg/types.js".into()], ..Default::default() })).verdict(), NOT_CHECKED);
+        assert_eq!(report(Some(ConsumerTypes { ran: true, checked: 2, ..Default::default() })).verdict(), "safe");
+        assert_eq!(ConsumerReport { nothing_to_check: true, ..report(None) }.verdict(), "safe");
+        assert_eq!(ConsumerReport::default().verdict(), "safe", "imports nothing");
+        let settled = serde_json::to_value(report(None).settle()).unwrap();
+        assert_eq!(settled["verdict"], NOT_CHECKED);
     }
 
     #[test]
