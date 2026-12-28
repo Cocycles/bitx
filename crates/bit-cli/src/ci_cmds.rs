@@ -2003,7 +2003,7 @@ fn lane_with_restored_packages(st: &Style, lane: &LaneId, temp_id: &LaneId, guar
     ci_switch(st, &lane.to_string(), true).with_context(|| format!("Failed to switch to remote lane {lane}"))?;
     bit_core::lanes::remove(&ws()?, &[temp_id.to_string()], true)?;
     let w = ws()?;
-    let restored = w.bitmap()?.entries.iter().any(|e| w.root.join(e.root_dir()).is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false));
+    let restored = w.bitmap()?.entries.iter().any(|e| w.root.join(e.root_dir()).is_dir() && e.is_recovery_pending());
     Ok(Some(restored))
 }
 

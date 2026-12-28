@@ -199,6 +199,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   version was given, so nothing was bumped.
 - `tag --build` and `snap --build` show their new versions as pending ("kept once the build passes") rather than done,
   since a failed build resets them.
+- `delete` in a bit.lock workspace: `delete --range` is recorded by the next snap or tag. Before, its pending
+  deletion was taken for a recovery and cleared, leaving nothing to snap. `delete` of a package that was tagged but
+  not exported yet is recorded too, as in a .bitmap workspace. Before, the package was dropped along with its
+  directory.
 
 ## [0.1.0-beta.6] - 2026-12-27
 

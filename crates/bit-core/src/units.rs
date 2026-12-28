@@ -356,7 +356,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                 // (deleted: the version it had, as bit.lock recorded it)
                 let deleted = e.is_soft_removed();
                 let version = if deleted { Some(e.version().to_string()).filter(|v| !v.is_empty()) } else { version };
-                let restored = dir.is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
+                let restored = dir.is_dir() && e.is_recovery_pending();
                 Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package, deleted, restored, dependencies_changed: false }
             })
             .collect();
