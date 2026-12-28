@@ -2509,6 +2509,11 @@ impl std::fmt::Display for PipelineThrew {
             Some((task, Some(env))) => write!(f, "the build pipeline failed: {task} ({env}) threw: {}", self.error),
             Some((task, None)) => write!(f, "the build pipeline failed: {task} threw: {}", self.error),
             None => write!(f, "the build pipeline failed: {}", self.error),
+        }?;
+        // (a scope bit.cloud refused: the login, not a missing scope)
+        match crate::remote::runtime_auth_hint(&self.error) {
+            Some(hint) => write!(f, "\n  hint: {hint}"),
+            None => Ok(()),
         }
     }
 }

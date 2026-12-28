@@ -63,7 +63,7 @@ fn a_killed_bitx_run_stops_its_app_and_what_the_app_forked() {
     };
     // a plain kill reaches bitx alone (not the terminal's process group)
     kill("-TERM", bitx.id());
-    let _ = bitx.wait();
+    assert!(exited_within(&mut bitx, STOP_BOUND).is_some(), "bitx didn't stop within {STOP_BOUND:?} of kill -TERM");
     let deadline = Instant::now() + Duration::from_secs(10);
     while pids.iter().any(|&p| kill("-0", p)) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
@@ -140,6 +140,34 @@ fn started_run(h: &Helper) -> (std::process::Child, Vec<u32>) {
     }
 }
 
+/// How long bitx gives its children after a SIGTERM before it kills them (bit-core's `children::GRACE_MS`).
+#[cfg(unix)]
+const STOP_GRACE: Duration = Duration::from_millis(3000);
+
+/// How long a stop may take: the grace, and a margin for a loaded CI machine (a macOS runner took 8.1s, the grace
+/// 3s of it). A stop that hangs - the grace never ending, the kill never sent - fails at it, rather than leaving the
+/// test waiting on bitx for good.
+#[cfg(unix)]
+const STOP_BOUND: Duration = Duration::from_millis(STOP_GRACE.as_millis() as u64 + 12_000);
+
+/// Waits for `child` to exit, at most `bound`: how long it took, or None - then it's killed (SIGKILL) and reaped, so
+/// the test fails on it instead of hanging.
+#[cfg(unix)]
+fn exited_within(child: &mut std::process::Child, bound: Duration) -> Option<Duration> {
+    let started = Instant::now();
+    loop {
+        if child.try_wait().ok().flatten().is_some() {
+            return Some(started.elapsed());
+        }
+        if started.elapsed() >= bound {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// What of `pids` is still running after 10 s (killed then, so nothing is left behind).
 #[cfg(unix)]
 fn left_running(pids: &[u32]) -> Vec<u32> {
@@ -213,10 +241,10 @@ exports.loadBit = async (ws) => {
 "#,
     );
     let (mut bitx, pids) = started_run(&h);
-    let started = Instant::now();
     kill("-TERM", bitx.id());
-    let _ = bitx.wait();
-    assert!(started.elapsed() < Duration::from_secs(8), "bitx took {:?} to stop", started.elapsed());
+    // (the app ignores the SIGTERM - its event loop never runs: bitx's kill after the grace is what stops it)
+    let took = exited_within(&mut bitx, STOP_BOUND);
+    assert!(took.is_some(), "bitx didn't stop within {STOP_BOUND:?} of kill -TERM (its grace: {STOP_GRACE:?})");
     let left = left_running(&pids);
     assert!(left.is_empty(), "still running after kill -TERM of bitx: {left:?} (app, server: {pids:?})");
 }
@@ -582,4 +610,44 @@ exports.loadBit = async (ws) => {
     let log = std::fs::read_to_string(h.ws.join("run-log.txt")).unwrap_or_default();
     assert!(r.ok, "{}\n{log}", r.out);
     assert_eq!(log, "loadAspects acme.edge/edge-host@1.0.0\nran portal\n", "{}", r.out);
+}
+
+/// Bit's runtime gets the token `bitx login` saved (as BIT_CONFIG_USER_TOKEN, the variable Bit reads), instead of
+/// falling back to the classic CLI's own login - an expired one, or none, which bit.cloud refuses with "the remote
+/// scope … was not found". A token from the environment wins; with bit.cloud off nothing is passed. The refusal ends
+/// with a hint to log in again. The stand-in runtime records the token it got, then fails as a refused fetch does.
+#[test]
+fn the_runtime_gets_the_saved_login_and_a_refusal_hints_at_it() {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return;
+    }
+    let h = Helper::new();
+    stand_in_bit(&h);
+    h.write(
+        "node_modules/@teambit/bit/dist/load-bit.js",
+        r#"exports.loadBit = async (ws) => {
+  require('fs').writeFileSync(require('path').join(ws, 'token.txt'), process.env.BIT_CONFIG_USER_TOKEN || '(none)');
+  throw new Error('the remote scope "acme.design" was not found');
+};
+"#,
+    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
+    h.bit("add my-app");
+    h.bit("config set user.token fake-login-token");
+    // (bit.cloud is never reached: its API at a closed port)
+    h.bit("config set symphony_url http://127.0.0.1:9");
+    let token = || std::fs::read_to_string(h.ws.join("token.txt")).unwrap_or_default();
+
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "on")]);
+    assert!(!r.ok, "{}", r.out);
+    assert_eq!(token(), "fake-login-token", "{}", r.out);
+    assert!(r.out.contains("the remote scope \"acme.design\" was not found"), "{}", r.out);
+    assert!(r.out.contains("hint: bit.cloud may have refused access") && r.out.contains("bitx login --refresh-token"), "{}", r.out);
+
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "on"), ("BIT_CLOUD_TOKEN", "fake-env-token")]);
+    assert_eq!(token(), "fake-env-token", "the environment's token wins: {}", r.out);
+
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
+    assert_eq!(token(), "(none)", "bit.cloud off: no login passed on: {}", r.out);
 }
