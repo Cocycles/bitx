@@ -14,6 +14,8 @@ const WANTED = ['teambit.envs/envs', 'teambit.component/dev-files', 'teambit.sem
 
 async function main() {
   const [bitDir, nodeModules, env, mainFile, scopeObjects] = process.argv.slice(2);
+  // (deps_cache_guard.js is appended: a sandbox running as root that may not chown keeps writing Bit's objects)
+  tolerateChownRefusal();
   const startDir = process.cwd();
   const envBare = env.split('@').slice(0, env.startsWith('@') ? 2 : 1).join('@');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bitx-env-'));

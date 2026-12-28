@@ -26,6 +26,8 @@ pub enum Event {
     Ignored(PathBuf),
     /// .bitmap changed: components added or removed (their directories are watched from now on)
     Components { added: Vec<ComponentId>, removed: Vec<ComponentId> },
+    /// .bitmap changed, the same components in it: versions (a snap, a tag), the lane (a switch), a merge
+    Bitmap,
     /// another process wrote an IPC event into `<scope>/events` (legacy IpcEvents: `onPostInstall` after an install
     /// elsewhere); `compiled`: the components it recompiled
     Ipc { name: String, compiled: usize },
@@ -279,6 +281,8 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
                             let _ = crate::compile::compile_with(ws, &only, false, &host);
                         }
                         on_event(Event::Components { added, removed });
+                    } else if paths.iter().any(|p| p == &bitmap_path) {
+                        on_event(Event::Bitmap);
                     }
                 }
             }

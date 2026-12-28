@@ -661,10 +661,11 @@ pub(crate) fn prefetch_versions(repo: &Repository, remote: &Remote, wanted: &[(C
     if !missing.is_empty() {
         fetch_all(group(missing))?;
     }
+    // (and their dependency graphs: the workspace moves to these versions - see has_workspace_version)
     let mut files: Vec<(String, String)> = Vec::new();
     for (id, h) in wanted {
         if let Some(v) = Version::load(repo, h)? {
-            files.extend(v.files().into_iter().filter(|f| !repo.has(&f.hash)).map(|f| (id.scope.clone(), f.hash)));
+            files.extend(v.files().into_iter().map(|f| f.hash).chain(v.graph_refs()).filter(|h| !repo.has(h)).map(|h| (id.scope.clone(), h)));
         }
     }
     if !files.is_empty() {
@@ -739,10 +740,11 @@ pub(crate) fn plan_component(
     report: &mut CheckoutReport,
 ) -> Result<Option<Plan>> {
     let id = entry.id();
-    if !id.scope.is_empty() && !has_version_and_files(repo, to_hash) {
-        // an older version than the local scope has, or only its Version object (as `log` keeps one): fetch it and
-        // its files
-        if let Err(e) = fetch_version(repo, remote, &id, to_hash) {
+    if !id.scope.is_empty() && !has_workspace_version(repo, to_hash) {
+        // an older version than the local scope has, or only its Version object (as `log` and a merge's head fetch
+        // keep one): fetch it, its files and its dependency graph - the workspace's version without its graph made
+        // Bit's runtime (`run`) import it again from its scope, failing without a token
+        if let Err(e) = fetch_workspace_version(repo, remote, &id, to_hash) {
             report.fetch_error = Some(format!("{e:#}"));
         }
     }
@@ -1196,16 +1198,41 @@ pub fn ensure_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash
     fetch_version(repo, remote, id, hash)
 }
 
+/// [`has_version_and_files`], and the objects of its dependency graph ([`Version::graph_refs`]): what a version the
+/// workspace is at needs locally. Without its graph, Bit's runtime (`run`, which loads the app at the workspace's
+/// version) takes the version for an incomplete one and imports it from its scope - failing where its runtime has
+/// no token for that scope.
+pub fn has_workspace_version(repo: &Repository, hash: &str) -> bool {
+    match Version::load(repo, hash) {
+        Ok(Some(v)) => v.files().iter().all(|f| repo.has(&f.hash)) && v.graph_refs().iter().all(|h| repo.has(h)),
+        _ => false,
+    }
+}
+
 /// Fetch one Version object of `id` (unless the local scope has it) and the files it references that the local
 /// scope lacks, from the component's scope.
 pub(crate) fn fetch_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str) -> Result<()> {
+    fetch_version_objects(repo, remote, id, hash, false)
+}
+
+/// [`fetch_version`], with its dependency graph's objects: a version the workspace moves to
+/// ([`has_workspace_version`]).
+pub(crate) fn fetch_workspace_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str) -> Result<()> {
+    fetch_version_objects(repo, remote, id, hash, true)
+}
+
+fn fetch_version_objects(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str, with_graph: bool) -> Result<()> {
     if !repo.has(hash) {
         crate::import::fetch_objects_into(repo, remote, &id.scope, None, &[hash.to_string()])?;
     }
     let ver = Version::load(repo, hash)?.ok_or_else(|| anyhow!("{} didn't return {id}@{hash}", id.scope))?;
-    let files: Vec<String> = ver.files().into_iter().map(|f| f.hash).filter(|h| !repo.has(h)).collect();
-    if !files.is_empty() {
-        crate::import::fetch_objects_into(repo, remote, &id.scope, None, &files)?;
+    let mut refs: Vec<String> = ver.files().into_iter().map(|f| f.hash).collect();
+    if with_graph {
+        refs.extend(ver.graph_refs());
+    }
+    refs.retain(|h| !repo.has(h));
+    if !refs.is_empty() {
+        crate::import::fetch_objects_into(repo, remote, &id.scope, None, &refs)?;
     }
     Ok(())
 }

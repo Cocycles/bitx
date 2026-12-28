@@ -20,6 +20,9 @@ pub struct Flags {
 
 pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
+    if opts.check {
+        return check(&ws, opts);
+    }
     let st = Style::detect();
     let started = Instant::now();
     let remote = Remote::new();
@@ -74,6 +77,19 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
         crate::pkg_view::eject(&ids.join(","), false, false, false, false)?;
     }
     Ok(())
+}
+
+/// `export --check`: the Versions the export would send, validated as bit.cloud validates a Version it stores - no
+/// remote contacted, nothing written. `RESULT: ok, N versions checked`, else each failure and an error.
+fn check(ws: &Workspace, opts: &ExportOptions) -> Result<()> {
+    let r = bit_core::export::export_with(ws, &Remote::new(), opts)?;
+    let check = r.version_check.unwrap_or_default();
+    if check.invalid.is_empty() {
+        println!("RESULT: ok, {} {} checked", check.checked, if check.checked == 1 { "version" } else { "versions" });
+        return Ok(());
+    }
+    println!("{}", check.message("the export would be refused"));
+    anyhow::bail!("RESULT: failed, {} of {} versions invalid", check.invalid.len(), check.checked)
 }
 
 fn print_json(r: &ExportReport, ripple_urls: &[String], ejected: Option<serde_json::Value>) -> Result<()> {
