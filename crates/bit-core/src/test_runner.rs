@@ -95,8 +95,8 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
         }
     }
     let files: Vec<String> = given.iter().map(|(_, rel, _)| rel.clone()).collect();
-    // component patterns: comma-separated lists too (`"a, b"`), like the other commands
-    let patterns: Vec<String> = pattern_args.iter().flat_map(|a| a.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>()).collect();
+    // component patterns: comma-separated lists too (`"a, b"`, `"**, !x"`), like the other commands
+    let patterns: Vec<String> = pattern_args.iter().map(|a| a.trim().to_string()).filter(|p| !p.is_empty()).collect();
     let changed = patterns.is_empty() && files.is_empty() && !unmodified;
     let repo = Repository::open(&ws.scope_path).ok();
     let report = crate::status::status(ws)?;
@@ -105,8 +105,12 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     let ctx = crate::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, config.as_ref());
     let matches = |id: &ComponentId| {
         // with spec files given, every component is a candidate and only those files run
-        patterns.is_empty() || patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p)
+        patterns.is_empty() || patterns.iter().any(|p| crate::models::matches_pattern(id, p))
     };
+    // (legacy idsByPattern: a pattern matching no workspace component is an error, not "nothing to test")
+    if !patterns.is_empty() && !report.components.iter().any(|st| matches(&st.id)) {
+        return Err(crate::pattern::no_match(&patterns.join(", ")));
+    }
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut selected: Vec<ComponentId> = Vec::new();
     // by default the new and modified components and their workspace dependents, transitively (legacy's

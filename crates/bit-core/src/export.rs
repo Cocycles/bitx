@@ -594,7 +594,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         }
         let mut selected: BTreeSet<ComponentId> = BTreeSet::new();
         for p in &opts.patterns {
-            if p.contains(['*', '?', '[', '{']) {
+            if crate::pattern::is_pattern(p) {
                 let hits: Vec<&ComponentId> = l.components.keys().filter(|id| crate::models::matches_pattern(id, p)).collect();
                 if hits.is_empty() {
                     bail!("\"{p}\" does not match any component of the current lane");
@@ -623,13 +623,20 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         plans.retain(|p| selected.contains(&p.id));
     } else if !opts.patterns.is_empty() {
         // an id (not a pattern) names a workspace component (legacy MissingBitMapComponent)
-        for p in opts.patterns.iter().filter(|p| !p.contains(['*', '?', '[', '{'])) {
+        for p in opts.patterns.iter().filter(|p| !crate::pattern::is_pattern(p)) {
             let p_id = p.split('@').next().unwrap_or(p);
             if !bitmap.entries.iter().any(|e| e.id().to_string() == p_id || e.name() == p_id) {
                 bail!("error: component \"{p_id}\" was not found on your local workspace.\nplease specify a valid component ID or track the component using '{BIT} create' (see '{BIT} create --help' for more information)");
             }
         }
-        let hit = |id: &ComponentId| opts.patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p);
+        let hit = |id: &ComponentId| opts.patterns.iter().any(|p| crate::models::matches_pattern(id, p));
+        // (legacy's filterComponentsByWildcard: a pattern matching none of the components to export exports nothing,
+        // an error rather than "nothing to export")
+        for p in opts.patterns.iter().filter(|p| crate::pattern::is_pattern(p)) {
+            if !plans.iter().any(|plan| crate::models::matches_pattern(&plan.id, p)) && !bitmap.entries.iter().any(|e| crate::models::matches_pattern(&e.id(), p)) {
+                return Err(crate::pattern::no_match(p));
+            }
+        }
         // the versions left out of the export: (id, their hashes and tags)
         let left_out: Vec<(ComponentId, BTreeSet<String>)> = plans
             .iter()

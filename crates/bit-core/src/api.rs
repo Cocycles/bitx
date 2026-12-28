@@ -558,7 +558,7 @@ pub fn select(ws: &crate::workspace::Workspace, pattern: Option<&str>, unmodifie
         .flatten()
         .and_then(|b| b.entries.iter().find(|e| e.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR).map(|e| e.id()));
     let wants_root = |root: &crate::models::ComponentId| match pattern {
-        Some(p) => p.split(',').map(str::trim).any(|p| crate::models::matches_pattern(root, p) || root.to_string() == p || root.name == p),
+        Some(p) => crate::models::matches_pattern(root, p),
         None => unmodified,
     };
     let mut ids = match crate::check_types::select(ws, pattern, unmodified) {
