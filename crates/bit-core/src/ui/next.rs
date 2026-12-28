@@ -895,7 +895,7 @@ fn impact(ui: &Ui, snap: &Snapshot) -> Value {
     let rank = |v: &Value| match v["verdict"].as_str() {
         Some("breaks") => 0,
         Some("review") => 1,
-        Some("unknown") => 2,
+        Some("unknown") | Some(crate::consumers::NOT_CHECKED) => 2,
         _ => 3,
     };
     out.sort_by_key(|v| rank(v));

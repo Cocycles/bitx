@@ -57,10 +57,12 @@ fn each_use_of_what_changed_is_found_by_file_and_line() {
     // the import of the removed export, its use as a type, and the call passing one argument
     assert!(out.contains("src/pay.ts:1,3") && out.contains("`PaymentError` was removed"), "{out}");
     assert!(out.contains("src/pay.ts:4") && out.contains("passes 1 argument"), "{out}");
-    // a namespace call passing both arguments, and a require of what didn't change: safe
+    // a namespace call passing both arguments, and a require of what didn't change: nothing found - by syntax alone,
+    // so not said to be safe
     assert!(!out.contains("admin.tsx") && !out.contains("misc.js:"), "{out}");
-    assert!(out.contains("2 other files use the package safely"), "{out}");
-    assert!(!out.contains("node_modules") && !out.contains("dist/"), "{out}");
+    assert!(out.contains("2 other files use the package: nothing found by syntax") && !out.contains("safely"), "{out}");
+    // (installed and built code isn't read: the TypeScript line names `node_modules` only as where it looked)
+    assert!(!out.contains("node_modules/@acme") && !out.contains("dist/"), "{out}");
 }
 
 /// `--markdown`: the same report for a pull request - the verdict, the API changes' table, each repository once with
@@ -72,7 +74,7 @@ fn markdown_is_the_pull_request_report() {
     assert!(md.starts_with("### 🔴 2 API changes · 2 breaking (major)\n"), "{md}");
     assert!(md.contains("| Component | Change | Verdict | Bump |") && md.contains("`PaymentError` "), "{md}");
     // (no TypeScript here: said first, and what syntax found is to review - never "Breaks")
-    assert!(md.contains("> ⚠️ TypeScript didn't run (TypeScript isn't installed in the workspace): syntax only, can't tell what breaks\n\n⚠️ **May break `../app`** · 3 uses\n\n- can't tell without a type check: `PaymentError` was removed · 2 uses: `src/pay.ts:1`, `src/pay.ts:3`\n"), "{md}");
+    assert!(md.contains("> ⚠️ TypeScript didn't run (TypeScript isn't installed for this repository: not in its `node_modules`, the pnpm store (`node_modules/.pnpm`) or the directories above): syntax only, can't tell what breaks\n\n⚠️ **May break `../app`** · 3 uses\n\n- can't tell without a type check: `PaymentError` was removed · 2 uses: `src/pay.ts:1`, `src/pay.ts:3`\n"), "{md}");
     assert!(md.contains("- `retryPayment`: can't tell without a type check: passes 1 argument"), "{md}");
     assert_eq!(md.matches("**May break `../app`**").count(), 1, "the repository once: {md}");
     assert!(!md.contains("**Breaks"), "{md}");
@@ -102,24 +104,27 @@ fn a_repo_that_does_not_import_the_changes_is_said_so() {
     assert!(out.contains("doesn't import what changed"), "{out}");
 }
 
-/// A change with no API change (an implementation edited) to a package the repository imports: the repository uses
-/// the changed package safely - never "doesn't import what changed", the files importing it counted (the verdict and
+/// A change with no API change (an implementation edited) to a package the repository imports, with no TypeScript to
+/// check it: the repository imports the changed package and nothing was found, but nothing was type-checked - "not
+/// checked", never "safe", and never "doesn't import what changed": the files importing it counted (the verdict and
 /// the counts agree, in the terminal, the JSON and the pull request's markdown).
 #[test]
-fn a_repo_importing_a_change_without_an_api_change_uses_it_safely() {
+fn a_repo_importing_a_change_without_an_api_change_and_no_typescript_is_not_checked() {
     let h = workspace();
     h.write("packages/checkout-flow/index.ts", "export interface PaymentError { code: string }\nexport function retryPayment(orderId: string): Promise<boolean> { return Promise.resolve(orderId !== ''); }\nexport function other(): number { return 2; }\n");
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
     assert!(!out.contains("doesn't import what changed"), "{out}");
-    assert!(out.contains("safe") && out.contains("3 files use the package safely"), "{out}");
+    assert!(out.contains("not checked · 3 files import the package, none of them type-checked") && !out.contains("safe"), "{out}");
     let v = h.json("impact --base HEAD --offline --repo ../app");
-    assert_eq!((v["consumers"][0]["filesUsing"].as_u64(), v["consumers"][0]["filesSafe"].as_u64()), (Some(3), Some(3)), "{v}");
+    let c = &v["consumers"][0];
+    assert_eq!((c["filesUsing"].as_u64(), c["filesSafe"].as_u64()), (Some(3), Some(3)), "{v}");
+    assert_eq!((c["verdict"].as_str(), c["confidence"].as_str()), (Some("not-checked"), Some("syntax-only")), "{v}");
     let md = h.bit("impact --base HEAD --offline --repo ../app --markdown");
-    assert!(md.contains("is safe: 3 files use the package, none of what changed") && !md.contains("doesn't import"), "{md}");
+    assert!(md.contains("not checked: 3 files import the package, none of them type-checked") && !md.contains("is safe") && !md.contains("doesn't import"), "{md}");
 }
 
 /// A repository importing only a subpath of the changed package (`@acme/checkout-flow/sub`), judged by syntax alone:
-/// it imports the package - counted, safe - not "doesn't import what changed".
+/// it imports the package - counted, not checked - not "doesn't import what changed".
 #[test]
 fn a_subpath_import_of_a_changed_package_is_an_import() {
     let h = workspace();
@@ -133,7 +138,7 @@ fn a_subpath_import_of_a_changed_package_is_an_import() {
     assert_eq!((v["consumers"][0]["filesUsing"].as_u64(), v["consumers"][0]["filesSafe"].as_u64()), (Some(1), Some(1)), "{v}");
     let r = h.run_with("impact --base HEAD --offline --repo ../sub", &[("BITX_IMPACT_TYPESCRIPT", "off")]);
     let out = common::strip_ansi(&r.out);
-    assert!(!out.contains("doesn't import what changed") && out.contains("1 file uses the package safely"), "{out}");
+    assert!(!out.contains("doesn't import what changed") && out.contains("not checked · 1 file imports the package") && out.contains("TypeScript didn't run"), "{out}");
 }
 
 /// Three changed packages, `web` → `menu` → `dough`: within the changes, dough is used by menu and only reached by
@@ -193,7 +198,8 @@ fn a_git_url_is_cloned_and_brought_up_to_date() {
     let out = common::strip_ansi(&h.bit(&format!("impact --base HEAD --offline --repo {url}")));
     // (the API changes above still name them: the repo's own lines don't)
     assert!(!out.contains("passes 1 argument") && !out.contains("was removed"), "{out}");
-    assert!(out.contains("safe"), "{out}");
+    // (nothing found - by syntax: no TypeScript here)
+    assert!(out.contains("not checked"), "{out}");
 }
 
 #[test]
