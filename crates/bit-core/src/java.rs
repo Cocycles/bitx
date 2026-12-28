@@ -1048,6 +1048,8 @@ fn run_kept(cmd: &mut Command, what: &str) -> Result<(bool, String)> {
     let out = cmd.output().with_context(|| format!("running {what}"))?;
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     eprint!("{text}");
+    // (in a build: its output log too)
+    crate::build_output::log(&text);
     Ok((out.status.success(), text))
 }
 

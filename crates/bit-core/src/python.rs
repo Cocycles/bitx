@@ -1200,6 +1200,8 @@ pub fn compile(root: &Path, dirs: &[String], cache: &Path) -> Result<Vec<String>
     let out = cmd.current_dir(root).stdin(Stdio::null()).output().context("running python -m compileall")?;
     // (its report is on stdout: shown on stderr, bitx's stdout stays its own)
     eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // (in a build: its output log too)
+    crate::build_output::log(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
     if out.status.success() {
         return Ok(Vec::new());
     }
