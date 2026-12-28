@@ -46,6 +46,9 @@ pub struct BuildOptions {
     /// each component's env pipeline tasks (`aspect:name`, `sign`): the env's own tools run for the ones bitx runs
     /// natively (the linter)
     pub env_tasks: std::collections::HashMap<ComponentId, Vec<String>>,
+    /// each component's env compile tasks as its build pipeline names them (`TypescriptCompile` and its description,
+    /// `sign`): what its builder data records for bitx's compile, as legacy records the env's own task
+    pub env_compilers: std::collections::HashMap<ComponentId, Vec<(String, String)>>,
 }
 
 impl BuildOptions {
@@ -81,6 +84,15 @@ pub struct TaskRun {
 }
 
 impl TaskRun {
+    /// what a build report groups the task under: its env, or the packages' own scripts
+    pub fn group(&self) -> String {
+        match &self.env {
+            Some(e) => e.clone(),
+            None if self.aspect == OWN_SCRIPT_TASK.0 => "own build scripts".into(),
+            None => "(no env)".into(),
+        }
+    }
+
     /// `<aspect>:<name>`, as legacy names a task in its errors
     pub fn id(&self) -> String {
         format!("{}:{}", self.aspect, self.name)
@@ -270,6 +282,17 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         rest.ms = t0.elapsed().as_millis();
         return Ok(rest);
     }
+    // packages that build themselves (their own build script, as `bitx build` runs it): built by it, never by their
+    // env's pipeline - when a build pipeline was asked for (`--build`, `ci merge --build`) or for a sign. A plain
+    // tag/snap (a file:// remote builds its versions by default) compiles and packs them as before: it never runs a
+    // package's own scripts.
+    let own_scripts = opts.pipeline.is_some() || opts.env_compiler;
+    let scripted: Vec<bool> = versions.iter().map(|(id, _)| own_scripts && dir_of(id).is_some_and(|d| crate::package_script::builds_itself(&ws.root, &d))).collect();
+    if scripted.iter().any(|s| *s) {
+        let mut own = build_in_dependency_order(ws, &repo, &versions, &scripted, opts)?;
+        own.ms = t0.elapsed().as_millis();
+        return Ok(own);
+    }
     if let Some(p) = &opts.pipeline {
         let mut report = full_pipeline(ws, &repo, &versions, p, false)?;
         report.ms = t0.elapsed().as_millis();
@@ -306,7 +329,12 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     for (id, why) in &compile_errors {
         fail(&mut report, id, why.clone());
     }
-    let (aspect, name, description) = COMPILER;
+    let (aspect, mut name, mut description): (&str, &str, &str) = COMPILER;
+    // (the env's own compile task, when every version's pipeline names the same one: what the build shows)
+    let own: std::collections::BTreeSet<(&str, &str)> = versions.iter().filter_map(|(id, _)| opts.env_compilers.get(id).and_then(|c| c.first()).map(|(n, d)| (n.as_str(), d.as_str()))).collect();
+    if own.len() == 1 && versions.iter().all(|(id, _)| opts.env_compilers.get(id).is_some_and(|c| !c.is_empty())) {
+        (name, description) = *own.iter().next().expect("one");
+    }
     report.tasks.push(TaskRun {
         aspect: aspect.into(),
         name: name.into(),
@@ -532,13 +560,13 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             // a failed build is recorded too in an env-compiler build (sign), as legacy records it: the pipeline report
             // with its errors and the artifacts of the tasks that ran - no package
             if opts.env_compiler {
-                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), tests_recorded.get(id), true, false) {
+                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), tests_recorded.get(id), true, false, opts.env_compilers.get(id).map(Vec::as_slice)) {
                     crate::progress::log(&format!("recording the failed build of {id}: {e:#}"));
                 }
             }
             continue;
         }
-        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), tests_recorded.get(id), opts.env_compiler, true) {
+        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), tests_recorded.get(id), opts.env_compiler, true, opts.env_compilers.get(id).map(Vec::as_slice)) {
             Ok(pkg) => {
                 report.built.push((id.clone(), pkg));
                 pack.components.push((id.clone(), Vec::new()));
@@ -1104,7 +1132,7 @@ pub(crate) fn remove_types_prop(pj: &mut Value, env: &crate::env_aspects::EnvPac
 /// `.npmignore` leaves out) and stores the tarball and the dist as its builder artifacts, with the pipeline report
 /// of the tasks that ran on it. Returns the package's `name@version`.
 #[allow(clippy::too_many_arguments)]
-fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, tests: Option<&TestsRecord>, as_capsule: bool, pack_it: bool) -> Result<String> {
+fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, tests: Option<&TestsRecord>, as_capsule: bool, pack_it: bool, env_compile: Option<&[(String, String)]>) -> Result<String> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let model = crate::models::ModelComponent::load(repo, id)?;
     let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| format!("0.0.0-{hash}"));
@@ -1165,7 +1193,12 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     };
     // each of the env's compilers' artifact: a declarations-only compiler (a multi-compiler env's TypeScript beside
     // Babel) gets the `.d.ts` files, the other the rest
-    let compilers = env_compilers(ws, v.env().as_deref());
+    // (the env's own compile tasks when its build pipeline was read - a sign's: `TypescriptCompile`, as legacy and
+    // Ripple record it for an env building with TypescriptTask)
+    let compilers = match env_compile.filter(|c| !c.is_empty()) {
+        Some(own) => own.iter().map(|(task, description)| EnvCompiler::named(task, description)).collect(),
+        None => env_compilers(ws, v.env().as_deref()),
+    };
     let mut artifacts = Vec::new();
     for c in &compilers {
         let mut files = Vec::new();
@@ -1210,7 +1243,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .filter_map(|t| t.components.iter().find(|(c, _)| c == id).map(|(_, errors)| (t, errors)))
         .flat_map(|(t, errors)| {
             // the compile step reports as each of the env's compilers' tasks
-            let names: Vec<(String, String)> = if t.aspect == COMPILER.0 { compilers.iter().map(|c| (c.task.clone(), format!("compile components for artifact {}", c.artifact))).collect() } else { vec![(t.name.clone(), t.description.clone())] };
+            let names: Vec<(String, String)> = if t.aspect == COMPILER.0 { compilers.iter().map(|c| (c.task.clone(), c.description())).collect() } else { vec![(t.name.clone(), t.description.clone())] };
             names.into_iter().map(move |(name, description)| json!({ "taskId": t.aspect, "taskName": name, "taskDescription": description, "startTime": t.start, "endTime": t.end, "errors": errors, "warnings": [] }))
         })
         .collect();
@@ -1224,6 +1257,411 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     if pack_it {
         aspects_data.push(json!({ "aspectId": PACK_ARTIFACT.0, "data": { "pkgJson": pj } }));
     }
+    set_build_data(&mut v, artifacts, pipeline, aspects_data);
+    repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
+    Ok(format!("{name}@{version}"))
+}
+
+/// Each version's dependencies among `versions` (their indices): the components its Version records, and the
+/// workspace packages its own package.json names (a package building itself names its dependencies there).
+pub(crate) fn version_dependencies(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)]) -> Vec<Vec<usize>> {
+    let bitmap = ws.bitmap().ok();
+    let dir_of = |id: &ComponentId| bitmap.as_ref().and_then(|b| b.entries.iter().find(|e| e.id() == *id).map(|e| ws.root.join(e.root_dir())));
+    let loaded: Vec<(Option<Version>, Value)> = versions
+        .iter()
+        .map(|(id, h)| (Version::load(repo, h).ok().flatten(), dir_of(id).and_then(|d| std::fs::read(d.join("package.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)))
+        .collect();
+    // the names each version is known by: its own package.json's, its recorded package name, its id's package
+    let names: Vec<Vec<String>> = versions
+        .iter()
+        .zip(&loaded)
+        .map(|((id, _), (v, pj))| {
+            let mut n: Vec<String> = pj["name"].as_str().map(String::from).into_iter().collect();
+            n.extend(v.as_ref().and_then(crate::install::recorded_package_name));
+            n.push(crate::deps::detect::component_package_name(id));
+            n
+        })
+        .collect();
+    loaded
+        .iter()
+        .enumerate()
+        .map(|(i, (v, pj))| {
+            let mut deps: Vec<usize> = Vec::new();
+            let mut add = |j: Option<usize>| {
+                if let Some(j) = j.filter(|j| *j != i && !deps.contains(j)) {
+                    deps.push(j);
+                }
+            };
+            if let Some(v) = v {
+                let (runtime, dev) = v.component_dependencies();
+                for d in runtime.iter().chain(&dev) {
+                    let base = match d.rsplit_once('@') {
+                        Some((b, _)) if !b.is_empty() => b,
+                        _ => d.as_str(),
+                    };
+                    add(versions.iter().position(|(id, _)| id.to_string() == base));
+                }
+            }
+            for f in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+                for k in pj[f].as_object().into_iter().flat_map(|o| o.keys()) {
+                    add(names.iter().position(|n| n.iter().any(|n| n == k)));
+                }
+            }
+            deps
+        })
+        .collect()
+}
+
+/// The builds in waves, in dependency order across the two kinds: packages building themselves (`scripted`, their
+/// own scripts) and the rest (their env's pipeline / bitx's compile). Each wave is the largest group of one kind
+/// whose dependencies are all built or in the wave - the env-built ones first - so an app building itself after an
+/// env-compiled workspace package it depends on finds its output, and the other way around. A version whose
+/// dependency in the build failed isn't built (it fails naming it), as a pipeline stops on a failed dependency.
+/// The snap/tag pipeline (`opts.pipeline.deploy`: legacy's tagListener, PublishComponents among its tasks) runs once
+/// every wave built, never after a wave while a later one may still fail ([`in_dependency_order`]).
+fn build_in_dependency_order(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], scripted: &[bool], opts: &BuildOptions) -> Result<BuildReport> {
+    const ENV: usize = 0;
+    let deps = version_dependencies(ws, repo, versions);
+    let kinds: Vec<usize> = scripted.iter().map(|s| usize::from(*s)).collect();
+    let deploy = opts.pipeline.as_ref().and_then(|p| p.deploy);
+    let deploys = deploy.is_some();
+    let mut without_deploy = opts.clone();
+    if let Some(p) = without_deploy.pipeline.as_mut() {
+        p.deploy = None;
+    }
+    // (each Version as the snap left it: a build whose snap/tag pipeline didn't run puts the ones a wave built back)
+    let originals: Vec<(String, Option<Vec<u8>>)> = if deploys { versions.iter().map(|(_, h)| Ok((h.clone(), repo.read_compressed(h)?))).collect::<Result<_>>()? } else { Vec::new() };
+    let mut report = in_dependency_order(
+        versions,
+        &deps,
+        &kinds,
+        |kind, items, inline| {
+            if kind != ENV {
+                return Ok((build_own_scripts(ws, repo, items, &wave_dependencies(versions, &deps, items), opts)?, false));
+            }
+            // (the build's last wave, holding every env-built version, after waves that all built: its pipeline runs
+            // the snap/tag pipeline itself, as when nothing builds itself)
+            let inline = inline && deploys;
+            Ok((build(ws, items, if inline { opts } else { &without_deploy })?, inline))
+        },
+        // (the env-built versions' build pipeline again, then the snap/tag pipeline: legacy's runs on the build's own
+        // results, so it can't follow a build pipeline that ran before the other waves)
+        |kind, items| if kind == ENV && deploys { build(ws, items, opts) } else { Ok(BuildReport::default()) },
+    )?;
+    // legacy's tag fails as a whole: when anything failed, the snap/tag pipeline didn't run (or failed) for the
+    // versions the waves built - they aren't built either, as when one pipeline's build fails ([`full_pipeline`]).
+    // Their Versions go back to what the snap left (no build data, its buildStatus), so a version kept by
+    // `--ignore-build-errors` is still built later (Ripple builds the pending ones), never recorded as built with no package.
+    if deploys && !report.failed.is_empty() {
+        let pipeline = if deploy == Some(crate::build_pipeline::Deploy::Snap) { "snap" } else { "tag" };
+        // (every one: a version the deferred pipeline failed was stored by its wave too)
+        for (hash, bytes) in &originals {
+            if let Some(bytes) = bytes {
+                repo.write_compressed(hash, bytes)?;
+            }
+        }
+        for (id, _) in std::mem::take(&mut report.built) {
+            report.failed.push((id, format!("not built: the {pipeline} pipeline didn't run, the build failed")));
+        }
+    }
+    Ok(report)
+}
+
+/// `items`' dependencies among themselves (indices into `items`), from `deps` (each of `versions`' dependencies)
+pub(crate) fn wave_dependencies(versions: &[(ComponentId, String)], deps: &[Vec<usize>], items: &[(ComponentId, String)]) -> Vec<Vec<usize>> {
+    let index = |id: &ComponentId| versions.iter().position(|(v, _)| v == id);
+    items
+        .iter()
+        .map(|(id, _)| {
+            index(id).map(|i| deps[i].iter().filter_map(|j| items.iter().position(|(it, _)| *it == versions[*j].0)).collect()).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// [`build_in_dependency_order`]'s scheduling: `deps` (each version's dependencies, by index), `kinds` (each one's
+/// kind of build, `0..`: in a wave with others of its kind only, the lower kinds first), `run(kind, batch, inline)`
+/// builds one wave and says whether it ran its kind's snap/tag pipeline - which it may only when `inline`: the build's
+/// last wave, every wave before it built, and every version of its kind in it. `finish(kind, versions)`: once every
+/// wave built - never when a version failed - the snap/tag pipeline of each kind whose wave didn't run it, over all
+/// its versions. A wave never publishes while a later wave can still fail the build.
+pub(crate) fn in_dependency_order(
+    versions: &[(ComponentId, String)],
+    deps: &[Vec<usize>],
+    kinds: &[usize],
+    mut run: impl FnMut(usize, &[(ComponentId, String)], bool) -> Result<(BuildReport, bool)>,
+    mut finish: impl FnMut(usize, &[(ComponentId, String)]) -> Result<BuildReport>,
+) -> Result<BuildReport> {
+    let n = versions.len();
+    let k = kinds.iter().copied().max().map_or(0, |m| m + 1);
+    let mut done = vec![false; n];
+    let mut failed = vec![false; n];
+    let mut ran = vec![false; k];
+    let mut deployed = vec![false; k];
+    let mut report = BuildReport::default();
+    while done.iter().any(|d| !d) {
+        // what can't build: a dependency in the build failed
+        let mut skipped = false;
+        for i in 0..n {
+            if done[i] {
+                continue;
+            }
+            if let Some(j) = deps[i].iter().copied().find(|j| failed[*j]) {
+                report.failed.push((versions[i].0.clone(), format!("not built: its dependency {} failed to build", versions[j].0)));
+                done[i] = true;
+                failed[i] = true;
+                skipped = true;
+            }
+        }
+        if skipped {
+            continue;
+        }
+        let wave = |kind: usize| -> Vec<usize> {
+            let mut wave: Vec<usize> = (0..n).filter(|i| !done[*i] && kinds[*i] == kind).collect();
+            loop {
+                let before = wave.len();
+                let keep: Vec<usize> = wave.iter().copied().filter(|i| deps[*i].iter().all(|j| done[*j] || wave.contains(j))).collect();
+                wave = keep;
+                if wave.len() == before {
+                    return wave;
+                }
+            }
+        };
+        let (kind, batch) = match (0..k).map(|kind| (kind, wave(kind))).find(|(_, b)| !b.is_empty()) {
+            Some(found) => found,
+            None => {
+                // a cycle across the kinds: the lowest kind left first, then the rest
+                let kind = (0..k).find(|kind| (0..n).any(|i| !done[i] && kinds[i] == *kind)).unwrap_or(0);
+                (kind, (0..n).filter(|i| !done[*i] && kinds[*i] == kind).collect())
+            }
+        };
+        let remaining = done.iter().filter(|d| !**d).count();
+        let inline = batch.len() == remaining && !failed.iter().any(|f| *f) && !ran[kind];
+        ran[kind] = true;
+        let items: Vec<(ComponentId, String)> = batch.iter().map(|i| versions[*i].clone()).collect();
+        let (r, d) = run(kind, &items, inline)?;
+        deployed[kind] |= inline && d;
+        for i in &batch {
+            done[*i] = true;
+            failed[*i] = !r.built.iter().any(|(id, _)| *id == versions[*i].0);
+        }
+        report.built.extend(r.built);
+        report.failed.extend(r.failed);
+        report.warnings.extend(r.warnings);
+        report.dependencies_failed.extend(r.dependencies_failed);
+        report.tasks.extend(r.tasks);
+    }
+    if failed.iter().any(|f| *f) || !report.failed.is_empty() {
+        return Ok(report);
+    }
+    for kind in (0..k).filter(|kind| ran[*kind] && !deployed[*kind]) {
+        let items: Vec<(ComponentId, String)> = (0..n).filter(|i| kinds[*i] == kind).map(|i| versions[i].clone()).collect();
+        let r = finish(kind, &items)?;
+        merge_deploy(&mut report, r);
+        // (a snap/tag pipeline that failed: the build failed, the next kind's never runs)
+        if !report.failed.is_empty() {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+/// A deferred snap/tag pipeline's run ([`in_dependency_order`]'s `finish`) into the waves' report: its failures fail
+/// their versions, its packages replace theirs, and its tasks the waves didn't run (the snap/tag pipeline's; a build
+/// task again only when it failed this time) are added.
+fn merge_deploy(report: &mut BuildReport, r: BuildReport) {
+    for (id, why) in r.failed {
+        report.built.retain(|(b, _)| *b != id);
+        if !report.failed.iter().any(|(f, _)| *f == id) {
+            report.failed.push((id, why));
+        }
+    }
+    for (id, pkg) in r.built {
+        if let Some(b) = report.built.iter_mut().find(|(b, _)| *b == id) {
+            b.1 = pkg;
+        }
+    }
+    for (id, why) in r.dependencies_failed {
+        if !report.dependencies_failed.iter().any(|(f, _)| *f == id) {
+            report.dependencies_failed.push((id, why));
+        }
+    }
+    for t in r.tasks {
+        if t.failed().next().is_some() || !report.tasks.iter().any(|x| x.aspect == t.aspect && x.name == t.name) {
+            report.tasks.push(t);
+        }
+    }
+}
+
+/// The task a package's own script runs as, in a Version's build data: (aspect, build task, test task)
+pub const OWN_SCRIPT_TASK: (&str, &str, &str) = ("bitx.package/script", "build", "test");
+
+/// Packages that build themselves (`package_script::builds_itself`), built as `bitx build` builds them: each one's own
+/// `build` script (with its `pre`/`post` steps) in its folder, workspace dependencies first, then its own `test`
+/// script when it has one and the build tests (`--skip-tests`: not); then its output - the folders its own
+/// package.json points into - packed and stored, under its own package.json's entry points. `deps`: each version's
+/// dependencies among `versions` (indices) - the component graph's ([`version_dependencies`]: its recorded component
+/// dependencies, which its imports decide, and its package.json's workspace packages).
+fn build_own_scripts(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], deps: &[Vec<usize>], opts: &BuildOptions) -> Result<BuildReport> {
+    let mut report = BuildReport::default();
+    let bitmap = ws.bitmap()?;
+    let (dirs, at): (Vec<(ComponentId, String, PathBuf)>, Vec<usize>) = versions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (id, h))| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| ((id.clone(), h.clone(), ws.root.join(e.root_dir())), i)))
+        .unzip();
+    let tests = opts.pipeline.as_ref().is_none_or(|p| !p.skip_tests);
+    crate::progress::phase(format!("building {} package{} with their own build script", dirs.len(), if dirs.len() == 1 { "" } else { "s" }), 0);
+    let paths: Vec<PathBuf> = dirs.iter().map(|(_, _, d)| d.clone()).collect();
+    let (aspect, build_name, test_name) = OWN_SCRIPT_TASK;
+    let start = now();
+    let mut build_task = TaskRun { aspect: aspect.into(), name: build_name.into(), description: "the package's own build script".into(), env: None, start, end: 0, components: Vec::new(), skipped: None, native: true };
+    let mut test_task = TaskRun { aspect: aspect.into(), name: test_name.into(), description: "the package's own test script".into(), env: None, start, end: 0, components: Vec::new(), skipped: None, native: true };
+    let root = ws.root.clone();
+    type Ran = (Result<crate::package_script::ScriptRun>, Option<Result<crate::package_script::ScriptRun>>);
+    let passed = |(built, tested): &Ran| built.as_ref().is_ok_and(|r| r.ok) && (opts.loose() || tested.as_ref().is_none_or(|t| t.as_ref().is_ok_and(|r| r.ok)));
+    // (a package whose dependency here failed isn't built: Err(that dependency's folder))
+    let ws_deps: Vec<Vec<usize>> = at.iter().map(|i| deps.get(*i).into_iter().flatten().filter_map(|j| at.iter().position(|a| a == j)).collect()).collect();
+    let failed_dirs: std::sync::Mutex<std::collections::HashSet<PathBuf>> = std::sync::Mutex::new(std::collections::HashSet::new());
+    let run = |dir: &Path| -> std::result::Result<Ran, PathBuf> {
+        let i = paths.iter().position(|p| p == dir);
+        let failed_dep = i.and_then(|i| ws_deps[i].iter().map(|j| &paths[*j]).find(|d| failed_dirs.lock().unwrap().contains(*d)).cloned());
+        if let Some(d) = failed_dep {
+            return Err(d);
+        }
+        let built = crate::package_script::run(&root, dir, "build");
+        let ok = built.as_ref().is_ok_and(|r| r.ok);
+        let tested = (ok && tests && crate::package_script::script(dir, "test").is_some()).then(|| crate::package_script::run(&root, dir, "test"));
+        Ok((built, tested))
+    };
+    let mut results: std::collections::HashMap<PathBuf, std::result::Result<Ran, PathBuf>> = std::collections::HashMap::new();
+    crate::package_script::run_parallel_with(&paths, &ws_deps, crate::package_script::jobs(), run, |dir, r| {
+        if !r.as_ref().is_ok_and(passed) {
+            failed_dirs.lock().unwrap().insert(dir.to_path_buf());
+        }
+        results.insert(dir.to_path_buf(), r);
+    });
+    let why = |r: &Result<crate::package_script::ScriptRun>| -> Option<String> {
+        match r {
+            Ok(r) if r.ok => None,
+            Ok(r) => Some(r.output.trim_end().to_string()),
+            Err(e) => Some(format!("{e:#}")),
+        }
+    };
+    for (id, hash, dir) in &dirs {
+        let (built, tested) = match results.remove(dir) {
+            None => continue,
+            Some(Ok(r)) => r,
+            Some(Err(dep)) => {
+                let dep = dirs.iter().find(|(_, _, d)| *d == dep).map(|(d, _, _)| d.to_string()).unwrap_or_else(|| dep.display().to_string());
+                report.failed.push((id.clone(), format!("not built: its dependency {dep} failed to build")));
+                continue;
+            }
+        };
+        let build_err = why(&built);
+        build_task.components.push((id.clone(), build_err.iter().cloned().collect()));
+        if let Some(e) = build_err {
+            report.failed.push((id.clone(), format!("build script: {e}")));
+            continue;
+        }
+        if let Some(t) = tested {
+            let test_err = why(&t);
+            test_task.components.push((id.clone(), test_err.iter().cloned().collect()));
+            if let Some(e) = test_err {
+                if opts.loose() {
+                    report.warnings.push((id.clone(), format!("test script: {e}")));
+                } else {
+                    report.failed.push((id.clone(), format!("test script: {e}")));
+                    continue;
+                }
+            }
+        }
+        let _ = hash;
+    }
+    build_task.end = now();
+    test_task.end = now();
+    report.tasks.push(build_task);
+    if !test_task.components.is_empty() {
+        report.tasks.push(test_task);
+    }
+    // the output packed and stored, as the env pipeline's would be
+    crate::progress::phase("building (pack)", 0);
+    for (id, hash, dir) in &dirs {
+        if report.failed.iter().any(|(f, _)| f == id) {
+            continue;
+        }
+        let own: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        match pack_and_store_own(ws, repo, id, hash, &report.tasks, dir, &own) {
+            Ok(pkg) => report.built.push((id.clone(), pkg)),
+            Err(e) => report.failed.push((id.clone(), format!("pack: {e:#}"))),
+        }
+    }
+    Ok(report)
+}
+
+/// [`pack_and_store`] for a package its own build script built: the folders its own package.json points into (its
+/// build output, read from its folder) as its artifact and in its package, which resolves by its own entry points
+fn pack_and_store_own(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], dir: &Path, own: &Value) -> Result<String> {
+    let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+    let model = crate::models::ModelComponent::load(repo, id)?;
+    let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| format!("0.0.0-{hash}"));
+    let name = crate::install::recorded_package_name(&v).unwrap_or_else(|| crate::deps::detect::component_package_name(id));
+    let mut outputs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut tops = crate::install::manifest_output_dirs(own);
+    if tops.is_empty() && dir.join("dist").is_dir() {
+        // an app names no entry points: its build output is the bundlers' default folder
+        tops.push("dist".into());
+    }
+    for top in tops {
+        let base = dir.join(&top);
+        if !base.is_dir() {
+            continue;
+        }
+        for f in walk(&base)? {
+            outputs.push((format!("{top}/{}", f.strip_prefix(&base)?.to_string_lossy().replace('\\', "/")), std::fs::read(&f)?));
+        }
+    }
+    let mut pj = package_json(id, &name, &version, &v, &ws.root)?;
+    crate::install::own_entry_fields(&mut pj, own);
+    if let Some(o) = pj.as_object_mut() {
+        o.insert("version".into(), json!(version));
+        for k in ["exported", "source", "_bit_local"] {
+            o.shift_remove(k);
+        }
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for f in v.files() {
+        if f.relative_path == "package.json" {
+            continue;
+        }
+        let obj = repo.load(&f.hash)?.ok_or_else(|| anyhow!("file {} ({}) isn't in the local scope", f.relative_path, f.hash))?;
+        entries.push((f.relative_path.clone(), obj.body));
+    }
+    entries.extend(outputs.iter().cloned());
+    entries.push(("package.json".into(), format!("{}\n", crate::json::stringify_indent(&pj, 2)?).into_bytes()));
+    let rules = npm_ignore_rules(v.env().as_deref());
+    entries.retain(|(rel, _)| rel == "package.json" || outputs.iter().any(|(o, _)| o == rel) || !npm_ignored(&rules, rel));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let tar_name = format!("package-tar/{}-{version}.tgz", name.trim_start_matches('@').replace('/', "-"));
+    let tar_obj = RawObject::source(tarball(&entries)?);
+    repo.write(&tar_obj)?;
+    let (aspect, build_name, _) = OWN_SCRIPT_TASK;
+    let mut files = Vec::new();
+    for (rel, bytes) in &outputs {
+        let obj = RawObject::source(bytes.clone());
+        files.push(json!({ "relativePath": rel, "file": obj.hash }));
+        repo.write(&obj)?;
+    }
+    let mut artifacts = vec![json!({ "name": "dist", "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": build_name }, "files": files })];
+    let (p_aspect, p_task, p_artifact) = PACK_ARTIFACT;
+    artifacts.push(json!({ "name": p_artifact, "generatedBy": p_aspect, "storage": "default", "task": { "id": p_aspect, "name": p_task }, "files": [{ "relativePath": tar_name, "file": tar_obj.hash }] }));
+    let now = now();
+    let mut pipeline: Vec<Value> = tasks
+        .iter()
+        .filter_map(|t| t.components.iter().find(|(c, _)| c == id).map(|(_, errors)| json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errors, "warnings": [] })))
+        .collect();
+    pipeline.push(json!({ "taskId": p_aspect, "taskName": p_task, "taskDescription": PACK_DESCRIPTION, "startTime": now, "endTime": now, "errors": [], "warnings": [] }));
+    let aspects_data = vec![json!({ "aspectId": PACK_ARTIFACT.0, "data": { "pkgJson": pj } })];
     set_build_data(&mut v, artifacts, pipeline, aspects_data);
     repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
     Ok(format!("{name}@{version}"))
@@ -1278,9 +1716,24 @@ struct EnvCompiler {
     task: String,
     artifact: String,
     generated_by: String,
+    /// the task's own description, when its pipeline gave it (legacy's CompilerTask: the task's, ` for artifact
+    /// <name>` added)
+    own_description: Option<String>,
 }
 
 impl EnvCompiler {
+    /// A compile task the env's pipeline names, with its description (`compiling components using Typescript for
+    /// artifact dist`): its artifact from it, `dist` otherwise
+    fn named(task: &str, description: &str) -> Self {
+        let artifact = description.rsplit_once(" for artifact ").map(|(_, a)| a.to_string()).filter(|a| !a.is_empty()).unwrap_or_else(|| "dist".into());
+        let generated_by = generated_by(task).to_string();
+        EnvCompiler { task: task.into(), artifact, generated_by, own_description: Some(description.to_string()).filter(|d| !d.is_empty()) }
+    }
+
+    fn description(&self) -> String {
+        self.own_description.clone().unwrap_or_else(|| format!("compile components for artifact {}", self.artifact))
+    }
+
     fn declarations_only(&self) -> bool {
         self.artifact == "declaration"
     }
@@ -1303,24 +1756,33 @@ fn env_compilers(ws: &Workspace, env: Option<&str>) -> Vec<EnvCompiler> {
         .filter_map(|t| {
             let task = t["taskName"].as_str()?.to_string();
             let artifact = t["taskDescription"].as_str().and_then(|d| d.strip_prefix("compile components for artifact ")).unwrap_or("dist").to_string();
-            let generated_by = match task.as_str() {
-                "BabelCompiler" => "teambit.compilation/babel",
-                "MDXCompiler" => "teambit.mdx/mdx",
-                _ => "teambit.typescript/typescript",
-            }
-            .to_string();
-            Some(EnvCompiler { task, artifact, generated_by })
+            let generated_by = generated_by(&task).to_string();
+            Some(EnvCompiler { task, artifact, generated_by, own_description: None })
         })
         .collect();
     if compilers.is_empty() {
-        return vec![EnvCompiler { task: COMPILER.1.into(), artifact: "dist".into(), generated_by: "teambit.typescript/typescript".into() }];
+        return vec![EnvCompiler { task: COMPILER.1.into(), artifact: "dist".into(), generated_by: "teambit.typescript/typescript".into(), own_description: None }];
     }
     compilers
+}
+
+/// The aspect generating a compile task's artifact (legacy's `generatedBy`)
+fn generated_by(task: &str) -> &'static str {
+    match task {
+        "BabelCompiler" | "BabelCompile" => "teambit.compilation/babel",
+        "MDXCompiler" | "MDXCompile" => "teambit.mdx/mdx",
+        _ => "teambit.typescript/typescript",
+    }
 }
 
 /// Records the build in the Version: its builder artifacts, pipeline report and tasks' aspects data (replacing an
 /// earlier build's) and status.
 fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, aspects_data: Vec<Value>) {
+    // (each recorded once, the last of the build's own entries kept: one junit artifact, one tester aspectsData - two
+    // steps recording the same thing never leave two)
+    let artifacts = dedup_last(artifacts, |a| format!("{}\0{}\0{}", a["task"]["id"], a["task"]["name"], a["name"]));
+    let pipeline = dedup_last(pipeline, |t| format!("{}\0{}", t["taskId"], t["taskName"]));
+    let aspects_data = dedup_last(aspects_data, |d| d["aspectId"].to_string());
     if !v.value["extensions"].is_array() {
         v.value["extensions"] = json!([]);
     }
@@ -1342,6 +1804,9 @@ fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, 
             report.retain(|t| !pipeline.iter().any(|p| p["taskId"] == t["taskId"] && p["taskName"] == t["taskName"]));
             report.extend(pipeline.iter().cloned());
             e["data"]["pipeline"] = Value::Array(report);
+            // the Bit version the build ran as (legacy's builder data records `getBitVersion()`; a Version bitx makes
+            // records the runtime version with bitx's as build metadata)
+            e["data"]["bitVersion"] = json!(crate::snap::version_bit_version());
             if !aspects_data.is_empty() {
                 let mut list: Vec<Value> = e["data"]["aspectsData"].as_array().cloned().unwrap_or_default();
                 list.retain(|a| !aspects_data.iter().any(|d| d["aspectId"] == a["aspectId"]));
@@ -1351,6 +1816,23 @@ fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, 
         }
     }
     v.value["buildStatus"] = json!("succeed");
+}
+
+/// `list` with one entry per `key`: the last one, where the first was
+fn dedup_last(list: Vec<Value>, key: impl Fn(&Value) -> String) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(list.len());
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in list {
+        let k = key(&item);
+        match at.get(&k) {
+            Some(&i) => out[i] = item,
+            None => {
+                at.insert(k, out.len());
+                out.push(item);
+            }
+        }
+    }
+    out
 }
 
 /// Whether `env`'s missing-props warning is the first this process: once per env, not per component.
@@ -1534,6 +2016,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// a build recording the same artifact, task report or aspect data twice keeps one, the last
+    #[test]
+    fn build_data_is_recorded_once() {
+        let list = vec![json!({ "aspectId": "t", "data": 1 }), json!({ "aspectId": "p" }), json!({ "aspectId": "t", "data": 2 })];
+        assert_eq!(dedup_last(list, |d| d["aspectId"].to_string()), vec![json!({ "aspectId": "t", "data": 2 }), json!({ "aspectId": "p" })]);
+    }
+
+    /// the env's own compile task, as its pipeline names and describes it
+    #[test]
+    fn an_envs_own_compile_task_is_kept() {
+        let c = EnvCompiler::named("TypescriptCompile", "compiling components using Typescript for artifact dist");
+        assert_eq!((c.task.as_str(), c.artifact.as_str(), c.generated_by.as_str()), ("TypescriptCompile", "dist", "teambit.typescript/typescript"));
+        assert_eq!(c.description(), "compiling components using Typescript for artifact dist");
+    }
+
     /// A tested component's record is its results in the tester's legacy report (legacy's TesterTask's `{ tests }`)
     /// under the tester task's aspect, with its junit report named by its id at its version; a component the tester
     /// reported nothing for, or a run without a legacy report, records nothing.
@@ -1557,6 +2054,153 @@ mod tests {
         let other = json!({ "components": [{ "componentId": "acme.shop/button-group", "results": results }] });
         assert!(tests_record(Some(&other), &g, &c, &files, root, "teambit.defender/tester:JestTest", None).is_none());
         assert!(tests_record(None, &g, &c, &files, root, "teambit.defender/tester:JestTest", None).is_none());
+    }
+
+    /// Builds of the two kinds (own scripts, the env's) run in dependency order across them - an env-built package
+    /// before the app building itself on it, and the other way around - and a version whose dependency failed isn't
+    /// built.
+    #[test]
+    fn builds_run_in_dependency_order_across_kinds() {
+        let id = |n: &str| ComponentId { scope: "acme".into(), name: n.into() };
+        let versions: Vec<(ComponentId, String)> = ["lib", "app", "tool", "site", "other"].iter().map(|n| (id(n), format!("h-{n}"))).collect();
+        // app (own script) on lib (env); site (env) on app; tool (own script) on nothing; other (own script) on lib
+        let deps = vec![vec![], vec![0], vec![], vec![1], vec![0]];
+        let kinds = [0, 1, 1, 0, 1];
+        let mut waves: Vec<(usize, Vec<String>)> = Vec::new();
+        let r = in_dependency_order(
+            &versions,
+            &deps,
+            &kinds,
+            |kind, items, _| {
+                waves.push((kind, items.iter().map(|(i, _)| i.name.clone()).collect()));
+                let mut r = BuildReport::default();
+                for (i, _) in items {
+                    r.built.push((i.clone(), format!("{}@1.0.0", i.name)));
+                }
+                Ok((r, false))
+            },
+            |_, _| Ok(BuildReport::default()),
+        )
+        .unwrap();
+        let w = |k: usize, n: &[&str]| (k, n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(waves, vec![w(0, &["lib"]), w(1, &["app", "tool", "other"]), w(0, &["site"])]);
+        assert_eq!(r.built.len(), 5);
+        // lib fails: app, other and site (on app) aren't built; tool is
+        let mut waves: Vec<Vec<String>> = Vec::new();
+        let r = in_dependency_order(
+            &versions,
+            &deps,
+            &kinds,
+            |_, items, _| {
+                waves.push(items.iter().map(|(i, _)| i.name.clone()).collect());
+                let mut r = BuildReport::default();
+                for (i, _) in items {
+                    if i.name == "lib" {
+                        r.failed.push((i.clone(), "compile".into()));
+                    } else {
+                        r.built.push((i.clone(), String::new()));
+                    }
+                }
+                Ok((r, false))
+            },
+            |_, _| Ok(BuildReport::default()),
+        )
+        .unwrap();
+        assert_eq!(waves, vec![vec!["lib".to_string()], vec!["tool".to_string()]]);
+        let failed: Vec<(&str, &str)> = r.failed.iter().map(|(i, w)| (i.name.as_str(), w.as_str())).collect();
+        assert!(failed.contains(&("app", "not built: its dependency acme/lib failed to build")), "{failed:?}");
+        assert!(failed.contains(&("site", "not built: its dependency acme/app failed to build")), "{failed:?}");
+        assert!(failed.iter().any(|(n, _)| *n == "other") && !failed.iter().any(|(n, _)| *n == "tool"), "{failed:?}");
+    }
+
+    /// The snap/tag pipeline never runs after a wave a later wave can still fail: a failed later wave means none runs
+    /// at all; when every wave built, it runs once per kind over all its versions - inline only in the build's last
+    /// wave, holding every version of its kind after waves that all built.
+    #[test]
+    fn the_tag_pipeline_runs_once_after_every_wave_built() {
+        let id = |n: &str| ComponentId { scope: "acme".into(), name: n.into() };
+        // lib (env) <- app (own script) <- site (env)
+        let versions: Vec<(ComponentId, String)> = ["lib", "app", "site"].iter().map(|n| (id(n), format!("h-{n}"))).collect();
+        let deps = vec![vec![], vec![0], vec![1]];
+        let kinds = [0, 1, 0];
+        let names = |items: &[(ComponentId, String)]| items.iter().map(|(i, _)| i.name.clone()).collect::<Vec<_>>();
+        let build = |fail: &'static str| {
+            move |_: usize, items: &[(ComponentId, String)], inline: bool| -> Result<(BuildReport, bool)> {
+                let mut r = BuildReport::default();
+                for (i, _) in items {
+                    if i.name == fail {
+                        r.failed.push((i.clone(), "build script".into()));
+                    } else {
+                        r.built.push((i.clone(), String::new()));
+                    }
+                }
+                Ok((r, inline))
+            }
+        };
+        // app (a later wave than lib's) fails: no snap/tag pipeline at all
+        let mut finished: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut inlines: Vec<bool> = Vec::new();
+        let run = build("app");
+        let r = in_dependency_order(
+            &versions,
+            &deps,
+            &kinds,
+            |k, items, inline| {
+                inlines.push(inline);
+                run(k, items, inline)
+            },
+            |k, items| {
+                finished.push((k, names(items)));
+                Ok(BuildReport::default())
+            },
+        )
+        .unwrap();
+        assert!(finished.is_empty(), "{finished:?}");
+        assert_eq!(inlines, vec![false, false], "lib's wave isn't the last: it never deploys");
+        assert!(r.failed.iter().any(|(i, _)| i.name == "app") && r.failed.iter().any(|(i, _)| i.name == "site"), "{:?}", r.failed);
+        // all build: site's wave is the last but lib (its kind) built in an earlier one - the env kind's pipeline runs
+        // once over lib and site, the own-script kind's once over app
+        let mut finished: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut inlines: Vec<bool> = Vec::new();
+        let run = build("");
+        in_dependency_order(
+            &versions,
+            &deps,
+            &kinds,
+            |k, items, inline| {
+                inlines.push(inline);
+                run(k, items, inline)
+            },
+            |k, items| {
+                finished.push((k, names(items)));
+                Ok(BuildReport::default())
+            },
+        )
+        .unwrap();
+        assert_eq!(inlines, vec![false, false, false]);
+        assert_eq!(finished, vec![(0, vec!["lib".to_string(), "site".to_string()]), (1, vec!["app".to_string()])]);
+        // own-script lib, env app: app's wave is the last and holds every env-built version - it deploys inline
+        let kinds = [1, 0, 1];
+        let deps = vec![vec![], vec![0], vec![]];
+        let mut finished: Vec<usize> = Vec::new();
+        let mut inlines: Vec<bool> = Vec::new();
+        let run = build("");
+        in_dependency_order(
+            &versions,
+            &deps,
+            &kinds,
+            |k, items, inline| {
+                inlines.push(inline);
+                run(k, items, inline)
+            },
+            |k, _| {
+                finished.push(k);
+                Ok(BuildReport::default())
+            },
+        )
+        .unwrap();
+        assert_eq!(inlines, vec![false, true]);
+        assert_eq!(finished, vec![1], "the env kind deployed in its wave; the own-script kind's runs after");
     }
 
     /// A failed run's output tail: its last 30 lines, all of a shorter one.

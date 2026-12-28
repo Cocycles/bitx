@@ -108,6 +108,8 @@ fn a_tag_writes_pyproject_versions_and_the_pins_on_them_follow() {
     // a function added: a feature, read from the API (Python's own parser)
     let out = h.bit("tag -m parse");
     assert!(out.contains("1.2.1 → 1.3.0") && out.contains("`parse` function added"), "{out}");
+    // (Python projects only: Ripple doesn't build them - what does, said instead)
+    assert!(out.contains("Ripple doesn't build Python, Java or Rust components") && !out.contains("Ripple builds them"), "{out}");
     let money = h.read("py/money/pyproject.toml");
     assert!(money.contains("version = \"1.3.0\" # the release"), "{money}");
     let billing = h.read("py/billing/pyproject.toml");
