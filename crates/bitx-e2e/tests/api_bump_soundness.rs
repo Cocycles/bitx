@@ -703,6 +703,7 @@ const IMPLEMENTED_MAJOR: &[(&str, &str, &str)] = &[
     ("a function-typed property's parameter now optional", "run: (x: string) => void;", "run: (x?: string) => void;"),
     ("a function-typed property's unrelated shape", "run: (ctx: { a: string }) => void;", "run: (ctx: { b: number }) => void;"),
     ("a method now a property, its parameter widened", "run(x: string): void;", "run: (x: string | number) => void;"),
+    ("a generic method, neither version fitting the other", "make<T>(k: string): T;", "make<T>(k: number): T;"),
 ];
 const IMPLEMENTED_NOT_MAJOR: &[(&str, &str, &str)] = &[
     ("a generic method's parameter now a rest", "run<T>(x: T, y: string): T;", "run<T>(x: T, ...y: string[]): T;"),
@@ -714,6 +715,12 @@ const IMPLEMENTED_NOT_MAJOR: &[(&str, &str, &str)] = &[
     ("a method's parameter now optional", "run(x: string): void;", "run(x?: string): void;"),
     ("a function-typed property's parameter narrowed", "run: (x: string | number) => void;", "run: (x: string) => void;"),
     ("a function-typed property's object parameter, a member added", "run: (ctx: { a: string }) => void;", "run: (ctx: { a: string; b?: number }) => void;"),
+];
+/// (judged as tsc does, not left to review for naming a type parameter: an implementation of the old member fits -
+/// `use(p: Plugin)` may take more plugins now, a feature)
+const IMPLEMENTED_FITS: &[(&str, &str, &str)] = &[
+    ("a generic method's constraint tightened", "run<T>(x: T): void;", "run<T extends string>(x: T): void;"),
+    ("a generic method's callback taking more", "run<T>(x: T, cb: (v: string) => void): T;", "run<T>(x: T, cb: (v: string | number) => void): T;"),
 ];
 
 #[test]
@@ -727,6 +734,11 @@ fn what_a_consumer_implemented_member_receives_is_judged_as_implementations_comp
     for (what, before, after) in IMPLEMENTED_NOT_MAJOR {
         let Some((v, out)) = bump_with_typescript(&plugin_member(before), &plugin_member(after)) else { return };
         assert_ne!(v, "3.0.0", "{what}: {out}");
+    }
+    for (what, before, after) in IMPLEMENTED_FITS {
+        let Some((v, out)) = bump_with_typescript(&plugin_member(before), &plugin_member(after)) else { return };
+        assert!(v == "2.0.1" || v == "2.1.0", "{what}: {out}");
+        assert!(!out.contains("review"), "{what}: {out}");
     }
 }
 

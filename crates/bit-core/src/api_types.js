@@ -791,7 +791,10 @@ function judge(ts, item, program) {
       continue;
     }
     // it doesn't fit, but the comparison crossed types compared by identity: not a verdict
-    if (!fits && (namesTreeTypes(o) || namesTreeTypes(n))) {
+    // (not for a member consumers implement that's called: judged from their side below, by the whole member's
+    // assignability - which unifies a generic method's type parameters - and its own identity check, without them)
+    const implementedCall = owner && change.implementedBy === 'consumers' && hasCalls(o) && hasCalls(n);
+    if (!fits && !implementedCall && (namesTreeTypes(o) || namesTreeTypes(n))) {
       out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols, type parameters): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
       continue;
     }
