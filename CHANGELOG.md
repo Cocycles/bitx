@@ -27,6 +27,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
 
+### Changed
+
+- Repeat `bitx templates` runs read a cached list instead of starting Node to load the envs' templates each time
+  (about 2 s a run on slower machines). The list is kept in the workspace's `node_modules/.cache/bitx` (outside a
+  workspace, in `~/.bitx/cache/templates`) and is made again when bitx, Bit's runtime, the generator envs (their
+  installed versions; a workspace env's built files and the workspace components it imports), the workspace's
+  `teambit.generator/generator` config or the install changes. Only a successful, non-empty list is kept.
+  `BITX_NO_TEMPLATES_CACHE=1` (or `BITX_NO_CACHE=1`) skips the cache. `create` and `new` are unchanged.
+
 ### Fixed
 
 - Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
