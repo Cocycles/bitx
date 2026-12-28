@@ -35,8 +35,24 @@ upgrades, and `export` checks that env is on its scope.
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
 
+### Changed
+
+- Repeat `bitx templates` runs read a cached list instead of starting Node to load the envs' templates each time
+  (about 2 s a run on slower machines). The list is kept in the workspace's `node_modules/.cache/bitx` (outside a
+  workspace, in `~/.bitx/cache/templates`) and is made again when bitx, Bit's runtime, the generator envs (their
+  installed versions; a workspace env's built files and the workspace components it imports), the workspace's
+  `teambit.generator/generator` config or the install changes. Only a successful, non-empty list is kept.
+  `BITX_NO_TEMPLATES_CACHE=1` (or `BITX_NO_CACHE=1`) skips the cache. `create` and `new` are unchanged.
+
 ### Fixed
 
+- `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
+  (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
+  the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and
+  failed: "1 package couldn't be fetched … isn't published". This failed `lane import` and every `install` after it.
+  A snap hash asked of a registry is now always its package version, `0.0.0-<hash>`, and a package that can't be
+  fetched names what asked for it: the depending packages, components and stored dependency graphs (all of them with
+  `--verbose`).
 - Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
   the way out.
 - After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
