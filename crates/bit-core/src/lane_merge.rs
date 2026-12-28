@@ -6,7 +6,7 @@
 
 use std::fs;
 use crate::program::BIT;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
@@ -549,7 +549,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             .flat_map(|p| p.writes.iter().map(move |(rel, c)| (join_rel(&p.root_dir, rel), c.as_deref())))
             .chain(plans.iter().flat_map(|p| p.writes.iter().map(move |(rel, c)| (join_rel(&p.root_dir, rel), c.as_deref()))))
             .collect();
-        if let Err(e) = refuse_untracked_overwrites(ws, &bitmap, &co_plans) {
+        if let Err(e) = refuse_untracked_overwrites(ws, &repo, &bitmap, &co_plans) {
             let _ = std::fs::remove_dir_all(repo.path.join("last-merged"));
             return Err(e);
         }
@@ -851,18 +851,29 @@ fn join_rel(root_dir: &str, rel: &str) -> String {
 /// A merge into a package Bit doesn't version here (new in this workspace, only on another lane, or a directory the
 /// merge would create a package in that has files) stops before overwriting or deleting its files when they differ from the merge's: they
 /// are the user's, and nothing could bring them back (as checkout stops on conflicts).
-fn refuse_untracked_overwrites(ws: &Workspace, bitmap: &crate::workspace::bitmap::BitMap, plans: &[crate::checkout::Plan]) -> Result<()> {
+fn refuse_untracked_overwrites(ws: &Workspace, repo: &Repository, bitmap: &crate::workspace::bitmap::BitMap, plans: &[crate::checkout::Plan]) -> Result<()> {
     let mut clashes: Vec<String> = Vec::new();
     for p in plans {
-        // (not versioned here: new, or only on another lane - its files kept on this one are the user's)
-        let unversioned = p.new_entry || bitmap.entries.iter().find(|e| e.id() == p.id).is_some_and(|e| e.version().is_empty() || !e.is_available_on_current_lane());
+        let entry = bitmap.entries.iter().find(|e| e.id() == p.id);
+        // (not versioned here: new, or only on another lane - its files kept on this one)
+        let unversioned = p.new_entry || entry.is_some_and(|e| e.version().is_empty() || !e.is_available_on_current_lane());
         if !unversioned {
             continue;
         }
+        // a lane-only one's kept files are Bit's own when they're the version it was checked out at
+        let checked_out: HashMap<String, Vec<u8>> = entry
+            .filter(|e| !p.new_entry && !e.version().is_empty())
+            .and_then(|e| {
+                let model = ModelComponent::load(repo, &p.id).ok().flatten()?;
+                let hash = model.resolve(e.version()).unwrap_or_else(|| e.version().to_string());
+                Version::load(repo, &hash).ok().flatten()
+            })
+            .map(|v| v.files().into_iter().filter_map(|f| Some((f.relative_path.clone(), repo.load_required(&f.hash).ok()?.body))).collect())
+            .unwrap_or_default();
         for (rel, content) in &p.writes {
             let path = join_rel(&p.root_dir, rel);
             let Ok(existing) = std::fs::read(ws.root.join(&path)) else { continue };
-            if content.as_deref() != Some(existing.as_slice()) {
+            if content.as_deref() != Some(existing.as_slice()) && checked_out.get(rel) != Some(&existing) {
                 clashes.push(path);
             }
         }
@@ -872,7 +883,7 @@ fn refuse_untracked_overwrites(ws: &Workspace, bitmap: &crate::workspace::bitmap
     }
     clashes.sort();
     let shown = if clashes.len() > 8 { format!("{}\n  … +{} more", clashes[..8].join("\n  "), clashes.len() - 8) } else { clashes.join("\n  ") };
-    bail!("the merge would overwrite files of packages Bit doesn't version yet, which differ from the merged ones:\n  {shown}\nnothing was written. move them away (or commit them as a snap first), then merge again")
+    bail!("the merge would overwrite files of packages Bit doesn't version here, which differ from the merged ones and from the versions they were checked out at:\n  {shown}\nnothing was written. move them away (or snap them first), then merge again")
 }
 
 /// Into last-merged ([`WRITES`]): each file the merge writes (`writes`: workspace-relative path → its new content,

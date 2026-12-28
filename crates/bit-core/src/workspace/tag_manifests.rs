@@ -234,44 +234,102 @@ fn restore_where(scope_path: &Path, root: &Path, bitmap: &BitMap, undone: &dyn F
     Ok(out)
 }
 
-/// `now` with the tag's line changes (`before` → `after`) undone where its lines are still as the tag left them:
-/// each line of `now` matched with one of `after` (a longest common subsequence), a matched line the tag changed
-/// back to its `before`. `only` (a part of a tag: `now` with that part's version write applied, line for line): just
-/// the lines it changes. Returns the text, and the tag's changed lines that `now` no longer has as the tag wrote
-/// them (changed since: kept).
+/// `now` with the tag's line changes (`before` → `after`) undone where its lines are still as the tag left them. A
+/// line the tag changed is found in `now` by its text (indentation and a trailing comma aside) and where it is: the
+/// same enclosing section, and for a bare `version` line the same line before it (the crate in Cargo.lock, the
+/// artifact in a pom) - the line a common subsequence pairs it with, else the one line of `now` like it anywhere (a
+/// line moved since). Found, it goes back to its `before`; `only` (a part of a tag: `now` with that part's version
+/// write applied, line for line): to that write's line, where the write changes it. Returns the text, and the lines
+/// kept: the tag's changed lines not found (changed since), and for a part of the tag, the lines its write would
+/// change that aren't the tag's (a pin set since).
 fn undo_lines(before: &str, after: &str, now: &str, only: Option<&[&str]>) -> (String, Vec<String>) {
     let b: Vec<&str> = before.split_inclusive('\n').collect();
     let a: Vec<&str> = after.split_inclusive('\n').collect();
     let n: Vec<&str> = now.split_inclusive('\n').collect();
-    // the tag edits versions within lines: its before and after line up line for line
-    // (a version write edits within lines too: one that doesn't line up is left alone)
+    // the tag edits versions within lines: its before and after line up line for line (a version write too: one that
+    // doesn't line up is left alone)
     if a.len() != b.len() || only.is_some_and(|o| o.len() != n.len()) {
         return (now.to_string(), Vec::new());
     }
-    let matched = match_lines(&a, &n);
-    let mut used = vec![false; a.len()];
-    let mut out = String::with_capacity(now.len());
-    for (i, line) in n.iter().enumerate() {
-        match matched[i] {
-            Some(j) if a[j] != b[j] => {
-                used[j] = true;
-                // (a part of the tag: a line its version write leaves is another package's)
-                match only {
-                    Some(o) if o[i] != *line => out.push_str(b[j]),
-                    Some(_) => out.push_str(line),
-                    None => out.push_str(b[j]),
-                }
-            }
-            _ => out.push_str(line),
+    let changed: Vec<usize> = (0..a.len()).filter(|&j| a[j] != b[j]).collect();
+    let same = |j: usize, i: usize| norm(a[j]) == norm(n[i]) && identity(&a, j) == identity(&n, i);
+    // each changed line of the tag's: the line of now it is
+    let mut at: Vec<Option<usize>> = vec![None; a.len()];
+    let mut taken = vec![false; n.len()];
+    for (i, m) in match_lines(&a, &n).into_iter().enumerate() {
+        if let Some(j) = m.filter(|&j| a[j] != b[j] && same(j, i)) {
+            at[j] = Some(i);
+            taken[i] = true;
         }
     }
-    // what's kept: the tag's changed lines with no counterpart now (changed since); for a part of the tag, the lines
-    // its version write would change that aren't the tag's (a pin set since)
-    let kept: Vec<String> = match only {
-        None => (0..a.len()).filter(|&j| a[j] != b[j] && !used[j]).map(|j| a[j].trim().to_string()).collect(),
-        Some(o) => (0..n.len()).filter(|&i| o[i] != n[i] && !matched[i].is_some_and(|j| a[j] != b[j])).map(|i| n[i].trim().to_string()).collect(),
-    };
-    (out, kept)
+    let unfound: Vec<usize> = changed.iter().copied().filter(|&j| at[j].is_none()).collect();
+    for &j in &unfound {
+        let like: Vec<usize> = (0..n.len()).filter(|&i| !taken[i] && same(j, i)).collect();
+        // (one only: two tag lines alike can't tell which is which)
+        let twins = unfound.iter().filter(|&&k| k != j && norm(a[k]) == norm(a[j]) && identity(&a, k) == identity(&a, j)).count();
+        if like.len() == 1 && twins == 0 {
+            at[j] = Some(like[0]);
+            taken[like[0]] = true;
+        }
+    }
+    let mut lines: Vec<String> = n.iter().map(|l| l.to_string()).collect();
+    let mut kept: Vec<String> = Vec::new();
+    for &j in &changed {
+        match (at[j], only) {
+            (Some(i), Some(o)) if o[i] != n[i] => lines[i] = o[i].to_string(),
+            (Some(_), Some(_)) => {}
+            (Some(i), None) => lines[i] = adapt(b[j], a[j], n[i]),
+            (None, None) => kept.push(norm(a[j]).to_string()),
+            (None, Some(_)) => {}
+        }
+    }
+    if let Some(o) = only {
+        kept.extend((0..n.len()).filter(|&i| o[i] != n[i] && !taken[i]).map(|i| norm(n[i]).to_string()));
+    }
+    (lines.concat(), kept)
+}
+
+/// A line without its indentation, line end and trailing comma.
+fn norm(line: &str) -> &str {
+    line.trim().trim_end_matches(',').trim_end()
+}
+
+/// `before` for the tag's line `after`, as `now` has it (its indentation and trailing comma).
+fn adapt(before: &str, after: &str, now: &str) -> String {
+    if now == after {
+        return before.to_string();
+    }
+    now.replacen(norm(after), norm(before), 1)
+}
+
+/// Where a line is: its enclosing section (the nearest open `{` / `[` or `[table]` above it, nested blocks skipped)
+/// and, for a line setting a bare `version`, the line before it (what the version is of).
+fn identity(lines: &[&str], k: usize) -> (String, String) {
+    let t = norm(lines[k]);
+    let key = if t.starts_with('<') { t[1..].split(['>', ' ']).next().unwrap_or("") } else { t.split([':', '=']).next().unwrap_or("") };
+    let generic = key.trim().trim_matches(|c| c == '"' || c == '\'' || c == '{').eq_ignore_ascii_case("version");
+    let prev = if generic { lines[..k].iter().rev().map(|l| norm(l)).find(|l| !l.is_empty()).unwrap_or("").to_string() } else { String::new() };
+    let mut depth = 0usize;
+    let mut section = String::new();
+    for l in lines[..k].iter().rev() {
+        let l = norm(l);
+        if l.is_empty() {
+            continue;
+        }
+        if l.starts_with('}') || (l.starts_with(']') && !l.ends_with('[')) {
+            depth += 1;
+        } else if l.ends_with('{') || l.ends_with('[') {
+            if depth == 0 {
+                section = l.to_string();
+                break;
+            }
+            depth -= 1;
+        } else if depth == 0 && l.starts_with('[') && l.ends_with(']') {
+            section = l.to_string();
+            break;
+        }
+    }
+    (section, prev)
 }
 
 /// For each line of `n`, the line of `a` it's matched with (a longest common subsequence; the common start and end
@@ -352,6 +410,35 @@ mod tests {
         let (t, kept) = undo_lines("v = 1\npin = 1\n", "v = 2\npin = 2\n", "v = 2\npin = 0\n", None);
         assert_eq!(t, "v = 1\npin = 0\n");
         assert_eq!(kept, vec!["pin = 2".to_string()]);
+    }
+
+    #[test]
+    fn a_part_of_the_tag_keeps_another_packages_version_on_a_shared_line() {
+        // money reset, tax still tagged: the write's line, not the whole line from before the tag
+        let only = ["deps = [\"money==1.2.0\", \"tax==0.1.1\"]\n"];
+        let (t, _) = undo_lines("deps = [\"money==1.2.0\", \"tax==0.1.0\"]\n", "deps = [\"money==1.2.1\", \"tax==0.1.1\"]\n", "deps = [\"money==1.2.1\", \"tax==0.1.1\"]\n", Some(&only));
+        assert_eq!(t, "deps = [\"money==1.2.0\", \"tax==0.1.1\"]\n");
+    }
+
+    #[test]
+    fn a_version_line_with_a_twin_elsewhere_is_only_undone_in_its_place() {
+        let before = "[[package]]\nname = \"x\"\nversion = \"0.3.1\"\n\n[[package]]\nname = \"zz\"\nversion = \"0.3.2\"\n";
+        let after = "[[package]]\nname = \"x\"\nversion = \"0.3.2\"\n\n[[package]]\nname = \"zz\"\nversion = \"0.3.2\"\n";
+        // x bumped by hand since
+        let now = "[[package]]\nname = \"x\"\nversion = \"0.4.0\"\n\n[[package]]\nname = \"zz\"\nversion = \"0.3.2\"\n";
+        let (t, kept) = undo_lines(before, after, now, None);
+        assert_eq!(t, now);
+        assert_eq!(kept, vec!["version = \"0.3.2\"".to_string()]);
+    }
+
+    #[test]
+    fn a_line_moved_since_still_goes_back() {
+        let before = "{\n  \"deps\": {\n    \"a\": \"1.4.2\",\n    \"c\": \"3.0.0\"\n  }\n}\n";
+        let after = "{\n  \"deps\": {\n    \"a\": \"1.4.3\",\n    \"c\": \"3.0.1\"\n  }\n}\n";
+        let now = "{\n  \"deps\": {\n    \"c\": \"3.0.1\",\n    \"a\": \"1.4.3\"\n  }\n}\n";
+        let (t, kept) = undo_lines(before, after, now, None);
+        assert_eq!(t, "{\n  \"deps\": {\n    \"c\": \"3.0.0\",\n    \"a\": \"1.4.2\"\n  }\n}\n");
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[test]
