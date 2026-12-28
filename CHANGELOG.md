@@ -38,6 +38,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `install` no longer plans a package bare from a component's own peer context. When a component has its own
+  version of a peer, the registry packages that peer on it are planned as variants, and those variants' dependencies
+  were added to the plan wholesale. A dependency the plan had left out was planned with none of its own dependencies,
+  for example another platform's binary or an id with no planned node. Now an edge target the plan left out is taken
+  from its planned copy (the same package and version), another platform's binary and a workspace component's link
+  stay out, and anything else, along with every variant made there, goes through the same healing as other nodes, so
+  each one gets the dependencies its bit.lock entry, stored graphs or manifest declare. When the plan has no version
+  of a dependency the manifest declares, healing now plans the exact version the manifest pins if that version is
+  recorded; before, the dependency was left out. This targets the "N packages planned without a dependency they
+  declare" warning.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
