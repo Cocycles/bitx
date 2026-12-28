@@ -67,6 +67,8 @@ extern "C" fn on_interrupt(_: libc::c_int) {
         }
         return;
     }
+    // the dev servers got the same Ctrl-C: their exits aren't failures to report
+    bit_core::children::SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     // where it was, in the log
     bit_core::diag::on_signal("Ctrl-C");
     // the dev servers it started go with it (only bitx got the signal when it came from `kill`, not the terminal)
@@ -108,6 +110,7 @@ mod win_ctrl {
             eprintln!("\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next {} export records it. Ctrl-C again to leave anyway", bit_core::program::name());
             return 1; // handled: keep running
         }
+        bit_core::children::SHUTTING_DOWN.store(true, Ordering::SeqCst);
         // (its apps and dev servers got the Ctrl-C too: a moment for their exit hooks, before the job ends them with bitx)
         bit_core::children::wait_for_contained();
         0 // the default: end the process

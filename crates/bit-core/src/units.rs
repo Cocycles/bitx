@@ -180,6 +180,12 @@ pub fn python_kind(v: &toml::Value, rel: &str, importers: usize, importable: boo
     if importable && importers > 0 {
         return info(Some(LIBRARY), importers_reason(importers));
     }
+    // (a library that ships a command too - a web framework's, a test runner's - says what it is for importers: its
+    // classifiers publish its types or file it under libraries)
+    let library_classifier = v.get("project").and_then(|p| p.get("classifiers")).and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| c.as_str()).find(|c| *c == "Typing :: Typed" || c.starts_with("Topic :: Software Development :: Libraries"));
+    if let Some(c) = library_classifier.filter(|_| importable && scripts) {
+        return info(Some(LIBRARY), format!("an importable package (classifier {c}), with scripts"));
+    }
     if scripts {
         return info(Some(APP), "has scripts (project.scripts)".into());
     }
@@ -350,7 +356,10 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
         let git = git.join().ok().flatten();
         let dirs: Vec<String> = units.iter().map(|u| u.path.clone()).collect();
         let mut git_dirty: HashSet<String> = HashSet::new();
-        for p in git.iter().flat_map(|g| g.1.iter()) {
+        // (bitx's own files - workspace.jsonc, bit.lock, its local scope in .bit, its caches in node_modules - aren't
+        // the root unit's: `bitx init`, a tag or a build writing them changes no unit)
+        let own = |p: &str| crate::workspace::files::WORKSPACE_OWN_FILES.contains(&p) || ["node_modules", ".bit"].iter().any(|d| p == format!("{d}/") || p.starts_with(&format!("{d}/")));
+        for p in git.iter().flat_map(|g| g.1.iter()).filter(|p| !own(p)) {
             if let Some(d) = owner(p, &dirs) {
                 git_dirty.insert(d.clone());
             }
@@ -385,6 +394,18 @@ mod tests {
         let k = npm_kind(&pj, rel, importers);
         assert_eq!(k.manifest_type, "package");
         (k.kind, k.reason)
+    }
+
+    #[test]
+    fn a_typed_library_with_a_command_is_a_library() {
+        let kind = |src: &str, importable: bool| python_kind(&toml::from_str(src).unwrap(), ".", 0, importable).kind;
+        let typed = "[project]\nname = \"web\"\nclassifiers = [\"Typing :: Typed\"]\n\n[project.scripts]\nweb = \"web.cli:main\"\n";
+        assert_eq!(kind(typed, true), Some(LIBRARY));
+        let topic = "[project]\nname = \"web\"\nclassifiers = [\"Topic :: Software Development :: Libraries :: Python Modules\"]\n\n[project.scripts]\nweb = \"web.cli:main\"\n";
+        assert_eq!(kind(topic, true), Some(LIBRARY));
+        // a command with no such signal stays an app, and so does a typed script that isn't a package
+        assert_eq!(kind("[project]\nname = \"tool\"\n\n[project.scripts]\ntool = \"tool:main\"\n", true), Some(APP));
+        assert_eq!(kind(typed, false), Some(APP));
     }
 
     fn cargo(src: &str, rel: &str, importers: usize, lib: bool, bin: bool) -> KindInfo {

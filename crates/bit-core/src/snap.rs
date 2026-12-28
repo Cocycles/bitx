@@ -1305,7 +1305,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 }
                 let built = crate::version_builder::build(&ctx, &p.entry, &files, &hashes, &base, file_entries)?;
                 let mut v = built.value;
-                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.env.as_deref());
+                // (an env configured without a version, installed: this Version records it at the installed version)
+                if let Some(installed) = built.issues.installed_env.as_deref() {
+                    crate::version_builder::pin_installed_env(&mut v, installed);
+                }
+                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.installed_env.as_deref().or(built.issues.env.as_deref()));
                 // the resolved package tree (legacy dependenciesGraphRef): computed below, once every version is built
                 v.as_object_mut().unwrap().shift_remove("dependenciesGraphRef");
                 Ok(BuiltVersion { v, base, sources, files: files.len() })
@@ -1323,6 +1327,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // root - from what bitx install resolved, shared by every component of the snap
     if let Some(mut g) = installed {
         let t = std::time::Instant::now();
+        // (an entry pinned to a tarball on a private host is recorded with its integrity only while the workspace's
+        // configured registry publishes that integrity for its name and version - see deps_graph::portable_resolution)
+        {
+            let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+            let downloader = crate::install::registry::Downloader::new();
+            g.check_integrity_with(Box::new(move |name, version| downloader.dist_integrity(&regs, name, version).ok()));
+        }
         let in_batch: HashMap<ComponentId, usize> = preps.iter().enumerate().filter(|(_, p)| !p.s.pending_delete).map(|(i, p)| (p.s.id.clone(), i)).collect();
         let entries: Vec<&crate::workspace::BitMapEntry> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
         // every workspace component's Version: the one built here, else the one checked out
@@ -1407,6 +1418,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             }
         }
         crate::progress::log(&format!("snap: {n} dependencies graphs in {:?}", t.elapsed()));
+        // (said once: what the graphs leave for importers to resolve from their own registry)
+        let unportable = g.unportable();
+        if !unportable.is_empty() {
+            let more = unportable.len().saturating_sub(5);
+            let list = unportable.iter().take(5).cloned().collect::<Vec<_>>().join("; ") + &if more > 0 { format!("; + {more} more") } else { String::new() };
+            eprintln!(" ⚠ dependency graphs recorded without these packages' source (importers resolve them from their registry): {list}");
+        }
     }
     // crates, Python projects: each version's dependency graph, read from its language's own lock (uv.lock,
     // Cargo.lock - the tool's source of truth) - in bitx's own schema, which legacy Bit skips
@@ -2035,6 +2053,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             };
             s
         });
+        // an env component's answer for the components on it (its build tasks, dev patterns, package.json props...),
+        // stored on its Version so their snaps read it instead of asking the env in Bit's runtime (a fresh CI runner
+        // has nothing cached); left out when it isn't known for the env's build as installed
+        let env_stored = env_component
+            .then(|| {
+                let envs = so_far["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT)));
+                let parent = envs.map(|e| e["data"][crate::env_aspects::STORED_ENV_DATA].clone()).unwrap_or(Value::Null);
+                crate::env_aspects::env_data_to_store(&ws.root, &p.s.id.to_string(), &parent)
+            })
+            .flatten();
         // an env component's env.jsonc as recorded (legacy calculateEnvManifest); one that extends another env
         // keeps the merged manifest it had
         // (resolved: what it `extends` merged in, legacy recursivelyMergeWithParentManifest)
@@ -2145,6 +2173,15 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         e["data"]["resolvedEnvJsonc"] = j.clone();
                     }
                 }
+                if ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT) {
+                    if let Some(d) = e["data"].as_object_mut() {
+                        // (last: what legacy records keeps its place; a base's entry not for this build goes)
+                        d.shift_remove(crate::env_aspects::STORED_ENV_DATA);
+                        if let Some(stored) = &env_stored {
+                            d.insert(crate::env_aspects::STORED_ENV_DATA.into(), stored.clone());
+                        }
+                    }
+                }
             }
         }
         // never silently: a version of a component on a non-core env without the env's package.json props (`type:
@@ -2158,7 +2195,14 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 ));
             }
         }
-        txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &reorder_version(v))?);
+        // a Version bit.cloud would refuse to store (legacy's validateVersionInstance - e.g. a custom env configured
+        // without a version): bit.cloud finds it only when it persists the export it queued, holding the scope's
+        // export queue - so it's never written (nothing is, yet)
+        let v = reorder_version(v);
+        if let Err(errors) = crate::version_validator::validate_version(&v, &p.hash, Some(crate::version_validator::Of { id: &p.s.id.to_string(), version: &p.name })) {
+            bail!("{}", invalid_version_message(&p.s.id, &v, &errors, if tagging.is_some() { "tag" } else { "snap" }));
+        }
+        txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &v)?);
 
         // .bitmap points at the snap (or tag); the lane head moves
         for be in bitmap.entries.iter_mut().filter(|e| e.id() == p.s.id) {
@@ -2264,7 +2308,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 log.insert("date".into(), now_ms().into());
                 o.insert("log".into(), Value::Object(log));
                 let nh = random_hash();
-                txn.object(RawObject::json(ObjectType::Version, nh.clone(), &reorder_version(val))?);
+                let val = reorder_version(val);
+                if let Err(errors) = crate::version_validator::validate_version(&val, &nh, Some(crate::version_validator::Of { id: hid, version: &nh })) {
+                    bail!("the lane's {hid} (snapped again on top of what was snapped) would get a version bit.cloud refuses to store, so nothing was snapped:\n{}", crate::version_validator::bullet_list(&errors, "  "));
+                }
+                txn.object(RawObject::json(ObjectType::Version, nh.clone(), &val)?);
                 new_heads.insert(hid.clone(), nh.clone());
                 cascaded.push((hid.clone(), nh.clone(), hh.clone()));
                 *hh = nh;
@@ -3247,7 +3295,8 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
     if configured == recorded {
         return;
     }
-    // the env with the version its extension entry pins (a custom env), else as configured (a core env)
+    // the env with the version its extension entry pins (a custom env), else the version the config resolved to (an
+    // installed env configured without one, at its installed version), else as configured (a core env)
     let env = exts
         .iter()
         .find_map(|e| {
@@ -3256,6 +3305,7 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
                 .then(|| x["version"].as_str().map(|ver| format!("{configured}@{ver}")))
                 .flatten()
         })
+        .or_else(|| calculated.filter(|c| c.contains('@') && bare(c) == configured).map(String::from))
         .unwrap_or_else(|| configured.clone());
     // an exported env is asked the way the snap asks envs (the batch probe, which loads it as the workspace does) before
     // its data is read; one at a time, so components realigned to the same env share one answer
@@ -3876,6 +3926,28 @@ mod version_order_tests {
     }
 }
 
+/// The new Version `v` of `id` that bit.cloud would refuse to store ([`crate::version_validator`]): each failure, and
+/// how to fix it where it's known (`verb`: snap or tag).
+pub(crate) fn invalid_version_message(id: &ComponentId, v: &Value, errors: &[String], verb: &str) -> String {
+    let done = if verb == "tag" { "tagged" } else { "snapped" };
+    format!(
+        "{id} can't be {done}: bit.cloud would refuse to store its new version, so nothing was {done}:\n{}\n  {}",
+        crate::version_validator::bullet_list(errors, "  "),
+        fix_hint(id, v, &format!("then {verb} again"))
+    )
+}
+
+/// How to fix an invalid Version of `id` (`then`: what to do after): an aspect recorded without a version is pinned
+/// where it's configured; anything else is fixed in the component or its configuration.
+pub(crate) fn fix_hint(id: &ComponentId, v: &Value, then: &str) -> String {
+    match crate::version_validator::unversioned_aspects(v).first() {
+        Some(aspect) => format!(
+            "Pin the version where it's configured (.bitmap, component.json or workspace.jsonc variants): for an env, `{BIT} env set {id} {aspect}` sets it at its latest version (or `{aspect}@<version>`); for another aspect, `{BIT} aspect set {id} {aspect}@<version>`; {then}."
+        ),
+        None => format!("Fix what's listed in the component's files or its configuration (.bitmap, component.json or workspace.jsonc), {then}."),
+    }
+}
+
 #[allow(dead_code)]
 fn ensure(cond: bool, msg: &str) -> Result<()> {
     if !cond {
@@ -3902,7 +3974,7 @@ pub(crate) fn blocking_issues_message(blocked: &[(ComponentId, Vec<(&'static str
             let description = if description == "issue" { *t } else { description };
             let noun = match *t {
                 "MissingPackagesDependenciesOnFs" | "MissingManuallyConfiguredPackages" => "packages",
-                "NonLoadedEnv" | "MultipleEnvs" | "RemovedEnv" => "envs",
+                "NonLoadedEnv" | "ExternalEnvWithoutVersion" | "MultipleEnvs" | "RemovedEnv" => "envs",
                 _ => "",
             };
             match data.len() {

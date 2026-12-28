@@ -171,6 +171,9 @@ pub(crate) fn latest_on_remote(ws: &Workspace, remote: &crate::remote::Remote, i
     crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(id)).ok()?;
     let m = ModelComponent::load(&repo, id).ok().flatten()?;
     let head = m.head()?;
+    // (Bit's runtime loads the aspect at this version from the local scope, its files with it: a Version an older bitx
+    // left there without them gets them now)
+    let _ = crate::checkout::fetch_version(&repo, remote, id, &head);
     Some(m.tag_of(&head).unwrap_or(head))
 }
 

@@ -654,6 +654,18 @@ pub fn variant_aspect_config(workspace_config: &Value, id: &ComponentId, root_di
 /// `*` (everything, least specific), `{glob}` matched against the component name without its scope
 /// (`*` within one namespace level, `**` across: `{*/**}` = names with a namespace), or a directory the
 /// rootDir is inside of.
+/// Whether workspace.jsonc's variants configure an env for the component at `root_dir` - one aimed at it, not the
+/// catch-all `*` (which sets the JavaScript default and never meant a crate or a Python project): the envs aspect, or
+/// an env configured by its own id (legacy's findFirstEnv: a key that's one of Bit's core envs).
+pub(crate) fn variant_sets_env(workspace_config: &Value, id: &ComponentId, root_dir: &str) -> bool {
+    let Some(variants) = workspace_config["teambit.workspace/variants"].as_object() else { return false };
+    variants.iter().any(|(pattern, cfg)| {
+        pattern.trim() != "*"
+            && variant_specificity(pattern, id, root_dir).is_some()
+            && cfg.as_object().is_some_and(|c| c.keys().any(|k| k == ENVS_ASPECT || crate::env_policy::is_core_env(k)))
+    })
+}
+
 fn variant_specificity(pattern: &str, id: &ComponentId, root_dir: &str) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut excluded = false;
@@ -756,6 +768,26 @@ fn globset_of<'a>(patterns: impl Iterator<Item = &'a str>) -> GlobSet {
         }
     }
     b.build().unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap())
+}
+
+/// A core env's test file patterns (`**/test_*.py`, `src/test/**/Test*.java`), as its own test tool reads them: a
+/// `*` stays within one path segment - `tests/test_apps/app.py` is no test file, only a file in a folder named like
+/// one.
+pub fn strict_globset(patterns: &[String]) -> DevGlobs {
+    let set = |ps: Vec<&str>| {
+        let mut b = GlobSetBuilder::new();
+        for p in ps {
+            for e in expand_extglob(p) {
+                if let Ok(g) = globset::GlobBuilder::new(&e).literal_separator(true).build() {
+                    b.add(g);
+                }
+            }
+        }
+        b.build().unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap())
+    };
+    let include = set(patterns.iter().filter(|p| !p.starts_with('!')).map(String::as_str).collect());
+    let exclude = set(patterns.iter().filter_map(|p| p.strip_prefix('!')).collect());
+    DevGlobs { groups: vec![(include, exclude)] }
 }
 
 /// One group of patterns.
@@ -917,6 +949,12 @@ pub struct FsIssues {
     /// envs a lower-priority config source still carries after a higher one set another env (legacy's
     /// filterEnvsFromExtensionsIfNeeded): their extension entries leave the Version
     pub dropped_envs: BTreeSet<String>,
+    /// the env configured now, external (neither core nor a workspace component) and without a version from any
+    /// source: legacy's ExternalEnvWithoutVersion, a snap blocker
+    pub env_without_version: Option<String>,
+    /// that env when it's installed: `id@<installed version>`, what a Version made now records (`env` keeps it as
+    /// configured, for everything the workspace keys by it)
+    pub installed_env: Option<String>,
     /// (file, specifier, classification) for debugging
     pub trace: Vec<(String, String, String)>,
     pub missing_packages: BTreeSet<String>,
@@ -1300,10 +1338,43 @@ pub fn from_filesystem(
         .or_else(|| model.env());
     // a workspace env is at its .bitmap version (as loaded before a snap makes its new one), else as configured
     let ws_env_version = |e: &str| ctx.bitmap_versions.get(&ctx.parse_id(e).0).cloned().filter(|v| !v.is_empty());
-    issues.env = env_id.as_ref().map(|e| match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())) {
-        Some(v) => format!("{e}@{v}"),
-        None => e.clone(),
+    // (the envs aspect's `env` may name the version itself: `{ "env": "org.envs/my-env@1.0.0" }`)
+    let configured_env = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).map(String::from);
+    let configured_env_version = configured_env.as_deref().and_then(|s| s.split_once('@')).map(|(_, v)| v.to_string()).filter(|v| !v.is_empty());
+    issues.env = env_id.as_ref().map(|e| match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())).or(configured_env_version) {
+        Some(v) if !e.contains('@') => format!("{e}@{v}"),
+        _ => e.clone(),
     });
+    // the env configured now (the envs aspect, or an env aspect key), external (neither core nor a workspace component),
+    // with no version from any source
+    let unversioned_env = issues.env.as_deref().filter(|e| {
+        !e.contains('@')
+            && (configured_env.is_some() || final_ext.contains_key(*e))
+            && !crate::env_policy::is_core_env(e)
+            && !is_core_aspect_id(e)
+            && !ctx.components.contains_key(&ctx.parse_id(e).0)
+    });
+    // installed, it loads (legacy loads it from its package, the package.json's componentId, and registers it at that
+    // version): a Version made now records it at the installed version (`installed_env`). Only the snap reads that -
+    // what the workspace keys by the env (start's preview servers, the env-data cache, install's env roots) keeps the
+    // env as configured
+    let installed_version = |e: &str| -> Option<String> {
+        let cid = ctx.parse_id(e).0;
+        let pj = ctx.package_json(&comp_dir, &component_package_name(&cid))?;
+        let same = pj["componentId"]["scope"].as_str().is_none_or(|s| s == cid.scope) && pj["componentId"]["name"].as_str().is_none_or(|n| n == cid.name);
+        same.then(|| pj["componentId"]["version"].as_str().or(pj["version"].as_str()).filter(|v| !v.is_empty()).map(String::from)).flatten()
+    };
+    issues.installed_env = unversioned_env.and_then(|e| Some(format!("{e}@{}", installed_version(e)?)));
+    // (the Version records the env's own entry at that version: compared at it too, else it reads as modified after)
+    if let Some((env, v)) = issues.installed_env.as_deref().and_then(|e| e.split_once('@')) {
+        if final_ext.get(env).is_some_and(|(_, ver)| ver.is_none()) && c.extension_dependencies.remove(env) {
+            c.extension_dependencies.insert(format!("{env}@{v}"));
+        }
+    }
+    // legacy's ExternalEnvWithoutVersion (a snap blocker): that env, installed nowhere - `"env": "org.envs/my-env"` in
+    // variants or component.json, a `.bitmap` key without its `@version`. Its Version would record the env without a
+    // version, which bit.cloud refuses (only after queuing the export)
+    issues.env_without_version = unversioned_env.filter(|_| issues.installed_env.is_none()).map(String::from);
     // the env's env.jsonc `patterns` (a workspace env's, or the installed env's) make dev files as they are now:
     // legacy reads the env's current manifest, its groups replacing the ones the version recorded
     if let Some((env, named)) = issues.env.as_deref().and_then(|e| Some((e, env_jsonc_named_patterns_of(ctx, e)?))) {
@@ -1410,8 +1481,12 @@ pub fn from_filesystem(
             && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_none();
         default_applies.then(|| "teambit.harmony/node".to_string())
     });
-    match policy_env.as_deref().and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
+    // a crate, a Python project, a Java module: its manifest says what it depends on - an npm env's policy (a crate
+    // tagged before core envs had versions records the Node env: its `@types/jest`, `@types/node`) isn't its
+    let toolchain_built = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some() && !entry.is_workspace_root();
+    match policy_env.as_deref().filter(|_| !toolchain_built).and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
         Some(entries) => policy.extend(entries),
+        None if toolchain_built => {}
         None => policy.extend(stored.iter().filter(|p| p.source == "env").cloned()),
     }
     // other recorded sources (slots, root policy…) are kept as stored

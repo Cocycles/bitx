@@ -1217,10 +1217,15 @@ fn branch_name() -> Result<String> {
     Ok(current)
 }
 
-/// legacy's lane id for a branch: `<defaultScope>/<branch>`, `/` and `.` as `-`, lower case.
+/// legacy's lane id for a branch: `<defaultScope>/<branch>`, `/` and `.` as `-`, lower case. A defaultScope that's
+/// missing or bitx init's placeholder gives way to the one scope of the components in .bitmap (said once).
 fn lane_for_branch(ws: &Workspace, branch: &str) -> Result<String> {
-    let scope = ws.default_scope()?.ok_or_else(|| anyhow!("the workspace has no defaultScope (workspace.jsonc) to name the lane in"))?;
-    Ok(format!("{scope}/{}", branch.replace(['/', '.'], "-").to_lowercase()))
+    let found = ws.work_scope()?.ok_or_else(|| anyhow!("the workspace has no defaultScope (workspace.jsonc) to name the lane in"))?;
+    if let Some(note) = found.note() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!(" ⚠ {note}"));
+    }
+    Ok(format!("{}/{}", found.scope(), branch.replace(['/', '.'], "-").to_lowercase()))
 }
 
 /// The last commit's message: subject, and the body after a blank line.
@@ -1474,7 +1479,7 @@ fn build_in_ci(st: &Style, sum: &mut Summary, versions: &[(bit_core::models::Com
     }
     sum.phase("build");
     section(st, "🔨 Building in this CI job (--build)");
-    let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose, script_tested: Vec::new() };
+    let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose, script_tested: Vec::new(), load_component_aspects: false };
     let opts = bit_core::local_build::BuildOptions { pipeline: Some(pipeline), env_compiler: false, env_tasks: Default::default() };
     let r = crate::remote_cmds::run_local_build(&ws()?, st, versions, &opts, !b.ignore_build_errors)?;
     let failed = r.failed.len();
@@ -1855,6 +1860,22 @@ fn archive_lane(st: &Style, lane: &LaneId) -> Result<bool> {
     Ok(removed.iter().any(|r| *r == lane.to_string()))
 }
 
+/// A dry run's check of what the export would refuse for certain: components whose env isn't on its scope (the
+/// export's own dry run; whatever else it reports is the real run's to settle - a remote lane replaced first).
+fn dry_run_env_check(st: &Style) -> Result<()> {
+    match bit_core::export::export_with(&ws()?, &Remote::new(), &bit_core::export::ExportOptions { dry_run: true, ..Default::default() }) {
+        Err(e) if e.downcast_ref::<bit_core::export::EnvsNotOnScope>().is_some() => Err(e),
+        Err(e) => {
+            note(st, &format!("dry-run: the export's own dry run didn't finish ({e:#}) - not checked here"));
+            Ok(())
+        }
+        Ok(_) => {
+            println!(" {} dry-run: every env the export needs is on its scope", st.green("✓"));
+            Ok(())
+        }
+    }
+}
+
 /// Back to the lane (or main) the workspace was on, unless `--skip-cleanup`. Whether it switched.
 fn restore(st: &Style, original: Option<&LaneId>, skip_cleanup: bool) -> bool {
     section(st, "🔄 Cleanup");
@@ -1935,10 +1956,11 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export, lane deletion and rename", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
         note(st, &format!("temporary lane {temp_id} kept for debugging - remove it with: {BIT} lane remove {temp_id} --silent"));
         sum.phase("cleanup");
         restore(st, original, opts.skip_cleanup);
-        return Ok(());
+        return checked;
     }
     sum.phase("export");
     section(st, "🔄 Finalizing Lane");
@@ -2053,6 +2075,12 @@ fn pr_reusing_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions, o
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
+        if checked.is_err() {
+            sum.phase("cleanup");
+            restore(st, original, opts.skip_cleanup);
+            return checked;
+        }
     } else {
         if let Some(m) = &opts.mirror {
             mark_mirrored(st, lane, m)?;
@@ -2177,9 +2205,10 @@ fn pr_resetting_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping the remote lane's replacement and the export", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
         sum.phase("cleanup");
         restore(st, original, opts.skip_cleanup);
-        return Ok(());
+        return checked;
     }
     mark_mirrored(st, lane, target)?;
     sum.phase("export");
@@ -3094,7 +3123,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
         let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = sum.api.iter().filter(|(_, (b, _))| *b != "patch").map(|(id, _)| bit_core::models::ComponentId::parse_scoped(id).0).collect();
         if opts.auto_release.is_none() && !soft_tagged && !api_changed.is_empty() {
-            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed));
+            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed), None);
             for (id, c) in &dependents {
                 let bump = bit_core::api::bump(c);
                 // (a type TypeScript couldn't compare across the versions: nothing to show changed - a patch, said)
@@ -3581,7 +3610,10 @@ fn lane_releasable(lane: &LaneId, released: &std::collections::HashMap<String, S
     };
     let Some((_, comps)) = lanes.into_iter().find(|(id, _)| id.name == lane.name) else { return Ok(None) };
     let w = ws()?;
-    let own = w.default_scope()?.unwrap_or_default();
+    let own = match w.work_scope() {
+        Ok(Some(s)) => s.scope().to_string(),
+        _ => w.default_scope()?.unwrap_or_default(),
+    };
     let foreign: Vec<_> = comps.into_iter().filter(|(id, _)| id.scope != own && !released.contains_key(&id.to_string())).collect();
     if foreign.is_empty() {
         return Ok(None);

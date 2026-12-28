@@ -3,7 +3,7 @@
 //! with the React env's tools built from Bit's runtime. Envs the host can't load (not installed, not built) are
 //! returned as unsupported, with why.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use crate::program::BIT;
 
 use anyhow::Result;
@@ -84,10 +84,144 @@ fn react_from_runtime() -> Option<std::path::PathBuf> {
     crate::compile::find_package_version(&nm, "@teambit/react", "")
 }
 
-/// Components per env-host job (lint and format)
+/// Components per env-host job (lint and format), at most
 const BATCH: usize = 40;
+/// ... and at least, when an env's components are split over the hosts: a host lints a batch of 8 about as fast per
+/// component as one of 40 (each batch's TypeScript program is over its own files), so smaller batches cost little
+const MIN_BATCH: usize = 8;
 /// An env host whose heap grew past this (bytes) is replaced by a fresh one before the next job
 const HOST_HEAP_LIMIT: u64 = 3 << 30;
+/// Env hosts linting/formatting side by side by default, at most: each linter can hold a TypeScript program of a few GB
+const MAX_HOSTS: usize = 8;
+
+/// What an env needs from the env hosts: the job base its batches share (`envId`, `envMain`…), its components' cached
+/// results, and its batches (indices into the jobs) - or why its env can't run here, for these components
+struct EnvPlan {
+    env_id: String,
+    ver: String,
+    base: Value,
+    unsupported: Option<(Vec<ComponentId>, String)>,
+    hits: Vec<Value>,
+    /// component → its cache key (the components linted, not reused)
+    keys: HashMap<String, String>,
+    jobs: std::ops::Range<usize>,
+}
+
+/// One batch of an env's components for an env host (`env`: the plan's index)
+struct Job {
+    env: usize,
+    ids: Vec<ComponentId>,
+    components: Vec<Value>,
+    /// the batch's files: the bigger batches start first
+    files: usize,
+}
+
+/// A host request a job made: the host's answer, or (its components, why the host couldn't answer)
+enum Answer {
+    Done(Value),
+    Failed(Vec<ComponentId>, String),
+}
+
+/// How many env hosts run the jobs: `BITX_LINT_JOBS`, else half the cores up to [`MAX_HOSTS`] and one per
+/// [`HOST_HEAP_LIMIT`] of the machine's memory (the jobs decide how many of them start)
+fn host_limit() -> usize {
+    let configured = std::env::var("BITX_LINT_JOBS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0);
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let by_memory = physical_memory().map_or(MAX_HOSTS, |m| (m / HOST_HEAP_LIMIT) as usize);
+    configured.unwrap_or((cores / 2).min(by_memory).clamp(1, MAX_HOSTS))
+}
+
+/// The batch size for an env's `n` components with `hosts` env hosts: spread over the hosts (an env of 120 components
+/// in 3 batches of 40 kept 3 hosts busy while the rest waited), between [`MIN_BATCH`] and [`BATCH`]
+fn batch_size(n: usize, hosts: usize) -> usize {
+    n.div_ceil(hosts.max(1)).clamp(MIN_BATCH, BATCH)
+}
+
+/// The machine's memory in bytes (None: unknown, as on Windows)
+fn physical_memory() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf only reads system configuration values
+        let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The jobs in up to `hosts` env hosts side by side, each host taking the next job off a shared queue (the biggest
+/// first); every job's answers in its slot, so where a job ran never changes the report. A host is a Node process of
+/// its own: one job failing, or bringing its host down, leaves the others' answers as they are.
+fn run_jobs(plans: &[EnvPlan], jobs: &[Job], tool: &Tool, hosts: usize) -> Vec<Vec<Answer>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by_key(|&j| std::cmp::Reverse(jobs[j].files));
+    let hosts = hosts.min(jobs.len()).max(1);
+    if !jobs.is_empty() {
+        crate::progress::log(&format!("defender: {} batches of {} envs in {hosts} env hosts", jobs.len(), plans.iter().filter(|p| !p.jobs.is_empty()).count()));
+    }
+    let next = AtomicUsize::new(0);
+    let done: std::sync::Mutex<Vec<Vec<Answer>>> = std::sync::Mutex::new((0..jobs.len()).map(|_| Vec::new()).collect());
+    std::thread::scope(|sc| {
+        for _ in 0..hosts {
+            sc.spawn(|| {
+                let host = EnvHost::new();
+                while let Some(&j) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let answers = run_job(&host, &plans[jobs[j].env].base, tool, &jobs[j]);
+                    done.lock().unwrap()[j] = answers;
+                }
+            });
+        }
+    });
+    done.into_inner().unwrap()
+}
+
+/// One job in `host`: its answers in order - a batch that brings the host down (out of memory) is retried in halves,
+/// down to single components
+fn run_job(host: &EnvHost, base: &Value, tool: &Tool, job: &Job) -> Vec<Answer> {
+    let mut answers = Vec::new();
+    let mut queue = vec![0..job.ids.len()];
+    while let Some(range) = queue.pop() {
+        let mut request = base.clone();
+        request["components"] = json!(job.components[range.clone()]);
+        match tool {
+            Tool::Lint { fix, fix_types } => {
+                request["type"] = "lint".into();
+                request["fix"] = (*fix).into();
+                request["fixTypes"] = json!(fix_types);
+            }
+            Tool::Format { check } => {
+                request["type"] = "format".into();
+                request["check"] = (*check).into();
+            }
+        }
+        match host.call(request) {
+            Ok(r) => {
+                // linters keep TypeScript programs cached: a host grown past the limit is replaced before the next job
+                // and so is one an env failed in: Node keeps a module that failed to load (an ES module half-linked),
+                // and the next env requiring it would fail on that instead of on its own ("not yet fully loaded")
+                let failed = r["errors"].as_array().is_some_and(|e| !e.is_empty());
+                if failed || r["heapUsed"].as_u64().is_some_and(|h| h > HOST_HEAP_LIMIT) {
+                    host.restart();
+                }
+                answers.push(Answer::Done(r));
+            }
+            Err(e) => {
+                let why = format!("{e:#}").lines().next().unwrap_or_default().to_string();
+                if why == "the env host exited" && range.len() > 1 {
+                    let mid = range.start + range.len() / 2;
+                    queue.push(mid..range.end);
+                    queue.push(range.start..mid);
+                    continue;
+                }
+                answers.push(Answer::Failed(job.ids[range].to_vec(), why));
+            }
+        }
+    }
+    answers
+}
 
 /// Core envs whose linter and formatter are ReactEnv's (react itself, and node/aspect/env merged with it)
 const CORE_REACT_FAMILY: &[&str] = &["teambit.react/react", "teambit.harmony/node", "teambit.harmony/aspect", "teambit.envs/env"];
@@ -156,18 +290,17 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
         let env = env.unwrap_or_else(|| ("teambit.harmony/node".into(), String::new()));
         by_env.entry(env).or_default().push((id, dir));
     }
-    let host = EnvHost::new();
     // lint results kept per component (crate::task_cache): the env host lints the components whose inputs changed
     let mut cache = match tool {
         Tool::Lint { fix: false, .. } => crate::task_cache::LintCache::new(ws),
         _ => None,
     };
+    // first what each env needs (its env, the cached results, its batches), then the batches in env hosts side by
+    // side, then their answers merged in the envs' order - the report reads as if the batches ran one after another
+    let mut plans: Vec<EnvPlan> = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
+    let hosts = host_limit();
     for ((env_id, ver), comps) in by_env {
-        let unsupported = |why: String, report: &mut DefenderReport| {
-            for (id, _) in &comps {
-                report.unsupported.push((id.clone(), env_id.clone(), why.clone()));
-            }
-        };
         let Some(tools_env) = core_env_tools(&env_id) else {
             continue;
         };
@@ -177,11 +310,12 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
                 b
             }
             Err(why) => {
-                unsupported(why, &mut report);
+                plans.push(EnvPlan { env_id, ver, base: Value::Null, unsupported: Some((comps.into_iter().map(|(id, _)| id).collect(), why)), hits: Vec::new(), keys: HashMap::new(), jobs: 0..0 });
                 continue;
             }
         };
-        let mut keys: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut keys: HashMap<String, String> = HashMap::new();
+        let mut hits_kept = Vec::new();
         let comps = match cache.as_mut() {
             Some(cache) => {
                 let env_key = json!({ "env": base, "version": ver });
@@ -196,69 +330,66 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
                         }
                     }
                 }
-                if let Some(first) = hits.first() {
-                    let total_keys: Vec<String> = first["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-                    report.env_totals.push(Value::Object(crate::task_cache::lint_totals(hits.iter().map(|h| &h["row"]["legacy"]), &total_keys)));
-                    for h in &hits {
-                        report.results.push(component_result(&h["row"], &env_id, &ver, h["buildLints"].as_bool()));
-                    }
+                if !hits.is_empty() {
                     crate::progress::log(&format!("lint {env_id}: {} of {} components' results reused", hits.len(), hits.len() + missed.len()));
                 }
+                hits_kept = hits;
                 missed
             }
             None => comps,
         };
         // in batches: a type-aware linter loads a TypeScript program over every file it gets, and an env's whole set
         // of components at once can outgrow Node's heap (legacy runs out of memory on bit-cloud)
-        // a batch that brings the host down (out of memory) is retried in halves, down to single components
-        let mut queue: Vec<&[(ComponentId, String)]> = comps.chunks(BATCH).rev().collect();
-        while let Some(batch) = queue.pop() {
-            let mut components = Vec::new();
+        let first_job = jobs.len();
+        for batch in comps.chunks(batch_size(comps.len(), hosts)) {
+            let mut job = Job { env: plans.len(), ids: Vec::new(), components: Vec::new(), files: 0 };
             for (id, root_dir) in batch {
                 let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&format!("{root_dir}/"))).cloned().collect();
                 let files = crate::workspace::files::component_files(&ignore, root_dir, &nested)?;
-                components.push(json!({
+                job.files += files.len();
+                job.ids.push(id.clone());
+                job.components.push(json!({
                     "id": id.to_string(),
                     "dir": root_dir,
                     "files": files.iter().map(|f| json!({ "path": f.abs, "relative": f.relative_path })).collect::<Vec<_>>(),
                 }));
             }
-            let mut job = base.clone();
-            job["components"] = json!(components);
-            match tool {
-                Tool::Lint { fix, fix_types } => {
-                    job["type"] = "lint".into();
-                    job["fix"] = (*fix).into();
-                    job["fixTypes"] = json!(fix_types);
-                }
-                Tool::Format { check } => {
-                    job["type"] = "format".into();
-                    job["check"] = (*check).into();
-                }
+            jobs.push(job);
+        }
+        plans.push(EnvPlan { env_id, ver, base, unsupported: None, hits: hits_kept, keys, jobs: first_job..jobs.len() });
+    }
+    // (the links each host's start heals, healed before the hosts start together: one would start while another heals)
+    if !jobs.is_empty() {
+        crate::install::heal_runtime_links(&ws.root);
+    }
+    let answers = run_jobs(&plans, &jobs, tool, hosts);
+    // merged in the envs' order, each env's cached results first, then its batches' in turn
+    for plan in &plans {
+        let (env_id, ver) = (&plan.env_id, &plan.ver);
+        if let Some((ids, why)) = &plan.unsupported {
+            for id in ids {
+                report.unsupported.push((id.clone(), env_id.clone(), why.clone()));
             }
-            let r = match host.call(job) {
-                Ok(r) => r,
-                Err(e) => {
-                    let why = format!("{e:#}").lines().next().unwrap_or_default().to_string();
-                    if why == "the env host exited" && batch.len() > 1 {
-                        let (a, b) = batch.split_at(batch.len() / 2);
-                        queue.push(b);
-                        queue.push(a);
-                        continue;
-                    }
-                    for (id, _) in batch {
+            continue;
+        }
+        if let Some(first) = plan.hits.first() {
+            let total_keys: Vec<String> = first["keys"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            report.env_totals.push(Value::Object(crate::task_cache::lint_totals(plan.hits.iter().map(|h| &h["row"]["legacy"]), &total_keys)));
+            for h in &plan.hits {
+                report.results.push(component_result(&h["row"], env_id, ver, h["buildLints"].as_bool()));
+            }
+        }
+        for answer in plan.jobs.clone().flat_map(|j| &answers[j]) {
+            let r = match answer {
+                Answer::Done(r) => r,
+                Answer::Failed(ids, why) => {
+                    for id in ids {
                         report.unsupported.push((id.clone(), env_id.clone(), why.clone()));
                     }
                     continue;
                 }
             };
-            // linters keep TypeScript programs cached: a host grown past the limit is replaced before the next job
-            // and so is one an env failed in: Node keeps a module that failed to load (an ES module half-linked), and
-            // the next env requiring it would fail on that instead of on its own ("not yet fully loaded")
             let failed = r["errors"].as_array().is_some_and(|e| !e.is_empty());
-            if failed || r["heapUsed"].as_u64().is_some_and(|h| h > HOST_HEAP_LIMIT) {
-                host.restart();
-            }
             for (e, m) in r["errors"].as_array().into_iter().flatten().zip(r["messages"].as_array().into_iter().flatten()) {
                 report.errors.push(e.clone());
                 report.error_messages.push((env_id.clone(), m.as_str().unwrap_or_default().to_string()));
@@ -273,14 +404,14 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
                 let total_keys: Vec<String> = r["totals"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
                 if Value::Object(crate::task_cache::lint_totals(rows.iter().map(|x| &x["legacy"]), &total_keys)) == r["totals"] {
                     for x in rows {
-                        if let Some(key) = x["id"].as_str().and_then(|id| keys.get(id)) {
+                        if let Some(key) = x["id"].as_str().and_then(|id| plan.keys.get(id)) {
                             cache.put(x["id"].as_str().unwrap_or_default(), key, &json!({ "row": x, "keys": total_keys, "buildLints": r["buildLints"] }));
                         }
                     }
                 }
             }
             for x in r["results"].as_array().into_iter().flatten() {
-                report.results.push(component_result(x, &env_id, &ver, r["buildLints"].as_bool()));
+                report.results.push(component_result(x, env_id, ver, r["buildLints"].as_bool()));
             }
         }
     }
@@ -379,4 +510,21 @@ pub(crate) fn env_job_base(ws: &Workspace, nm: &std::path::Path, bitmap: &crate:
         job["aspectEnvDir"] = json!(d);
     }
     Ok(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// one host: batches of 40, as before hosts ran side by side; more hosts: an env's components spread over them,
+    /// in batches of 8 to 40
+    #[test]
+    fn batches_spread_an_envs_components_over_the_hosts() {
+        assert_eq!(batch_size(130, 1), 40);
+        assert_eq!(batch_size(130, 4), 33);
+        assert_eq!(batch_size(130, 8), 17);
+        assert_eq!(batch_size(20, 8), 8);
+        assert_eq!(batch_size(3, 8), 8);
+        assert_eq!(batch_size(1000, 8), 40);
+    }
 }

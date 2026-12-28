@@ -16,6 +16,9 @@ use crate::remote::Remote;
 use crate::repo::Repository;
 use crate::workspace::Workspace;
 
+/// The `schemaVersion` of bitx's own dependency graphs (a crate's, a Python or Java project's), not Bit's.
+const BITX_GRAPH_SCHEMA: &str = "bitx/1";
+
 thread_local! {
     /// an import of components brought along by another import (their dependencies are that import's)
     static ALONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -29,25 +32,46 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     if opts.objects_only || opts.track_only || results.is_empty() {
         return Ok(notes);
     }
-    // each written component's version and bitx graph (crates carry their manifest in it)
+    // each written component's version and bitx graph (crates carry their manifest in it), read once for all of them
+    // side by side: an npm component's graph is Bit's own, often large, and read for nothing three times one
+    // component after the other was a tenth of an import
     let graph_of = |r: &Imported| -> Option<(Version, serde_json::Value)> {
         let model = ModelComponent::load(repo, &r.id).ok()??;
         let hash = model.resolve(&r.version).unwrap_or_else(|| r.version.clone());
         let v = Version::load(repo, &hash).ok()??;
-        let g = v.value["dependenciesGraphRef"].as_str().and_then(|g| repo.load(g).ok().flatten()).and_then(|o| o.json_value().ok())?;
-        (g["schemaVersion"] == "bitx/1").then_some((v, g))
+        let o = v.value["dependenciesGraphRef"].as_str().and_then(|g| repo.load(g).ok().flatten())?;
+        // (not bitx's schema anywhere in it: not a bitx graph, no need to parse it)
+        if !o.body.windows(BITX_GRAPH_SCHEMA.len()).any(|w| w == BITX_GRAPH_SCHEMA.as_bytes()) {
+            return None;
+        }
+        let g = o.json_value().ok()?;
+        (g["schemaVersion"] == BITX_GRAPH_SCHEMA).then_some((v, g))
     };
+    // a Python project or a Java module imported into a workspace that didn't take its language yet: it does now
+    // (else the component is there but its toolchain never sees it - no build, no `bitx run`)
+    for r in results.iter() {
+        if let Some(t) = crate::toolchain::Toolchain::of_dir(&ws.root.join(&r.root_dir)).filter(|t| *t != crate::toolchain::Toolchain::Cargo) {
+            if crate::toolchain::enable(&ws.root, t)? {
+                notes.push(format!("the workspace takes {} components now (`languages` in workspace.jsonc)", t.language()));
+            }
+        }
+    }
+    let graphs_of = |rs: &[Imported]| -> Vec<Option<(Version, serde_json::Value)>> {
+        use rayon::prelude::*;
+        rs.par_iter().map(graph_of).collect()
+    };
+    let mut graphs = graphs_of(results);
     // the workspace components their graphs name that the workspace doesn't have: imported along, as source (not
     // again for those: brought along by an import above)
     // (a sign checks out everything its versions build with itself)
     let along = ALONG.with(|a| a.get()) || opts.as_in_repository;
     let tracked: BTreeSet<ComponentId> = ws.bitmap()?.entries.iter().map(|e| e.id()).collect();
     let mut missing: Vec<String> = Vec::new();
-    for r in results.iter().filter(|_| !along) {
-        let Some((_, g)) = graph_of(r) else { continue };
+    for (r, graph) in results.iter().zip(&graphs).filter(|_| !along) {
+        let Some((_, g)) = graph else { continue };
         // (only those it needs here: its dependencies and its own dev ones - not every component its graph names
         // through others' tests or optional extras: one airflow provider isn't all 137 projects)
-        let needed = crate::core_envs::for_dir(&ws.root, &ws.root.join(&r.root_dir)).and_then(|env| env.needed_packages(std::slice::from_ref(&g), true));
+        let needed = crate::core_envs::for_dir(&ws.root, &ws.root.join(&r.root_dir)).and_then(|env| env.needed_packages(std::slice::from_ref(g), true));
         for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
             if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
                 continue;
@@ -67,6 +91,7 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         ALONG.with(|a| a.set(false));
         let more = more?;
         notes.push(format!("imported what they build with: {}", more.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")));
+        graphs.extend(graphs_of(&more));
         results.extend(more);
     }
     // each crate's dir by its crate name, every tracked crate's (to point path dependencies at)
@@ -78,16 +103,30 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         .collect();
     let mut cargo_members: Vec<String> = Vec::new();
     let mut python_members: Vec<String> = Vec::new();
-    for r in results.iter() {
+    for (r, graph) in results.iter().zip(&graphs) {
         let dir = ws.root.join(&r.root_dir);
-        if let Some((v, g)) = graph_of(r) {
+        if let Some((v, g)) = graph {
             if let Some(manifest) = g["manifests"]["Cargo.toml"].as_str() {
                 let model = ModelComponent::load(repo, &r.id)?;
                 let tag = model.as_ref().and_then(|m| m.tag_of(&v.hash)).filter(|t| crate::semver::Semver::parse(t).is_some());
-                fs::write(dir.join("Cargo.toml"), crate_manifest_here(manifest, &r.root_dir, tag.as_deref(), &crate_dirs))?;
+                let here = crate_manifest_here(manifest, &r.root_dir, tag.as_deref(), &crate_dirs);
+                // (the component's own Cargo.toml, checked out, saying the same: kept as written - the graph's copy
+                // is re-serialized, and writing it would read the crate modified)
+                let file = dir.join("Cargo.toml");
+                let parse = |s: &str| toml::from_str::<toml::Table>(s).ok();
+                let same = fs::read_to_string(&file).ok().and_then(|own| parse(&own)).is_some_and(|own| Some(own) == parse(&here));
+                if !same {
+                    fs::write(&file, here)?;
+                }
                 cargo_members.push(r.root_dir.clone());
                 continue;
             }
+        }
+        // a crate whose version records no graph (snapped by an older bitx, or without a Cargo.lock): its own
+        // Cargo.toml, as it is
+        if crate::toolchain::Toolchain::of_dir(&dir) == Some(crate::toolchain::Toolchain::Cargo) {
+            cargo_members.push(r.root_dir.clone());
+            continue;
         }
         if crate::python::is_project(&dir) {
             python_members.push(r.root_dir.clone());
@@ -101,12 +140,19 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     // Java modules: their parent poms brought along from the root build their graphs recorded, then each module
     // registered with the workspace's build (an aggregator pom made when it has none)
     let mut java_modules: Vec<(String, String)> = Vec::new();
-    for r in results.iter() {
-        let Some((_, g)) = graph_of(r) else { continue };
-        let Some((files, _)) = crate::java::graph_layout(&g) else { continue };
+    for (r, graph) in results.iter().zip(&graphs) {
+        let Some((_, g)) = graph else { continue };
+        let Some((files, _)) = crate::java::graph_layout(g) else { continue };
         let original = g["root"].as_str().and_then(|root| g["packages"][root]["dir"].as_str()).unwrap_or_default().to_string();
         // (at the path it has in its own repository - a sign's layout, under the root build it recorded: as it is)
-        if opts.as_in_repository || crate::core_envs::normalize(&r.root_dir) == original {
+        if opts.as_in_repository {
+            continue;
+        }
+        if crate::core_envs::normalize(&r.root_dir) == original {
+            for f in crate::java::bring_root_in_place(&ws.root, &files)? {
+                notes.push(format!("wrote {f} (from the build {} was in)", r.id));
+            }
+            java_modules.push((r.root_dir.clone(), r.id.scope.clone()));
             continue;
         }
         if let Some(n) = crate::java::bring_parent(&ws.root, &r.root_dir, &original, &files)? {
@@ -137,6 +183,7 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
 /// and each path dependency pointed at that crate's folder in this workspace.
 fn crate_manifest_here(manifest: &str, dir: &str, tag: Option<&str>, crate_dirs: &[(String, String)]) -> String {
     let Ok(mut m) = toml::from_str::<toml::Table>(manifest) else { return manifest.to_string() };
+    let recorded = m.clone();
     if let (Some(t), Some(pkg)) = (tag, m.get_mut("package").and_then(|p| p.as_table_mut())) {
         if !pkg.contains_key("version") {
             pkg.insert("version".into(), toml::Value::String(t.to_string()));
@@ -167,6 +214,10 @@ fn crate_manifest_here(manifest: &str, dir: &str, tag: Option<&str>, crate_dirs:
                 }
             }
         }
+    }
+    // (nothing to change: the recorded file as it is - re-serializing reorders it, and the component reads modified)
+    if m == recorded {
+        return manifest.to_string();
     }
     toml::to_string(&m).unwrap_or_else(|_| manifest.to_string())
 }
@@ -226,4 +277,19 @@ pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fres
     };
     fs::write(file, out)?;
     Ok(Some(format!("added {} to {}'s members", quoted.join(", "), file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crate_manifest_needing_nothing_stays_as_recorded() {
+        let src = "[package]\nname = \"cli\"\nversion = \"0.1.1\"\nedition = \"2021\"\n\n[dependencies]\n";
+        assert_eq!(crate_manifest_here(src, "s/cli", Some("0.1.1"), &[]), src);
+        // a path dependency re-pointed: rewritten
+        let dep = "[package]\nname = \"cli\"\nversion = \"0.1.1\"\n\n[dependencies]\ncore = { path = \"../core\" }\n";
+        let out = crate_manifest_here(dep, "s/cli", None, &[("core".into(), "t/core".into())]);
+        assert!(out.contains("path = \"../../t/core\""), "{out}");
+    }
 }

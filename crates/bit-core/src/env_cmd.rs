@@ -78,6 +78,15 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
         return Ok(ws_env);
     }
     let bare = id.to_string();
+    // one of bitx's envs: at the version given, else this bitx's - as a new component records it (a bare id names no
+    // version its scope can be checked for)
+    if crate::env_policy::is_bitx_env(&bare) {
+        return Ok(match (version, crate::core_envs::descriptor_of(&bare)) {
+            (Some(v), _) => format!("{bare}@{v}"),
+            (None, Some(d)) => d.id_at_version(),
+            (None, None) => bail!("\"{bare}\" isn't one of bitx's envs: {}", crate::core_envs::all().iter().map(|e| crate::core_envs::descriptor(e.toolchain()).id).collect::<Vec<_>>().join(", ")),
+        });
+    }
     if crate::env_policy::is_core_env(&bare) {
         return Ok(bare);
     }
@@ -96,6 +105,9 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
     crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(&id)).map_err(|e| anyhow!("finding {bare} on its scope: {e:#}"))?;
     let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("unable to find {bare} in the workspace or on its scope"))?;
     let head = m.head().ok_or_else(|| anyhow!("{bare} has no versions on main"))?;
+    // (Bit's runtime loads the env at this version from the local scope, its files with it: a Version an older bitx
+    // left there without them gets them now)
+    let _ = crate::checkout::fetch_version(&repo, remote, &id, &head);
     Ok(format!("{bare}@{}", m.tag_of(&head).unwrap_or(head)))
 }
 
@@ -288,33 +300,40 @@ pub struct UpdateReport {
 /// env the workspace's components use (core envs aside) moves to its latest. The new version is written to each
 /// component's own config (component.json, else .bitmap), even when variants set its env - as legacy, workspace.jsonc
 /// isn't changed. A workspace env is configured without a version: only a stale versioned entry in a component's own
-/// config is replaced. Manifest mode keeps an env's version in workspace.jsonc's pin, so that's what moves there.
+/// config is replaced. One of bitx's core envs (`cocycles.envs/python`), named, moves to the version given, else this
+/// bitx's - as `env set` records it; a remote env's version is fetched with its files. Manifest mode keeps an env's
+/// version in workspace.jsonc's pin, so that's what moves there.
 pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>, pattern: Option<&str>) -> Result<UpdateReport> {
     use crate::component_json::{bare_id, remove_component_config, set_component_config};
     let mut bitmap = ws.bitmap()?;
     let all: Vec<ComponentId> = bitmap.entries.iter().map(BitMapEntry::id).collect();
     let ws_ids: Vec<String> = all.iter().map(|i| i.to_string()).collect();
     let loaded = crate::aspect_cmd::loaded(ws, &bitmap.entries, &all)?;
-    let latest = |id: &ComponentId| crate::aspect_cmd::latest_on_remote(ws, remote, id).ok_or_else(|| anyhow!("unable to find {id} in the remote"));
     // (the env's id, the version to move to - none for a workspace env)
     let targets: Vec<(String, Option<String>)> = match env {
         Some(env) => match parse_env(&bitmap.entries, env) {
             (_, _, Some(ws_env)) => vec![(ws_env, None)],
             (id, version, None) => {
                 let bare = id.to_string();
-                if crate::env_policy::is_core_env(&bare) {
+                // one of bitx's envs: built in, never fetched - to the version given, else this bitx's (as `env set`
+                // and a new component record it)
+                if crate::env_policy::is_bitx_env(&bare) {
+                    let d = crate::core_envs::descriptor_of(&bare).ok_or_else(|| {
+                        anyhow!("\"{bare}\" isn't one of bitx's envs: {}", crate::core_envs::all().iter().map(|e| crate::core_envs::descriptor(e.toolchain()).id).collect::<Vec<_>>().join(", "))
+                    })?;
+                    vec![(bare, Some(version.unwrap_or_else(|| d.version.to_string())))]
+                } else if crate::env_policy::is_core_env(&bare) {
                     bail!("{bare} is a core env: it comes with bit and has no versions to update to");
-                }
-                if id.scope.is_empty() {
+                } else if id.scope.is_empty() {
                     bail!("\"{env}\" isn't a workspace component or a core env: use the env's full id (scope/name)");
+                } else {
+                    let version = fetch_env_version(ws, remote, &id, version.as_deref())?;
+                    vec![(bare, Some(version))]
                 }
-                let version = match version {
-                    Some(v) => v,
-                    None => latest(&id)?,
-                };
-                vec![(bare, Some(version))]
             }
         },
+        // every env in use but the core ones (legacy skips the envs without a version; bitx's, though versioned, are
+        // built in: they move only when named)
         None => {
             let mut envs: Vec<String> =
                 loaded.iter().filter_map(|i| i.env.as_deref()).map(|e| bare_id(e).to_string()).filter(|e| !crate::env_policy::is_core_env(e)).collect();
@@ -323,7 +342,7 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
             envs.into_iter()
                 .map(|e| match ws_ids.contains(&e) {
                     true => Ok((e, None)),
-                    false => Ok((e.clone(), Some(latest(&ComponentId::parse_scoped(&e).0)?))),
+                    false => Ok((e.clone(), Some(fetch_env_version(ws, remote, &ComponentId::parse_scoped(&e).0, None)?))),
                 })
                 .collect::<Result<_>>()?
         }
@@ -375,6 +394,7 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
             let mut config = ext.map(|x| x.1.clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
             if let Some(o) = config.as_object_mut() {
                 o.shift_remove("__specific");
+                o.shift_remove("__env");
             }
             for k in replaced {
                 remove_component_config(&ws.root, e, k, false)?;
@@ -392,6 +412,22 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
         ws.write_bitmap(&bitmap)?;
     }
     Ok(r)
+}
+
+/// An env's version on its remote, fetched into the local scope with its files - the one given, else its head's (its
+/// tag, else the hash). Bit's runtime loads the env at that version from the local scope, so status, install and build
+/// work right after (as `env set` fetches the version it records).
+fn fetch_env_version(ws: &Workspace, remote: &crate::remote::Remote, id: &ComponentId, version: Option<&str>) -> Result<String> {
+    let missing = || anyhow!("unable to find {id} in the remote");
+    let repo = Repository::open(&ws.scope_path)?;
+    crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(id)).map_err(|_| missing())?;
+    let m = ModelComponent::load(&repo, id)?.ok_or_else(missing)?;
+    let hash = match version {
+        Some(v) => m.resolve(v).ok_or_else(|| anyhow!("unable to find {id}@{v} in the remote"))?,
+        None => m.head().ok_or_else(missing)?,
+    };
+    crate::checkout::fetch_version(&repo, remote, id, &hash).map_err(|e| anyhow!("fetching {id}@{}: {e:#}", version.unwrap_or(&hash)))?;
+    Ok(version.map(String::from).or_else(|| m.tag_of(&hash)).unwrap_or(hash))
 }
 
 /// `teambit.envs/envs`'s `env` in a component's own config back to the env's bare id when it carries a version

@@ -56,6 +56,13 @@ pub struct ApiItem {
     /// value side of the name - what `new X(…)` and `X.member` go through - compared as an export of its own
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "mergedConst")]
     pub merged_const: Option<Box<ApiItem>>,
+    /// its doc comment's text (`/** … */`, the leading `*`s gone, tags kept): what it's for, for whoever reads the
+    /// API. Never compared - a reworded comment isn't an API change
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// an exported object literal's value at a glance, for reading (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -75,6 +82,11 @@ pub struct ApiMember {
     /// `beta`, `alpha` or `experimental`: its TSDoc release tag
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    /// its doc comment's text, as an item's (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,    /// an exported object literal's value at a glance (`{ name: 'x', fields: [6] }`), for reading (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -98,12 +110,16 @@ pub struct PackageApi {
     pub locals: Vec<ApiItem>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct EntryApi {
     /// the `exports` subpath (`./v4`), how consumers import it (`<package>/v4`)
     pub subpath: String,
     pub main_file: String,
     pub items: Vec<ApiItem>,
+    /// the other subpaths serving the same file through a wildcard pattern (`./server/index.js` for `./server`, from
+    /// `"./*": "./dist/esm/*"`): the same entry point - still served while this one is
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// The workspace's packages, for following a re-export of one from another (`export * from '@tanstack/query-core'`
@@ -135,6 +151,10 @@ pub fn workspace_packages_at(root: &Path, entries: &[crate::workspace::BitMapEnt
         out.entries.insert(name.clone(), dir.join(main));
         for (sub, file) in crate::workspace::manifest::npm_subpath_entries(&dir, &pj) {
             out.entries.insert(format!("{name}/{}", sub.trim_start_matches("./")), dir.join(file));
+        }
+        // (what a wildcard subpath serves: `name/types.js`)
+        for (sub, file) in crate::workspace::manifest::npm_wildcard_entries(&dir, &pj) {
+            out.entries.entry(format!("{name}/{}", sub.trim_start_matches("./"))).or_insert_with(|| dir.join(file));
         }
         out.dirs.push((name, dir));
     }
@@ -188,13 +208,27 @@ fn typescript_package_api(id: &str, dir: &Path, main_file: &str, packages: &std:
     // .d.ts): the declarations are its API - what TypeScript consumers compile against
     let main = typed_entry(dir, main_file, &pj);
     let mut items = x.sorted_exports(&dir.join(&main));
-    let mut entries: Vec<EntryApi> = crate::workspace::manifest::npm_subpath_entries(dir, &pj)
-        .into_iter()
+    let explicit = crate::workspace::manifest::npm_subpath_entries(dir, &pj);
+    let mut entries: Vec<EntryApi> = explicit
+        .iter()
         .map(|(subpath, file)| {
-            let file = typed_entry(dir, &file, &Value::Null);
-            EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath, main_file: file }
+            let file = typed_entry(dir, file, &Value::Null);
+            EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath: subpath.clone(), main_file: file, ..Default::default() }
         })
         .collect();
+    // what a wildcard subpath serves (`"./*": "./dist/esm/*"` → `./types.js`): an entry point of its own, unless it's a
+    // file an entry above already is (`./server/index.js` for `./server`: an alias of it, not its changes twice)
+    for (subpath, file) in crate::workspace::manifest::npm_wildcard_entries(dir, &pj) {
+        if file == main_file || file == main {
+            continue;
+        }
+        if let Some(at) = explicit.iter().position(|(_, f)| *f == file) {
+            entries[at].aliases.push(subpath);
+            continue;
+        }
+        let file = typed_entry(dir, &file, &Value::Null);
+        entries.push(EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath, main_file: file, ..Default::default() });
+    }
     // the interfaces the package's own code implements: a required member added to one breaks implementers
     if items.iter().chain(entries.iter().flat_map(|e| e.items.iter())).any(|i| i.kind == "interface") {
         let mut implemented = implemented_names(dir);
@@ -228,6 +262,22 @@ pub const NOT_FULLY_ANALYSED: &str = "not fully analysed";
 /// Whether a package's API was read only in part (`NOT_FULLY_ANALYSED`), and why.
 pub fn partial_reason(api: &PackageApi) -> Option<String> {
     api.problems.iter().find_map(|(_, p)| p.strip_prefix(NOT_FULLY_ANALYSED).map(|r| r.trim_start_matches(':').trim().to_string()))
+}
+
+/// Why a package's API wasn't read at all (its reader stopped: a Python project's past its time limit), when it
+/// wasn't: nothing read isn't an API with nothing in it - compared, every export would read as removed.
+pub fn unread_reason(api: &PackageApi) -> Option<String> {
+    api.problems.iter().find(|(_, p)| p.starts_with(crate::api_python::NOT_READ)).map(|(_, p)| p.clone())
+}
+
+/// How a component in a pass's `partial` is said: "not compared" when its API wasn't read at all (`unread_reason`),
+/// else `NOT_FULLY_ANALYSED`
+pub fn partial_label(why: &str) -> &'static str {
+    if why.starts_with(crate::api_python::NOT_READ) {
+        "not compared"
+    } else {
+        NOT_FULLY_ANALYSED
+    }
 }
 
 /// Marks the interfaces (and object types) consumers implement - `consumer_implemented` - from where the API takes
@@ -811,6 +861,7 @@ impl Extractor {
                         let local = item.name.clone();
                         let mut item = with_overloads(item, overloads, &local);
                         item.release = item.release.or_else(|| tag_at(&tags, e.span.lo));
+                        item.doc = item.doc.or_else(|| doc_at(&tags, e.span.lo));
                         push(&mut out, item);
                     }
                 }
@@ -832,12 +883,13 @@ impl Extractor {
                         }
                     };
                     item.release = tag_at(&tags, e.span.lo);
+                    item.doc = item.doc.or_else(|| doc_at(&tags, e.span.lo));
                     push(&mut out, with_overloads(item, &overloads, "default"));
                 }
                 ModuleDecl::ExportDefaultExpr(e) => {
                     let item = match &*e.expr {
                         Expr::Ident(i) => self.binding_item(path, &bindings, &i.sym, "default"),
-                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), ..Default::default() }),
+                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), value: value_preview(expr), ..Default::default() }),
                     };
                     if let Some(item) = item {
                         push(&mut out, item);
@@ -1133,7 +1185,7 @@ fn module_members(items: &[ApiItem]) -> Vec<ApiMember> {
         .filter(|i| !i.name.starts_with("* from "))
         .map(|i| {
             let summary = if i.summary.is_empty() { one_line(&i.signature) } else { one_line(&i.summary) };
-            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), ..member(i.name.clone(), &i.kind, summary, false) }
+            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), doc: i.doc.clone(), value: i.value.clone(), ..member(i.name.clone(), &i.kind, summary, false) }
         })
         .collect()
 }
@@ -1239,12 +1291,37 @@ fn is_code(path: &Path) -> bool {
     matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"))
 }
 
-/// The TSDoc release tag (`@internal`, `@alpha`, `@beta`, `@experimental`) of each declaration whose doc comment
-/// has one, by where the declaration starts.
-type Tags = HashMap<swc_common::BytePos, &'static str>;
+/// Each declaration's doc comment, by where the declaration starts: its TSDoc release tag (`@internal`, `@alpha`,
+/// `@beta`, `@experimental`) and its text.
+type Tags = HashMap<swc_common::BytePos, DocComment>;
+
+#[derive(Debug, Clone, Default)]
+struct DocComment {
+    release: Option<&'static str>,
+    text: Option<String>,
+}
 
 fn tag_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
-    tags.get(&pos).map(|t| t.to_string())
+    tags.get(&pos).and_then(|d| d.release).map(|t| t.to_string())
+}
+
+fn doc_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
+    tags.get(&pos).and_then(|d| d.text.clone())
+}
+
+/// A `/** … */` comment's text: each line without its leading `*`, the common indentation gone, blank edges trimmed.
+fn doc_text(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.lines().map(|l| l.trim_start()).map(|l| l.strip_prefix('*').unwrap_or(l)).collect();
+    // (counted and cut in characters: a comment's indentation may be a full-width or non-breaking space)
+    let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).count()).min().unwrap_or(0);
+    fn dedent(l: &str, indent: usize) -> &str {
+        let cut = l.char_indices().take(indent).take_while(|(_, c)| c.is_whitespace()).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+        &l[cut..]
+    }
+    let text: Vec<&str> = lines.iter().map(|l| dedent(l, indent)).map(|l| l.trim_end()).collect();
+    let text = text.join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// A doc comment's release tag: `@internal`, `@alpha`, `@beta` or `@experimental` as a whole word.
@@ -1275,7 +1352,8 @@ fn parse_module(path: &Path) -> Result<(Module, Tags)> {
         .iter()
         .filter_map(|(pos, cs)| {
             let doc = cs.iter().rev().find(|c| c.kind == swc_common::comments::CommentKind::Block && c.text.starts_with('*'))?;
-            release_tag(&doc.text).map(|t| (*pos, t))
+            // (`/**` leaves a leading `*` in the comment's text)
+            Some((*pos, DocComment { release: release_tag(&doc.text), text: doc_text(&doc.text[1..]) }))
         })
         .collect();
     Ok((module, tags))
@@ -1377,6 +1455,7 @@ fn local_bindings(module: &Module, file: &str, tags: &Tags) -> HashMap<String, B
                     let local = i.name.clone();
                     let mut i = with_overloads(i, &overloads, &local);
                     i.release = i.release.or_else(|| tag_at(tags, e.span.lo));
+                    i.doc = i.doc.or_else(|| doc_at(tags, e.span.lo));
                     // (an interface and the const of its name: the interface is what a base names)
                     match out.get_mut(&local) {
                         Some(Binding::Item(prev)) if merges_over(prev, &i) || merges_over(&i, prev) || (prev.kind == "interface" && matches!(i.kind.as_str(), "variable" | "function")) => merge_declaration(prev, i),
@@ -1430,7 +1509,8 @@ fn code<N: swc_ecma_codegen::Node>(node: &N) -> String {
 fn decl_items(decl: &Decl, file: &str, tags: &Tags) -> Vec<ApiItem> {
     use swc_common::Spanned;
     let release = tag_at(tags, decl.span().lo);
-    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), ..Default::default() };
+    let doc = doc_at(tags, decl.span().lo);
+    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), doc: doc.clone(), ..Default::default() };
     match decl {
         Decl::Fn(f) => {
             let mut f = f.clone();
@@ -1660,6 +1740,24 @@ fn member(name: String, kind: &str, signature: String, is_static: bool) -> ApiMe
     ApiMember { internal: name.starts_with('_'), name, kind: kind.into(), signature, is_static, ..Default::default() }
 }
 
+/// An exported object literal as written (nested objects and arrays included: a schema's fields are what it's
+/// for), capped at [`VALUE_MAX`] characters; None for anything but an object literal. The app shows it on one line,
+/// and whole when opened.
+fn value_preview(e: &Expr) -> Option<String> {
+    let obj = match e {
+        Expr::Object(_) => e,
+        Expr::TsAs(a) => return value_preview(&a.expr),
+        Expr::TsSatisfies(s) => return value_preview(&s.expr),
+        Expr::TsConstAssertion(a) => return value_preview(&a.expr),
+        Expr::Paren(p) => return value_preview(&p.expr),
+        _ => return None,
+    };
+    let text = code(obj);
+    Some(if text.chars().count() > VALUE_MAX { format!("{}\n// … ({} more characters)", text.chars().take(VALUE_MAX).collect::<String>(), text.chars().count() - VALUE_MAX) } else { text })
+}
+
+const VALUE_MAX: usize = 20_000;
+
 /// The keys of an object literal (`{ a: 1, b }`, `{…} as const`, `Object.freeze({…})`), each a member; none for
 /// anything else, or an object spreading another (its keys aren't all here).
 fn object_keys(e: &Expr) -> Vec<ApiMember> {
@@ -1761,6 +1859,8 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
             _ => {}
         }
         mark_release(&mut out[before..], tag_at(tags, m.span().lo));
+        let doc = doc_at(tags, m.span().lo);
+        out[before..].iter_mut().for_each(|x| x.doc = doc.clone());
     }
     out
 }
@@ -1803,6 +1903,7 @@ fn interface_members(body: &[TsTypeElement], tags: &Tags) -> Vec<ApiMember> {
         .zip(body.iter())
         .map(|(mut m, el)| {
             mark_release(std::slice::from_mut(&mut m), tag_at(tags, el.span().lo));
+            m.doc = doc_at(tags, el.span().lo);
             m
         })
         .collect()
@@ -1968,6 +2069,14 @@ fn strip_class(c: &mut Class) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn doc_text_dedents_by_characters() {
+        // a full-width (U+3000) or non-breaking space as indentation: cut by character, never inside one
+        assert_eq!(super::doc_text("*\n * 説明\n *\u{3000}全角\n ").as_deref(), Some("説明\n全角"));
+        assert_eq!(super::doc_text("*\n *\u{a0}\n * text\n ").as_deref(), Some("text"));
+        assert_eq!(super::doc_text("*\n *   a\n *     b\n ").as_deref(), Some("a\n  b"));
+    }
+
 
     #[test]
     fn caught_in_the_wild_rules() {
@@ -2426,7 +2535,7 @@ mod tests {
     #[test]
     fn internal_apis_probes_are_listed_as_internal() {
         let item = |name: &str| ApiItem { name: name.into(), kind: "variable".into(), signature: "const x = make()".into(), ..Default::default() };
-        let pkg = |items: Vec<ApiItem>, entry: Vec<ApiItem>| PackageApi { id: "x".into(), items, entries: vec![EntryApi { subpath: "./internal".into(), main_file: "i.ts".into(), items: entry }], ..Default::default() };
+        let pkg = |items: Vec<ApiItem>, entry: Vec<ApiItem>| PackageApi { id: "x".into(), items, entries: vec![EntryApi { subpath: "./internal".into(), main_file: "i.ts".into(), items: entry, ..Default::default() }], ..Default::default() };
         let probes = inferred_probes(&pkg(vec![item("_hidden"), item("open")], vec![item("helper")]), &pkg(vec![item("_hidden"), item("open")], vec![item("helper")]));
         let why = |n: &str| probes.iter().find(|c| c.name == n).and_then(|c| c.reason.clone()).unwrap();
         assert_eq!(why("open"), PROBE_REASON);
@@ -2937,6 +3046,47 @@ mod tests {
         assert_eq!(breaking(&d), vec!["on removed: overload removed: calls that used it match no remaining overload".to_string()], "{d:#?}");
     }
 
+    /// a const typed by its call signatures (Effect's `dual`: data-last and data-first) is compared as a set of
+    /// overloads: reordered or with one added it isn't breaking; one whose calls no other takes is
+    #[test]
+    fn dual_const_overloads_compare_as_a_set() {
+        let v = |a: &str, b: &str| diff(&api(&[("index.ts", a)]), &api(&[("index.ts", b)]));
+        let verdict = |d: &[ApiChange]| d.iter().find(|c| c.name == "bodyJson").map(|c| (c.verdict.clone(), c.reason.clone().unwrap_or_default()));
+        let dual = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (body: unknown): (self: Req) => Req\n  (self: Req, body: unknown): Req\n}\n";
+        // reordered, an optional parameter added to each (HttpClientRequest.bodyJson in effect 4.2.2)
+        let reordered = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (self: Req, body: unknown, options?: { readonly contentType?: string }): Req\n  (body: unknown, options?: { readonly contentType?: string }): (self: Req) => Req\n}\n";
+        let d = v(dual, reordered);
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(FEATURE.to_string()), "{d:#?}");
+        // the same overloads, in another order
+        let swapped = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (self: Req, body: unknown): Req\n  (body: unknown): (self: Req) => Req\n}\n";
+        assert_eq!(verdict(&v(dual, swapped)), Some((COMPATIBLE.to_string(), "the same overloads, in another order".to_string())));
+        // a single signature made dual (KeyValueStore.toSchemaStore): its calls are still taken
+        let single = "export interface Req { url: string }\nexport declare const bodyJson: (self: Req, body: unknown) => Req\n";
+        let d = v(single, swapped);
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(FEATURE.to_string()), "{d:#?}");
+        // an optional parameter split into overloads (Effect.catchReasons): every argument count still taken
+        let optional = "export declare const bodyJson: {\n  (tag: string, orElse?: () => void): number\n  (self: number, tag: string, orElse?: () => void): number\n}\n";
+        let split = "export declare const bodyJson: {\n  (tag: string, orElse: () => void): number\n  (tag: string): number\n  (self: number, tag: string, orElse: () => void): number\n  (self: number, tag: string): number\n}\n";
+        assert!(breaking(&v(optional, split)).is_empty(), "{:#?}", v(optional, split));
+        // the data-first form removed: its two-argument calls match nothing now
+        let d = v(dual, "export interface Req { url: string }\nexport declare const bodyJson: {\n  (body: unknown): (self: Req) => Req\n}\n");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(BREAKING.to_string()), "{d:#?}");
+        assert!(verdict(&d).unwrap().1.starts_with("overload removed: calls matching `(self: Req, body: unknown) : Req`"), "{d:#?}");
+    }
+
+    #[test]
+    fn const_call_signatures_reads_function_types_and_call_signature_literals() {
+        assert_eq!(const_call_signatures("export declare const f: { (a: A): B; <T>(a: A, t: T): B }"), Some(vec!["(a: A): B".to_string(), "<T>(a: A, t: T): B".to_string()]));
+        assert_eq!(const_call_signatures("const f: <T = never>(a: T) => T"), Some(vec!["<T = never>(a: T) => T".to_string()]));
+        // an object with a property, a construct signature, or a parenthesized type isn't a set of call signatures
+        assert_eq!(const_call_signatures("const f: { (a: A): B; name: string }"), None);
+        assert_eq!(const_call_signatures("const f: { new (a: A): B }"), None);
+        assert_eq!(const_call_signatures("const f: (A | B)[]"), None);
+        assert_eq!(const_call_signatures("function f(a: A): B"), None);
+    }
+
     /// an export moved into a sibling package the package now re-exports (`export * from '@scope/core'`) is still
     /// exported; one the sibling doesn't export is removed
     #[test]
@@ -3152,7 +3302,7 @@ mod tests {
         assert_eq!((flush.verdict.as_str(), flush.reason.as_deref()), (INTERNAL, Some("internal API: export removed")));
         assert!(breaking(&d).is_empty(), "{d:#?}");
         assert!(d.iter().filter(|c| c.name.starts_with("StrategyContext.")).all(|c| c.verdict == REVIEW && c.reason.as_deref().unwrap().contains("no longer declared as an interface")), "{d:#?}");
-        let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items };
+        let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items, ..Default::default() };
         let pkg = |entries: Vec<EntryApi>| PackageApi { id: "x".into(), main_file: "index.ts".into(), entries, ..Default::default() };
         let gone = api(&[("index.ts", "export const a = 1;\n")]);
         let d = package_diff(&pkg(vec![entry("./utilities/internal", gone.clone()), entry("./internal", gone.clone())]), &pkg(vec![entry("./utilities/internal", vec![])]));
@@ -3527,7 +3677,7 @@ mod tests {
     fn an_inferred_const_merged_with_an_interface_in_a_subpath_is_probed() {
         let entry = |src: &str| {
             let items = api(&[("index.ts", src)]);
-            PackageApi { id: "x".into(), entries: vec![EntryApi { subpath: "./sub".into(), main_file: "sub.ts".into(), items }], ..Default::default() }
+            PackageApi { id: "x".into(), entries: vec![EntryApi { subpath: "./sub".into(), main_file: "sub.ts".into(), items, ..Default::default() }], ..Default::default() }
         };
         // (the interface's own line changed: a change named `./sub:X`)
         let before = entry("function makeX() { return { a: 1 }; }\nexport interface A { run(): void }\nexport interface B { run(): void }\nexport interface X extends A {}\nexport const X = makeX();\n");
@@ -3575,6 +3725,69 @@ mod tests {
         assert_eq!(get("opts").signature, "function opts(o?: {\n    a: number;\n}, n?): void");
         assert_eq!(get("default").kind, "function");
         assert!(get("default").signature.contains("main(a: number): string"), "{}", get("default").signature);
+    }
+
+    /// a dependency whose change only adds exports (comments edited beside) leaves its dependents uncompared; one that
+    /// changes, narrows or removes one, or adds a member to one, doesn't
+    #[test]
+    fn only_exports_added_is_additive() {
+        let pkg = |src: &str| PackageApi { id: "x".into(), main_file: "index.ts".into(), items: api(&[("index.ts", src)]), ..Default::default() };
+        let base = "/** joins */\nexport function join(a: string[], sep?: string): string { return a.join(sep); }\nexport interface Opts { trim?: boolean }\n";
+        let before = pkg(base);
+        // a new export, and the comments reworded
+        let added = pkg("/** joins the parts */\nexport function join(a: string[], sep?: string): string { return a.join(sep); }\nexport interface Opts { trim?: boolean }\n// new\nexport function split(s: string): string[] { return s.split(','); }\nexport type Part = string;\n");
+        let d = package_diff(&before, &added);
+        assert!(!d.is_empty() && additions_only(&d), "{d:#?}");
+        assert_eq!(bump(&d), "minor");
+        // comments only: no change at all (not a seed: its dependents aren't compared either way)
+        assert!(!additions_only(&package_diff(&before, &pkg(&format!("// note\n{base}")))));
+        // an export removed, a signature changed, a member added: not additive
+        for now in [
+            "export interface Opts { trim?: boolean }\nexport function split(s: string): string[] { return []; }\n",
+            "export function join(a: string[], sep: string): string { return a.join(sep); }\nexport interface Opts { trim?: boolean }\nexport function split(s: string): string[] { return []; }\n",
+            "export function join(a: string[], sep?: string): string { return a.join(sep); }\nexport interface Opts { trim?: boolean; upper?: boolean }\nexport function split(s: string): string[] { return []; }\n",
+        ] {
+            let d = package_diff(&before, &pkg(now));
+            assert!(!d.is_empty() && !additions_only(&d), "{now}: {d:#?}");
+        }
+        // an entry point added, an export added in a subpath's entry: additions; a breaking addition isn't
+        let entry = ApiChange { name: "./v2".into(), kind: "entry".into(), change: "added".into(), before: None, after: None, verdict: FEATURE.into(), reason: None, probe: false };
+        let sub = ApiChange { name: "./v2:split".into(), kind: "function".into(), ..entry.clone() };
+        assert!(additions_only(&[entry.clone(), sub.clone()]));
+        assert!(!additions_only(&[ApiChange { name: "./v2:Opts.upper".into(), kind: "property".into(), ..entry.clone() }]));
+        assert!(!additions_only(&[ApiChange { verdict: BREAKING.into(), ..sub }]));
+    }
+
+    /// the packages code reads as a whole module - their module object's type grows with an export added
+    #[test]
+    fn finds_modules_read_whole() {
+        let names = ["@acme/utils", "@acme/ui"];
+        let ns = |text: &str| namespace_imports(text, &names);
+        assert!(ns("import { join } from '@acme/utils';\nimport type { Props } from \"@acme/ui/button\";\n").is_empty());
+        assert_eq!(ns("import * as utils from '@acme/utils';\n"), vec!["@acme/utils"]);
+        assert_eq!(ns("export * as ui from \"@acme/ui\";\n"), vec!["@acme/ui"]);
+        assert_eq!(ns("export type U = typeof import('@acme/utils/strings');\n"), vec!["@acme/utils"]);
+        assert_eq!(ns("const u = require(`@acme/utils`);\n"), vec!["@acme/utils"]);
+        // a re-export of everything adds names to the dependent's API, never changes the type of one it had
+        assert!(ns("export * from '@acme/utils';\n").is_empty());
+        // another package with the name as a prefix isn't it
+        assert!(ns("import * as x from '@acme/utils-extra';\n").is_empty());
+        // through a workspace package the code imports
+        let root = std::env::temp_dir().join(format!("bitx-api-whole-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, src: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        write("utils/index.ts", "export const a = 1;\n");
+        write("ui/index.ts", "import * as utils from '@acme/utils';\nexport const all = utils;\n");
+        write("card/index.ts", "import { all } from '@acme/ui';\nexport const card = all;\n");
+        write("badge/index.ts", "import { a } from '@acme/utils';\nexport const badge = a;\n");
+        let packages = WorkspacePackages { dirs: vec![("@acme/utils".into(), root.join("utils")), ("@acme/ui".into(), root.join("ui")), ("@acme/card".into(), root.join("card")), ("@acme/badge".into(), root.join("badge"))], ..Default::default() };
+        let mut memo = ImportsMemo::default();
+        assert!(reads_a_module_whole(&packages, &root.join("card"), &mut memo), "the card reaches the ui, which reads utils whole");
+        assert!(!reads_a_module_whole(&packages, &root.join("badge"), &mut memo));
+        std::fs::remove_dir_all(&root).ok();
     }
 }
 
@@ -3983,6 +4196,10 @@ pub fn required_params(sig: &str) -> Option<usize> {
 /// parameter isn't an argument. None when nothing it had changed, or for an overloaded or unreadable signature.
 pub fn args_breaking_from(before: &str, after: &str) -> Option<usize> {
     if before.trim().contains('\n') || after.trim().contains('\n') {
+        return None;
+    }
+    // (a const typed by its overloads: none of them alone says which calls break)
+    if [before, after].iter().any(|s| const_call_signatures(s).is_some_and(|sigs| sigs.len() > 1)) {
         return None;
     }
     let (og, op, _) = callable(before)?;
@@ -5005,11 +5222,88 @@ fn call_shapes_accepted(old: &str, new: &[String]) -> Option<bool> {
     if unsure { None } else { Some(true) }
 }
 
+/// A const's call signatures, when its declared type is a function type (`const f: (a: A) => R`) or a type literal
+/// of call signatures only - overloads, as Effect's `dual` APIs declare them (`const f: { (b: B): (self: A) => R;
+/// (self: A, b: B): R }`): each one as `callable` reads it. None for any other const.
+pub fn const_call_signatures(summary: &str) -> Option<Vec<String>> {
+    let s = one_line(summary);
+    let mut rest = s.as_str();
+    for m in ["export ", "declare "] {
+        rest = rest.strip_prefix(m).unwrap_or(rest);
+    }
+    let rest = ["const ", "let ", "var "].iter().find_map(|k| rest.strip_prefix(k))?;
+    let name_end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))?;
+    let ty = rest[name_end..].trim_start().strip_prefix(':')?.trim().trim_end_matches(';').trim();
+    if ty.starts_with('{') {
+        let end = closing(ty, 0)?;
+        // (an initializer after the type isn't part of it)
+        let after = ty[end + 1..].trim();
+        if !(after.is_empty() || after.starts_with('=') && !after.starts_with("=>")) {
+            return None;
+        }
+        let sigs: Vec<String> = split_top(&ty[1..end], ';').into_iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+        // (call signatures only: a property, a `new (…)`, an index signature make it an object, not a function)
+        return (!sigs.is_empty() && sigs.iter().all(|m| (m.starts_with('(') || m.starts_with('<')) && callable(m).is_some())).then_some(sigs);
+    }
+    // a function type: its parameter list followed by `=>` (not a parenthesized type: `(A | B)[]`)
+    let open = if ty.starts_with('<') { closing(ty, 0).map(|g| g + 1)? } else { 0 };
+    if !ty[open..].starts_with('(') {
+        return None;
+    }
+    let close = closing(ty, open)?;
+    ty[close + 1..].trim_start().starts_with("=>").then(|| vec![ty.to_string()])
+}
+
+/// The verdict on a callable whose overloads changed (`old` and `new`, each a signature as `callable` reads it, one
+/// side at least with several): breaking only when some old signature's calls match no new one - an overload added
+/// or the overloads reordered (a dual API's data-first and data-last forms) aren't. A pair whose types differ is left
+/// to TypeScript (review), which compares each old signature with every new one.
+fn overload_set_verdict(old: &[String], new: &[String]) -> (&'static str, String) {
+    let norm = |s: &String| one_line(s).replace(' ', "");
+    let (mut o, mut n): (Vec<String>, Vec<String>) = (old.iter().map(norm).collect(), new.iter().map(norm).collect());
+    o.sort();
+    n.sort();
+    if o == n {
+        return (COMPATIBLE, "the same overloads, in another order".into());
+    }
+    let mut unsure = false;
+    for sig in old {
+        match call_shapes_accepted(sig, new) {
+            Some(true) => {}
+            Some(false) => {
+                let shown = one_line(sig);
+                let shown = if shown.chars().count() > 60 { format!("{}…", shown.chars().take(59).collect::<String>()) } else { shown };
+                return (BREAKING, format!("overload removed: calls matching `{shown}` match no remaining overload"));
+            }
+            None => unsure = true,
+        }
+    }
+    let overloads = if new.len() > 1 { format!("by its {} overloads", new.len()) } else { "by the new signature".into() };
+    // (every old call still accepted, and the signatures differ: calls the old ones didn't take are new)
+    match () {
+        _ if unsure => (REVIEW, "overloads changed: each old signature's calls are for TypeScript to match against the new ones".into()),
+        _ if new.len() > old.len() => (FEATURE, format!("overload added: every call it took is still accepted ({overloads})")),
+        _ => (FEATURE, format!("every call it took is still accepted ({overloads})")),
+    }
+}
+
 /// A signature split into overloads, or overloads merged: a breaking change, or an overload removed, whose every
 /// old call is still accepted by the new overloads is compatible; an overload removed whose argument count no
 /// overload takes any more breaks those calls.
 fn settle_call_shapes(out: &mut [ApiChange], new: &[ApiItem]) {
     for c in out.iter_mut() {
+        // a const typed by its overloads (a dual API): compared as a set, not first signature against first
+        if c.kind == "variable" && c.change == "changed" {
+            let sigs = |s: &Option<String>| s.as_deref().and_then(const_call_signatures);
+            if let (Some(b), Some(a)) = (sigs(&c.before), sigs(&c.after)) {
+                if b.len() > 1 || a.len() > 1 {
+                    let (v, r) = overload_set_verdict(&b, &a);
+                    c.verdict = v.into();
+                    c.reason = Some(r);
+                }
+            }
+            continue;
+        }
         let removed_overload = c.change == "removed" && c.kind == "overload";
         let broken_call = c.change == "changed" && c.verdict == BREAKING && matches!(c.kind.as_str(), "overload" | "function" | "method" | "constructor");
         if !removed_overload && !broken_call {
@@ -5557,10 +5851,39 @@ fn change_side(c: &ApiChange, name: &str, old: &[ApiItem], new: &[ApiItem]) -> O
 struct ImportsMemo {
     versions: HashMap<String, Option<(crate::models::Version, bool)>>,
     imports: HashMap<PathBuf, Vec<String>>,
+    /// of those, the ones each directory's code reads as a whole module (`namespace_imports`)
+    namespaced: HashMap<PathBuf, Vec<String>>,
 }
 
-/// The workspace packages the code in `dir` imports (its own package aside).
-fn imported_packages(packages: &WorkspacePackages, dir: &Path) -> Vec<String> {
+/// The packages of `names` that `text` reads as a whole module - `import * as x from`, `export * as x from`,
+/// `import('…')` (a type query too), `require('…')`: the module object's type, which an export added to the package
+/// grows (a named import's type doesn't change). The specifier is the first string literal after each of those.
+fn namespace_imports(text: &str, names: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for marker in ["* as ", "import(", "require("] {
+        let mut from = 0;
+        while let Some(i) = text[from..].find(marker) {
+            let start = from + i + marker.len();
+            from = start;
+            // (the specifier is close by: a quote further away is another statement's)
+            let rest = &text[start..];
+            let Some((at, open)) = rest.char_indices().take_while(|(i, _)| *i < 200).find(|(_, c)| matches!(c, '\'' | '"' | '`')) else { continue };
+            let inner = &rest[at + 1..];
+            let Some(close) = inner.find(open) else { continue };
+            let spec = &inner[..close];
+            if let Some(n) = names.iter().find(|n| spec == **n || spec.strip_prefix(**n).is_some_and(|s| s.starts_with('/'))) {
+                if !out.iter().any(|o| o == n) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The workspace packages the code in `dir` imports (its own package aside), and those of them it reads as a whole
+/// module (`namespace_imports`).
+fn imported_packages(packages: &WorkspacePackages, dir: &Path) -> (Vec<String>, Vec<String>) {
     // the component's own source, once
     let mut text = String::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -5578,12 +5901,14 @@ fn imported_packages(packages: &WorkspacePackages, dir: &Path) -> Vec<String> {
             }
         }
     }
-    packages
+    let imports: Vec<String> = packages
         .dirs
         .iter()
         .filter(|(name, pdir)| pdir != dir && [format!("'{name}'"), format!("\"{name}\""), format!("'{name}/"), format!("\"{name}/")].iter().any(|q| text.contains(q.as_str())))
         .map(|(name, _)| name.clone())
-        .collect()
+        .collect();
+    let namespaced = if imports.is_empty() { Vec::new() } else { namespace_imports(&text, &imports.iter().map(String::as_str).collect::<Vec<_>>()) };
+    (imports, namespaced)
 }
 
 /// A workspace package's current version, and whether its files differ from it (one of the version's files reads
@@ -5609,12 +5934,13 @@ fn prefetch_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
     frontier.sort();
     frontier.dedup();
     while !frontier.is_empty() {
-        let found: Vec<(PathBuf, Vec<String>)> = frontier.par_iter().map(|d| (d.clone(), imported_packages(packages, d))).collect();
-        let mut names: Vec<String> = found.iter().flat_map(|(_, i)| i.iter().cloned()).filter(|n| !memo.versions.contains_key(n)).collect();
+        let found: Vec<(PathBuf, (Vec<String>, Vec<String>))> = frontier.par_iter().map(|d| (d.clone(), imported_packages(packages, d))).collect();
+        let mut names: Vec<String> = found.iter().flat_map(|(_, (i, _))| i.iter().cloned()).filter(|n| !memo.versions.contains_key(n)).collect();
         names.sort();
         names.dedup();
         let versions: Vec<(String, Option<(crate::models::Version, bool)>)> = names.par_iter().map(|n| (n.clone(), package_version(repo, bitmap, packages, n))).collect();
-        for (d, i) in found {
+        for (d, (i, ns)) in found {
+            memo.namespaced.insert(d.clone(), ns);
             memo.imports.insert(d, i);
         }
         let mut next: Vec<PathBuf> = Vec::new();
@@ -5647,14 +5973,6 @@ fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
             .as_ref()
             .map(|(v, d)| (crate::models::Version { hash: v.hash.clone(), value: v.value.clone() }, *d))
     }
-    fn imports_of(packages: &WorkspacePackages, dir: &Path, memo: &mut ImportsMemo) -> Vec<String> {
-        if let Some(i) = memo.imports.get(dir) {
-            return i.clone();
-        }
-        let i = imported_packages(packages, dir);
-        memo.imports.insert(dir.to_path_buf(), i.clone());
-        i
-    }
     // every workspace package reachable through imports, and whether a modified one is reachable from each
     let mut reaches: HashMap<String, bool> = HashMap::new();
     fn visit(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, name: &str, memo: &mut ImportsMemo, reaches: &mut HashMap<String, bool>) -> bool {
@@ -5680,6 +5998,47 @@ fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
     let mut names: Vec<&String> = reaches.iter().filter(|(_, r)| **r).map(|(n, _)| n).collect();
     names.sort();
     names.into_iter().filter_map(|n| version_of(repo, bitmap, packages, n, memo).map(|(v, _)| (n.clone(), v))).collect()
+}
+
+/// The workspace packages the code in `dir` imports, memoized for the run.
+fn imports_of(packages: &WorkspacePackages, dir: &Path, memo: &mut ImportsMemo) -> Vec<String> {
+    if let Some(i) = memo.imports.get(dir) {
+        return i.clone();
+    }
+    let (i, ns) = imported_packages(packages, dir);
+    memo.imports.insert(dir.to_path_buf(), i.clone());
+    memo.namespaced.insert(dir.to_path_buf(), ns);
+    i
+}
+
+/// Whether the code in `dir`, or in a workspace package it reaches through imports, reads a workspace package as a
+/// whole module (`namespace_imports`): a type there can be the module object's, which an export added grows.
+fn reads_a_module_whole(packages: &WorkspacePackages, dir: &Path, memo: &mut ImportsMemo) -> bool {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if !seen.insert(d.clone()) {
+            continue;
+        }
+        let imports = imports_of(packages, &d, memo);
+        if memo.namespaced.get(&d).is_some_and(|ns| !ns.is_empty()) {
+            return true;
+        }
+        stack.extend(imports.iter().filter_map(|n| packages.dirs.iter().find(|(pn, _)| pn == n).map(|(_, pd)| pd.clone())));
+    }
+    false
+}
+
+/// Whether a component's API changes are only exports added - each a name its last version didn't export at all (an
+/// export, or an entry point) - none breaking or to review: no type of the version's dependents can name what was
+/// added, so none changed through it (`dependent_changes` doesn't compare a dependent through it).
+pub fn additions_only(changes: &[ApiChange]) -> bool {
+    !changes.is_empty()
+        && changes.iter().all(|c| {
+            // (in its entry point: `./sub:X` is the subpath's `X`)
+            let local = c.name.split_once(':').filter(|(p, _)| p.starts_with("./")).map(|(_, n)| n).unwrap_or(&c.name);
+            c.change == "added" && !c.probe && (c.kind == "entry" || !local.contains('.')) && c.verdict != BREAKING && c.verdict != REVIEW
+        })
 }
 
 /// `to` as a node_modules of links to what's in `from` (scoped packages one by one), `overrides` (package name →
@@ -5828,9 +6187,55 @@ const PROBE_REASON: &str = "type left to inference";
 /// A probe of internal API's inferred type
 const INTERNAL_PROBE_REASON: &str = "type left to inference (internal API)";
 
+/// An export changed only "through `X`" (a declaration it names) is no more than `X`'s own change: where `X`'s changes
+/// are listed and each is equivalent (a widening of a generic method's parameter TypeScript found the same), the
+/// export is unchanged - what TypeScript saw was the two versions' `X` compared by identity, deep inside it; where
+/// each is at most a review (a change no check confirmed), so is the export. (A field test's `hydrate` and
+/// `HydrateOptions` read as "breaking through `QueryClient`" for a widened `setQueryData`, yet every wrapper compiled.)
+fn cap_dependents(changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>) {
+    // (`./sub:Owner.member` → `Owner`)
+    let owner = |name: &str| -> String {
+        let local = name.rsplit_once(':').map(|(_, n)| n).unwrap_or(name);
+        local.split_once('.').map(|(o, _)| o).unwrap_or(local).to_string()
+    };
+    // (internal API's verdicts aren't consumers': `_Config` narrowed is reviewed, yet breaks a public `f(c: _Config)`)
+    let internal_change = |c: &ApiChange| owner(&c.name).starts_with('_') || c.reason.as_deref().is_some_and(|r| r.starts_with(INTERNAL_LABEL));
+    // (a widening - a feature - does reach as breaking where it's an output: `track(): OrderStatus` with a status added;
+    // only a change no check confirmed - a review, or none - is capped)
+    // each root's rank: 0 equivalent, 1 a review, 2 anything else
+    let roots: Vec<(String, u8)> = changes
+        .values()
+        .flatten()
+        .filter(|c| !c.probe)
+        .map(|c| (owner(&c.name), if internal_change(c) { 2 } else if c.verdict == COMPATIBLE { 0 } else if c.verdict == REVIEW { 1 } else { 2 }))
+        .collect();
+    // the worst rank among a declaration's listed changes (None: not listed - another package's, not known)
+    let rank = |via: &str| roots.iter().filter(|(o, _)| o == via).map(|(_, r)| *r).max();
+    let internal = format!("{INTERNAL_LABEL}: ");
+    for c in changes.values_mut().flatten().filter(|c| c.probe && (c.verdict == BREAKING || c.verdict == REVIEW)) {
+        let Some(reason) = c.reason.clone() else { continue };
+        let (prefix, rest) = match reason.strip_prefix(&internal) {
+            Some(r) => (internal.as_str(), r),
+            None => ("", reason.as_str()),
+        };
+        let Some((via, why)) = rest.strip_prefix(DEPENDENT_LABEL).and_then(|r| r.split_once("`: ")) else { continue };
+        let worst = via.split("`, `").map(rank).try_fold(0u8, |acc, r| r.map(|r| acc.max(r)));
+        match worst {
+            // (settled as the same type: dropped)
+            Some(0) => c.verdict = COMPATIBLE.into(),
+            Some(1) if c.verdict == BREAKING => {
+                c.verdict = REVIEW.into();
+                c.reason = Some(format!("{prefix}{DEPENDENT_LABEL}{via}`: not confirmed, `{via}`'s own change isn't: {why}"));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// After the TypeScript pass: a probe it found the same goes, one it judged different becomes a change, and one it
 /// couldn't judge goes too - into `pass.uncompared`, so it's said that it wasn't compared.
 pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>, pass: &mut TypesPass) {
+    cap_dependents(changes);
     for (id, list) in changes.iter_mut() {
         let mut uncompared = Vec::new();
         list.retain_mut(|c| {
@@ -5914,8 +6319,11 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
         }
         c
     };
+    // (a subpath served as another's alias through a wildcard is that entry: compared with it, never added or removed
+    // while it's served)
+    let served = |entries: &[EntryApi], sub: &str| entries.iter().any(|e| e.subpath == sub || e.aliases.iter().any(|a| a == sub));
     for n in &now.entries {
-        match before.entries.iter().find(|b| b.subpath == n.subpath) {
+        match before.entries.iter().find(|b| b.subpath == n.subpath).or_else(|| before.entries.iter().find(|b| b.aliases.contains(&n.subpath))) {
             Some(b) => {
                 let mut changes = diff(&b.items, &n.items);
                 let taken: HashSet<String> = changes.iter().map(|c| c.name.clone()).collect();
@@ -5926,7 +6334,7 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
             None => out.push(mark(entry(&n.subpath, "added"), &n.subpath)),
         }
     }
-    for b in before.entries.iter().filter(|b| !now.entries.iter().any(|n| n.subpath == b.subpath)) {
+    for b in before.entries.iter().filter(|b| !served(&now.entries, &b.subpath)) {
         out.push(mark(entry(&b.subpath, "removed"), &b.subpath));
     }
     // a private package (never published): its API has no consumers outside the repository - its changes are
@@ -6080,8 +6488,14 @@ pub fn changed_components_with_pass(ws: &crate::workspace::Workspace, typescript
 /// dependent by. Those whose API reads the same aren't in the map. Without TypeScript (or the workspace installed)
 /// nothing can be compared: the pass's `skipped` says why. `seeds`: the changed components to start from - those
 /// whose own API changed (None: every component whose files changed); a change that leaves a component's API as it
-/// was (a default value, an implementation) can't change its dependents' types.
-pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSet<crate::models::ComponentId>>) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
+/// was (a default value, an implementation) can't change its dependents' types. `own`: the changed components' own
+/// API changes as `changed_components_with_pass` read them (one whose API didn't change absent) and its pass - with
+/// them, a dependent whose changed dependencies all either only added exports (`additions_only`) or didn't change
+/// their API isn't compared (no old versions written, no TypeScript): nothing its types name changed, and an export
+/// added can't be named by a version that didn't have it - unless its code (or a package it reaches) reads a
+/// workspace package as a whole module (`import * as x`), whose type does grow; that one is compared. (A changed
+/// component the pass couldn't fully compare - uncompared, failed, read in part - keeps its dependents compared.)
+pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSet<crate::models::ComponentId>>, own: Option<(&std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, &TypesPass)>) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
     let report = match crate::status::status(ws) {
         Ok(r) => r,
         Err(e) => return (Default::default(), TypesPass { api_error: Some(format!("{e:#}")), ..Default::default() }),
@@ -6110,7 +6524,38 @@ pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSe
         return Default::default();
     }
     crate::progress::log(&format!("api types: comparing {} dependent(s) through their changed dependencies", list.len()));
-    let pass = refine(ws, &mut list, true, Judge::Run, &mut |_, _| {});
+    // the changed components no dependent's types can have changed through: their API the same, or only exports added
+    let settled: HashSet<crate::models::ComponentId> = match own {
+        Some((api, own_pass)) if own_pass.api_error.is_none() => {
+            let id_in = |id: &str| own_pass.uncompared.contains_key(id) || own_pass.partial.contains_key(id) || own_pass.failed.contains(id) || own_pass.pending.contains(id);
+            let candidates: Vec<&crate::models::ComponentId> = changed.iter().copied().filter(|id| !id_in(&id.to_string()) && api.get(*id).is_none_or(|c| c.is_empty() || additions_only(c))).collect();
+            // (each read without a problem, now and at its version: a file that couldn't be read, or an API read in part,
+            // may hide what changed)
+            match (ws.bitmap(), crate::repo::Repository::open(&ws.scope_path)) {
+                (Ok(bitmap), Ok(repo)) => {
+                    use rayon::prelude::*;
+                    candidates
+                        .par_iter()
+                        .filter(|id| {
+                            let Some(e) = bitmap.entries.iter().find(|e| e.id() == ***id) else { return false };
+                            let now = package_api(&id.to_string(), &ws.root.join(e.root_dir()), e.main_file());
+                            let before = crate::models::ModelComponent::load(&repo, id)
+                                .ok()
+                                .flatten()
+                                .and_then(|m| m.resolve(e.version()))
+                                .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten())
+                                .and_then(|v| cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).ok());
+                            now.problems.is_empty() && before.is_some_and(|b| b.problems.is_empty())
+                        })
+                        .map(|id| (*id).clone())
+                        .collect()
+                }
+                _ => HashSet::new(),
+            }
+        }
+        _ => HashSet::new(),
+    };
+    let pass = refine_with(ws, &mut list, true, Judge::Run, &mut |_, _| {}, &settled);
     crate::progress::log("api types: dependents compared");
     if debug_enabled() {
         debug_record("dependents", &(list.iter().map(|(id, c)| (id.to_string(), c)).collect::<Vec<_>>(), &pass));
@@ -6477,6 +6922,13 @@ fn write_old_trees(repo: &crate::repo::Repository, packages: &WorkspacePackages,
 }
 
 fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, judge: Judge, before_judging: &mut BeforeJudging) -> TypesPass {
+    refine_with(ws, changes, probes, judge, before_judging, &HashSet::new())
+}
+
+/// `refine`, a component with no changes of its own (a dependent) left uncompared when every changed workspace
+/// package it imports is one of `settled`'s - changed components whose API didn't change, or only gained exports
+/// (`dependent_changes`) - and it reads none as a whole module.
+fn refine_with(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, judge: Judge, before_judging: &mut BeforeJudging, settled: &HashSet<crate::models::ComponentId>) -> TypesPass {
     if changes.iter().all(|(_, c)| c.is_none()) {
         return TypesPass::default();
     }
@@ -6503,6 +6955,14 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     // the workspace's component packages, and which of them differ from their versions (each checked once)
     let packages = workspace_packages_at(&ws.root, &bitmap.entries);
     let mut modified_memo = ImportsMemo::default();
+    // `settled`'s package names (`modified_imports` names the changed packages)
+    let settled_packages: HashSet<String> = settled
+        .iter()
+        .filter_map(|id| bitmap.entries.iter().find(|e| e.id() == *id))
+        .filter_map(|e| packages.dirs.iter().find(|(_, d)| *d == ws.root.join(e.root_dir())).map(|(n, _)| n.clone()))
+        .collect();
+    // (the dependents left uncompared that way)
+    let mut not_compared = 0usize;
     // components whose old version (or a dependency's) couldn't be written: compared by syntax alone, and said
     let mut unwritten: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     // first what decides each component's verdicts, and whether an earlier run judged them already (cheap); then, for
@@ -6524,10 +6984,10 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         crate::progress::log(&format!("api types: {} current APIs read in {:?}", nows.len(), started.elapsed()));
     }
     // (what the ones compared through their imports alone import, and those packages' versions - what the loop below
-    // asks for them - read ahead in parallel)
+    // asks for them - read ahead in parallel; every dependent's, when one may be left uncompared through them)
     let early: Vec<PathBuf> = changes
         .iter()
-        .filter(|(id, c)| c.as_ref().is_some_and(|l| !l.iter().any(|x| x.verdict == REVIEW)) && nows.get(id).is_some_and(|now| inferred_names(now).is_empty()))
+        .filter(|(id, c)| c.as_ref().is_some_and(|l| !l.iter().any(|x| x.verdict == REVIEW)) && (nows.get(id).is_some_and(|now| inferred_names(now).is_empty()) || (!settled_packages.is_empty() && c.as_ref().is_some_and(|l| l.is_empty()))))
         .filter_map(|(id, _)| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| ws.root.join(e.root_dir())))
         .collect();
     if !early.is_empty() {
@@ -6550,6 +7010,21 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         let deps = (!has_review && !has_inferred).then(|| modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo));
         if deps.as_ref().is_some_and(|d| d.is_empty()) {
             continue;
+        }
+        // a dependent (no changes of its own) whose changed dependencies all only added exports or kept their API:
+        // none of its types can name what was added, nor anything that changed - nothing to compare (what TypeScript
+        // would find the same), unless it reads one of them as a whole module, whose type grew
+        if list.is_empty() && fingerprint.is_some() && !settled_packages.is_empty() {
+            let reached = match &deps {
+                Some(d) => d.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                None => modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo).into_iter().map(|(n, _)| n).collect(),
+            };
+            // (the ones whose files changed: the others come along unchanged, reaching one of them)
+            let through: Vec<&String> = reached.iter().filter(|n| modified_memo.versions.get(*n).is_some_and(|v| v.as_ref().is_some_and(|(_, differs)| *differs))).collect();
+            if !through.is_empty() && through.iter().all(|n| settled_packages.contains(*n)) && !reads_a_module_whole(&packages, &new_dir, &mut modified_memo) {
+                not_compared += 1;
+                continue;
+            }
         }
         let Some(v) = crate::models::ModelComponent::load(&repo, id)
             .ok()
@@ -6580,6 +7055,9 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         }
         keys.push((id.to_string(), key, list.clone()));
         todo.push(Todo { id, e, list, new_dir, now, deps, v });
+    }
+    if not_compared > 0 {
+        crate::progress::log(&format!("api types: {not_compared} dependent(s) not compared: their changed dependencies only added exports or kept their API"));
     }
     if !todo.is_empty() {
         let standing: std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>> = changes
@@ -6980,6 +7458,10 @@ pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models:
             let hash = model.resolve(e.version()).ok_or_else(|| unreadable(crate::cmds!("the local scope doesn't have that version ({BIT} import)").into()))?;
             let v = crate::models::Version::load(&repo, &hash).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(format!("its version object {hash} is missing from the local scope ({BIT} import)")))?;
             let before = cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).map_err(|err| unreadable(format!("{err:#}")))?;
+            // a reader stopped: not compared (an error, as an unreadable version is)
+            if let Some(why) = unread_reason(&now).or_else(|| unread_reason(&before)) {
+                return Err(unreadable(why));
+            }
             Ok((id, Some(package_diff(&before, &now))))
         })
         .collect::<Result<Vec<_>>>()?;

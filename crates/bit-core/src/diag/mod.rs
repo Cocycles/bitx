@@ -4,8 +4,10 @@
 //! waits with their holder ([`lock`]), and - for long commands - a heartbeat every 30 s saying what the command is
 //! doing (its phase, [`crate::progress::mark`]), what's in flight and for how long. A healthy command adds a handful
 //! of lines; the detail of every request and process is there with `--log debug` (or `BITX_LOG=debug`).
-//! [`report`] collects the log and the environment for `bitx doctor --report`.
+//! [`report`] collects the log and the environment for `bitx doctor --report`. The warnings and errors bitx's Node
+//! hosts print are in it too ([`host`]).
 
+pub mod host;
 pub mod http;
 pub mod lock;
 pub mod proc;

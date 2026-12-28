@@ -155,7 +155,7 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
         if patterns.is_empty() {
             patterns = vec!["**/*.spec.*".into(), "**/*.test.*".into()];
         }
-        let set = crate::fs_version::dev_globset(&patterns);
+        let set = if core.is_some() { crate::fs_version::strict_globset(&patterns) } else { crate::fs_version::dev_globset(&patterns) };
         let prefix = format!("{}/", entry.root_dir());
         let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
         // (a core env component whose manifest turns its tests off: none of its files run here)
@@ -165,6 +165,9 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
             .filter(|_| !tests_off)
             .filter(|f| set.is_match(&f.relative_path) || core.is_some_and(|e| e.is_test_file(&f.relative_path, &f.abs)))
             .map(|f| f.relative_path)
+            // (the workspace root's: not a test of a component in a folder under it - one bit.lock doesn't list yet,
+            // a `components` glob's - which runs with its own component)
+            .filter(|f| entry.root_dir() != "." || !root_dirs.iter().any(|d| d != "." && f.starts_with(&format!("{d}/"))))
             .collect();
         // a file given by path must be one of its component's spec files (legacy getComponentsByTestFiles)
         for (arg, rel, _) in given.iter().filter(|(_, _, owner)| owner == entry.root_dir()) {

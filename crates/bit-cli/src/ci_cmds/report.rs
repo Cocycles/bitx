@@ -654,7 +654,7 @@ pub(super) fn check_release(st: &Style, r: Result<()>, sum: &mut Summary, opts: 
         return r;
     }
     let settled: Vec<String> = super::SETTLED.lock().map(|s| s.clone()).unwrap_or_default();
-    let rerun_scope = (sum.exported.is_empty() && opts.wait && is_rerun() && !settled.is_empty()).then(|| ws().ok().and_then(|w| w.default_scope().ok().flatten()).map(|s| s.to_string())).flatten();
+    let rerun_scope = (sum.exported.is_empty() && opts.wait && is_rerun() && !settled.is_empty()).then(|| ws().ok().and_then(|w| w.work_scope().ok().flatten()).map(|s| s.scope().to_string())).flatten();
     if sum.exported.is_empty() && rerun_scope.is_none() {
         return r;
     }

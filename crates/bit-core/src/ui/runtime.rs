@@ -945,7 +945,7 @@ fn bit_core_project() -> String {
     format!("bit-{}", crate::install::bit_runtime_version())
 }
 
-fn generators_project() -> String {
+pub(crate) fn generators_project() -> String {
     format!("generators-{GENERATORS_VERSION}")
 }
 
