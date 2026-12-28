@@ -2887,6 +2887,12 @@ impl Cli {
         if !matches!(self.command, Cmd::RefreshHeads | Cmd::InternalCompleteFetch { .. }) {
             crate::remote_cmds::wait_for_background_refresh();
         }
+        // the soft tags a merged release pull request released are settled in memory: never a reason to rewrite
+        // bit.lock (a fresh clone's first status would otherwise modify it) - a command that writes it for its own
+        // reasons writes them settled
+        if self.command.settles_lock_in_memory() {
+            bit_core::read_only::settle_in_memory();
+        }
         // (`export --check` never contacts a remote nor writes: no lane import, no .bitmap sync)
         if self.command.loads_workspace() && !matches!(self.command, Cmd::Export { check: true, .. }) {
             if !matches!(self.command, Cmd::MiniStatus { .. } | Cmd::Doctor { .. }) {
@@ -3818,6 +3824,12 @@ impl Cmd {
                 | Cmd::InternalWarmEnvData
                 | Cmd::External(_)
         )
+    }
+
+    /// Whether bit.lock's released soft tags are settled in memory (bit_core::read_only::settle_in_memory): every
+    /// command but CI's, whose runs settle them on disk and say so (a rerun's release is matched by what it settled)
+    fn settles_lock_in_memory(&self) -> bool {
+        !matches!(self, Cmd::Ci(_))
     }
 }
 
