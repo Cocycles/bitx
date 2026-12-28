@@ -144,6 +144,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
   written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
   `strictFunctionTypes`, so widening what it receives is breaking.
+- An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
+  overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
+  read as gone.
+- A type's call signatures (`type Resolver = { (input: I): O; <T>(input: I, opts?: T): R }`) are listed as its
+  overloads, under its name; construct and index signatures as `constructor` and `[index]`. All three were listed as
+  `Resolver.`, a member without a name.
 
 ## [0.1.0-beta.6] - 2026-12-27
 
