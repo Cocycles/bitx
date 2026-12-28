@@ -38,13 +38,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
-  (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
-  the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and
-  failed: "1 package couldn't be fetched … isn't published". This failed `lane import` and every `install` after it.
-  A snap hash asked of a registry is now always its package version, `0.0.0-<hash>`, and a package that can't be
-  fetched names what asked for it: the depending packages, components and stored dependency graphs (all of them with
-  `--verbose`).
 - Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
   the way out.
 - After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
@@ -76,6 +69,30 @@ version this file doesn't describe, and the section becomes the GitHub release's
   one isn't (a Python, Java or Rust component before its env is released), instead of passing.
 - A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
   with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+- `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
+  names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
+  tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
+  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source
+  (the build's output directory found through the tsconfig, its `extends` and its build configs too), and the
+  files a version has byte for byte - with everything they import - are one declaration for both versions, so an
+  unchanged class with private members compares as itself. A file that a module augmentation reaches stays each
+  version's own, as does one adding to the globals; an augmentation of an installed package doesn't matter.
+- API verdicts no longer miss breaking changes next to a class with private members: a type that only reads the
+  same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
+  changed class is compared member by member - protected and static members and its constructor's parameters too.
+  A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
+  narrowed is compared through the public exports naming it. A method of an interface consumers implement, its
+  parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
+  implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
+  written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
+  `strictFunctionTypes`, so widening what it receives is breaking.
+- `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
+  (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
+  the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and
+  failed: "1 package couldn't be fetched … isn't published". This failed `lane import` and every `install` after it.
+  A snap hash asked of a registry is now always its package version, `0.0.0-<hash>`, and a package that can't be
+  fetched names what asked for it: the depending packages, components and stored dependency graphs (all of them with
+  `--verbose`).
 - A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
   no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
   which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),
