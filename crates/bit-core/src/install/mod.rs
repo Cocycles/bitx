@@ -74,9 +74,17 @@ pub struct InstallReport {
     /// doesn't parse: its shamefullyHoist taken as off)
     pub config_warnings: Vec<String>,
     pub components_linked: usize,
+    /// the packages laid out (`name@version` with its peers: a version linked for two sets of peers is two)
     pub packages: usize,
+    /// of `packages`, the copies of a version laid out again for another set of its peers (`packages` less the
+    /// distinct versions)
+    pub peer_variants: usize,
+    /// distinct versions already in the store
     pub packages_cached: usize,
+    /// distinct versions downloaded into the store
     pub packages_downloaded: usize,
+    /// distinct versions without a recorded integrity whose copy an earlier install laid out: kept as they are
+    pub packages_kept: usize,
     pub bytes_downloaded: usize,
     pub roots: usize,
     pub components_without_graph: Vec<ComponentId>,
@@ -450,9 +458,8 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
         crate::progress::log(&format!("install: planning again (envs unplanned: {}, aspects unplanned: {})", first.envs_unplanned, first.aspects_unplanned));
         // (planned for real: the fast path's fingerprint covers manifests and locks, not an env that just arrived;
         // the packages the first pass linked stay - relinking all of them again cost minutes on Windows)
+        // (its downloads count the whole install's already - the first pass's too, see `Registries::downloaded`)
         let mut second = install_once(ws, remote, Force::Replan, legacy_roots, frozen, accept_registry_integrity, false, &reresolve)?;
-        second.packages_downloaded += first.packages_downloaded;
-        second.bytes_downloaded += first.bytes_downloaded;
         second.resolved += first.resolved;
         second.lock_written |= first.lock_written;
         second.pruned += first.pruned;
@@ -486,8 +493,6 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
     second.up_to_date = false;
     second.toolchains = first.toolchains;
     second.lock_written |= first.lock_written;
-    second.packages_downloaded += first.packages_downloaded;
-    second.bytes_downloaded += first.bytes_downloaded;
     second.resolved += first.resolved;
     second.resolve_ms += first.resolve_ms;
     second.pruned += first.pruned;
@@ -1083,6 +1088,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let ids: HashSet<&ComponentId> = comps.iter().map(|c| &c.id).collect();
         let mut needed: HashSet<String> = HashSet::new();
         let mut ranges: HashMap<String, Vec<String>> = HashMap::new();
+        // (and the Harmony apps' component versions, for the aspect check below only)
+        let mut app_versions: HashMap<String, Vec<String>> = HashMap::new();
         // (a Harmony app's component versions - its aspects - are its own context's, aspects.rs: they don't move the root's)
         let app_types: BTreeSet<String> = comps.iter().flat_map(|c| aspects::workspace_app_types(&ws.root.join(&c.root_dir))).collect();
         let apps: HashSet<&ComponentId> = comps.iter().filter(|c| aspects::is_harmony_app(&ws.root.join(&c.root_dir), &app_types)).map(|c| &c.id).collect();
@@ -1096,10 +1103,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             // components outside the workspace, installed as their packages (wanted_packages)
             for c in st.issues.ordered.components.iter().filter(|c| c.peer_range.is_none() && !c.version.is_empty()) {
                 needed.insert(c.package_name.clone());
+                let version = if crate::hash::is_hash(&c.version) { format!("0.0.0-{}", c.version) } else { c.version.clone() };
                 if app {
+                    app_versions.entry(c.package_name.clone()).or_default().push(version);
                     continue;
                 }
-                let version = if crate::hash::is_hash(&c.version) { format!("0.0.0-{}", c.version) } else { c.version.clone() };
                 ranges.entry(c.package_name.clone()).or_default().push(version);
             }
         }
@@ -1107,6 +1115,20 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             needed.insert(name.clone());
             ranges.entry(name.clone()).or_default().push(range.clone());
         }
+        // an aspect's one copy (aspects.rs: every dependent gets it - the highest referenced) that every version the
+        // components pin is at or below: the plan comes back to it whatever they pin. Dropped because no pin fits it,
+        // each pin was resolved from the registry again on every install, with its packages, and then replaced by
+        // this very copy (never recorded in bit.lock). A pin above it, or a range, is resolved as before
+        let aspect_store = aspects::enabled(ws.config()?.as_ref()).then(|| Store::open().ok()).flatten();
+        let aspect_copy = |name: &str, id: &str, v: &crate::semver::Semver| -> bool {
+            let pins: Vec<&String> = ranges.get(name).into_iter().flatten().chain(app_versions.get(name).into_iter().flatten()).collect();
+            !pins.is_empty()
+                && pins.iter().all(|p| crate::semver::Semver::parse(p).is_some_and(|p| p <= *v))
+                && aspect_store
+                    .as_ref()
+                    .zip(cache_pkgs.get(id).or_else(|| cache_pkgs.get(peers::split_node_id(id).0)).and_then(|p| p["integrity"].as_str()))
+                    .is_some_and(|(st, i)| aspects::stored_aspect(st, i))
+        };
         needed.extend(env_pkgs.keys().cloned());
             let before_ranges = cache_roots.len();
         // an overridden package's version is the override's, whatever components declare
@@ -1131,6 +1153,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             // what components not snapped since still declare - e.g. a merge bumped it
             if let Some(policy) = root_deps.get(name) {
                 return fits(policy, &v);
+            }
+            if aspect_copy(name, id, &v) {
+                return true;
             }
             // (several ranges: the one legacy's root manifest has)
             if let Some(r) = legacy_root_ranges.get(name).and_then(|r| range::Range::parse(r)) {
@@ -1704,6 +1729,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // (packages resolved only for their dependencies stay where the plan has them: not roots)
         r.picked.retain(|(n, range, _)| !describe_only.contains(&(n.clone(), range.clone())));
         // known-bad versions block before anything is linked (OSV: malicious packages + advisories)
+        crate::progress::log(&format!("install: {} packages looked up on the registry in {} ms", r.packages.len(), t_res.elapsed().as_millis()));
         crate::progress::phase(format!("checking {} new packages for known issues", r.packages.len()), 0);
         // (a file remote's components are private packages: not sent to OSV)
         let osv = osv::check(&r.packages.values().filter(|p| !regs.scope_packages().owns(&p.name) && !remote::is_remote_version(&p.version)).map(|p| (p.name.clone(), p.version.clone())).collect::<Vec<_>>());
@@ -3291,6 +3317,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let nm = ws.root.join("node_modules");
     let state_path = nm.join(".bitx-install.json");
     report.packages = nodes.len();
+    report.peer_variants = nodes.len() - nodes.iter().map(|n| peers::split_node_id(n).0).collect::<HashSet<_>>().len();
     report.roots = root_votes.len();
     report.plan_ms = t0.elapsed().as_millis();
     // record what resolution added (or migrate the old per-machine file) even when node_modules is current: now when
@@ -3419,6 +3446,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let mut unknown: BTreeSet<(String, String)> = BTreeSet::new();
     // (installed copies whose integrity only bit.lock's lookups record: not fetched again, but pnpm-lock.yaml lists them)
     let mut laid_out_integrity: BTreeMap<(String, String), String> = BTreeMap::new();
+    // (every version without a recorded integrity whose copy is laid out: kept as it is)
+    let mut kept: BTreeSet<(String, String)> = BTreeSet::new();
     // integrities looked up by earlier installs
     let mut cached_integrity: BTreeMap<String, String> =
         cached["integrity"].as_object().into_iter().flatten().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect();
@@ -3432,6 +3461,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             // recorded lookup still vouches for it, so pnpm-lock.yaml keeps it: an install over an earlier one, like
             // the second pass after an env arrived, writes the lockfile the first did)
             None if installed_node(&nm, n, &name, &ver) => {
+                kept.insert((name.clone(), ver.clone()));
                 if let Some(i) = cached_integrity.get(&format!("{name}@{ver}")) {
                     laid_out_integrity.insert((name, ver), i.clone());
                 }
@@ -3441,6 +3471,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
         }
     }
+    report.packages_kept = kept.len();
     // entries recorded without integrity (components that were linked in the tagging workspace):
     // ask the registry for their dist
     let downloader = Downloader::new();
@@ -3619,18 +3650,25 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let download_failed = failures.into_inner().unwrap();
         let download_failures = download_failed.len();
         let mut fetch_failed = download_failures > 0 || !meta_failures.is_empty();
-        report.packages_downloaded = to_fetch.len().saturating_sub(download_failures);
-        report.bytes_downloaded = bytes.into_inner();
+        let step_downloaded = to_fetch.len().saturating_sub(download_failures);
+        let step_bytes = bytes.into_inner();
         report.fetch_ms = t1.elapsed().as_millis();
         crate::progress::log(&format!(
             "install: downloaded and extracted {} of {} packages ({} bytes, {} failed, {} from the store) in {} ms",
-            report.packages_downloaded,
+            step_downloaded,
             to_fetch.len(),
-            report.bytes_downloaded,
+            step_bytes,
             download_failures,
             report.packages_cached,
             report.fetch_ms
         ));
+        // the summary's counts, of the versions installed: downloaded by this install - here, or by its planning (which
+        // fetches packages to read them) and its earlier passes - else already in the store
+        let downloaded = regs.downloaded();
+        let here: Vec<usize> = versions.keys().filter_map(|(n, v)| downloaded.get(&format!("{n}@{v}")).copied()).collect();
+        report.packages_downloaded = here.len();
+        report.bytes_downloaded = here.iter().sum();
+        report.packages_cached = versions.len().saturating_sub(here.len() + download_failures);
         // versions the registry doesn't have (404: a private package of another registry, an unpublished version) -
         // a version a component's dependency graph pins as much as one resolved from a range: reported as packages
         // the registry couldn't resolve, the rest installed without them. Anything else (network, integrity) still
