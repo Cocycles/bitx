@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-beta.7] - 2026-12-28
+
+A new workspace UI, and core envs as versioned components. `bitx start --next` serves bitx's own UI from the binary:
+unit pages with live docs and previews, the dependency graph, and Review, which shows what a change does to each
+unit's public API, where the workspace uses it, and its type, test and lint checks. `bitx start` is unchanged. Python,
+Java and Rust components record their core env at a version (`cocycles.envs/python@1.0.0`) and keep it across bitx
+upgrades, and `export` checks that env is on its scope.
+
 ### Added
 
 - `bitx start --next` serves a new workspace UI, built into the binary: nothing more to install. It has a home page
