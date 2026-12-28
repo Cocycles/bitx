@@ -134,6 +134,7 @@ mod help;
 mod hoisting_legacy;
 mod id_with_wildcard_legacy;
 mod ide;
+mod impact_false_breaks;
 mod impact_fresh_clone;
 mod impact_inferred;
 mod impact_precision;

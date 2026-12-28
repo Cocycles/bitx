@@ -4,7 +4,8 @@
 // defaults): once against the workspace as it is now, and once with the changed components' files as they were
 // (their old sources read in place of the new ones - every other file, and every module resolution, the same).
 // Only the files whose imports reach a changed component are checked, and only those with errors now are checked
-// against the old sources; an error at a position and code the old sources have too isn't the change's.
+// against the old sources; an error the old sources have too (at its position, or by its code and message) isn't
+// the change's.
 // stdin: {"root", "files": [abs], "wsRoot", "outside": bool, "packages": [[name, dir, main|null]],
 //         "overlays": [{"dir": abs, "files": {rel: text}}]}
 //   → stdout: {"version", "checked": [abs], "diags": [{"file", "line", "code", "msg", "spec", "export"}], "ms": {}}
@@ -330,18 +331,24 @@ function run(ts, req) {
     const checker = after.getTypeChecker();
     for (const [f, ds] of now) {
       const sf = before.getSourceFile(f);
-      const had = new Map();
-      for (const d of sf ? before.getSemanticDiagnostics(sf) : []) {
-        if (d.start === undefined) continue;
-        const k = `${d.start}:${d.code}`;
-        had.set(k, (had.get(k) || 0) + 1);
-      }
+      // an error the old sources have too isn't the change's: the same code at the same place, or the same code with
+      // the same message (its paths left out) anywhere in the file - a line that moved, an error TypeScript reports on
+      // another node of the same expression - or any error at the same place
+      const had = (sf ? before.getSemanticDiagnostics(sf) : []).filter((d) => d.start !== undefined).map((d) => ({ start: d.start, code: d.code, msg: normalMessage(d), statement: statementAt(d.file, d.start), taken: false }));
+      const take = (match) => {
+        const h = had.find((x) => !x.taken && match(x));
+        if (h) h.taken = true;
+        return !!h;
+      };
       for (const d of ds) {
-        const k = `${d.start}:${d.code}`;
-        if (had.get(k) > 0) {
-          had.set(k, had.get(k) - 1);
-          continue;
-        }
+        if (take((h) => h.start === d.start && h.code === d.code)) continue;
+        const said = normalMessage(d);
+        if (take((h) => h.code === d.code && h.msg === said)) continue;
+        // (an error in the same statement, under another code or on another node of it: the statement didn't compile
+        // before either - TypeScript names one failure 2375, 2322 or 2719, on the declaration or on the property, by how
+        // it elaborates the two types)
+        const statement = statementAt(d.file, d.start);
+        if (take((h) => h.start === d.start || h.statement === statement)) continue;
         const { spec, exp } = attribute(d.file, d.start, checker, edges, affected);
         const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
         out.diags.push({
@@ -356,6 +363,24 @@ function run(ts, req) {
       }
     }
     out.ms.before = (out.ms.before || 0) + Date.now() - t;
+  }
+
+  // the statement holding a position (a class's or an interface's member, not the whole declaration), as
+  // `start:end`: the consumer's file is the same text in both programs
+  function statementAt(sf, pos) {
+    let n = nodeAt(sf, pos);
+    while (n && n !== sf) {
+      const p = n.parent;
+      if (!p || ts.isSourceFile(p) || ts.isBlock(p) || ts.isModuleBlock(p) || ts.isCaseClause(p) || ts.isDefaultClause(p) || ts.isClassElement(n) || ts.isTypeElement(n)) break;
+      n = p;
+    }
+    return n ? `${n.getStart(sf)}:${n.getEnd()}` : '';
+  }
+
+  // an error's message, for matching it against the old sources' errors: its whole chain on one line, without the
+  // paths in `import("…")` types
+  function normalMessage(d) {
+    return ts.flattenDiagnosticMessageText(d.messageText, ' ').replace(/import\("[^"]*"[^)]*\)/g, 'import(…)').replace(/\s+/g, ' ').trim();
   }
 
   // Whether an error in plain JavaScript rests on a type JavaScript erased - a generic's type argument

@@ -1519,6 +1519,11 @@ fn passes(n: usize, reason: &str) -> String {
     }
 }
 
+/// Whether a const's change has several call signatures on either side (`api::const_call_signatures`: overloads)
+fn overloaded(c: &ApiChange) -> bool {
+    [&c.before, &c.after].iter().any(|s| s.as_deref().and_then(crate::api::const_call_signatures).is_some_and(|sigs| sigs.len() > 1))
+}
+
 /// Whether a callable's change says which calls it breaks (`calls_broken` is Some)
 fn has_call_rule(c: &ApiChange) -> bool {
     calls_broken(c, &[]).is_some()
@@ -1528,7 +1533,7 @@ fn has_call_rule(c: &ApiChange) -> bool {
 /// than a parameter it names (its return - it checks the parameters first -, a type parameter, the whole type)
 fn every_call(c: &ApiChange) -> bool {
     let reason = c.reason.as_deref().unwrap_or("");
-    c.change == "changed" && c.verdict == BREAKING && reason.contains("(TypeScript)") && crate::api::callable_sig(c.before.as_deref().unwrap_or("")) && crate::api::args_reaching_named(c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""), reason).is_none()
+    c.change == "changed" && !overloaded(c) && c.verdict == BREAKING && reason.contains("(TypeScript)") && crate::api::callable_sig(c.before.as_deref().unwrap_or("")) && crate::api::args_reaching_named(c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""), reason).is_none()
 }
 
 /// The calls (line, arguments passed) a callable's change breaks, by the arguments each passes: those passing too few
@@ -1538,7 +1543,9 @@ fn every_call(c: &ApiChange) -> bool {
 /// once; every call when TypeScript found the break elsewhere (`every_call`: its return). None when the change isn't
 /// one of those (the caller decides).
 fn calls_broken(c: &ApiChange, calls: &[(usize, usize)]) -> Option<Vec<(usize, usize)>> {
-    if c.change != "changed" {
+    // (a const typed by several call signatures - a dual API: which calls break turns on the overload each matches,
+    // not on argument counts read off one signature)
+    if c.change != "changed" || overloaded(c) {
         return None;
     }
     if every_call(c) {
