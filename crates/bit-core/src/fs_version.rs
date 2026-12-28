@@ -1216,6 +1216,14 @@ pub fn from_filesystem(
         };
         let cfg = configured.map(|(c, _)| c).or_else(|| model_entry.map(|e| e["config"].clone())).unwrap_or_else(|| serde_json::json!({}));
         final_ext.insert(d.id.to_string(), (cfg, Some(version)));
+        // the envs aspect names the env without a version (its entry above carries the one recorded), as legacy's
+        // config merge leaves it: its data names the env bare, and a Version whose envs config and data differ
+        // (`cocycles.envs/python@0.9.0` against `cocycles.envs/python`) is one bit.cloud refuses
+        if env_cfg.contains('@') {
+            if let Some((envs_cfg, _)) = final_ext.get_mut(ENVS_ASPECT) {
+                envs_cfg["env"] = d.id.into();
+            }
+        }
     }
     // one of bitx's env crates: the workspace crates its Cargo.toml depends on (the env contract) as its dependency
     // policy, at the workspace's current version of them (legacy refuses `*` for a component) - what legacy, which reads no Rust, computes its component dependencies from, so the
