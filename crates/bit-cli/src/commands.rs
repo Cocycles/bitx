@@ -432,6 +432,9 @@ enum Cmd {
         /// don't compile changed components first
         #[arg(long)]
         skip_compilation: bool,
+        /// bitx's new workspace UI (preview)
+        #[arg(long)]
+        next: bool,
         // legacy bit start's options, accepted for scripts that pass them (the prebuilt UI needs none)
         #[arg(short, long, hide = true)]
         dev: bool,
@@ -456,7 +459,10 @@ enum Cmd {
     },
     /// The bit.cloud user this machine is logged in as
     Whoami,
-    /// Log in to bit.cloud (in the browser; the token is saved to Bit's global config)
+    /// Log in to bit.cloud in the browser
+    ///
+    /// The token is saved to bitx's global config, readable by you alone, or to the OS credential store with
+    /// BITX_KEYCHAIN=1. Bit's runtime gets it from bitx: one login is enough.
     Login {
         /// the local port bit.cloud redirects back to (default 8888, or the next free one)
         #[arg(short, long)]
@@ -474,7 +480,9 @@ enum Cmd {
         #[arg(long)]
         refresh_token: bool,
     },
-    /// Log out of bit.cloud (the token is removed from Bit's global config)
+    /// Log out of bit.cloud
+    ///
+    /// The token is removed from bitx's global config and the OS credential store.
     Logout,
     /// Print bitx's version (--verbose: how it was installed and how to upgrade it)
     Version {
@@ -502,7 +510,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Bit's global config (shared with the classic bit CLI): list, get, set, del
+    /// bitx's global config: list, get, set, del
+    ///
+    /// The classic bit CLI's config is imported once, then left alone.
     Config {
         #[command(subcommand)]
         action: Option<ConfigCmd>,
@@ -2094,6 +2104,10 @@ enum Cmd {
         /// a terminal asks)
         #[arg(long)]
         create_scopes: bool,
+        /// only validate the versions the export would send, as bit.cloud validates a version it stores: no remote is
+        /// contacted and nothing is written (`RESULT: ok, N versions checked`, else each failure and a non-zero exit)
+        #[arg(long, hide = true)]
+        check: bool,
     },
     /// Show a component's version history
     Log {
@@ -2865,7 +2879,8 @@ impl Cli {
         if !matches!(self.command, Cmd::RefreshHeads | Cmd::InternalCompleteFetch { .. }) {
             crate::remote_cmds::wait_for_background_refresh();
         }
-        if self.command.loads_workspace() {
+        // (`export --check` never contacts a remote nor writes: no lane import, no .bitmap sync)
+        if self.command.loads_workspace() && !matches!(self.command, Cmd::Export { check: true, .. }) {
             if !matches!(self.command, Cmd::MiniStatus { .. } | Cmd::Doctor { .. }) {
                 import_current_lane_if_missing()?;
             }
@@ -3216,7 +3231,7 @@ impl Cli {
             Cmd::Why { package, all, json } => crate::remote_cmds::why(&package, all, json),
             Cmd::Audit { all, json } => crate::remote_cmds::audit(all, json),
             Cmd::App(AppCmd::List { json }) => crate::app_view::list(json),
-            Cmd::Export { patterns, dry_run, all, all_versions, eject, open_browser, verbose, json, resume, head_only, origin_directly, fork_lane_new_scope, create_scopes, .. } => crate::export_view::export(
+            Cmd::Export { patterns, dry_run, all, all_versions, eject, open_browser, verbose, json, resume, head_only, origin_directly, fork_lane_new_scope, create_scopes, check, .. } => crate::export_view::export(
                 &bit_core::export::ExportOptions {
                     dry_run,
                     patterns: patterns.iter().flat_map(|p| p.split(',')).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
@@ -3233,6 +3248,7 @@ impl Cli {
                     only: None,
                     // (a terminal's export reports bit.cloud's queue at once)
                     busy_wait: None,
+                    check,
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),
@@ -3678,9 +3694,9 @@ impl Cli {
             Cmd::RefreshHeads => crate::remote_cmds::refresh_heads(),
             Cmd::Add { paths, id, main, namespace, scope, env, json, root } => crate::workspace_cmds::add(paths, id, main, namespace, scope, env, json, root),
             Cmd::Move { from, to } => crate::workspace_cmds::move_component(&from, &to),
-            Cmd::Start { port, no_browser, skip_compilation, .. } => {
+            Cmd::Start { port, no_browser, skip_compilation, next, .. } => {
                 crate::remote_cmds::fetch_pending_objects();
-                crate::workspace_cmds::start_native(port, no_browser, skip_compilation)
+                crate::workspace_cmds::start_native(port, no_browser, skip_compilation, next)
             }
             Cmd::Whoami => crate::account_cmds::whoami(),
             Cmd::Login { port, no_browser, skip_config_update, machine_name, refresh_token } => {
