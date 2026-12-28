@@ -27,8 +27,8 @@ pub const IGNORE_ROOT_ONLY: &[&str] = &[
 /// its package.json, `ws-config` its tsconfig.json): a manifest-mode package's own (its scripts, its `paths`
 /// aliases), so its files - and a component whose Version recorded them keeps them, in a .bitmap workspace too.
 pub const OWN_MANIFEST_FILES: &[&str] = &["package.json", "tsconfig.json"];
-/// Directories never descended into (`SCAN_IGNORE_LIST`).
-const SCAN_SKIP_DIRS: &[&str] = &["node_modules", ".bit", ".git", ".bitTmp"];
+/// Directories never descended into (`SCAN_IGNORE_LIST`, and bitx's own core builds' folder).
+const SCAN_SKIP_DIRS: &[&str] = &["node_modules", ".bit", ".git", ".bitTmp", ".bitx-core-build"];
 
 /// The workspace-level ignore rules: the root .bitignore (else .gitignore), Bit's own lists and workspace.jsonc's
 /// `ignoredFiles` (legacy getIgnoreListHarmony).
@@ -43,6 +43,11 @@ pub struct WorkspaceIgnore {
 }
 
 impl WorkspaceIgnore {
+    /// The workspace root the rules apply under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// `track_all_files`: also the files Bit generates - asked for here, or by workspace.jsonc's
     /// `teambit.workspace/workspace.trackAllFiles`.
     pub fn new(root: &Path, track_all_files: bool) -> Result<Self> {
@@ -85,11 +90,6 @@ impl WorkspaceIgnore {
     /// the list of files Bit generates
     fn ignored_by_user(&self, ws_rel: &str) -> bool {
         self.matcher.matched_path_or_any_parents(ws_rel, false).is_ignore()
-    }
-
-    /// the workspace root it reads the ignore files of
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     /// `ws_rel` (a path relative to the workspace root, `/` separated) is ignored: by .gitignore, .bitignore …
@@ -149,6 +149,7 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     // (manifest mode's workspace-root component: bit.lock's components are the others; bitx writes bit.lock on every
     // tag - not a file of the root)
     let manifest_root = if is_root && package_root.is_none() { manifest_root_nested(&ws.root) } else { None };
+    let bitmap_mode = ws.root.join(".bitmap").is_file();
     let root_nested: Vec<String>;
     let nested_dirs: &[String] = if let Some(others) = package_root.as_ref().or(manifest_root.as_ref()) {
         others
@@ -166,8 +167,8 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     // .gitignore says)
     let core = crate::core_envs::for_dir(&ws.root, &base);
     // the workspace-root component of a Java build whose root is only the build (not a module itself): never its
-    // gradle.properties (the build's signing and publishing passwords) nor Gradle's caches - what a Java version's
-    // graph never records either (java::root_build_files). (A root that is a module keeps its gradle.properties as
+    // gradle.properties (the build's signing and publishing passwords) nor Gradle's caches - a Java version's graph
+    // records only the keys of the root one java::public_properties keeps (java::root_build_files). (A root that is a module keeps its gradle.properties as
     // any module does: its own `version` / `bit.*` settings, unless ignored.)
     let java_root = is_root && core.is_none() && crate::java::root_tool(&ws.root).is_some();
     // a package's own package.json and tsconfig.json at its root: a manifest-mode package's (not the workspace-root
@@ -220,6 +221,11 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
             continue;
         }
         if manifest_root.is_some() && matches!(ws_rel.as_str(), "bit.lock" | ".mcp.json") {
+            continue;
+        }
+        // (a manifest-mode Java build's root component, on its first tag too: bitx's own workspace files -
+        // workspace.jsonc, bit.lock - are the workspace's, never the build's)
+        if java_root && !bitmap_mode && WORKSPACE_OWN_FILES.contains(&ws_rel.as_str()) {
             continue;
         }
         let own_manifest = own_manifests.contains(&rel.as_str());
@@ -680,5 +686,32 @@ mod tests {
             let expected = c["out"].as_str().map(unhex).unwrap_or_else(|| input.clone());
             assert_eq!(normalize_eol(input), expected, "normalize_eol: {name}");
         }
+    }
+
+    fn case(files: &[&str]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bitx-root-files-{}", uuid::Uuid::new_v4().simple()));
+        for f in files {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, if f.ends_with(".json") { "{}" } else { "x" }).unwrap();
+        }
+        d
+    }
+
+    fn root_files(d: &Path) -> Vec<String> {
+        component_files(&WorkspaceIgnore::new(d, false).unwrap(), WORKSPACE_ROOT_DIR, &[]).unwrap().into_iter().map(|f| f.relative_path).collect()
+    }
+
+    #[test]
+    fn only_a_manifest_mode_java_roots_component_leaves_the_workspace_files_out() {
+        // a JavaScript manifest-mode root: workspace.jsonc stays its file, as before
+        let js = case(&["package.json", "workspace.jsonc", "README.md"]);
+        assert!(root_files(&js).contains(&"workspace.jsonc".to_string()), "{:?}", root_files(&js));
+        // a Maven build's root: the build's files only
+        let java = case(&["pom.xml", "workspace.jsonc", "README.md"]);
+        let files = root_files(&java);
+        assert!(files.contains(&"pom.xml".to_string()) && !files.contains(&"workspace.jsonc".to_string()), "{files:?}");
+        std::fs::remove_dir_all(&js).ok();
+        std::fs::remove_dir_all(&java).ok();
     }
 }
