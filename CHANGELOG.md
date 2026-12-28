@@ -35,6 +35,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   installed versions; a workspace env's built files and the workspace components it imports), the workspace's
   `teambit.generator/generator` config or the install changes. Only a successful, non-empty list is kept.
   `BITX_NO_TEMPLATES_CACHE=1` (or `BITX_NO_CACHE=1`) skips the cache. `create` and `new` are unchanged.
+- The line `bitx install` (or a first build, test or lint) shows while it sets up Bit's runtime says
+  `setting up Bit's runtime (first time only)`, without a size: most of it is linked from bitx's package store rather
+  than downloaded, and it happens once per machine. The docs still give its size on disk (~1 GB).
 
 ### Fixed
 

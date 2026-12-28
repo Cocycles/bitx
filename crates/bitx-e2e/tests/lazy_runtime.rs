@@ -273,7 +273,7 @@ fn install_gets_the_runtime_for_a_workspace_that_needs_it() {
         framework_workspace(&h);
         let r = h.run_with("install", &[("BITX_RUNTIME", ""), ("CI", ci), ("BITX_BIT_CLOUD", "off")]);
         assert!(r.ok, "{}", r.out);
-        assert!(r.out.contains("· getting Bit's runtime (first time, ~1 GB)…"), "{}", r.out);
+        assert!(r.out.contains("· setting up Bit's runtime (first time only)…"), "{}", r.out);
         assert!(r.out.contains("Bit's runtime ready · core aspects linked"), "{}", r.out);
         assert!(!r.out.contains("core aspects are linked once"), "{}", r.out);
         assert!(runtime_complete(&h));
@@ -298,7 +298,7 @@ fn lazy_and_workspaces_without_bit_envs_never_prefetch() {
         let r = h.run_with("install --force", &[("BITX_RUNTIME", "lazy"), ("CI", ci)]);
         assert!(r.ok, "{}", r.out);
         assert!(r.out.contains("core aspects are linked once Bit's runtime is installed"), "{}", r.out);
-        assert!(!r.out.contains("getting Bit's runtime"), "{}", r.out);
+        assert!(!r.out.contains("setting up Bit's runtime"), "{}", r.out);
     }
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(bit_runtimes(&h).is_empty(), "{:?}", bit_runtimes(&h));
@@ -369,7 +369,7 @@ fn a_build_during_another_install_of_the_runtime_waits_for_it() {
     let out = out_reader.join().unwrap();
     let err = err.lock().unwrap().clone();
     assert!(status.success(), "the build failed:\n{out}\n{err}");
-    assert!(!err.contains("installing Bit's runtime"), "{err}");
+    assert!(!err.contains("setting up Bit's runtime"), "{err}");
     // (and the core aspects the workspace waited for are linked from it)
     assert!(!h.path("node_modules/.bitx-core-aspects-pending").exists());
     assert_eq!(resolved(&h, "@teambit/component"), Some(canonical(&runtime.join("node_modules/@teambit/component"))));
@@ -457,7 +457,7 @@ fn an_outdated_runtime_is_updated_in_place() {
     // installed without a release lockfile (BITX_BIT_CLOUD=off: none applies), as before bitx installed from one
     let mut env = vec![("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0")];
     let r = h.run_with("install", &env);
-    assert!(r.ok && r.out.contains("· getting Bit's runtime (first time, ~1 GB)"), "{}", r.out);
+    assert!(r.ok && r.out.contains("· setting up Bit's runtime (first time only)"), "{}", r.out);
     assert_eq!(version(rt.join("node_modules/@teambit/component")), "1.0.1");
     assert!(!rt.join(".bitx-release-lock").exists());
 
