@@ -751,3 +751,65 @@ fn without_typescript_a_consumer_implemented_break_is_never_a_patch() {
         assert_ne!(v, "2.0.1", "{what}: {out}");
     }
 }
+
+const CTX_NAME_STRING: &str = "export class Ctx { private k = 1; name(): string { return ''; } }\n";
+const CTX_NAME_NUMBER: &str = "export class Ctx { private k = 1; name(): number { return 1; } }\n";
+
+/// A class or an enum the package doesn't export, reached only through an export's type (`make(): Ctx`, an interface's
+/// property, an enum a function returns), changed in its own file: the export changed with it - judged through
+/// TypeScript, member by member, not left a patch. (`index.ts` the same in both versions, `ctx.ts` changed.)
+#[test]
+fn a_class_or_enum_reached_only_through_an_export_is_compared() {
+    let unit2 = "export enum Unit { A = 'a', B = 'b' }\n";
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        ("a returned class's method narrowed", "import { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n", CTX_NAME_STRING, CTX_NAME_NUMBER, "3.0.0"),
+        ("a returned class's method removed", "import { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n", "export class Ctx { private k = 1; name(): string { return ''; } id(): number { return 1; } }\n", "export class Ctx { private k = 1; id(): number { return 1; } }\n", "3.0.0"),
+        ("a re-exported class's property", "export { Ctx } from './ctx';\nimport { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n", "export class Ctx { private k = 1; v: string = ''; }\n", "export class Ctx { private k = 1; v: number = 1; }\n", "3.0.0"),
+        ("an exported class's constructor narrowed", "import { Ctx } from './ctx';\nexport { Ctx };\nexport function use(c: Ctx): void {}\n", "export class Ctx { private k = 1; constructor(a: string | number) {} }\n", "export class Ctx { private k = 1; constructor(a: string) {} }\n", "3.0.0"),
+        ("an enum member removed", "import { Unit } from './ctx';\nexport function g(u: Unit): Unit { return u; }\n", unit2, "export enum Unit { A = 'a' }\n", "3.0.0"),
+        ("an enum member's value", "import { Unit } from './ctx';\nexport function g(): Unit { return Unit.A; }\n", unit2, "export enum Unit { A = 'x', B = 'b' }\n", "3.0.0"),
+        ("a class in an interface's property", "import { Ctx } from './ctx';\nexport interface Opts { ctx: Ctx }\nexport function read(): Opts { return { ctx: new Ctx() }; }\n", CTX_NAME_STRING, CTX_NAME_NUMBER, "3.0.0"),
+        ("an enum member added to what's returned", "import { Unit } from './ctx';\nexport function g(): Unit { return Unit.A; }\n", "export enum Unit { A = 'a' }\n", unit2, "2.1.0"),
+        // (a generic class's member naming its type parameter: review, not judged across the two declarations)
+        ("a generic class's method widened", "import { Box } from './ctx';\nexport function make(): Box<string> { return new Box(''); }\n", "export class Box<T> { private k = 1; constructor(public v: T) {} get(): T { return this.v; } }\n", "export class Box<T> { private k = 1; constructor(public v: T) {} get(): T | undefined { return this.v; } }\n", "2.1.0"),
+        ("only a comment changed", "import { Ctx } from './ctx';\nexport function make(x: string | number): Ctx { return new Ctx(); }\n", "export class Ctx { private k = 1; name(): string { return ''; } }\n// a comment\n", "export class Ctx { private k = 1; name(): string { return ''; } }\n// another comment\n", "2.0.1"),
+    ];
+    for (what, index, before, after, want) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", before), ("index.ts", index)], &[("ctx.ts", after)]) else { return };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
+
+/// The export spelled differently while the class it names changed (`type C = Ctx` inlined, the import renamed, the
+/// parameter renamed): it prints the same, yet isn't the same type - not "same type", a major
+#[test]
+fn a_changed_class_behind_another_spelling_is_not_the_same_type() {
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        ("an alias inlined", "import { Ctx } from './ctx';\ntype C = Ctx;\nexport function make(): C { return new Ctx(); }\n", CTX_NAME_STRING, "import { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n", CTX_NAME_NUMBER),
+        ("an enum alias inlined", "import { Unit } from './ctx';\ntype U = Unit;\nexport function g(u: U): void {}\n", "export enum Unit { A = 'a', B = 'b' }\n", "import { Unit } from './ctx';\nexport function g(u: Unit): void {}\n", "export enum Unit { A = 'a' }\n"),
+        ("the import renamed", "import { Ctx as A } from './ctx';\nexport function make(): A { return new A(); }\n", CTX_NAME_STRING, "import { Ctx as B } from './ctx';\nexport function make(): B { return new B(); }\n", CTX_NAME_NUMBER),
+        ("the parameter renamed", "import { Ctx } from './ctx';\nexport { Ctx };\nexport function use(a: Ctx): void {}\n", "export class Ctx { private k = 1; constructor(x: string | number) {} }\n", "import { Ctx } from './ctx';\nexport { Ctx };\nexport function use(b: Ctx): void {}\n", "export class Ctx { private k = 1; constructor(x: string) {} }\n"),
+    ];
+    for (what, index0, ctx0, index1, ctx1) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", ctx0), ("index.ts", index0)], &[("ctx.ts", ctx1), ("index.ts", index1)]) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+}
+
+/// A class swapped for another of its name from another file (both files the same in both versions): compared member
+/// by member - a major where one's member doesn't fit. (An enum swapped so: review, not yet compared member by member.)
+#[test]
+fn a_class_swapped_for_another_of_its_name_is_compared() {
+    let both = "export class Ctx { private k = 1; name(): string { return ''; } }\nexport enum Unit { A = 'a', B = 'b' }\n";
+    let other = "export class Ctx { private k = 1; name(): number { return 1; } }\nexport enum Unit { A = 'a' }\n";
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("returned", "import { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n", "import { Ctx as K } from './ctx2';\nexport function make(): K { return new K(); }\n", "3.0.0"),
+        ("taken", "import { Ctx } from './ctx';\nexport { Ctx };\nexport function use(c: Ctx): void {}\n", "import { Ctx as K } from './ctx2';\nexport { K as Ctx };\nexport function use(c: K): void {}\n", "3.0.0"),
+        ("an interface's property", "import { Ctx } from './ctx';\nexport interface Opts { ctx: Ctx }\n", "import { Ctx as K } from './ctx2';\nexport interface Opts { ctx: K }\n", "3.0.0"),
+        ("an enum", "import { Unit } from './ctx';\nexport function g(): Unit { return Unit.A; }\n", "import { Unit as U } from './ctx2';\nexport function g(): U { return U.A; }\n", "2.1.0"),
+    ];
+    for (what, index0, index1, want) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", both), ("ctx2.ts", other), ("index.ts", index0)], &[("index.ts", index1)]) else { return };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}

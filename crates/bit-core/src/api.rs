@@ -782,13 +782,30 @@ impl Extractor {
             }
             let Some((module, tags)) = self.parse(&path) else { continue };
             let locals = self.locals(&path, &module, &file, &tags);
+            let mut imported: Vec<(String, String, String)> = Vec::new();
             for (name, b) in locals.0.iter() {
-                let Binding::Item(item) = b else { continue };
                 if !names.contains(name) || api.contains(name.as_str()) || !seen.insert((file.clone(), name.clone())) {
                     continue;
                 }
-                queue.push((file.clone(), words(item)));
-                out.push(item.clone());
+                match b {
+                    Binding::Item(item) => {
+                        queue.push((file.clone(), words(item)));
+                        out.push(item.clone());
+                    }
+                    // (one imported from another file of the package - `import { Ctx } from './ctx'` behind
+                    // `make(): Ctx` - is a declaration the export names as much as one beside it: its class's
+                    // methods, its enum's members changing change the export)
+                    Binding::Import { src, imported: from } if from != "*" && src.starts_with('.') => imported.push((name.clone(), src.clone(), from.clone())),
+                    Binding::Import { .. } => {}
+                }
+            }
+            for (name, src, from) in imported {
+                let Some(item) = self.import_item(&path, &src, &from, &name) else { continue };
+                if matches!(item.kind.as_str(), "asset" | "re-export" | "module") || !normalized(self.dir.join(&item.file)).starts_with(&self.dir) {
+                    continue;
+                }
+                queue.push((item.file.clone(), words(&item)));
+                out.push(item);
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name).then(a.file.cmp(&b.file)));
@@ -6580,7 +6597,10 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
             if !reached.contains(local) {
                 continue;
             }
-            let shape = n.kind == "interface" || n.kind == "type";
+            // (a member of a type alias or interface it builds on is one of its own; a class's or an enum's isn't - the
+            // export changed as a whole, judged through it)
+            let local_kind = now.locals.iter().chain(before.locals.iter()).find(|l| l.name == local).map(|l| l.kind.as_str()).unwrap_or("");
+            let shape = (n.kind == "interface" || n.kind == "type") && !matches!(local_kind, "class" | "enum");
             let why = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
             let reason = Some(format!("{why} (in `{local}`, which `{}` includes and isn't exported)", n.name));
             let change = match member {

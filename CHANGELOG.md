@@ -130,7 +130,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
   implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
   written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
-  `strictFunctionTypes`, so widening what it receives is breaking.
+  `strictFunctionTypes`, so widening what it receives is breaking. A class or enum the package doesn't export, reached
+  only through an export's type (`make(): Ctx`, an interface's property), counts as part of that export: a method
+  narrowed or removed, an enum member removed or revalued is a major, no longer a patch.
 
 ## [0.1.0-beta.6] - 2026-12-27
 

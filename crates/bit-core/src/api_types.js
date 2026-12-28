@@ -807,8 +807,8 @@ function judge(ts, item, program) {
   // A class's members old and new - public and protected (a subclass's API), instance and static - and its constructor:
   // one gone, or one whose type no longer fits as a class member is judged (a method's or the constructor's parameters
   // narrowed; a property read, as the package sets it). `null` when none.
-  const classLoss = (name) => {
-    const [os, ns] = [resolve(before.map.get(name)), resolve(after.map.get(name))];
+  const classLoss = (name) => classLossOf(resolve(before.map.get(name)), resolve(after.map.get(name)), name);
+  const classLossOf = (os, ns, name) => {
     if (!os || !ns || !(os.flags & ts.SymbolFlags.Class) || !(ns.flags & ts.SymbolFlags.Class)) return null;
     const hidden = (p) => {
       const flags = ts.getDeclarationModifierFlagsFromSymbol ? ts.getDeclarationModifierFlagsFromSymbol(p) : 0;
@@ -829,6 +829,9 @@ function judge(ts, item, program) {
         const kind = p.flags & ts.SymbolFlags.Method ? 'method' : 'property';
         const loss = memberLoss(pt, qt, { kind, parentKind: 'class' }, false, true);
         if (loss) return `${label}\`${name}.${member}\`: ${loss}`;
+        // (and the member as code using an instance reads or calls it: the new one must fit where the old one was -
+        // not judged where it names a type compared by identity, a type parameter included: left to review)
+        if (!namesTreeTypes(pt) && !namesTreeTypes(qt) && !assignable(qt, pt)) return `${label}\`${name}.${member}\`: the new type doesn't fit where the old one was used: ${pair(short(shown(pt)), short(shown(qt)))}`;
       }
     }
     const ctor = memberLoss(sides[1][0], sides[1][1], { kind: 'constructor', parentKind: 'class' }, false, true, ts.SignatureKind.Construct);
@@ -887,6 +890,48 @@ function judge(ts, item, program) {
     if (loss) return `return type: ${loss}`;
     return null;
   };
+  // The classes a type names (declared in the trees, a file both versions share aside), by name: an export's type that
+  // reads the same - or names a class of the same name from another file - is compared through them, member by member
+  const treeClassesOf = (start) => {
+    const found = new Map();
+    const seen = new Set();
+    const stack = [start];
+    let left = 2000;
+    while (stack.length && left-- > 0) {
+      const t = stack.pop();
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      for (const sym of [t.aliasSymbol, t.symbol]) {
+        // (a shared file's too: one class swapped for another of its name, each in a file both versions share)
+        if (sym && sym.flags & ts.SymbolFlags.Class && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName) || sharedNew.has(d.getSourceFile().fileName)) && !found.has(String(sym.escapedName))) found.set(String(sym.escapedName), sym);
+      }
+      if (t.symbol && t.symbol.flags & ts.SymbolFlags.Class) {
+        // (a generic class's instance: its type arguments, not its members - those are the class's, compared by name)
+        if (t.target && checker.getTypeArguments) stack.push(...checker.getTypeArguments(t));
+        continue;
+      }
+      stack.push(...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : []));
+      if (t.flags & ts.TypeFlags.Object) {
+        for (const p of checker.getPropertiesOfType(t)) stack.push(typeOfProp(p));
+        for (const sig of [...checker.getSignaturesOfType(t, ts.SignatureKind.Call), ...checker.getSignaturesOfType(t, ts.SignatureKind.Construct)]) {
+          stack.push(checker.getReturnTypeOfSignature(sig));
+          for (const p of sig.parameters) stack.push(typeOfProp(p));
+        }
+      }
+    }
+    return found;
+  };
+  // the first loss of a class the old type names against the new type's class of its name: `null` when none
+  const namedClassLoss = (o, n) => {
+    const [oc, nc] = [treeClassesOf(o), treeClassesOf(n)];
+    for (const [name, os] of oc) {
+      const ns = nc.get(name);
+      if (!ns || ns === os) continue;
+      const loss = classLossOf(os, ns, name);
+      if (loss) return loss;
+    }
+    return null;
+  };
   const out = [];
   // (each result echoes its change's kind: an interface and the const of its name share the name, and each gets its
   // own verdict)
@@ -922,6 +967,15 @@ function judge(ts, item, program) {
         continue;
       }
     }
+    // a class's constructor: compared as a class's is, its construct signatures (not a member TypeScript names)
+    if (change.parentKind === 'class' && change.name.endsWith('.constructor')) {
+      const owner = splitMember(change.name)[0];
+      const loss = classLoss(owner);
+      if (loss) {
+        out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `${loss} (TypeScript)` });
+        continue;
+      }
+    }
     if (!o || !n) continue;
     const [om, nm] = [memberOf(before, change).prop, memberOf(after, change).prop];
     // an enum member's value: its literal type prints by name (`TimeUnit.MINUTES`) in both versions, whatever its
@@ -954,7 +1008,10 @@ function judge(ts, item, program) {
     // when it doesn't and it's large - not asked, as relating two copies of a large type (a schema's) takes TypeScript
     // seconds each)
     const named = namesTreeTypes(o) || namesTreeTypes(n);
-    const sameNamed = ot === nt && named;
+    // (only when what it names by identity is a type parameter - unified by assignability - or declared in a file both
+    // versions share: a class whose file changed may read the same through another spelling - `type C = Ctx` inlined,
+    // an import renamed - and still have changed)
+    const sameNamed = ot === nt && named && !namesTreeClasses(o) && !namesTreeClasses(n);
     const unasked = !sameNamed && named && Math.max(ot.length, nt.length) > 2000;
     const fits = sameNamed || (!unasked && assignable(n, o)); // the new type where the old one was used
     const takes = sameNamed || (!unasked && assignable(o, n)); // an old value where the new type is expected
@@ -1010,6 +1067,13 @@ function judge(ts, item, program) {
     // assignability - which unifies a generic method's type parameters - and its own identity check, without them)
     const implementedCall = owner && change.implementedBy === 'consumers' && hasCalls(o) && hasCalls(n);
     if (!fits && !implementedCall && (namesTreeTypes(o) || namesTreeTypes(n))) {
+      // (a class it names - the same class, or one of its name - compared member by member first: one lost or
+      // narrowed is a break for code using what the export hands out or takes)
+      const loss = namedClassLoss(o, n);
+      if (loss) {
+        out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `${loss} (TypeScript)`, before: short(ot), after: short(nt) });
+        continue;
+      }
       out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols, type parameters): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
       continue;
     }
