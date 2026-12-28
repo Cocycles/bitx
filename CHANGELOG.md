@@ -6,6 +6,1033 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `bitx start --next` serves a new workspace UI, built into the binary: nothing more to install. It has a home page
+  with every unit and what changed, unit pages (docs and previews that update as you edit, API, code with images,
+  dependencies, changes, history including versions only on the remote), the dependency graph, and Review: what
+  changed in each unit's public API, which units in the workspace use it and where, the type, test and lint checks
+  for the change, and what's snapped but not exported. A unit without docs gets a starter: how to import it, its
+  exports, and a button that adds a README. The UI only accepts changes from its own page on this machine.
+  `bitx start` without `--next` is unchanged.
+- bitx's core envs are components: `cocycles.envs/python`, `/java` and `/rust`, each a crate in the bitx repository
+  (`crates/envs`) whose version is the env's, on a small contract crate (`bitx-env`: the descriptor an env gives - its
+  tools, manifest, test, dev and docs patterns). A new component records its env at the version this bitx has
+  (`cocycles.envs/python@1.0.0`) - unless its component.json or a workspace variant aimed at it sets another - and keeps it: a versioned component keeps the env it recorded, so a bitx upgrade
+  never changes how a version builds nor marks it modified (crates tagged before stay on their Node env). Its dev
+  files are its env's (`tests/test_*.py`, `src/test/**`), not JavaScript's, and the env is never a package to install.
+  The env components themselves record no core env (an env isn't its own), and their package is their Bit name
+  (`@cocycles/envs.python`), never their crate's. Language components need bitx; the classic CLI doesn't support them.
+- `export` of components on a core env checks that the very env version they record is on its scope (through
+  any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
+  of a version recorded with a newer core env than the bitx running it says so.
+- A Python, Java or Rust component's Overview on Bit Cloud shows its README as docs: `tag --build` and `sign` write
+  it as the component's preview, one static page rendered at build time (GitHub-flavored Markdown, highlighted code,
+  images from the component's files inlined, a README's image sizes and alignment kept as GitHub shows them),
+  styled like a JS component's docs (Bit's font and inset, Bit Cloud's light and dark themes), with no script from
+  the README. A component without a README gets a page saying so.
+- Python, Java and Rust components get Bit Cloud's API Reference: `tag --build` and `sign` record their API schema
+  (`artifacts/schema.json`, legacy's ExtractSchema artifact) from the language's own API reader - functions with their
+  parameters and defaults, classes, structs and records with their members, interfaces, Protocols and traits, enums,
+  constants, type aliases, doc comments - with the language's own signatures. What the schema has no node for (a
+  Rust variant's fields, trait impls, macros, decorators, annotations) is kept in fields Bit Cloud ignores today
+  (`docs/api-reference-languages.md`). Beside it, bitx's own API model (`artifacts/api.json`, task ExtractApi), for
+  JavaScript and TypeScript builds too. Both are compact and capped (`BITX_API_SCHEMA_MAX_MB`, default 16): past it,
+  members are left out with a warning. A reader that fails or times out (`BITX_PYTHON_API_TIMEOUT`, default 60 s) is a
+  warning, never a failed build. In a build, each component's Python API read has its own time limit: one that
+  runs past it no longer skips the reads of the components after it.
+- A build of Python, Java/Kotlin and Rust components (`sign`, as Ripple runs it) records each component's test results
+  as Bit records them - the tester's builder data and a `junit` artifact - so the component's Tests tab on Bit Cloud
+  and in `bitx start` lists its tests, file by file, with their failures. Read from each language's own tools: pytest's
+  JUnit report (where the repository's pytest options write one, if they do), Maven Surefire's and Gradle's reports, and `cargo test`'s output (no durations there). A repository's
+  own test command records only whether it passed.
+- Python, Java/Kotlin and Rust components show their env's badge on Bit Cloud after a plain tag and export: a
+  version records its core env as Bit records an env's descriptor (type, id, name, icon, description), refreshed on
+  every tag. Their manifest's description and keywords (pyproject `description`/`keywords`, Cargo's, a pom's
+  `<description>`, a Gradle build's `description`) become the component's description and labels, unless the
+  README's frontmatter sets them; without a README the manifest is the doc. The workspace UI's env badge falls back
+  to the core env's icon for versions tagged before.
+
+### Changed
+
+- Repeat `bitx templates` runs read a cached list instead of starting Node to load the envs' templates each time
+  (about 2 s a run on slower machines). The list is kept in the workspace's `node_modules/.cache/bitx` (outside a
+  workspace, in `~/.bitx/cache/templates`) and is made again when bitx, Bit's runtime, the generator envs (their
+  installed versions; a workspace env's built files and the workspace components it imports), the workspace's
+  `teambit.generator/generator` config or the install changes. Only a successful, non-empty list is kept.
+  `BITX_NO_TEMPLATES_CACHE=1` (or `BITX_NO_CACHE=1`) skips the cache. `create` and `new` are unchanged.
+
+### Fixed
+
+- `bitx impact` and `bitx api --diff` read a TypeScript function's type parameters past their modifiers and
+  constraints (`const T extends X = Y`, `in out T`): a type parameter added with a default is a feature, since calls
+  naming the type arguments (`f<A>(…)`) still compile. It was a run-on name (`constTextendsX`) to review. The reason
+  for a TypeScript function shows how its calls name type arguments (`f<…>(…)`), not Rust's `f::<…>(…)`.
+- `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
+  whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
+  so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
+  one block between `# bitx (managed)` and `# end bitx` with only what bitx itself writes at the workspace root:
+  `/.bit/`, `/.bitx-capsules/` and `/.bitx-preview/`. It writes the same block with or without the interactive setup,
+  rewrites only the lines inside it (running init again changes nothing), and replaces the old block where it finds
+  it exactly as it was written. Lines outside the block are never touched, and a path git tracks is never added.
+  Init prints each pattern it adds or removes. A manifest-mode workspace only gets the old block replaced, and
+  outside a Git repository nothing is written. `bitx ws-config write` adds the exact paths of the files it writes
+  (not those under `node_modules`), and `ws-config clean` removes them again.
+- `impact --repo` no longer reports a real break as safe in four cases:
+  - An import of a subpath through a wildcard export (`@modelcontextprotocol/sdk/server/index.js`, `/types.js`, from
+    `"./*": "./dist/esm/*"` or `typesVersions`) is resolved to the library's source, so TypeScript checks it. Before,
+    it read "safe", "0 files reaching the changes" and "its imports find another copy".
+  - The API diff includes the modules a wildcard export serves (`./types.js:isJSONRPCError`, export removed:
+    breaking). A file an explicit subpath also serves (`./server/index.js` for `./server`) is listed once.
+  - A repository that imports what changed, where nothing was found but TypeScript checked none of it (TypeScript
+    didn't run, or couldn't reach the changed code), is "not checked", never "safe", in the terminal and markdown.
+    The JSON's consumers get a `verdict` field: `breaks`, `review`, `safe`, `not-checked` or `unknown`. No existing
+    field changed. Files where syntax found nothing aren't said to use the package "safely" unless TypeScript
+    checked them.
+  - The repository's own TypeScript is found in pnpm's store (`node_modules/.pnpm/typescript@x/…`) and in the
+    directories above it. When none is found, the message names the repository, not a path in the library's
+    repository. The TypeScript worker's heap scales with the repository's files and the machine's memory (8 GB at
+    least, as before). `BITX_IMPACT_TS_HEAP_MB` sets it. Running out of memory says at what heap and how to raise it.
+- `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
+  (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
+  the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and
+  failed: "1 package couldn't be fetched … isn't published". This failed `lane import` and every `install` after it.
+  A snap hash asked of a registry is now always its package version, `0.0.0-<hash>`, and a package that can't be
+  fetched names what asked for it: the depending packages, components and stored dependency graphs (all of them with
+  `--verbose`).
+- Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
+  the way out.
+- After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
+  background, instead of waiting for every env to answer first.
+- An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
+  its version's graph (reordered), which made a freshly imported crate read modified.
+- Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
+  `workspace.jsonc` (as `create` does), instead of leaving the component unbuilt and unknown to `bitx run`.
+- A Java module imported at the path it had in its own repository gets the root build files it inherits from (its
+  parent pom, with only the modules present), and joins the workspace's build.
+- The `python-service` template's server listens on `PORT` when set (what `bitx run --port` sets), else 8000.
+- A crate, a Python project or a Java module in a `.bitmap` workspace gets its core env (it had none, so its
+  version recorded no env).
+- A crate snapped in a Cargo workspace with no `Cargo.lock` (a new one, or a library repository that commits none)
+  records its dependency graph: the snap resolves the lock cargo would (offline first) and leaves the repository as
+  it was. Before, its version had none, and a workspace importing it didn't add it to its Cargo build. An imported crate whose version has no graph
+  joins the importing workspace's Cargo build too.
+- A local build's report names the env the built versions record (`cocycles.envs/java@1.0.0`; an env's own crate or a
+  crate tagged before core envs had versions: its Node env) instead of "(no env)".
+- A variant aimed at a new Python project or Java module in a bit.lock workspace gives it its env; before, the bare
+  core env was written over it and the version recorded that, with no version.
+- `bitx env set <pattern> cocycles.envs/python` records the env at this bitx's version (or the one given), not a bare
+  id.
+- A crate tagged on the Node env (before core envs had versions) no longer takes the Node env's npm dev packages
+  (`@types/jest`, `@types/node`): its next `tag`, `ci pr` and `ci merge` were blocked on "missing packages that were
+  manually set", which `install` didn't clear. A crate, a Python project or a Java module depends on what its manifest
+  says, whatever env it records.
+- `ci pr --dry-run` checks that the envs its export needs are on their scopes, and fails as the real run would when
+  one isn't (a Python, Java or Rust component before its env is released), instead of passing.
+- A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
+  with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+- `impact` and `api --diff` no longer call a type that reads the same in both versions breaking ("`SpanOptions |
+  undefined` no longer accepted (now `SpanOptions | undefined`)", "`T` no longer accepted (now `T`)"). TypeScript
+  compares unique symbols by identity, so a type holding a member keyed by one anywhere inside it (Effect's
+  `[NodeInspectSymbol]`) never fit its other version's copy, changed or not. Each unique symbol is now one key in
+  both versions, a type that reads the same is compared by its shape when TypeScript still can't relate the two
+  copies, and a signature's own type parameter is matched by its position and name.
+- A const typed by several call signatures (Effect's `dual` APIs: data-last and data-first) is compared as a set of
+  overloads, by syntax and by TypeScript: reordered, with an overload added, or with an optional parameter split into
+  overloads, it's a feature, not "required parameter `self` inserted". It's breaking only when an old signature's
+  calls match no new one. Before, only the first signature of each version was compared.
+- `impact --repo` reports only the type errors the change introduces. A consumer's error that the old version gives
+  too is no longer a "breaks": at the same place, with the same code and message elsewhere in the file, or in the
+  same statement under another code (TypeScript names one failure TS2322, TS2375 or TS2719 by how it elaborates).
+- `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
+  names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
+  tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
+  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source
+  (the build's output directory found through the tsconfig, its `extends` and its build configs too), and the
+  files a version has byte for byte - with everything they import - are one declaration for both versions, so an
+  unchanged class with private members compares as itself. A file that a module augmentation reaches stays each
+  version's own, as does one adding to the globals; an augmentation of an installed package doesn't matter.
+- API verdicts no longer miss breaking changes next to a class with private members: a type that only reads the
+  same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
+  changed class is compared member by member - protected and static members and its constructor's parameters too.
+  A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
+  narrowed is compared through the public exports naming it. A method of an interface consumers implement, its
+  parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
+  implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
+  written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
+  `strictFunctionTypes`, so widening what it receives is breaking.
+- `lane merge` works in a manifest-mode workspace (bit.lock, no .bitmap). It failed with "No such file or
+  directory" because it saved .bitmap for `lane merge-abort` without checking it was there. It now saves bit.lock and
+  the local lane state, and `lane merge-abort` puts them back. Before writing, the merge backs up every file it
+  will overwrite or delete. merge-abort puts back exactly those files, removes the files and directories the merge
+  created, and touches nothing else: packages and files you added before or after the merge stay. A file changed
+  since the merge, or a created directory holding files the merge didn't write, stays, and merge-abort says so. A
+  merge that would overwrite files of a package Bit doesn't version here, where they differ from the merged ones
+  and from the version they were checked out at, stops before writing anything.
+- `reset` in a manifest-mode workspace puts back the versions the reset tags wrote into the manifests: each
+  package's version in pyproject.toml, package.json, Cargo.toml or pom.xml, the pins other packages have on it, and
+  Cargo.lock. It used to leave them at the tag's versions and say "your files are unchanged". A manifest still as
+  the tag left it goes back whole. In a file edited since, only the lines the tag wrote that are still as it left
+  them go back: versions, pins and lock entries, also when they moved or a key was added next to them. A reset of
+  some of the tagged packages undoes only their versions, even on a line shared with another package. A pin or
+  version changed since the tag, or a line whose twin elsewhere leaves its place unclear (Cargo.lock, where a
+  registry crate of the same name is a different crate), stays as it is, and reset says so. The files are written in
+  the same transaction as the reset itself. The message now names the files it put back. `reset --soft` does the
+  same for the versions `tag --soft` wrote. Once `tag --persist` makes a soft tag real, a reset of that tag puts
+  back what the soft tag wrote.
+- `sign` of a crate snapped on a lane succeeds: its Cargo version is a snap's package version, `0.0.0-<hash>` (as
+  legacy publishes snaps), in the Cargo.toml and Cargo.lock it builds with, and the path dependencies on the crates laid
+  out with it require their versions there. The snap's hash went into Cargo.lock, which Cargo refuses. A lane-only
+  component asked at its snap is checked out too by `sign --lane` (it has no main head: the import refused it); a
+  workspace's import of one is still refused, as legacy's is.
+- An imported crate keeps its own Cargo.toml as exported, instead of the manifest its version's graph resolved, so
+  status is clean right after the import and a snap there records the Cargo.toml its repository has. What it inherits
+  from its workspace (`edition.workspace = true`, `{ workspace = true }` dependencies, `[lints]`) comes from the
+  importing workspace's root Cargo.toml; a crate another depends on by a relative path (`path = "../matcher"`) is placed
+  where that path has it (never one the import was given a path for, nor a folder holding other components). Only what
+  can't build as it is gets rewritten, and said so: a root crate's own `[workspace]` tables (it's a member here) and a
+  path into its folder. The import marks the crates it relocated or rewrote (`importedCrate` in `.bitmap`, or in
+  `bit.lock` in a manifest-mode workspace: committed with the workspace) - never a repository's own crate it imported a
+  newer version of where it is. For those only, status and snap derive the rewrites from the
+  recorded Cargo.toml alone and read a Cargo.toml that is exactly the recorded one rewritten so as the recorded one; any
+  other edit is a change, and a snap of one records it with the rewrites undone (its `[workspace]` and paths as its
+  repository has them). A crate of the repository's own is never read so: a crate moved there is a change. Legacy Bit
+  writes `.bitmap` entries back without the mark (a legacy tag, snap, import or install in the same workspace): the
+  crate is never guessed from its recorded Cargo.toml. One whose Cargo.toml is exactly as an import rewrites its
+  recorded one (its `[workspace]` out, its path dependencies pointed at the crates' folders here) is a tag/snap blocker,
+  `ImportedCrateRewriteUnmarked` - recorded so, an imported crate would be exported rewritten: import it again with
+  bitx (`bitx import <id> --override`) to restore the mark, or, for a change of your own that reads the same (a crate
+  moved in its repository and the path to it edited, cargo-fuzz's `fuzz/` folded into the root's workspace), go on
+  with `--ignore-issues ImportedCrateRewriteUnmarked`.
+- Imported Maven modules keep their pom.xml as exported: the parent pom they inherit from is written where their
+  `<relativePath>` (Maven's default `../pom.xml`) has it, instead of their relativePath rewritten.
+- Imported Gradle projects join a Gradle build, not a Maven one: the root build script, version catalogs and
+  gradle.properties their build recorded are written at the workspace root, and the settings include each project at
+  its project path in its build (`project(":moshi")` resolves), its folder here; a project path another folder has
+  there already is said so, not wired. A Java version's graph now records of the root gradle.properties only the keys
+  its recorded build scripts and build logic, and the build scripts of the modules laid out with it, read
+  (`findProperty("X")`, `property("X")`, `providers.gradleProperty("X")`, `extra["X"]`, `project.X`,
+  `val X: String by project`, Groovy's `$X` and bare `compileSdkVersion COMPILE_SDK`; the scripts the root build applies
+  with `apply from:` too)
+  and a few common settings (`VERSION_NAME`, `GROUP`, `POM_*`, `kotlin.*`, `android.*`, Gradle's caching and
+  parallel flags) - never one whose name or value may be a secret (passwords, tokens, keys, credentials, signing and
+  store settings, URLs with user info, webhook and Sentry endpoints, known token formats and prefixes, JWTs, UUIDs,
+  random strings, base64 keys with `+`, `/` and `=` padding - an Azure storage key, an AWS secret access key, a key
+  split by `/`s that isn't a path of words, a random part of a path; a release URL, a path, a class or SDK name with digits stays), never `org.gradle.java.home`, never a gradle.properties
+  outside the build (a link into Gradle's user home) - so the projects build with what their script reads from it.
+- A Gradle build versioned by gradle.properties' `VERSION_NAME` (as the common publishing plugin reads it) gives its
+  projects that version: a build with `VERSION_NAME` and no `version` now takes it as the base its tags bump from,
+  where it had none before. A tag moving all of them to one version writes it back (a lockstep build), to `version`
+  and `VERSION_NAME` both when the file has both; the graphs record the root build files as the tag writes them. A
+  single-project Gradle build's version is written as before.
+- `sign` from a bare scope, `snap --build` and `ci merge --build` of a Cargo workspace whose root is itself a crate
+  (ripgrep's) build: the crates laid out are members of the generated workspace, their own `[workspace]`, `[patch]`,
+  `[profile]` and `[replace]` tables taken out (what they inherit resolved from them first). Before, Cargo refused the
+  layout ("multiple workspace roots"). A layout Cargo can't read fails every crate's tasks with Cargo's own error, and a
+  crate first reached as another's dependency is still built as a target; a local build with failures says how many
+  failed instead of "built N components".
+- A Maven build's root component (a parent pom) takes its version from its pom, like its modules (a first tag of
+  `2.19.0-SNAPSHOT` is `2.19.0`, not `0.0.1`). A tag moving the parent and every module inheriting its version to one
+  version writes it back (Maven lockstep): the parent's `<version>` and each module's `<parent><version>`, so status is
+  clean after the tag. When they don't all move together, the poms stay and a note says why.
+- A Java component's jar artifact is its module's own jar alone (`<artifactId>-<version>.jar`, Maven's `<finalName>`
+  or Gradle's `archivesName` when set, the shaded one where maven-shade-plugin replaces it): never another module's
+  jar, the `original-*.jar` maven-shade-plugin keeps, sources, javadoc, tests or test-fixtures jars, nor a classifier
+  jar (`-all`, `-plain`) beside the main one.
+- A Maven module's jar carries its tagged version, in `sign` and in a local `--build`, also when it takes its version
+  from a parent pom that a tag didn't move: where the poms don't have the components' versions, the build runs in one
+  copy of the build (removed after, on failures too) with its poms rewritten there (each module's `<version>`,
+  `<parent><version>` and its dependencies on the others by groupId and artifactId, `${project.version}` in
+  dependencyManagement made literal) - files linked inside the build copied as files, links out of it kept links (what
+  they point at not copied) and
+  never written through, the workspace and the recorded files never touched. Before, the jar had the parent's version (`-SNAPSHOT`). Maven lockstep moves an aggregator between the root
+  and its modules (and its modules' parent version) with them, also when the aggregator is no component - the tag lists the modules no component tracks whose version
+  moved so ("also moved: …"); the pins a tag writes match groupId and artifactId. The root component no longer holds the workspace's own files (workspace.jsonc,
+  bit.lock, .bitmap, .mcp.json) in a manifest-mode workspace.
+- Gradle runs for imported projects use the project paths the settings give them (`:moshi:jar` for a project included
+  as `:moshi` in another folder), not paths made from their folders, which Gradle didn't know: install, compile, test
+  and build failed for every imported project of a nested layout. A version records the build's
+  `gradle/wrapper/gradle-wrapper.properties`; where the wrapper script isn't there (an import, a sign) the Gradle it pins
+  runs, from Gradle's user home, else through a wrapper the installed Gradle makes for it in bitx's cache (never in the
+  workspace).
+- An imported Java module with modules nested in its folder (a Gradle project and its subprojects, moshi's `moshi` and
+  `moshi/japicmp`) is laid out as its build has it - the parent at `moshi/`, the nested ones inside it - instead of the
+  parent moved off to `moshi_1` for them, so the settings and project paths match the build's. Only where every nested
+  one is at the same path under the parent in their own repository (their versions' graphs record it).
+- `sign` of Gradle projects that the build's scripts name besides their dependencies (a root `project(":x") { … }`
+  block, a project a lane's snap doesn't include): a Java version's graph records every project its own script, the
+  root script and theirs name, at the versions they have, and sign lays them out. Before, Gradle stopped on "Project
+  with path ':x' could not be found".
+- A Java build stores the jars it built, not ones an earlier build left in `build/libs` or `target` (a SNAPSHOT jar of a
+  `gradle test`).
+- A Python project's tests are what its own pytest runs: none in a folder of another project under it (an example
+  app with its own pyproject.toml declaring a project, setup.py or setup.cfg, whose conftest imports its own
+  package; a note names those folders), and only those under its configured `testpaths` - in `bitx test`,
+  `ci verify` and builds - instead of every test-named file. A test file given by path runs either way.
+- A Python venv is made with an interpreter the projects take: their `requires-python` and a `.python-version` (a
+  project's folder, else the workspace root) - `uv venv --python`, else the default Python when it has it, else the
+  newest `pythonX.Y` on PATH that does, else an error naming the requirement - in `bitx install`, imports and builds;
+  a venv on another interpreter is made again. A failed Python install says it failed, and why.
+- `env set <component> cocycles.envs/<lang>` (and `env replace` to it) on a versioned Python project, Java module or
+  crate keeps the env configured, so the next tag records it, instead of the .bitmap write dropping it as the
+  implied env of a never-versioned component and leaving the component on the env its version recorded.
+- In a manifest-mode (bit.lock) workspace, a Python project, Java module or crate set to another env than its core env
+  (`env set` / `env replace` to Node) keeps that choice in bit.lock across its tag, so it stays on it instead of its
+  manifest implying its core env again and showing it modified. Set back to its core env (or unset), bit.lock
+  configures nothing again; a version recorded on Node with nothing configured still moves to the core env.
+- A tag that moves a component onto one of bitx's core envs - a versioned Python project or Java module recorded on
+  Node, one set back to its core env - records the env at the version this bitx ships (`cocycles.envs/python@1.0.0`),
+  as a new component does, instead of a bare id the export check can't verify; a version already pinned keeps its pin
+  (also where the model's config doesn't propagate), so a bitx upgrade never marks it modified. A core env version
+  asked for explicitly that this bitx doesn't ship (`env: cocycles.envs/python@0.9.0`) is told once, and the version it
+  runs is recorded.
+- bitx's env components (`cocycles.envs/python`, `/java`, `/rust` and the contract `cocycles.envs/env`) are on Bit's
+  empty env, which adds no packages, instead of the Node env a crate falls back to: the classic CLI, which adds the Node
+  env's `@types/jest` and `@types/node` to every component on it, read them all modified once it imported them. The
+  python, java and rust envs record the contract they build on as a component dependency at its version, with the
+  dependency policy legacy computes it from, so importing an env brings its contract and legacy sees the same graph. A
+  re-tag records the contract's current version (a snap on a lane as `0.0.0-<hash>`). Importing the env components
+  with the classic CLI needs Bit 2.2.164 or later, the first with the empty env.
+- The env components record the empty env's own extension entry beside the envs aspect naming it, as legacy records an
+  env it's set to.
+- A crate built from its version (`--build`, sign) that another crate in the same build depends on is built, tested and
+  packaged too: it was laid out only as the other's dependency, so its own steps were skipped and its version got no
+  `.crate`. Each crate's artifact is exactly its own package, not every `.crate` its name prefixes.
+- A Python wheel artifact holds the wheel only, not the `.gitignore` `uv build` writes beside it.
+- A component set to an env that isn't installed (its NonLoadedEnv issue ignored) records that env in its envs data:
+  the data kept the env it was on before (a Python project set to a custom env recorded `cocycles.envs/python`), so
+  Bit Cloud and legacy read the old env.
+- A JavaScript package in a repository adopted with `bitx init` (manifest mode) keeps its own `package.json` and
+  `tsconfig.json`: they're files of its Version, exported and written back by `import` (they were left out, as Bit
+  generates them for a `.bitmap` component - its scripts and its tsconfig `paths` aliases were lost). Imported into a
+  `.bitmap` workspace, such a component keeps them (status clean), builds with its own build script, and an import
+  its own tsconfig's `paths` / `baseUrl` maps to one of its files (`@/client`) is no longer a missing package.
+  Existing manifest-mode packages show as modified once, until their next tag records these files.
+- `tag`, `status` and `export` name the `.env` files git tracks in a component: they're never recorded (they may
+  hold secrets, as in legacy), and now that's said instead of being silent.
+- `bitx tag` says "first tag … bumped as a patch" only when it bumped one: not for the exact version given or a
+  pre-release released as its version (`9.0.0-dev` → `9.0.0`).
+- `bitx tag` and `bitx export` no longer say Ripple builds Python, Java and Rust components: for those they point at
+  `tag --build` and `bitx sign --push`.
+- `ci merge --skip-push` times its commit as "git commit", not "git push".
+- `bitx ripple log --component <id>` for a component without a build summary (one that failed before its tasks ran)
+  says so, with its container's status, instead of failing with "Cannot read properties of undefined".
+- `bitx sign`'s native build records its builder data as legacy and Ripple do: the env's own compile task name
+  (`TypescriptCompile` for an env building with TypescriptTask, not `TSCompiler`) and `bitVersion`; a build's data is
+  recorded once (no duplicate artifacts, tasks or aspect data). `sign --push` names each version as it was given.
+- A package that builds itself (its own build script, in manifest mode) is built the same way by every build path:
+  `tag --build`, `snap --build`, `ci merge --build` and `bitx sign` run its own build and test scripts, dependencies
+  first (in the component graph's order, env-built workspace packages and, for `bitx sign`, Bit-runtime and core env
+  builds included; a package whose dependency failed to build isn't built), and record its build output and package
+  as its artifacts. The snap/tag pipeline (PublishComponents) runs once every build passed, never before a later
+  build can still fail; when it doesn't run, no version counts as built (`--ignore-build-errors` keeps them as the tag
+  left them, without build data, for a later build). A plain `tag` / `snap` compiles and packs it as before (they ran the env's compiler, which failed on a
+  Vite app's tsconfig `paths` aliases). `install` links it as pnpm links a `workspace:*` dependency - its own
+  `package.json` entry points and version - so its dependents resolve its build output (they got Bit's generated
+  layout, `dist/src/index.js`, and failed with TS2307). `tag` and `export` say Ripple doesn't run its own script.
+- `bitx tag` warns when a component's recorded `tsconfig.json` extends a file outside the component (a build from
+  the scope can't read it); such a config is read as missing when its base isn't there.
+- `ci merge` in a repository without an `origin` remote doesn't try to pull, and takes the current branch as the
+  default branch instead of assuming `master`.
+- A manifest-mode package's package.json `description` and `keywords` are recorded as its docs' description and
+  labels (Bit Cloud showed no description), unless its docs file sets them.
+- A manifest-mode package whose package.json differs from its version's only where a release writes (its own
+  `version`, the ranges on the workspace's packages; anything else, the order of `exports` conditions included, is a
+  change) isn't modified: a branch forked before a release no longer
+  snaps the released packages it doesn't change. `bitx recover` sets a recovered package.json's version to the
+  deleted head's (on a lane, the lane's), as bit.lock records it.
+- `bitx sign` through Bit's runtime records a tested component's `junit` artifact: the env's tester task writes the
+  report but declares the artifact under a doubled path, so the builder never stored it.
+- A test importing its own package by name (a package's type tests) is no longer a SelfReference issue once the
+  package is imported into a `.bitmap` workspace with its own package.json and its `exports`; a runtime file reaching
+  itself by its package name still is, and so is any other `.bitmap` component's test.
+- A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
+  no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
+  which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),
+  so both store the same files with the same hashes. Some files hash differently than with an older bitx, and a
+  component tagged with one shows as modified once (tag it again):
+  - files that now count as binary keep their CRLF/CR line endings: PDFs, and valid UTF-8 text with CRLF that is more
+    than 10% "suspicious" bytes in its first 512 (about a dozen emoji, or control bytes such as ESC);
+  - text that isn't valid UTF-8 but still reads as text, with CRLF/CR line endings (a Latin-1 CSV with a few accented
+    letters, say), gets its invalid bytes replaced with U+FFFD, as Bit has always done. That's kept for parity with
+    legacy: both CLIs share scopes, so their hashes must match.
+  The stat cache from an older bitx is dropped, so this shows right after the upgrade.
+- Artifact files (compiled output, previews, schemas, packages) are stored with LF line endings, as Bit stores them;
+  binaries stay as they are.
+- A binary file changed both locally and on the other side is a conflict, as in Bit, in `checkout`, `switch`,
+  `bitx merge` and lane merges. They used to line-merge it, or keep the local file without a word. Without
+  `--auto-merge-resolve` nothing is written; `manual` and `ours` leave the file as it is, reported as a "binary
+  conflict", and `theirs` takes the other side's. A file is binary here by git's rule (a NUL in the first 8000 bytes
+  of any side), as with `git merge-file`, which Bit calls.
+- `checkout` merges a working copy with CRLF line endings as Bit does, with LF line endings, so a change on another
+  line merges cleanly instead of conflicting on every line.
+- `checkout --auto-merge-resolve ours` with a conflict keeps every file of the component as it is, as Bit does. It used
+  to still write the clean merges and the target's changes to other files.
+- `checkout` no longer treats a file deleted on one side and changed on the other as a conflict, as Bit doesn't: the
+  checkout goes ahead without `--auto-merge-resolve`, and a file deleted locally but changed in the target is restored.
+  A locally edited file that the target deleted is kept in every mode (with `theirs` it used to be deleted). That part
+  departs from Bit on purpose: Bit is inconsistent here, deleting the file on checkout but keeping it on lane merge.
+  bitx keeps it in both, so local work isn't lost.
+
+## [0.1.0-beta.6] - 2026-12-27
+
+Safety and security fixes since beta.5. `snap`, `tag` and `export` run Bit's full version validator, so bitx never
+writes or sends a version bit.cloud would refuse to store (one such refusal left a scope's export queue busy), and an
+env with no version is recorded at its installed version or reported, as in Bit. The bit.cloud token is saved readable
+by you alone, and Bit's runtime uses bitx's login, so one `bitx login` is enough. `run` no longer fails on an env
+saved without its files, after `lane merge main`, or in a sandbox that runs as root without CAP_CHOWN. `install` links
+every peer at the version its package variant is named after and lists every package whose install scripts didn't
+run. Apps get the right name when their file has several `name:` fields, and preparing a large export takes under a
+second.
+
+### Changed
+
+- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
+  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+- `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and
+  "+N", so you can pick the ones to allow with `--allow-scripts`. `install --verbose` still lists their versions.
+
+### Fixed
+
+- `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
+  chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
+  '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
+  chown only when the process isn't root. Every script that loads Bit's runtime (`bitx run`, `env get`, the build
+  pipeline, the env probes, the env host) now takes a chown the system refuses (EPERM, EINVAL, ENOSYS) as done, as
+  Node tools do for a non-root user; any other error is kept.
+- `bitx run` no longer fails with "failed loading file … The Source object is missing from the local scope" after
+  `env set` moved a component to an env's latest version. Commands that fetch main's heads (`env set` and `aspect set`
+  without a version, `show --remote`, `status`, `import`, `checkout`, lane commands) wrote a new head's version to the
+  local scope without its files. Bit's runtime loads the env from there and doesn't fetch files for a version it
+  already has. A new head now comes with its files, and a head whose files don't come isn't written. In a scope an
+  older bitx left like that, `run`, `build` and `env get` fetch the files Bit's runtime finds missing, and `env set`
+  and `aspect set` to a latest version fetch that version's. `bitx import <id>@<version> --objects` also repairs it.
+- The bit.cloud token is no longer readable by other users of the machine. Without the OS credential store
+  (`BITX_KEYCHAIN=1`), `bitx login` and `bitx config set user.token` keep the token in bitx's global config, which was
+  written 0644 in a 0755 directory. bitx's config, its global remotes and the signing key's file are now written
+  through a temporary file created 0600 and renamed over the old one, so a file an earlier bitx left 0644 is 0600
+  after the next write. A config directory bitx creates is 0700. The one-time import of the classic CLI's config,
+  which copies its token, is written the same way. `bitx login` creates ~/.npmrc 0600, as npm does; an existing one
+  keeps its mode unless others can read it, and then becomes 0600.
+- Bit's runtime (`bitx run`, `bitx build`, `bitx env get`, the env data probes) now gets the token `bitx login`
+  saved, as BIT_CONFIG_USER_TOKEN. It used to get a token only from the environment or `--token`, and otherwise read
+  the classic CLI's own config, which may hold an expired token or none. bit.cloud then refused its fetches, shown
+  as "the remote scope … was not found", until the user also ran `bit login`. A token from the environment still
+  wins, nothing is passed with `BITX_BIT_CLOUD=off`, and the classic CLI's config is never written. When `bitx run`
+  or `bitx build` fails that way (or with a 401 / 403), a hint suggests `bitx login --refresh-token`.
+- `bitx login --help` said the token is saved to "Bit's global config". It says where it goes: bitx's global config,
+  or the OS credential store with `BITX_KEYCHAIN=1`.
+- `bitx sign --push` no longer leaves a tagged version's build "pending" on Bit Cloud: it named each component to
+  bit.cloud by its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a
+  tag's. A version is named as legacy names it - as it was asked for, else its tag, a snap by its hash. When bit.cloud's
+  sign step does fail, the error says the objects were stored and the sign step failed (still exit code 1, as legacy),
+  instead of "0 components stored, export again".
+- `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
+  anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
+  `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is
+  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Until now
+  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
+  export queue stayed busy for everyone.
+- bitx never writes a version that bit.cloud would refuse to store. Every check of Bit's version validator runs
+  before `snap` and `tag` write a version, with Bit's own error messages: component ids without a version, file
+  paths and names, duplicated files, extensions and artifacts, dependencies and flattened dependencies, package names,
+  overrides, parents, the env and dependency-resolver data, and the schema's fields. A refused snap names the
+  component, lists every failed check and says how to fix it, and nothing is written. Every other command that writes
+  a version runs the same check.
+- `export` runs the same checks on every version it's about to send, before it creates a scope or uploads anything.
+  This includes versions made by an earlier bitx. It lists each invalid version with its failed checks and how to
+  redo it (`bitx reset <component>`, fix, snap, export). `bitx export --check` (hidden) runs only these checks. It
+  contacts no remote, writes nothing, and prints `RESULT: ok, N versions checked` or the failures.
+- A component no longer records itself as one of its own aspects, as in Bit. This happened to an env when a
+  workspace.jsonc variant set the env as an aspect on `*`. bit.cloud refused such a version because the aspect was
+  missing from its flattened dependencies.
+- `export` of many interdependent components no longer spends minutes before it sends anything. It loaded each
+  dependency's head once for every dependent that depends on it. With 500 components, preparing the export went from
+  75 s to under 1 s.
+- When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
+  Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
+  `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
+  export.
+- `run` no longer fails with "unable to import the following component(s): … the remote scope … was not found" after
+  `lane merge main` (or a checkout) moved the app to a newer version. The version came without its dependency graph,
+  so Bit's runtime imported it again from its scope, which fails where the runtime has no token for that scope. A
+  version the workspace moves to now comes with its dependency graph.
+- `install` names each package variant after the peer versions it links. A variant a stored dependency graph recorded
+  could keep that name after its optional peers resolved to other versions (a `vite` slot named after `@types/node` 18
+  linking 22), or after its peer was laid out as another variant (a `css-loader` slot naming postcss 8.4 inside its
+  webpack group, linking the webpack built with 8.5), or after its peer was laid out where nothing provides one of that
+  peer's own peers (a `webpack-dev-middleware` slot naming postcss 8.4 inside its webpack group, linking the webpack
+  built with no postcss). Installs made before are planned again.
+- Python, Java and Rust components in real repositories:
+  - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
+    crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
+    into itself, deeper each time, and kept its own `[workspace]` table (a second workspace root). It now takes the
+    crate's own files, as `cargo package` does (not `.git`, not a folder holding another crate; a link to a folder is
+    reported, not copied), and every crate is a member of the workspace its build lays out (a fuzz crate's own
+    `[workspace]` too).
+  - `bitx build`, `ci verify` and `bitx sign` no longer send a Maven or Gradle build's root component through its
+    env's pipeline (`build` loaded Bit's runtime for it, a 2 GB download on a fresh machine). It has nothing of its own
+    to build: its modules' builds build with it.
+  - `bitx compile` compiles a Python project, crate or Java module at the workspace's root (a single-project
+    repository's), which it skipped. A root Python project's compile takes its own modules, not the repository's test
+    fixtures, other projects or ignored files. A file edited within a second of the last compile is compiled again
+    (compileall took it for up to date, a syntax error and all).
+  - `bitx test` runs each Python project's tests from the project's own folder, as `pytest` there does: tests and
+    code reading files relative to it (a settings file) failed when run from the workspace's root. A file under a
+    folder named like a test file (`tests/test_apps/app.py`) is no longer taken for a test file, in Python and Java,
+    and a project at the workspace's root no longer runs the tests of a project in a folder under it as its own. A
+    project whose test files collect no test (fixtures only) passes when the others' tests ran.
+  - `bitx install` installs a Python project's `test` and `tests` dependency groups, as it did its `dev` group and
+    `dev` / `test` / `tests` extras: pytest kept in a `tests` group wasn't installed, and `bitx test` didn't run. A uv
+    workspace's `uv sync` takes the ones its projects define too.
+  - `bitx run` runs a Python web service that declares no script (`[project.scripts]` or Poetry's) with its
+    framework's own server, by its runtime dependencies: Flask's `flask --app <package> run` (the package named after
+    the project first), FastAPI's `fastapi run` (else uvicorn), Django's `manage.py runserver`.
+  - A Python library that also ships a command (`[project.scripts]`), and says it's a library by its classifiers
+    (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
+  - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
+    `node_modules` no longer show the component at the workspace's root as modified.
+- `sign` now records the test results of JavaScript components it builds natively, as Bit does: each tested
+  component's results go into its build data, with its JUnit report as an artifact, so the component's Tests tab on
+  Bit Cloud shows them. Failing runs are recorded too. Components without tests are unchanged.
+- `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
+  named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
+  helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
+  now read from the object the file exports (`export const X = {…}`, `export default {…}`, `X.from({…})`,
+  `new X({…})`), its own properties only, as Bit does; a file without one keeps the old lookup.
+- Reading a Python package's API no longer takes minutes, or hangs `tag` and `ci pr`, on packages whose modules
+  import from each other many times (click took over 5 minutes, flask over a minute; both now take under a tenth of a
+  second). Each module is read once, and an import cycle no longer loops. If reading an API still takes over a
+  minute, it stops and says so: `tag` asks for the release type (`--patch`, `--minor`, `--major`), and `impact` and
+  `api --diff` say the API wasn't compared, rather than reading it as empty.
+- Python versions written the PEP 440 way (`9.0.0.dev`, `1.2.3rc1`, `1.0a2`, `2.0.post1`) are understood. A project
+  is no longer tagged from 0.0.1: `1.2.3rc1` reads as `1.2.3-rc.1`, `9.0.0.dev` as `9.0.0-dev`, `1.0a2` as
+  `1.0.0-alpha.2`, and its first tag is the release (`9.0.0`). A post-release such as `2.0.post1` reads as `2.0.0`
+  (`2.0.0+post.1`), so the next tag comes after it (`2.0.1`) rather than before it.
+
+## [0.1.0-beta.5] - 2026-12-23
+
+Speed and install correctness from large workspaces since beta.4. `lint` lints envs side by side, `run` starts without
+loading every component, `import` writes objects and files side by side, `check-types` shares one program across
+directory tsconfigs, and `tag` skips dependents whose dependencies only added exports. `bitx run` and `bitx start` idle
+at a fraction of the CPU. `install` plans faster and the same way every time, keeps env peers within their envs'
+ranges, re-checks the links it made before saying "already up to date", and prints a shorter summary. The first
+`start` after an install no longer waits on every env. Builds stop with the reason when an env can't load, and
+`--reuse-capsules` arrives on `build`, `sign` and `ci`.
+
+### Known issues
+
+- An env's custom build tasks (and an env's preview or an app's `build_application`) don't run in `bitx sign` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
+### Changed
+
+- `lint` lints the envs side by side in several env hosts instead of one env after another.
+- `run` passes Bit the workspace's component package names instead of loading every workspace component to get them:
+  the app starts about 3x sooner on a workspace of 528 components.
+- `run` and `start` use much less CPU while idle: bitx's backup file poll skips `node_modules` and doesn't follow
+  links, and a dev server that watches by polling leaves the package store (`node_modules/.pnpm`, Bit's runtime) out
+  of its watch. The workspace's component packages and sources are watched as before.
+- `tag` doesn't compare the dependents of a component whose changed dependencies only added exports.
+- `install` prints a concise summary, with the detail behind `--verbose`: one line for envs bitx can't load, held-back
+  versions once, and peer conflicts grouped per env.
+- The first `bitx start` after a `bitx install` no longer waits to ask every env how it previews (seconds per env:
+  about 15 s on a workspace with 179 components and 5 envs, against under a second after). The answers are kept when
+  the install resolved the same packages, and the install's background step asks the envs when it resolved others;
+  a start meanwhile waits for those answers instead of asking again. `bitx.log` has each step of start's loading,
+  with its time.
+- `~/.bitx/logs/bitx.log` has the warnings and errors of bitx's Node hosts: the build host (an env Bit couldn't load),
+  the env host, and `start`'s preview dev servers - their bundlers' compile errors, a preview that failed or an env with
+  no preview server of its own, an uncaught exception with its stack. It also has a compile's errors, one line per env.
+  Each is a message with the host's name, redacted, at most 2 KB and 20 lines, and at most 40 per host. A repeated
+  message is logged once. A host that prints no warning adds nothing. The preview servers' output still goes to
+  `node_modules/.cache/bitx/start.log`, and the env host's still goes to the terminal.
+- A snap or tag on a machine with nothing cached (a fresh CI runner) no longer starts Bit's runtime to ask an env for
+  its build tasks when the env's version already says: snapping or tagging an env component now stores its answer for
+  the components on it (their build tasks, dev patterns, package.json props) on its version, and their snaps read it.
+  An env version without it (a legacy-tagged env, an env changed since) is asked as before.
+- `bitx install` asks the workspace's envs for their build tasks in the background after it finishes (not in CI), so
+  the first snap doesn't wait for them; a snap started meanwhile waits for those answers instead of asking again.
+- `bitx ci init` (template v8) caches `~/.bitx/env-data`, the envs' answers, between runs on every CI provider.
+- `import` writes the fetched objects and the components' files side by side instead of one after the other, and
+  reads `.bitmap` once instead of again for each component: importing a scope of ~150 components (3,400 objects,
+  2,700 files) takes about a third of the time it did on a busy machine. What it writes is unchanged.
+- `install` sweeps the components' broken links and commands (left by packages it removed) side by side, not one
+  component at a time: faster linking on a large workspace under `rootComponents`.
+- `install` plans faster on a large workspace again: it reads each package's manifest from the store once per pass, side
+  by side (the bit.lock entries' check and the plan's own check read the same thousands of manifests one at a time),
+  looks the bit.lock entries up in the store side by side, and judges each package range many components declare once
+  when resolving peers and choosing what to resolve. On a workspace with about 7,000 packages, re-planning is back to
+  beta.4's speed.
+- `install` no longer prints "N type-only peer mismatches - nothing breaks at runtime": there's nothing to do about
+  them. `install --verbose` still lists them.
+
+### Fixed
+
+- `install` never asks a registry for a `file:` or `link:` version.
+- `install` keeps the dependencies of packages only a stored dependency graph describes.
+- Stored dependency graphs are portable between machines, and a seeded mirror pin resolves again.
+- `build`: the package copies made since 0.1.0-beta.4 no longer break Jest (a haste module collision) or a component's
+  imports of its own package.
+- `compile` loads env compilers without Bit's core aspects: no false "failed to compile" on the first import.
+- `install` plans the same packages every time. Under `rootComponents`, the variant of a package that a component's env
+  peers give it could be named with its peers in either order (`x(@types/node@22)(jsdom@24)` or
+  `x(jsdom@24)(@types/node@22)`), depending on the order the env's peers were read in, which changed from run to run:
+  the same install laid out one package twice, and the number of packages changed with no change to the workspace. A
+  variant's peers are now always in pnpm's sorted order, and an env's peers are read in name order. A workspace
+  installed before is planned again once.
+- `sign` (and `update-dependencies` / `_tag`) no longer refuses components whose pipelines have tasks bitx doesn't run
+  natively (an env's preview, an app's `build_application`, an env's custom tasks): it builds them through Bit's
+  runtime, their whole pipeline as `bitx build` and `ci merge --build` run it, and records the build on each version as
+  legacy's sign does: the pipeline report, artifacts and aspects data, a failed build's too. Components whose whole
+  pipeline is native are still built natively; `--partial` still builds natively only, skipping the rest.
+- `sign` loads the components' own aspects before it builds them through Bit's runtime, as legacy's sign does, so an
+  app whose type a non-core aspect registers is built (`app-build-<name>` artifact, application data). An aspect that
+  can't be loaded, or an app build_application builds nothing for, fails the sign instead of recording `succeed`.
+- `sign` stops at the install when packages can't be resolved, listing them, instead of failing later in the build
+  (`--partial` goes on, as before).
+- Components on an old aspect env (a `*.main.runtime.js` provider calling `babelCompiler.createTask()`) build with
+  their own env again, not with `teambit.harmony/node`. Bit's compilers no longer have `createTask`, so the env's
+  provider threw and Bit never loaded it (`NonLoadedEnv`): its components compiled as Node TypeScript, with errors
+  such as React used as a UMD global or a missing `lib`, and `bitx compile` followed on purpose. bitx now gives the
+  compiler `createTask` back wherever it loads envs through Bit's runtime (build, env data, `env get`, `run`), so the
+  env loads and its own Babel task runs. The Babel plugins and presets such an env names in its options object (which
+  Babel resolves from the workspace root) resolve from the env's own package, then from pnpm's hidden hoist, when the
+  root doesn't have them; a name the root resolves is left as it is.
+- `bitx build` (and `snap`/`tag --build`, `ci`) stops before any task runs when Bit's runtime can't load a
+  component's env, naming the env, its components and the error Bit's loader swallowed. It used to warn and build
+  those components with `teambit.harmony/node`'s pipeline, a TypeScript compile and type check with another env's
+  tsconfig and types: hundreds of errors from the wrong env, or a passing build with the wrong output.
+  `BITX_BUILD_ENV_FALLBACK=1` keeps that behavior.
+- `ci pr`, `ci run` and `ci init` name the CI lane (and the token's scope) after the one scope every component in
+  `.bitmap` is in when workspace.jsonc has no `defaultScope` or has `bitx init`'s placeholder `my-scope`, and say so,
+  instead of a `my-scope/<branch>` lane or an error. Components in several scopes still need `defaultScope` set.
+- `install` links a component's own version of a package in its directory when the component starts declaring a
+  version other than the root's that the install already lays out for another package (a lane switch or a manifest
+  change that leaves the packages as they were). It said "already up to date", and Node resolved the root's version.
+- `install`'s "already up to date" check confirms that the links the last install made (the root's, and components'
+  own versions in their directories and packages, and the commands in the root's and components' `node_modules/.bin`)
+  still point where it put them. A link deleted or repointed since is linked again, without planning the install again.
+- `install` in a workspace of imported components no longer plans everything twice on every install: the other versions
+  of a workspace component that its dependents' stored graphs record (no integrity - never laid out from the store) no
+  longer wait to be read as aspects. A repeat install is "already up to date".
+- `install` leaves the workspace up to date when the registry has no such package as a dependency (404, 410): the next
+  install asks for only that package again - "already up to date" while it's still not there, said again; installed
+  once it's published - instead of planning everything to ask once more. Other answers (a version or range not there,
+  not allowed, too new for the release-age policy) still plan again.
+- `install` on a fresh machine resolves a bit.lock entry recorded without a dependency its package declares, as a warm
+  machine does: the entries' packages are fetched before they're judged (it was laid out without the dependency, and
+  reported as "planned without a dependency they declare").
+- `install` no longer links a published component package with what the component depended on in the workspace that
+  snapped a dependent (its dev packages included): it gets what its package declares.
+- `check-types` checks a file with the root `tsconfig.json` only when that config takes it in (its `include` or
+  `files`, minus `exclude`) or an included file imports it; other files are checked as if it weren't there, as Bit's
+  tsserver does. It reported strict-mode errors on components outside the config's `include`, and missed the
+  `esModuleInterop` ones. Such a file is checked as in tsserver's inferred project: its types and `react` come from its
+  nearest node_modules, and it doesn't see another loose file's global declarations or Bit's generated global types.
+- `check-types` is faster in workspaces with Bit's directory tsconfigs: the directories whose tsconfig only extends
+  their env's share one TypeScript program (a 90-component workspace: 6 programs instead of 50).
+
+### Added
+
+- `ci init` lists the component issues the workspace already has that would fail every CI run from the first
+  (dependency cycles, relative imports between components, and the like) and, with `--ignore-existing-issues` or a yes
+  on a terminal, adds them to workspace.jsonc's `teambit.component/issues` `ignoreIssues`, saying what it added.
+  Nothing is ignored without one of them.
+- `--reuse-capsules` on `build`, `sign`, `ci verify` and `ci pr`/`ci merge --build`, as in legacy Bit: build once, edit
+  files in the build's capsules by hand (a dependency in their node_modules, an env's code, a config), then build
+  again on them as they are - no package store clone, no relink, no component file rewritten, and no task cache read
+  or written. It names the capsules it reuses, and fails when there's no earlier build. `sign --reuse-capsules` builds
+  in the workspace the last `sign --keep-workspace` kept; with none kept, it warns that the flag is ignored and signs
+  as without it.
+
+## [0.1.0-beta.4] - 2026-12-21
+
+Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists
+every dependency, `check-types` runs without `@teambit` packages and with Bit's options on core envs, and `ci merge`
+never tags a component's older files. Builds can reuse test and compile results for components whose inputs didn't
+change (opt-in). Windows: installs retry a registry response cut off part-way, the build's cache is reused across
+workspace paths, and background work holds its lock before the next command runs. Python, Java and Rust gain `run`,
+`lint`, Java `sign` and `import` (alpha).
+
+### Known issues
+
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
+### Added
+
+- `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
+  workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
+  settings, root script, version catalogs, included builds and `buildSrc` - never `gradle.properties`), and sign lays them
+  out as they are in the repository - the settings and `<modules>` kept to what's there - and builds a jar. On
+  apache/maven, its modules sign under the repository's own checks (license headers included). Paths a
+  version's graph names are only laid out inside sign's workspace (a Version is a scope's data). Known limit: each
+  module's graph carries its own copy of the root build files it needs (included builds and buildSrc included).
+- `import` of a Java module into another workspace: the modules it builds with come along, its parent pom is
+  written next to it and pointed at, and the modules join the workspace's Maven or Gradle build (an aggregator pom
+  when it has none).
+- A Java repository whose root is only its build (an aggregator pom, Gradle settings) tracks the root as its
+  workspace-root component (legacy's `bit add . --root`): the root pom, `.mvn`, settings, build-logic and the shared
+  files its modules build with (apache/maven's modello templates). Each module's version records the root's, and
+  sign lays it out under the module; editing a root file tags the root, not every module.
+- A Java build doesn't have to be at the workspace root: each module builds through the nearest root pom or Gradle
+  settings above it (a `backend/` folder in a polyglot repository).
+- `run` runs Python, Rust and Java apps with their own toolchain: a binary crate with `cargo run`, a Python project's
+  `[project.scripts]` entry (`uv run`, else installed into the workspace venv first), a Java module's main class
+  (Gradle's `run` with the application plugin; Maven's compile and runtime classpath, then `java`). A Java module
+  with a main method nothing imports is an app. A binary
+  crate is an app `run` lists in every workspace. Each runs in its own process tree, stopped with bitx.
+- Kotlin Multiplatform modules: their API and the classes they provide are read from every main source set
+  (`src/commonMain`, `src/jvmMain`, …), an `expect`/`actual` pair once. A Gradle module's version also comes from the
+  root build script, or the one version the build's convention plugins set (okhttp's `build-logic`).
+- `lint` lints crates, Python projects and Java/Kotlin modules with their languages' own linters, as the
+  repository configures them: `cargo clippy`; ruff - its findings errors when the repository configures it
+  (`[tool.ruff]`, `ruff.toml`), its default rules as warnings when it's only installed; the checkstyle, ktlint or
+  detekt plugin the module's Maven or Gradle build applies. `--fix` runs their fixes (ruff's, clippy's). A component
+  no linter ran for is named with the reason (none configured, one not installed and how to get it); a build tool
+  that failed before linting shows its last lines. Nothing is installed. A tracked
+  crate is linted by clippy in every workspace (Rust is always on), a JavaScript `.bitmap` one included; a linter that
+  fails on its own (a manifest it can't read, a config error) fails lint, never "clean"; `lint --json` lists what
+  wasn't linted under `skipped`.
+- The Python, Rust and Java templates write a README (their docs page in `start` and on bit.cloud).
+
+### Changed
+
+- Opt-in (off by default): `bitx build` (and `ci verify`, `ci merge --build`) can run the env's tests only for the
+  components whose inputs changed, with `BITX_TEST_CACHE=1` or `"testCache": true` under
+  `teambit.workspace/workspace` in workspace.jsonc (`BITX_TEST_CACHE=0` turns it off for a run). Inputs: their
+  files and the files of the build's components they reach. The others get the results their tests gave before,
+  and legacy's tester task writes their junit reports and results from them. A failed test is never reused, and
+  `--no-cache` runs every test. Lint and preview reuse stay on by default.
+- Opt-in (off by default): `bitx build` can compile only the components whose inputs changed and their dependents,
+  with `BITX_COMPILE_CACHE=1` or `"compileCache": true` under `teambit.workspace/workspace` in workspace.jsonc. The
+  others get back what their compile wrote before (`dist`, declarations, build info), byte for byte as an uncached
+  build writes it, before their dependents compile. This applies to the TypeScript, Babel and MDX compilers from
+  their own `@teambit` packages. Still compiled every time:
+  - another env's compiler;
+  - an env that runs code outside its own dir that isn't an installed package's (a Babel plugin, a TypeScript
+    transformer - another workspace component's, a file elsewhere on disk, one an installed loader loads), however
+    it's loaded (require, import(), Babel by name or path); bitx records every module the build's Node resolves, which
+    needs Node 22.15 or 23.5 on - with an older Node nothing is compile-cached;
+  - an env whose Babel options load a config file that is code (`babel.config.js` and the like; a JSON one is an
+    input) or `.babelrc` files, or name a pattern or a dir too big to hash, or whose browserslist config extends
+    another;
+  - a component whose project references reach another env's capsule that env's TypeScript build writes differently.
+
+  An env's TypeScript build whose capsules resolve an automatic `@types` name differently (one capsule's own
+  `@types/jest` against the capsules root's, say) is reused only for all the components it compiles together:
+  TypeScript's build mode resolves a `/// <reference types>` in a package its projects share once for all of them,
+  so a component compiled alone could get another program than in an uncached build.
+
+  Inputs besides the components' files: the env's dir, the files the compiler's config names outside the capsules
+  (the tsconfig `extends` chain, absolute paths, a Babel plugin's file options - by content), browserslist's config
+  files (from the workspace and the capsules root up), the packages in every `node_modules` above the capsules root
+  (TypeScript's automatic `@types`), and Node's version. A compile with a custom Babel plugin or TypeScript transformer
+  runs again after a version bump. Not guarded: what an installed third-party plugin or transformer reads from disk
+  at compile time, and an in-place edit of a package under a `node_modules` that keeps its version. A failed compile
+  is never reused.
+- Every task the build's cache keeps (tests, lint, preview bundles, compile output) is keyed on the whole
+  environment, but for variables that change from run to run, terminal to terminal or branch to branch and can't
+  change a result: another value of any other variable is a miss. Left out: a shell's, a terminal's or a coding
+  agent's session (`*SESSION*`, `CLAUDE_*`, `HOSTNAME`, `TMPDIR`, terminals' own variables), an IDE's or a shell's
+  interactive tools and login (`EDITOR`, `VISUAL`, `PAGER`, `LESS*`, `GIT_ASKPASS`, `GIT_EDITOR`, `GIT_PAGER`,
+  `MANPATH`, `COMMAND_MODE`, `Malloc*`, `USER`, `LOGNAME`), version managers'
+  per-shell state (`FNM_MULTISHELL_PATH`, also as it appears in `PATH`; `__MISE_*`, `DIRENV_*`), tokens and secrets
+  (`*_TOKEN`, `*_PASSWORD`, `*_SECRET*`, `*ACCESS_KEY*`, `*_JWT*`, `CI_REPOSITORY_URL`), `*_UUID`, CI run metadata
+  on GitHub, GitLab, Bitbucket, Azure Pipelines, Jenkins, Buildkite and CircleCI (run, job and pipeline ids and
+  numbers, commit SHAs, messages and timestamps, runners and agents, who started it), branch refs and merge or pull
+  request ids (so branches share results; tags are still keyed), and bitx's own cache and output switches. The full
+  list is in docs/migration-reference.md. `BITX_TASK_CACHE_DEBUG=1` logs the names of the variables an environment
+  differs in from the nearest one seen before (bitx keeps the last 16 environments' names and value digests, never
+  the values). `"taskCache": false` under `teambit.workspace/workspace` turns the whole cache off for a workspace;
+  with the cache off (that, `BITX_TASK_CACHE=0` or `--no-cache`) none of its work runs.
+- Test and lint results are also keyed on the files the tester's and the linter's config names outside the
+  capsules, the env and installed packages (a Jest config's `setupFiles`, `globalSetup`, transforms, module mappers,
+  a snapshot resolver; ESLint's plugins and `parserOptions.project`), by content. A config naming a pattern
+  outside those, or one that is a function or TypeScript bitx can't load, isn't cached (an `.mjs` config, as
+  Vitest's often is, is loaded with `import()`). Not keyed: a file a test
+  reads at run time from outside its component (a fixture by a path from `process.cwd()`), the OS time zone and
+  locale when `TZ`/`LANG` aren't set, and an undeclared dependency reached only through the capsules root's
+  `node_modules`. Test and lint results survive a version bump, so a spec asserting its own package.json version
+  can be served from before a tag. `build --no-cache` or `"taskCache": false` is the way out for any of these.
+- A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
+  checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
+  instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
+  (checked out from a version) runs through `sh`.
+
+### Fixed
+
+- `build` compiles each component against one copy of each type library. A build could load two copies of
+  `@types/react` in one TypeScript program (TS2786, "Element is not assignable to ReactNode" in dependencies'
+  sources): the build root took the components' declared `@types` version while the packages it holds (a UI library
+  peering on `@types/react`) stayed bound to the workspace's copy, a component's own package stayed bound to the
+  workspace's copy, or a component kept a nested copy the install had left it while the packages it uses resolved
+  the root's. Now a package whose declarations reach another copy is bound to the copy its component builds with -
+  the install's variant of it, else a copy the build makes - as legacy's install binds peers; a dependency only a
+  package's code uses doesn't count, and one its declarations import without depending on it gets the copy linked
+  beside it. A leftover nested copy gives way to the root's, and a swap the build can't keep,
+  or a declared copy another component's types conflict with, is a warning naming the versions. The build's task
+  cache keys a package the build root fetched or made by its name, version and the type libraries it's bound to, so
+  a build binding it differently doesn't reuse another binding's test, lint or compile results.
+- Windows: a command right after one that left work running in the background (a `bitx switch`, a lean
+  `bitx lane import`) could run before that work held its lock, and race its writes to the local scope; a copy of the
+  workspace taken then could fail on the lock file. The command that starts background work now returns only once
+  the work holds the lock, as on macOS and Linux.
+- `bitx run` behind an HTTP proxy (an agent sandbox whose only way out is a proxy): Bit's runtime ignored
+  `HTTPS_PROXY` and bitx's own `bitx config set https_proxy`/`proxy` for its scope requests (it passes an agent of its
+  own and reads only legacy Bit's config file), so its first request to bit.cloud failed with `EPROTO … wrong version
+  number`. Bit's engine - the Node processes bitx loads Bit's framework in: `run`'s app host, the env data probes,
+  and the build pipeline's host of `tag`/`snap` (with the build tasks it runs in-process) - now sends its `https`
+  requests through bitx's proxy - Bit's config, else `HTTPS_PROXY`/`ALL_PROXY`/`HTTP_PROXY` in either case - with the
+  credentials in the proxy URL sent as Proxy-Authorization on CONNECT, `NO_PROXY` (`proxy.no_proxy`) hosts and
+  loopback (`localhost`, `127.x`, `::1`, `0.0.0.0`) direct, the TLS settings of the request's own agent kept, and the
+  request's abort, `destroy()` and `timeout` honoured while the proxy hasn't answered. The proxy (its credentials) is
+  put only on the commands that start those processes, never in bitx's own environment, and they take it out of
+  theirs: every other process - what the engine starts (your apps' servers), the env host,
+  `start`'s dev servers, package-script apps, test and lifecycle scripts, toolchains - is left as it was. (Code that
+  runs in-process in the engine - build tasks, in-band tests - can see the proxy and its credentials; the engine's
+  child processes don't get them. With no preload to load, the engine gets no proxy either.)
+  `BITX_NODE_PROXY=all` sends every Node process's through the proxy, `BITX_NODE_PROXY=off` turns it off. A request
+  Bit's own proxy agent sends (legacy's config naming a proxy), or an agent that connects its own way, is left to
+  it. `NO_PROXY` has no CIDR ranges (`10.*` and `192.168.` prefixes work), and a fully qualified `example.com.` is
+  `example.com`, in bitx's own requests too (an entry `internal.` no longer matches every host starting with it).
+  bitx's `network.ca` isn't passed on: a proxy that re-signs TLS needs its CA in `NODE_EXTRA_CA_CERTS` (or legacy's
+  `ca`/`cafile`). A request the proxy refuses (a 407: the credentials) names the proxy, its password hidden, and with
+  a proxy set a TLS connection answered in plain HTTP says which proxy setting to look at, instead of Bit's stack.
+- `bitx dependents` of a new component (never exported) answers from the workspace graph - the workspace components
+  that use it - instead of refusing with "there is no data about it in the scope".
+- `bitx install` asks the registry again for a package's metadata whose response was cut off part-way (the connection
+  closed or reset before the whole document came), as it already did for a tarball. Before, it failed the install
+  at once with "couldn't resolve <package>: … Peer disconnected".
+- On Windows, a build in a workspace at another path (another CI checkout directory, a moved or copied workspace)
+  sharing `BITX_TASK_CACHE_DIR` now reuses its cached lint and test results: the workspace's path, as an install
+  records it in `node_modules`, was part of every cache key there, so none were reused.
+- A Java module's version no longer records the root `gradle.properties` (where a build keeps its signing and
+  publishing passwords), and never a file under a `.gradle` folder or Gradle's user home: its graph was uploaded with
+  the version even when the file was gitignored. Every root build file it records (settings, root build script,
+  version catalogs, poms, included builds and `buildSrc`) now follows the workspace's ignore rules - its root
+  .bitignore / .gitignore, `ignoredFiles`, each folder's own ignore file - in a git repository or not, as the
+  workspace's file listing does. A Java repository's workspace-root component (a root that is only its build) no
+  longer tracks `gradle.properties` or `.gradle/` either.
+- `import` of a Java module writes its parent pom only inside the workspace: a parent artifactId that is a path
+  (`..`, a root, a Windows drive like `C:\x`) is rejected. `import` also rejects a version whose file paths leave the
+  component's folder (`..`, absolute, a drive) before writing any of them.
+- `bitx lint` no longer reports a crate clippy didn't finish checking (its build script failed, a dependency didn't
+  build) as clean when another crate in the same run had findings: each crate without a checked target in a failed
+  run is reported as failed, with clippy's output.
+- `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
+  Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
+  older version's files, so the tag released them as a new version, dropping what the head had changed. A component
+  behind its head now gets the head's files, merged with what the merged pull request changed; when the two conflict,
+  the run stops before tagging and says which components and files.
+- The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
+  scope `my-scope`, which doesn't compile as a package).
+- A Python project created or added in a repository of independent projects is found before it's committed (git's
+  untracked files count, its ignored ones don't), instead of being tracked with a JavaScript main file.
+- `add` of a crate, a Python project or a Java module in a `.bitmap` workspace finds its main file as manifest mode
+  does (`src/lib.rs`, the package's `__init__.py`, the module's main class), instead of asking for a JavaScript index.
+- The build's task cache counts a dependency outside the build that's compiled only for its declarations (an
+  unmodified workspace component that was never exported) as an input of its dependents, as it counts a dependency
+  in the build.
+- The build's task cache counts the packages the build area resolves for each component as inputs: the `@types`
+  versions the build dedupes over its components (another set of components can give a component other type
+  libraries) and each component's own versions. A test, lint or preview result made against other packages was
+  reused. An npm or yarn install (no package store) counts by its lockfile, `patches/` and each package's version
+  (without a lockfile, by each package's files), a `file:` or `link:` dependency by its files. Which other workspace
+  components the build builds isn't one of them (the graph keys a component's dependencies). The env's code dir not found turns the cache off for that task.
+- The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
+  so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
+  results are reused after a version bump, and a new bitx version never reuses an older one's results.
+  `BITX_TASK_CACHE_DIR` puts the cache at a stable path for CI (lint results then hit from another workspace path
+  too), `BITX_TASK_CACHE_MAX_MB` caps its size over all workspaces (default 1 GB, least recently used first), and
+  `--no-cache` on `build`, `ci verify` and `ci merge` turns it off.
+- `bitx deps get` lists all of a component's dependencies, as Bit does. A component whose env is a workspace component
+  not snapped yet listed none of the env's dependencies, and a workspace component's dependencies outside the
+  workspace were expanded from their own objects only: one the local scope had no usable copy of (or an older one)
+  was listed without what it depends on, so the list could be far shorter than Bit's (the env's `teambit.*` and
+  `bitdev.*` components missing) and show some at a longer depth. They now come from the graph the component's last
+  snap recorded, as in Bit, and an older local copy of a dependency is fetched again.
+- `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
+  had at an older version than its head got the new snap as its head, on top of the older version, so the versions
+  after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
+  doesn't"). Now the head stays and the snap is the dependent's detached head; a dependent the workspace has at its
+  head moves on as before. Detached heads are written in Bit's format (`detachedHeads: { heads, current }`); the
+  format earlier bitx versions wrote is still read.
+- `bitx check-types` works in a workspace with no `@teambit` packages installed: it type-checks with Bit's own
+  TypeScript, as Bit does, where it failed with `ENOENT … node_modules/@teambit`.
+- `bitx check-types` checks components on core envs (`teambit.react/react`, `teambit.envs/env`…) that have no
+  tsconfig.json with the compiler options Bit's check-types uses for them (TypeScript's inferred-project defaults), not
+  with the env's build options: it no longer reports strict-mode errors Bit doesn't (TS2322 on `null`/`undefined`,
+  implicit `any`), and reports the TS1259 default-import errors Bit does.
+
+## [0.1.0-beta.3] - 2026-12-18
+
+Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the
+install links ESLint and Prettier plugins at the workspace root, and `ci merge` keeps the `.bitmap` config of
+components created on a lane. Bit's runtime loads one copy of each `@teambit` package version.
+
+### Known issues
+
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
+### Fixed
+
+- `bitx ci verify` runs the build pipeline with its tester task in it, as Bit's `ci verify` does. Before, it built
+  with the tester left out and ran the tests in a step after the build, so a failed task (an env's compile) no longer
+  skipped the tasks after it: they ran and were counted, and one that then threw (a linter missing its plugin) stopped
+  the pipeline with no summary and no tests. The tests' results are reported even when a task after them (the
+  preview) fails, and a build failing on its tests only (a tester's, or a package's own test script) says which tests
+  failed. The tests the build pipeline doesn't run still run after the build, the build failed or not: Python, Java
+  and Rust components, and a package built by its own build script without a test script (its env's tests). A
+  package's own test script wins over its env's tester, as in `bitx test`: the tester task leaves its component out,
+  and its tests run once, by the script.
+- Bit's runtime has one copy of each `@teambit` package version. Bit's release lockfile gives 42 core aspects several
+  directories at the same version, named by their peers (`@teambit+generator@1.0.1259_…react@19.3.0` and
+  `…_868f132a…`), and Bit's own packages linked a mix of them, so one process loaded several `Aspect` objects for one
+  id. An app that builds its own Harmony from an aspect list (bit.cloud's `community-cloud`) then got `null` for a
+  dependency whose runtime Bit had attached to the other copy: `bitx run` failed with `Cannot read properties of null
+  (reading 'registerOnComponentCreate')`. Every link to another copy of a version now goes to the copy the runtime's
+  root links, once per runtime, before Bit loads (`run`, `start`, build, lint, test, `env get`). Other versions and
+  packages outside `@teambit` are left alone.
+- `bitx install` links ESLint and Prettier plugins at the workspace root's `node_modules`, wherever they are in the
+  dependency graph, as Bit's own install does (pnpm's `publicHoistPattern`: `@eslint/plugin-*`, `*eslint-plugin*`,
+  `@prettier/plugin-*`, `*prettier-plugin-*`; every package with pnpm's `shamefullyHoist`, read where Bit reads it:
+  `pnpm-workspace.yaml` or `PNPM_CONFIG_SHAMEFULLY_HOIST`, not `.npmrc`). An env's ESLint config that uses a plugin
+  without declaring it no longer fails to load it ("Failed to load plugin"). Packages the root links itself keep their
+  versions; for a plugin in several versions, the version is the one pnpm's hoisting walk reaches first. bit.lock
+  doesn't change; the first install after upgrading lays out node_modules again.
+- `bitx ci merge` keeps the `.bitmap` config of components created on a lane. When the workspace was on a lane, the
+  merge turns the lane's components into new components on main, and it rebuilt their `.bitmap` entries without
+  their config: an env or dependency set after the lane's last snap (`bitx env set`, `bitx deps set`) was lost, and
+  the component was tagged on main with the lane snap's config instead, its env falling back to
+  `teambit.harmony/node`, with no error.
+
+## [0.1.0-beta.2] - 2026-12-17
+
+Fixes found on large customer workspaces since beta.1: components' own pinned versions of component dependencies,
+partial builds' type declarations, builds whose capsules took the workspace root's `@types`, a JUnit report missing a
+crashed tester run, private packages bit.cloud's registry answers HTTP 400 for, and Bit's preview and templates from
+bit.cloud's registry over a company registry. Installs ask the registry for each package's metadata and tarball once.
+
+### Known issues
+
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
+### Fixed
+
+- `bitx install` fetches each package's registry metadata once per install. Before, a package asked for in ranges
+  that the first one's versions didn't cover (ansi-styles ^4, then ^3) was fetched again, and each resolve pass and
+  integrity lookup fetched its own copy. The metadata is kept in the system's temporary directory while the install
+  runs (on disk rather than in memory; removed when it ends, and an interrupted install's is removed by the next), and
+  a registry failure that may pass (no answer, a rate limit, a server error) is still asked again.
+- `bitx install` links a component's own version of a component dependency outside the workspace (runtime or dev)
+  that the workspace's version doesn't satisfy, even when other packages peer on it: an old theme at 0.0.29 while the
+  workspace root has 2.x. The component's dependencies that peer on it get the variant built against its version, as
+  legacy's per-component install does, whatever their peer range (`~0.0.27` or `>=0.0.27`). Before, every dependency
+  got the root's version and the component's preview failed on a file only the old version ships. Packages that only
+  reach the theme through another package get the component's version too. In the hoisted layout those packages are
+  copied into the component's folder, next to its version. The first install after upgrading lays node_modules out
+  again (bit.lock doesn't change), so a workspace installed by an earlier version gets the fix without a dependency
+  change.
+- A first `bitx install` resolves a component's own pinned version that the other components' version doesn't
+  satisfy. Before, only the next install resolved it, and updated bit.lock.
+- A package variant built for a component's own peer versions no longer names one peer twice
+  (`jest@29.7.0_@types+node@12.20.4_@mdx-js+react@1.6.22_@types+node@12.20.4`).
+- A partial build (`bitx build <id>`, `bitx snap --build`, `bitx ci merge --build`, `bitx ci pr --build`) now type-checks
+  against a dependency it doesn't build even when it can't use that dependency's published package: offline, with a
+  company registry it has no credentials for, or for a dependency that is new, modified or never exported. This
+  removes beta.1's first known issue. The build used the workspace copy, which has no type declarations, so a
+  dependent whose types point at the dependency's `dist/*.d.ts` failed with TS2724 or TS2305. Now the build compiles
+  such a dependency first, with its own env's compiler, as legacy's compiler task compiles its dependency capsules.
+  Only the compile runs on it: no tests, lint, preview or packing, and it isn't packed or snapped with the build. If
+  its compile fails, the build fails as legacy's does: the compile task fails with the error on that dependency, the
+  tasks after it are skipped, and its dependents are still compiled, against its source. The published package is
+  still used whenever it can be. Compiling these dependencies adds their compile time to the build: one compile run
+  before the build's own, once per env they use (a few seconds each; on a large workspace offline, 16 dependencies
+  over 4 envs took about a minute).
+- `bitx build --log <id>` (and the other bitx commands, such as `test` and `snap`) builds `<id>` with the log on.
+  `--log` takes the next argument only when it is a log level (`fatal`, `error`, `warn`, `info`, `debug`, `trace`,
+  `silly`, `profile`), as legacy's logger reads it, so a component named like a level is taken as the level, as in
+  legacy (`--log=info <id>` keeps it). Before, any next argument was taken as the level and the build ran on the
+  default selection, as legacy's own argument parser still does. Commands bitx passes on (`bitx git …`, an aspect's
+  own commands) keep their arguments as given.
+- A workspace's links to Bit's core aspects whose directory is gone from Bit's runtime are re-pointed when Bit or the
+  workspace's envs load (build, lint, test, start, compile, run, `env get`), instead of a warning that they point to a
+  Bit install that isn't on this machine and envs that need those aspects failing to load. Updating the runtime to
+  Bit's release lockfile names each package's directory by its peers, so another workspace's links kept the old names
+  until its next `bitx install`; node_modules copied from a home whose runtime has the other layout broke the same
+  way. Each link goes to the runtime's own copy of the package, as `bitx install` links it, when it's the version the
+  link named. Links into an earlier bitx runtime, or at a version the runtime doesn't have, are now named as such,
+  with `bitx install` as the fix.
+- `bitx test --junit` reports a tester run that fails before it reports any spec file (an env's Jest config that
+  throws, a Babel version check, a crash). Each of the run's spec files is now an error test case carrying the
+  runner's error, or its exit code (or the signal that ended it), and the summary line counts them ("12 spec files
+  couldn't run: no tests ran"). They used to be written as suites of 0 tests with no errors, so a CI reading the
+  JUnit file saw no failure. `bitx sign` and a native build show the tester's last 30 lines of output with those
+  errors.
+- `bitx install` no longer fails on a package that bit.cloud's registry answers HTTP 400 for when its metadata answers
+  404: that's how bit.cloud answers for a private package the token can't read. The package is left out and listed
+  as not found, as a 404 for its tarball would be, and the rest installs; the 400 isn't retried once the metadata
+  answered 404. A 400 from another registry, or for a package whose metadata bit.cloud serves, is retried and still
+  fails the install. A package pinned to a host that can't be reached is never replaced by or left out for the
+  registry's answer, and integrity checks are unchanged.
+- `bitx install` decides "not found" from the answer of the request that counts: a package pinned to a host that
+  answers 410, which the registry answers 404 for, is left out as not found instead of failing the install; a tarball
+  the registry answers 404 for whose metadata names another URL that fails (a 5xx after its retries) fails the
+  install with that failure instead of being left out.
+- `bitx install` fetches each package's tarball once. Planning (reading which packages are aspects), the download
+  before the plan reads the packages, and the install's own download each fetched a package again when an earlier
+  step had failed for it: a package the registry no longer has was asked for three times, each with its retries. A
+  failure the registry answered, or a package already fetched, is now reused by the rest of the install. A download
+  that got no answer (a connection cut or refused, a timeout) is still tried again by the install's slower pass, and a
+  404 whose metadata didn't answer is asked again by the next step. A server error (5xx, 429) after a fetch's own
+  retries now fails the install rather than being tried again by a later step.
+- `bitx build` compiles a component whose dependency failed to compile, rather than failing it with "not compiled: its
+  dependency … failed to compile". It compiles against the dependency's source, as legacy's capsule has it, so a
+  component on another env usually passes where it failed before. Legacy skips only build tasks that depend on a
+  failed task, never a component of a compile task it runs. A failed component reached through one that passed (its
+  declarations import it) is read from its source too.
+- A component on a compiler that puts every diagnostic on the first project it builds (typescript-compiler 2.x)
+  fails when its compile reports another env's component's error, as in legacy, even if that component's own
+  compile reported the same error. The same holds for a dependency outside the build compiled for its declarations:
+  its error is left out only on a dependent of its own env.
+- `bitx build`'s capsules root (and the versions' pipeline of `snap --build`, `tag --build` and `ci merge --build`)
+  holds each `@types` package at the version legacy's isolator installs there - the range most of the build's
+  components agree on - when the workspace root's copy isn't in it. The workspace's install keeps one version of
+  each `@types` package for the whole workspace, so a deprecated, empty stub pinned at the workspace's root was an
+  implicit type library of every capsule's TypeScript compile: components that don't depend on it failed with TS2688
+  and the pipeline stopped before any env compiled. The build now takes the components' version from the workspace's
+  store, else the registry (offline, without it in bitx's store, the workspace's version as before); a capsule whose
+  declared version the new root's isn't keeps the copy the workspace resolves for it. Other packages are as the
+  workspace's root has them.
+- Through a company registry, the default preview (`bitx start`, builds' previews) and the core templates (`bitx create`,
+  `bitx templates`) come from bit.cloud's registry too, as Bit's runtime does since beta.1, so a company registry's
+  stale copy of their packages no longer stops them; the company registry when bit.cloud's can't be used.
+  Their npm dependencies then come through bit.cloud's proxy of npm, not the company registry (and whatever
+  scanning it does): `BITX_RUNTIME_REGISTRY=company` keeps all three there. A generator env (`bitx new --env <id>`)
+  still installs from the configured registry, which may be the only one with it.
+- An unscoped credential in an `.npmrc` (`_authToken=…`, `_auth=…`, `username`/`_password` with no `//host/` prefix),
+  in a file that sets no `registry=`, is no longer sent to bit.cloud's registry while Bit's runtime, the default
+  preview or the core templates install from it (or from a self-hosted Bit's registry) over a company registry
+  (since beta.1 for the runtime). It stays the company registry's, and goes there when they fall back to it; the
+  routed registry gets only credentials set for its host.
+
+### Changed
+
+- Internal: the end-to-end suite reaches bit.cloud's and npm's registries through a local caching proxy, so each URL
+  is fetched once per run (once per CI shard) instead of once per test.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through
@@ -24,11 +1051,6 @@ a company registry (it now comes from bit.cloud's registry), and package metadat
   request's commit carries it.
 
 ### Fixed
-
-- `bitx impact` and `bitx api --diff` read a TypeScript function's type parameters past their modifiers and
-  constraints (`const T extends X = Y`, `in out T`): a type parameter added with a default is a feature, since calls
-  naming the type arguments (`f<A>(…)`) still compile. It was a run-on name (`constTextendsX`) to review. The reason
-  for a TypeScript function shows how its calls name type arguments (`f<…>(…)`), not Rust's `f::<…>(…)`.
 
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
   graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
@@ -1804,7 +2826,12 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.6...HEAD
+[0.1.0-beta.6]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...v0.1.0-beta.6
+[0.1.0-beta.5]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.4...v0.1.0-beta.5
+[0.1.0-beta.4]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...v0.1.0-beta.4
+[0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
+[0.1.0-beta.2]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...v0.1.0-beta.1
 [0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0
 [0.1.0-alpha.19]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.18...v0.1.0-alpha.19

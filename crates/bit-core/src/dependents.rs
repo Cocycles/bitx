@@ -6,6 +6,9 @@
 //!   dependencies instead, as it may be modified), plus every workspace component.
 //!
 //! Each dependent comes with its depth, the immediate dependency on a shortest path and the edge's type.
+//!
+//! A component never exported (no scope in .bitmap) has nothing in the scope graph - legacy refused it ("no data about
+//! it in the scope") - and its dependents come from the workspace graph alone: the workspace components that use it.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -34,6 +37,8 @@ pub struct DependentsReport {
     pub id: String,
     pub scope_dependents: Vec<DependentInfo>,
     pub workspace_dependents: Vec<DependentInfo>,
+    /// never exported: nothing about it in the scope, its dependents the workspace's only
+    pub new_component: bool,
 }
 
 /// A directed graph of `scope/name[@version]` ids; an edge goes from a dependent to its dependency. Setting an edge
@@ -75,6 +80,8 @@ impl Graph {
         let latest = versions.iter().filter_map(|v| Semver::parse(v).map(|s| (s, *v))).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, v)| v).or(versions.first().copied());
         match latest {
             Some(v) => Ok(format!("{id}@{v}")),
+            // a new component: its node has no version
+            None if self.nodes.contains_key(id) => Ok(id.to_string()),
             None => bail!("failed finding {id} in the graph"),
         }
     }
@@ -132,12 +139,8 @@ pub fn dependents(ws: &Workspace, pattern: &str) -> Result<DependentsReport> {
     let remote = crate::remote::Remote::new();
     let bitmap = ws.bitmap()?;
     let entry = crate::show::find_entry(ws, &bitmap.entries, pattern);
-    if let Some(e) = entry {
-        // legacy: a component that was never exported (no scope in .bitmap) has nothing in the scope
-        if e.scope().is_empty() {
-            bail!("{pattern} is a new component, there is no data about it in the scope");
-        }
-    }
+    // a component that was never exported (no scope in .bitmap) has nothing in the scope: the workspace graph's only
+    let new_component = entry.is_some_and(|e| e.scope().is_empty());
     let wanted = match entry {
         Some(e) => e.id_with_version(),
         None => {
@@ -191,11 +194,14 @@ pub fn dependents(ws: &Workspace, pattern: &str) -> Result<DependentsReport> {
         add_workspace_component(&mut ws_graph, st, ver)?;
     }
 
-    let scope_id = scope_graph.resolve(&wanted)?;
-    let scope_dependents = scope_graph.dependents_of(&scope_id);
+    let scope_dependents = match scope_graph.resolve(&wanted) {
+        Ok(scope_id) => scope_graph.dependents_of(&scope_id),
+        Err(_) if new_component => Vec::new(),
+        Err(e) => return Err(e),
+    };
     let ws_id = ws_graph.resolve(&wanted)?;
     let workspace_dependents = ws_graph.dependents_of(&ws_id);
-    Ok(DependentsReport { id: ws_id, scope_dependents, workspace_dependents })
+    Ok(DependentsReport { id: ws_id, scope_dependents, workspace_dependents, new_component })
 }
 
 #[cfg(test)]

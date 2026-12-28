@@ -394,6 +394,32 @@ fn a_recorded_tarball_that_moved_is_rewritten_in_the_lock() {
     assert_eq!(after.iter().filter(|x| x.starts_with(&format!("get {moved} "))).count(), 1, "{after:?}");
 }
 
+/// A recorded tarball the registry answers 404 for, whose packument names another URL that fails with a 5xx after its
+/// retries: the install fails with that URL's failure - not left out as "not found" on the first URL's 404.
+#[test]
+fn a_moved_tarball_failing_otherwise_fails_the_install() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let s = publish(&h, &reg, &reg, "/npm/old/dt-a-1.0.0.tgz", "/npm/old/dt-b-1.0.0.tgz", Answer::NotFound);
+    let r = install(&h, "install dt-a@1.0.0 @acme/dt-b@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    let moved = "/npm/new/dt-b-1.0.0.tgz";
+    reg.route(moved, Answer::Status(503));
+    reg.route(&s.b_path, Answer::NotFound);
+    let pk = reg.routes.lock().unwrap().get("/npm/@acme/dt-b").cloned().unwrap();
+    let Answer::Body(ty, body) = pk else { panic!() };
+    let body = String::from_utf8(body).unwrap().replace(&s.b_path, moved);
+    reg.route("/npm/@acme/dt-b", Answer::Body(ty, body.into_bytes()));
+    let locked = h.read("bit.lock");
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(!r.ok, "{}", r.out);
+    assert!(!r.out.contains("couldn't resolve") && r.out.contains("HTTP 503"), "{}", r.out);
+    assert!(!installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert_eq!(h.read("bit.lock"), locked);
+    assert!(reg.asked(moved).len() > 1, "the alternate wasn't retried: {:?}", reg.heads());
+}
+
 /// A registry configured with `user:pass@` in its URL that requires them, its packuments' dist.tarball without them
 /// (a registry builds them from the Host header): the tarballs get its Basic credential, nothing is recorded in
 /// bit.lock (the standard path), and a fresh install from bit.lock works the same.
@@ -663,8 +689,17 @@ fn the_registry_standing_in_fails_with_its_own_failure() {
     reg.route(&s.b_path, Answer::NotFound);
     fresh(&h);
     let r = install(&h, "install");
-    assert!(!installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(r.ok, "{}", r.out);
+    assert!(!installed(&h, "@acme/dt-b") && r.out.contains("couldn't resolve"), "{}", r.out);
     assert!(r.out.contains(&format!("may be missing credentials for {pinned_host}")), "{}", r.out);
+
+    // the pinned host gone (410), the registry 404: not found too - by the registry's own answer, not the pin's
+    pinned.route(pinned_b_path, Answer::Status(410));
+    h.write("bit.lock", &locked);
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(!installed(&h, "@acme/dt-b") && r.out.contains("couldn't resolve") && r.out.contains("HTTP 410"), "{}", r.out);
 
     // the pinned host dropping connections, the registry refusing (401): the headline says so
     pinned.route(pinned_b_path, Answer::Drop);
@@ -675,4 +710,36 @@ fn the_registry_standing_in_fails_with_its_own_failure() {
     assert!(!r.ok, "{}", r.out);
     assert!(r.out.contains(&format!("couldn't reach {pinned_host}")) && r.out.contains("refused the request in its place (it answered 401"), "{}", r.out);
     assert!(!r.out.contains("connections are being cut"), "{}", r.out);
+}
+
+/// Each package's tarball is fetched once per install: the planning that reads the packages, the download before the
+/// plan reads them and the install's own download share what came - a package fetched (or failed) isn't asked again.
+/// A fresh machine installing from bit.lock asks a normal package's tarball once; one the registry no longer has (404,
+/// left out as not found, the rest installed) is asked once too, not once per step.
+#[test]
+fn each_tarball_is_fetched_once_per_install() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let (s, _) = standard_install(&h, &reg);
+    let gets = |path: &str, from: usize| reg.heads()[from..].iter().filter(|x| x.starts_with(&format!("get {path} "))).count();
+    // a fresh machine: both fetched, each once
+    fresh(&h);
+    let before = reg.heads().len();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert_eq!(gets(&s.a_path, before), 1, "{:?}", reg.heads());
+    assert_eq!(gets(&s.b_path, before), 1, "{:?}", reg.heads());
+
+    // the registry no longer has @acme/dt-b: left out as not found, its tarball asked once
+    reg.route("/npm/@acme/dt-b", Answer::NotFound);
+    reg.route(&s.b_path, Answer::NotFound);
+    fresh(&h);
+    let before = reg.heads().len();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && !installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(r.out.contains("couldn't resolve") && r.out.contains("@acme/dt-b@1.0.0"), "{}", r.out);
+    assert_eq!(gets(&s.a_path, before), 1, "{:?}", reg.heads());
+    assert_eq!(gets(&s.b_path, before), 1, "{:?}", reg.heads());
 }

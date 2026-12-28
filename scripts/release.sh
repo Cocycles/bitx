@@ -24,6 +24,8 @@ if [ ! -f "$SRC/Cargo.toml" ]; then
   rm -rf "$SRC" && mkdir -p "$SRC"
   git archive HEAD | tar -x -C "$SRC"
 fi
+# the workspace UI (`start --next`), embedded in every target's binary
+"$ROOT/scripts/build-ui.sh" "$SRC"
 
 triple() {
   case $1 in
@@ -53,7 +55,7 @@ for p in $TARGETS; do
       build=(cargo zigbuild --release --locked -p bit-cli --target "$t") ;;
   esac
   echo "== $p ($t)"
-  if ! (cd "$SRC" && CARGO_TARGET_DIR="$ROOT/target/dist-build" "${build[@]}" 2>&1 | tail -3); then
+  if ! (cd "$SRC" && BITX_REQUIRE_UI=1 CARGO_TARGET_DIR="$ROOT/target/dist-build" "${build[@]}" 2>&1 | tail -3); then
     skipped+=("$p (build failed)"); continue
   fi
   src=$ROOT/target/dist-build/$t/release/$exe

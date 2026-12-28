@@ -82,6 +82,11 @@ jobs:
           out=$(dist/bin/${{ matrix.platform }}/bitx* version --build)
           echo "$out"
           case $out in *"+$id") ;; *) echo "version --build printed '$out', not <version>+$id" >&2; exit 1 ;; esac
+      # `start --next` serves the workspace UI from the binary: the build refuses to go without it, and this proves it's in
+      - name: the binary carries the workspace UI
+        run: |
+          set -euo pipefail
+          LC_ALL=C grep -a -q '<div id="root">' dist/bin/${{ matrix.platform }}/bitx* || { echo "no workspace UI in the binary" >&2; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.platform }}

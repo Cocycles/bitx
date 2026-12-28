@@ -26,12 +26,13 @@ class Logger {
     process.stderr.write(`[${this.name}] ${a.map(String).join(' ')}\n`);
   }
   info(...a) { this.log(...a); }
-  warn(...a) { this.log(...a); }
-  error(...a) { this.log(...a); }
+  // (a level bitx's log picks out: warnings and errors go into bitx.log too)
+  warn(...a) { this.log('warn:', ...a); }
+  error(...a) { this.log('error:', ...a); }
   console(...a) { this.log(...a); }
   consoleSuccess(...a) { this.log(...a); }
-  consoleFailure(...a) { this.log(...a); }
-  consoleWarning(...a) { this.log(...a); }
+  consoleFailure(...a) { this.log('error:', ...a); }
+  consoleWarning(...a) { this.log('warn:', ...a); }
   debug() {}
   trace() {}
   setStatusLine() {}
@@ -193,11 +194,31 @@ function configHash(c, bundlerVersion) {
   return require('crypto').createHash('sha1').update(`${bundlerVersion}\n${process.version}\n${host}\n${text}`).digest('hex').slice(0, 16);
 }
 
+// A dev server watching by polling (@teambit/webpack's dev config sets `watchOptions.poll: true`) stats every module
+// it built every few seconds, most of them in the package store (node_modules/.pnpm, Bit's runtime), which doesn't
+// change while it runs: a polling watch leaves the store out. The workspace's component packages
+// (node_modules/<package>, the .bit_roots copies), sources and the entries (node_modules/.cache/bitx) are polled as
+// before. (run_app.js has the same, for bitx run's app)
+const STORE = /[\\/]node_modules[\\/]\.pnpm[\\/]|[\\/]\.bitx[\\/]runtime[\\/]/;
+const STORE_GLOBS = ['**/node_modules/.pnpm/**', '**/.bitx/runtime/**'];
+function watchOptionsSkippingStore(o) {
+  if (!o || !o.poll) return o;
+  const ig = o.ignored;
+  let ignored;
+  if (ig === undefined || ig === null || (Array.isArray(ig) && !ig.length)) ignored = STORE;
+  else if (ig instanceof RegExp) ignored = new RegExp(`(?:${ig.source})|(?:${STORE.source})`, ig.flags.replace(/[gy]/g, ''));
+  else if (typeof ig === 'string' || (Array.isArray(ig) && ig.every((g) => typeof g === 'string'))) ignored = [].concat(ig, STORE_GLOBS);
+  // (a function or a mix: the env's own, left as it is)
+  else return o;
+  return { ...o, ignored };
+}
+
 function devConfig(config, bundler) {
   const all = Array.isArray(config) ? config : [config];
   for (const [i, c] of all.entries()) {
     if (c && typeof c === 'object') {
       c.optimization = { ...(c.optimization || {}), concatenateModules: false };
+      if (c.watchOptions) c.watchOptions = watchOptionsSkippingStore(c.watchOptions);
       if (c.module) refreshAllLocal(c.module.rules);
       // React Refresh's error overlay: an env's overlay module can predate the plugin's interface (refresh
       // plugin 0.5 calls clearRuntimeErrors, which @bitdev/react.webpack.refresh-overlay 0.0.6 lacks): a shim
@@ -387,7 +408,9 @@ function loadEnv(dir, isDefault) {
 function envContext(id, pub) {
   const logger = (name) => {
     const log = (...a) => process.stderr.write(`[${name}] ${a.map(String).join(' ')}\n`);
-    return { info: log, warn: log, error: log, debug: () => {}, trace: () => {}, console: log, consoleSuccess: log, consoleFailure: log, consoleWarning: log, setStatusLine: () => {}, clearStatusLine: () => {}, off: () => {}, on: () => {}, createLongProcessLogger: () => ({ logProgress: () => {}, end: () => {} }) };
+    const warn = (...a) => log('warn:', ...a);
+    const error = (...a) => log('error:', ...a);
+    return { info: log, warn, error, debug: () => {}, trace: () => {}, console: log, consoleSuccess: log, consoleFailure: error, consoleWarning: warn, setStatusLine: () => {}, clearStatusLine: () => {}, off: () => {}, on: () => {}, createLongProcessLogger: () => ({ logProgress: () => {}, end: () => {} }) };
   };
   // node_modules paths webpack may treat as immutable: everything but the workspace's component packages
   // (Bit's generateNodeModulesPattern for webpack, pnpm layout) - the job's when asked (a dev server's job comes

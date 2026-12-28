@@ -654,7 +654,7 @@ pub(super) fn check_release(st: &Style, r: Result<()>, sum: &mut Summary, opts: 
         return r;
     }
     let settled: Vec<String> = super::SETTLED.lock().map(|s| s.clone()).unwrap_or_default();
-    let rerun_scope = (sum.exported.is_empty() && opts.wait && is_rerun() && !settled.is_empty()).then(|| ws().ok().and_then(|w| w.default_scope().ok().flatten()).map(|s| s.to_string())).flatten();
+    let rerun_scope = (sum.exported.is_empty() && opts.wait && is_rerun() && !settled.is_empty()).then(|| ws().ok().and_then(|w| w.work_scope().ok().flatten()).map(|s| s.scope().to_string())).flatten();
     if sum.exported.is_empty() && rerun_scope.is_none() {
         return r;
     }
@@ -2167,7 +2167,7 @@ mod tests {
     fn a_build_in_the_job_is_the_report_without_a_ripple_wait() {
         use bit_core::local_build::{BuildReport, TaskRun};
         let id = bit_core::models::ComponentId::new("acme.shop", "cart");
-        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: None, start: 0, end: 1200, components: vec![(id.clone(), errors)], skipped: None, native: false };
+        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: None, start: 0, end: 1200, components: vec![(id.clone(), errors)], skipped: None, native: false, warnings: Vec::new() };
         let mut s = summary();
         let report = BuildReport { built: vec![(id.clone(), "@acme/shop.cart@0.0.0-a1b2c3d4".into())], tasks: vec![task("teambit.compilation/compiler", "TSCompiler", vec![]), task("teambit.pkg/pkg", "PackComponents", vec![])], ms: 2400, ..Default::default() };
         s.local_build = Some(LocalBuild { report, loose: false, tests: true });
@@ -2209,7 +2209,7 @@ mod tests {
     fn a_build_over_several_envs_counts_each_component_once_and_labels_the_rows() {
         use bit_core::local_build::{BuildReport, TaskRun};
         let id = |n: &str| bit_core::models::ComponentId::new("acme.shop", n);
-        let task = |name: &str, env: &str, ids: &[&str]| TaskRun { aspect: "teambit.compilation/compiler".into(), name: name.into(), description: String::new(), env: Some(env.into()), start: 0, end: 1000, components: ids.iter().map(|n| (id(n), vec![])).collect(), skipped: None, native: false };
+        let task = |name: &str, env: &str, ids: &[&str]| TaskRun { aspect: "teambit.compilation/compiler".into(), name: name.into(), description: String::new(), env: Some(env.into()), start: 0, end: 1000, components: ids.iter().map(|n| (id(n), vec![])).collect(), skipped: None, native: false, warnings: Vec::new() };
         let built: Vec<_> = ["cart", "tag", "card", "price", "util"].iter().map(|n| (id(n), format!("@acme/shop.{n}@1.0.0"))).collect();
         let report = BuildReport {
             built,

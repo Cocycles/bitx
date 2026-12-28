@@ -154,6 +154,70 @@ impl ModelComponent {
     }
 }
 
+/// A Component's `detachedHeads` (legacy objects/models/detach-heads.ts): `heads`, every detached head, the
+/// current one included; `deleted`; `current`, the detached head the workspace is on, until the next regular
+/// version. Reads the `{current, history}` shape older bitx wrote too (`history`: the heads before `current`).
+#[derive(Default, Debug, PartialEq)]
+pub struct DetachedHeads {
+    pub heads: Vec<String>,
+    pub deleted: Vec<String>,
+    pub current: Option<String>,
+}
+
+impl DetachedHeads {
+    /// From a Component object (`DetachedHeads.fromObject`).
+    pub fn of(component: &Value) -> Self {
+        let d = &component["detachedHeads"];
+        let strs = |v: &Value| v.as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+        let current = d["current"].as_str().map(String::from);
+        let mut heads = strs(&d["heads"]);
+        // (older bitx: `history`, then `current`)
+        if d.get("heads").is_none() {
+            for h in strs(&d["history"]).into_iter().chain(current.clone()) {
+                if !heads.contains(&h) {
+                    heads.push(h);
+                }
+            }
+        }
+        Self { heads, deleted: strs(&d["deleted"]), current }
+    }
+
+    /// `setHead`: `head` is the current detached head.
+    pub fn set_head(&mut self, head: &str) {
+        self.current = Some(head.to_string());
+        self.heads.push(head.to_string());
+    }
+
+    /// `removeLocalHeads` (reset): the reset versions leave `heads`, and `current` when it's one of them.
+    pub fn remove_local_heads(&mut self, removed: &std::collections::BTreeSet<String>) {
+        self.heads.retain(|h| !removed.contains(h));
+        if self.current.as_ref().is_some_and(|c| removed.contains(c)) {
+            self.current = None;
+        }
+    }
+
+    /// Writes it into `component` as legacy's `toObject` does: `{heads, deleted, current}`, the empty ones left out,
+    /// and no `detachedHeads` at all when all are empty.
+    pub fn write_to(&self, component: &mut Value) {
+        let mut m = serde_json::Map::new();
+        if !self.heads.is_empty() {
+            m.insert("heads".into(), self.heads.clone().into());
+        }
+        if !self.deleted.is_empty() {
+            m.insert("deleted".into(), self.deleted.clone().into());
+        }
+        if let Some(c) = &self.current {
+            m.insert("current".into(), c.clone().into());
+        }
+        let Some(o) = component.as_object_mut() else { return };
+        if m.is_empty() {
+            o.shift_remove("detachedHeads");
+        } else {
+            o.insert("detachedHeads".into(), Value::Object(m));
+        }
+    }
+}
+
 fn map_pairs(v: &Value) -> Vec<(String, String)> {
     v.as_object()
         .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
@@ -206,6 +270,12 @@ impl Version {
 
     pub fn main_file(&self) -> Option<&str> {
         self.value["mainFile"].as_str()
+    }
+
+    /// The objects holding its dependency graph (`flattenedEdgesRef`, `dependenciesGraphRef`): Bit's runtime reads
+    /// them to know the version is complete locally, and imports the version from its scope when they're missing.
+    pub fn graph_refs(&self) -> Vec<String> {
+        ["flattenedEdgesRef", "dependenciesGraphRef"].iter().filter_map(|k| self.value[*k].as_str().map(String::from)).collect()
     }
 
     pub fn parents(&self) -> Vec<String> {
@@ -271,6 +341,32 @@ pub fn ext_id(ext: &Value) -> Option<String> {
     })
 }
 
+/// The component ids a Version records without a version where Bit requires one (legacy's validateVersionInstance,
+/// which bit.cloud runs when it persists an export): its dependencies and dev dependencies, its inline flattened
+/// dependencies and every component aspect (`extensionId`, e.g. a custom env). Each as `<field> <id>`; empty when the
+/// Version is valid in this respect. bit.cloud fails such a Version only after it queued the export - holding the
+/// scope's export queue - so a snap never writes one and an export never sends one.
+pub fn unversioned_component_ids(v: &Value) -> Vec<String> {
+    let id_of = |id: &Value| match id["scope"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) => format!("{s}/{}", id["name"].as_str().unwrap_or_default()),
+        None => id["name"].as_str().unwrap_or_default().to_string(),
+    };
+    let lacks = |id: &Value| id["version"].as_str().is_none_or(str::is_empty);
+    let mut out = Vec::new();
+    for (key, field) in [("dependencies", "dependency"), ("devDependencies", "dev dependency")] {
+        for d in v[key].as_array().into_iter().flatten().filter(|d| lacks(&d["id"])) {
+            out.push(format!("{field} {}", id_of(&d["id"])));
+        }
+    }
+    for d in v["flattenedDependencies"].as_array().into_iter().flatten().filter(|d| lacks(d)) {
+        out.push(format!("flattened dependency {}", id_of(d)));
+    }
+    for x in v["extensions"].as_array().into_iter().flatten().filter_map(|e| e.get("extensionId").filter(|x| x.is_object())).filter(|x| lacks(x)) {
+        out.push(format!("aspect {}", id_of(x)));
+    }
+    out
+}
+
 fn dep_ids(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
@@ -328,5 +424,65 @@ mod pattern_tests {
         assert!(matches_pattern(&id, "actions/action-button"));
         assert!(matches_pattern(&id, "teambit.hope/actions/action-button@1.0.0"));
         assert!(matches_pattern(&ComponentId::new("teambit.hope", "hope"), "teambit.hope/*"));
+    }
+}
+
+#[cfg(test)]
+mod unversioned_ids_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// what legacy's validateVersionInstance refuses ("… does not have a version"): a component aspect (a custom env
+    /// configured without its version), a dependency, a flattened dependency; core aspects (`name` only) are fine
+    #[test]
+    fn component_ids_without_a_version_are_found() {
+        let ok = json!({
+            "dependencies": [{ "id": { "scope": "org.s", "name": "b", "version": "1.0.0" } }],
+            "devDependencies": [],
+            "flattenedDependencies": [{ "scope": "org.s", "name": "b", "version": "1.0.0" }, { "scope": "org.envs", "name": "my-env", "version": "2.0.0" }],
+            "extensions": [{ "name": "teambit.envs/envs", "config": { "env": "org.envs/my-env" }, "data": {} }, { "extensionId": { "scope": "org.envs", "name": "my-env", "version": "2.0.0" }, "config": {}, "data": {} }],
+        });
+        assert!(unversioned_component_ids(&ok).is_empty());
+        let bad = json!({
+            "dependencies": [{ "id": { "scope": "org.s", "name": "b" } }],
+            "devDependencies": [{ "id": { "scope": "org.s", "name": "c", "version": "" } }],
+            "flattenedDependencies": [{ "scope": "org.s", "name": "b" }],
+            "extensions": [{ "extensionId": { "scope": "org.envs", "name": "my-env", "version": null }, "config": {}, "data": {} }],
+        });
+        assert_eq!(unversioned_component_ids(&bad), ["dependency org.s/b", "dev dependency org.s/c", "flattened dependency org.s/b", "aspect org.envs/my-env"]);
+    }
+}
+
+#[cfg(test)]
+mod detached_heads_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// legacy's toObject: `{heads, deleted, current}`, `heads` with the current one, empty ones left out
+    #[test]
+    fn writes_legacy_shape() {
+        let mut c = json!({ "name": "a", "head": "h" });
+        let mut d = DetachedHeads::of(&c);
+        d.set_head("x1");
+        d.set_head("x2");
+        d.write_to(&mut c);
+        assert_eq!(serde_json::to_string(&c["detachedHeads"]).unwrap(), r#"{"heads":["x1","x2"],"current":"x2"}"#);
+        let mut d = DetachedHeads::of(&c);
+        d.current = None;
+        d.write_to(&mut c);
+        assert_eq!(c["detachedHeads"], json!({ "heads": ["x1", "x2"] }));
+        let mut d = DetachedHeads::of(&c);
+        d.remove_local_heads(&["x1".to_string(), "x2".to_string()].into());
+        d.write_to(&mut c);
+        assert!(c.get("detachedHeads").is_none(), "{c}");
+    }
+
+    /// older bitx wrote `{current, history}`: `history` and `current` are the heads
+    #[test]
+    fn reads_older_bitx_shape() {
+        let c = json!({ "detachedHeads": { "current": "x2", "history": ["x1"] } });
+        assert_eq!(DetachedHeads::of(&c), DetachedHeads { heads: vec!["x1".into(), "x2".into()], deleted: vec![], current: Some("x2".into()) });
+        let c = json!({ "detachedHeads": { "heads": ["x1", "x2"], "deleted": ["x0"], "current": "x2" } });
+        assert_eq!(DetachedHeads::of(&c), DetachedHeads { heads: vec!["x1".into(), "x2".into()], deleted: vec!["x0".into()], current: Some("x2".into()) });
     }
 }

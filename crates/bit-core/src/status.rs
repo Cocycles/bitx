@@ -82,6 +82,12 @@ pub struct ComponentStatus {
     pub duplicate_package: Option<String>,
     /// non-blocking issues
     pub warnings: Vec<&'static str>,
+    /// a crate without the import's mark whose Cargo.toml is exactly its recorded one as an import rewrites it (its own
+    /// `[workspace]` out, its path dependencies pointed at the crates' folders here): the import's rewrite with its mark
+    /// lost - legacy Bit writes .bitmap entries back without it - or a repository's own crate changed so (moved and its
+    /// paths edited, a cargo-fuzz crate folded into the root's workspace) - never guessed which. A tag/snap blocker
+    /// (`ImportedCrateRewriteUnmarked`): recorded so, an imported crate would be exported rewritten
+    pub unmarked_rewrite: bool,
     /// issue types the config ignores: workspace.jsonc's and the component's `teambit.component/issues`
     /// `ignoreIssues` (legacy's removeIgnoredIssuesFromComponents)
     pub ignored_issues: Vec<String>,
@@ -165,6 +171,9 @@ impl ComponentStatus {
         if self.issues.merge_config_conflict {
             out.push(("MergeConfigHasConflict", vec![]));
         }
+        if let Some(env) = &self.issues.env_without_version {
+            out.push(("ExternalEnvWithoutVersion", vec![env.clone()]));
+        }
         if let Some(env) = &self.env_not_loaded {
             out.push(("NonLoadedEnv", vec![env.clone()]));
         }
@@ -194,6 +203,9 @@ impl ComponentStatus {
         }
         if let Some(env) = &self.removed_env {
             out.push(("RemovedEnv", vec![env.clone()]));
+        }
+        if self.unmarked_rewrite {
+            out.push(("ImportedCrateRewriteUnmarked", vec!["Cargo.toml".into()]));
         }
         if !self.issues.untracked.is_empty() {
             out.push(("UntrackedDependencies", self.issues.untracked.iter().map(|(f, v)| format!("{f} -> {}", v.join(", "))).collect()));
@@ -1122,8 +1134,9 @@ fn component_status(
     st.deprecated = model.deprecated()
         || version.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation") && e["config"]["deprecate"] == true);
 
-    let (on_disk, hashes, file_changes) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
+    let (on_disk, hashes, file_changes, unmarked) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
     st.file_changes = file_changes;
+    st.unmarked_rewrite = unmarked;
     if on_disk.is_empty() {
         st.ignored_dir = true;
         st.no_files = !dir_has_any_file(&ws.root.join(entry.root_dir()));
@@ -1149,8 +1162,9 @@ fn component_status(
             .map(|d| ctx.parse_id(d).0)
             .collect();
         // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
-        let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(&dir, "build").is_some();
-        st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build).and_then(|env| env_not_loaded(ctx, &env, &dir));
+        let own_build = crate::package_script::builds_itself(&ctx.root, entry.root_dir());
+        // (an env without a version is that issue, not a failed load - legacy reports ExternalEnvWithoutVersion alone)
+        st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build && st.issues.env_without_version.is_none()).and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:
     // a crate or a Python project is never linked into node_modules)
@@ -1173,7 +1187,8 @@ fn component_status(
     // workspace's version - legacy's PinnedDependencies (not a blocker)
     // (legacy filters by workspace.hasId: an external component pinned by the config isn't one)
     let workspace_deps: Vec<ComponentId> = st.fs_component_deps.iter().filter(|d| ctx.components.contains_key(d)).cloned().collect();
-    if has_pinned_dependency(entry, &version, &workspace_deps) {
+    // (not bitx's env crates: their contract's pin is the policy bitx writes at its workspace version on every tag)
+    if !crate::core_envs::is_env_component(&entry.id()) && has_pinned_dependency(entry, &version, &workspace_deps) {
         st.warnings.push("PinnedDependencies");
     }
     // remotely soft-removed: the stored version carries `teambit.component/remove` config removed:true
@@ -1263,13 +1278,16 @@ fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::fil
 
 /// A component's files on disk against its version's: the files, each one's hash (relativePath → sha1 of its
 /// content, as versioned), and what was added, modified or removed since the version.
-type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>);
+/// (and whether it's a crate without the import's mark whose Cargo.toml is exactly as an import rewrites its recorded
+/// one: modified, and a tag/snap blocker until imported again or the issue ignored)
+type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>, bool);
 fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], version: &Version) -> Result<ComparedFiles> {
     let prefix = format!("{}/", entry.root_dir());
     let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
     let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
     let mut hashes = std::collections::BTreeMap::new();
     let mut changes = Vec::new();
+    let mut unmarked = false;
     for f in &on_disk {
         // (the workspace-root component's .bitmap: compared as versioned, never from the stat cache)
         let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
@@ -1290,9 +1308,29 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
         stored.remove(".bitmap");
     }
+    // (a crate an import wrote - cargo::may_be_built_here - its Cargo.toml exactly as its version's built here: as its
+    // version's)
+    if let (Some(h), Some(stored_h)) = (hashes.get("Cargo.toml").cloned(), stored.get("Cargo.toml").cloned()) {
+        if h != stored_h {
+            let dir = ignore.root().join(entry.root_dir());
+            if let (Ok(Some(rec)), Ok(fs_src)) = (repo.load(&stored_h), std::fs::read(dir.join("Cargo.toml"))) {
+                let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ignore.root().join(d)).map(|n| (n, d.clone()))).collect();
+                if crate::cargo::may_be_built_here(&entry.value, &rec.body, entry.root_dir()) && crate::cargo::is_built_here(&rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
+                    hashes.insert("Cargo.toml".into(), stored_h);
+                } else if !crate::cargo::may_be_built_here(&entry.value, &rec.body, entry.root_dir()) && crate::cargo::is_built_here(&rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
+                    // (exactly as an import rewrites it, without the mark: never recorded so unasked - an imported
+                    // crate would be exported rewritten)
+                    unmarked = true;
+                }
+            }
+        }
+    }
     for (path, hash) in &hashes {
         match stored.remove(path) {
             None => changes.push(FileChange::Added(path.clone())),
+            // (a manifest-mode package's package.json differing only where bitx writes - its version, the ranges on
+            // the workspace's packages, as a release rewrites them - isn't changed: the release is the version's)
+            Some(h) if &h != hash && path == "package.json" && only_release_fields_differ(repo, ignore.root(), root_dirs, &h, on_disk.iter().find(|f| f.relative_path == *path).map(|f| f.abs.as_path()).unwrap_or(std::path::Path::new(""))) => {}
             Some(h) if &h != hash => changes.push(FileChange::Modified(path.clone())),
             Some(_) => {}
         }
@@ -1300,7 +1338,39 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     let mut removed: Vec<String> = stored.into_keys().collect();
     removed.sort();
     changes.extend(removed.into_iter().map(FileChange::Removed));
-    Ok((on_disk, hashes, changes))
+    Ok((on_disk, hashes, changes, unmarked))
+}
+
+/// A manifest-mode package's package.json (on disk at `disk`) and the one its version records (`stored`, an object)
+/// differ only in what bitx writes on a release: its own `version`, and the ranges it declares on the workspace's
+/// packages. Not in a .bitmap workspace (Bit generates a component's package.json there).
+fn only_release_fields_differ(repo: &Repository, root: &std::path::Path, root_dirs: &[String], stored: &str, disk: &std::path::Path) -> bool {
+    if root.join(crate::workspace::BITMAP).is_file() {
+        return false;
+    }
+    let parse = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok().filter(|v| v.is_object());
+    let Some(mut ours) = std::fs::read(disk).ok().and_then(|b| parse(&b)) else { return false };
+    let Some(mut theirs) = repo.load(stored).ok().flatten().and_then(|o| parse(&o.body)) else { return false };
+    let workspace_packages: std::collections::HashSet<String> = root_dirs
+        .iter()
+        .filter_map(|d| std::fs::read(root.join(d).join("package.json")).ok().and_then(|b| parse(&b)).and_then(|v| v["name"].as_str().map(String::from)))
+        .collect();
+    for pj in [&mut ours, &mut theirs] {
+        let o = pj.as_object_mut().unwrap();
+        o.shift_remove("version");
+        for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+            if let Some(deps) = o.get_mut(section).and_then(|d| d.as_object_mut()) {
+                for (name, range) in deps.iter_mut() {
+                    if workspace_packages.contains(name) {
+                        *range = serde_json::Value::Null;
+                    }
+                }
+            }
+        }
+    }
+    // (in order: the order of `exports` / `imports` conditions is how Node and TypeScript resolve, and a reordered
+    // file is a changed one - only the release's values are blanked)
+    serde_json::to_string(&ours).ok() == serde_json::to_string(&theirs).ok()
 }
 
 /// `status --quick` (legacy's `statusMini`): the components whose files differ from their versions, and the new ones
@@ -1334,7 +1404,7 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
             if !ws.root.join(e.root_dir()).is_dir() {
                 return Ok((id, false, false));
             }
-            let (_, _, changes) = compare_files(r, &ignore, &cache, e, &root_dirs, &version)?;
+            let (_, _, changes, _) = compare_files(r, &ignore, &cache, e, &root_dirs, &version)?;
             Ok((id, false, !changes.is_empty()))
         })
         .collect::<Result<_>>()?;
@@ -1411,6 +1481,7 @@ pub fn legacy_issue_text(t: &str) -> Option<(&'static str, &'static str)> {
         "DuplicateComponentAndPackage" => ("tracked component added as a package", "either remove the package from the workspace.jsonc (bit uninstall) or remove the component (bit remove)"),
         "MergeConfigHasConflict" => ("merge-conflict file has unresolved conflicts", "edit the merge-conflict file in the workspace root and resolve the conflicts"),
         "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
+        "ExternalEnvWithoutVersion" => ("failed loading env - external env without a version", "run \"bit env set <component> <env>\": it pins the env at its latest version (or name one: <env>@<version>)"),
         "RemovedDependencies" | "RemovedEnv" | "DeprecatedDependencies" | "PinnedDependencies" | "SelfReference" => issue_text(t),
         "ImportFromDirectory" => ("relative import from a directory", "change the import statement to a specific file"),
         _ => return None,
@@ -1421,6 +1492,7 @@ pub fn legacy_issue_text(t: &str) -> Option<(&'static str, &'static str)> {
 pub fn issue_text(t: &str) -> (&'static str, &'static str) {
     match t {
         "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install\" to fix both issues. if it's an external package, make sure it's added as a package dependency"),
+        "ImportedCrateRewriteUnmarked" => ("a crate without bitx's import mark (a legacy command wrote .bitmap back) has its Cargo.toml exactly as an import rewrites its version's: tagged or snapped so, the rewritten Cargo.toml would be exported", "import it again with bitx (bitx import <id> --override) to restore the mark; if the change is your own (a crate moved in its repository), go on with --ignore-issues ImportedCrateRewriteUnmarked"),
         "MissingManuallyConfiguredPackages" => ("missing packages that were manually set", "run \"bit install\""),
         "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
         "UndeclaredDependencies" => ("imports of workspace components the manifest doesn't declare", "add them to the component's manifest (pyproject.toml dependencies, a pom.xml <dependency>, Gradle's project(...)): it works in the workspace and breaks wherever the component is installed on its own"),

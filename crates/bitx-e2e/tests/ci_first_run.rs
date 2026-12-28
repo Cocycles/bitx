@@ -151,12 +151,7 @@ impl Cloud {
                 let mut out = stream;
                 if path.starts_with("/ripple-ci/api/job/log/") {
                     match &ripple.log {
-                        Some(lines) => {
-                            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
-                            for l in lines {
-                                let _ = write!(out, "data: {}\n\n", json!({ "message": l }));
-                            }
-                        }
+                        Some(lines) => serve_sse_log(out, lines),
                         None => {
                             let _ = write!(out, "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                         }

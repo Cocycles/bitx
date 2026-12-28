@@ -40,7 +40,7 @@ export default new SourceEnv();
 /// `rewriteRelativeImportExtensions` nor `allowImportingTsExtensions`), a project-references root over the seeders,
 /// TypeScript's solution builder whose host keeps the first result object - so every diagnostic of the run lands on
 /// the first project built - and only the seeders' results returned.
-const TS2_ENV: &str = r#"import * as fs from 'fs';
+pub(crate) const TS2_ENV: &str = r#"import * as fs from 'fs';
 import * as path from 'path';
 
 const ts = require(require.resolve('typescript', { paths: [path.dirname(require.resolve('@teambit/typescript'))] }));
