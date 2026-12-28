@@ -38,6 +38,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
+  whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
+  so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
+  one block between `# bitx (managed)` and `# end bitx` with only what bitx itself writes at the workspace root:
+  `/.bit/`, `/.bitx-capsules/` and `/.bitx-preview/`. It writes the same block with or without the interactive setup,
+  rewrites only the lines inside it (running init again changes nothing), and replaces the old block where it finds
+  it exactly as it was written. Lines outside the block are never touched, and a path git tracks is never added.
+  Init prints each pattern it adds or removes. A manifest-mode workspace only gets the old block replaced, and
+  outside a Git repository nothing is written. `bitx ws-config write` adds the exact paths of the files it writes
+  (not those under `node_modules`), and `ws-config clean` removes them again.
 - `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
   (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
   the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and
