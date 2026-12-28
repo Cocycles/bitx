@@ -50,7 +50,7 @@ fn expected_workflow(branch: &str, dir: &str, prefix: &str) -> String {
     include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix).replace("{{token-env}}", "BIT_CLOUD_TOKEN").replace("{{token-secret}}", "BIT_CLOUD_TOKEN").replace("{{release-flags}}", "")
 }
 
-const START: &str = "# >>> bitx ci (managed, template v7) sha1:";
+const START: &str = "# >>> bitx ci (managed, template v8) sha1:";
 const END: &str = "# <<< bitx ci";
 
 /// A file that is one managed block: its content (asserting the markers).
@@ -122,10 +122,13 @@ fn writes_the_github_workflow_for_ci_run() {
     assert_eq!(cache["with"]["path"].as_str(), Some("~/.bitx/store"));
     assert!(cache["with"]["key"].as_str().unwrap().contains("hashFiles('bit.lock')"), "{text}");
     let steps = job["steps"].as_vec().unwrap();
-    // a deleted branch's run, a pull request closed unmerged: only the lane archived - neither cache restored (~20 s
+    // a deleted branch's run, a pull request closed unmerged: only the lane archived - no cache restored (~20 s
     // of every such run)
     let caches: Vec<&Yaml> = steps.iter().filter(|s| s["uses"].as_str().is_some_and(|u| u.starts_with("actions/cache"))).collect();
-    assert_eq!(caches.len(), 2, "{text}");
+    assert_eq!(caches.len(), 3, "{text}");
+    // the envs' answers (asked through Bit's runtime once per env version): saved by every run, restored from the latest
+    assert_eq!(caches[2]["with"]["path"].as_str(), Some("~/.bitx/env-data"), "{text}");
+    assert!(caches[2]["with"]["key"].as_str().unwrap().ends_with("${{ github.run_id }}") && caches[2]["with"]["restore-keys"].as_str() == Some("bitx-env-data-${{ runner.os }}-"), "{text}");
     for c in caches {
         assert_eq!(c["if"].as_str(), Some("github.event_name != 'delete' && github.event.action != 'closed'"), "{text}");
     }
@@ -188,6 +191,9 @@ fn gitlab_writes_a_pipeline_running_ci_run() {
     // Bit's runtime cached too (linked from ~/.bitx/runtime)
     assert_eq!(strs(&job["cache"][1]["paths"]), [".bitx-runtime/"]);
     assert!(strs(&job["before_script"]).iter().any(|l| l.contains("ln -sfn \"$CI_PROJECT_DIR/.bitx-runtime\" ~/.bitx/runtime")), "{text}");
+    // and the envs' answers (linked from ~/.bitx/env-data)
+    assert_eq!(strs(&job["cache"][2]["paths"]), [".bitx-env-data/"]);
+    assert!(strs(&job["before_script"]).iter().any(|l| l.contains("ln -sfn \"$CI_PROJECT_DIR/.bitx-env-data\" ~/.bitx/env-data")), "{text}");
     assert!(strs(&job["before_script"]).iter().any(|l| l == "npm i -g @cocycles/bitx"), "{text}");
     assert!(text.contains("npm i -g @cocycles/bitx") && !text.contains("isn't published"), "{text}");
     let script = strs(&job["script"]);
@@ -219,6 +225,8 @@ fn azure_writes_a_pipeline_running_ci_run() {
     assert!(steps.iter().any(|s| s["script"].as_str().is_some_and(|x| x.starts_with("npm i -g @cocycles/bitx\n"))), "{text}");
     let runtime = steps.iter().filter(|s| s["task"].as_str() == Some("Cache@2")).nth(1).expect("the runtime's cache");
     assert!(runtime["inputs"]["key"].as_str().unwrap().contains("$(BITX_VERSION)") && runtime["inputs"]["path"].as_str() == Some("$(Pipeline.Workspace)/.bitx-runtime"), "{text}");
+    let env_data = steps.iter().filter(|s| s["task"].as_str() == Some("Cache@2")).nth(2).expect("the envs' answers' cache");
+    assert!(env_data["inputs"]["key"].as_str().unwrap().contains("$(Build.BuildId)") && env_data["inputs"]["path"].as_str() == Some("$(Pipeline.Workspace)/.bitx-env-data"), "{text}");
     let run = steps.iter().find(|s| s["script"].as_str().is_some_and(|x| x.contains("bitx ci run --wait"))).expect("the bitx ci run step");
     assert_eq!(run["env"]["SYSTEM_ACCESSTOKEN"].as_str(), Some("$(System.AccessToken)"));
     assert_eq!(run["env"]["BIT_CLOUD_TOKEN"].as_str(), Some("$(BIT_CLOUD_TOKEN)"));
@@ -237,10 +245,11 @@ fn bitbucket_writes_a_pipeline_running_ci_run() {
     assert_eq!(strs(&cache["key"]["files"]), ["ws/bit.lock"]);
     assert_eq!(cache["path"].as_str(), Some("~/.bitx/store"));
     assert_eq!(y["definitions"]["caches"]["bitx-runtime"].as_str(), Some("~/.bitx/runtime"));
+    assert_eq!(y["definitions"]["caches"]["bitx-env-data"].as_str(), Some("~/.bitx/env-data"));
     // the anchored step runs for every branch and every pull request
     for trigger in ["branches", "pull-requests"] {
         let step = &y["pipelines"][trigger]["**"][0]["step"];
-        assert_eq!(strs(&step["caches"]), ["bitx-store", "bitx-runtime"], "{trigger}: {text}");
+        assert_eq!(strs(&step["caches"]), ["bitx-store", "bitx-runtime", "bitx-env-data"], "{trigger}: {text}");
         assert_eq!(step["clone"]["depth"].as_str(), Some("full"));
         assert_eq!(step["image"].as_str(), Some("node:22"));
         let script = strs(&step["script"]);
@@ -513,21 +522,21 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     assert_eq!(headings(&out, "Next steps"), 1, "one heading: {out}");
     assert_eq!(h.read(".gitlab-ci.yml"), current);
     // an older template (its content untouched since), and a job the user added after it
-    let old = current.replace("(managed, template v7)", "(managed, template v0)") + "late:\n  script: [make late]\n";
+    let old = current.replace("(managed, template v8)", "(managed, template v0)") + "late:\n  script: [make late]\n";
     h.write(".gitlab-ci.yml", &old);
     // (reported, not a failure: an older block keeps working)
     let out = h.bit("ci init --check");
-    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v7") && out.contains("keeps working"), "{out}");
+    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v8") && out.contains("keeps working"), "{out}");
     assert!(!out.contains("is up to date") && out.contains("the Bit CI works (an older template"), "outdated isn't up to date: {out}");
-    // the v5, v4, v3 (release pull request) and v2 templates' blocks: outdated too, still working, not hand-edited
-    for v in ["v5", "v4", "v3", "v2"] {
-        h.write(".gitlab-ci.yml", &current.replace("(managed, template v7)", &format!("(managed, template {v})")));
+    // the v7, v6, v5, v4, v3 (release pull request) and v2 templates' blocks: outdated too, still working, not hand-edited
+    for v in ["v7", "v6", "v5", "v4", "v3", "v2"] {
+        h.write(".gitlab-ci.yml", &current.replace("(managed, template v8)", &format!("(managed, template {v})")));
         let out = h.bit("ci init --check");
-        assert!(out.contains(&format!("block is template {v}, bitx writes v7")) && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
+        assert!(out.contains(&format!("block is template {v}, bitx writes v8")) && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
     }
     h.write(".gitlab-ci.yml", &old);
     let out = h.bit("ci init");
-    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v7)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v7)"), "{out}");
+    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v8)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v8)"), "{out}");
     // the commit to make, under one heading
     assert_eq!(headings(&out, "Next steps"), 1, "one heading: {out}");
     assert!(out.contains("1. Commit and push it"), "{out}");
@@ -627,4 +636,44 @@ fn the_release_pull_request_is_opt_in() {
     assert!(out.contains("up to date"), "{out}");
     m.bit("ci init --github --release-mode on-merge");
     assert!(!fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode"));
+}
+
+/// Component issues the workspace already has, which would fail every run (a dependency cycle), are listed; they go
+/// into workspace.jsonc's ignoreIssues only on --ignore-existing-issues (or a yes on a terminal), said with what was
+/// added - never silently.
+#[test]
+fn existing_component_issues_are_listed_and_ignored_only_when_asked() {
+    let h = Helper::new();
+    h.populate(2);
+    h.write("comp2/index.js", "module.exports = require('@my-scope/comp1');");
+    repo_at(&h, &h.ws, "main");
+    let listed = "CircularDependencies  2 components: my-scope/comp1, my-scope/comp2";
+
+    let out = h.bit("ci init --github --dry-run");
+    assert!(out.contains(listed), "{out}");
+    assert!(out.contains("dry-run: workspace.jsonc would get with --ignore-existing-issues: \"teambit.component/issues\": { \"ignoreIssues\": [\"CircularDependencies\"] }"), "{out}");
+    assert!(!h.read("workspace.jsonc").contains("CircularDependencies"));
+
+    // no flag, no terminal: listed with the way out, nothing ignored
+    let out = h.bit("ci init --github");
+    assert!(out.contains("components already have issues that fail every CI run") && out.contains(listed), "{out}");
+    assert!(out.contains("ci init --ignore-existing-issues"), "{out}");
+    assert!(!h.read("workspace.jsonc").contains("CircularDependencies"));
+    assert!(out.contains("git add .github/workflows/bit.yml &&"), "{out}");
+
+    // the flag: added, said, and the commit step takes workspace.jsonc along (the CI file is up to date)
+    let out = h.bit("ci init --github --ignore-existing-issues");
+    assert!(out.contains(listed), "{out}");
+    assert!(out.contains("added to workspace.jsonc: \"teambit.component/issues\": { \"ignoreIssues\": [\"CircularDependencies\"] }"), "{out}");
+    assert!(out.contains("git add workspace.jsonc &&"), "{out}");
+    let config = h.read("workspace.jsonc");
+    // (added to the list the workspace already has, which stays)
+    assert!(config.contains("\"ignoreIssues\": [\"MissingManuallyConfiguredPackages\",\"CircularDependencies\"]"), "{config}");
+    // the workspace's own settings are kept as they were
+    assert!(config.contains("\"defaultScope\": \"my-scope\""), "{config}");
+
+    // ignored now: status has no blocker left, and init has nothing more to offer
+    h.bit("status --fail-on-error");
+    let out = h.bit("ci init --github");
+    assert!(!out.contains("issues that fail every CI run"), "{out}");
 }

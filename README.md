@@ -15,7 +15,7 @@ already there.
 
 Works alongside Git and your existing tools. No migration, no account needed.
 
-> **Alpha.** Commands and output may change between releases.
+> **Beta.** Commands and output may still change between releases.
 
 ## Quick start
 
@@ -24,31 +24,8 @@ npm i -g @cocycles/bitx
 bitx init       # discover the software units in your repo
 ```
 
-Other ways to install the same binary (no Node needed to run it):
-
-```sh
-# macOS and Linux: into ~/.bitx/bin (it prints the line to add it to PATH; --modify-path does it)
-curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh | sh
-
-# Windows (PowerShell): into %LOCALAPPDATA%\bitx\bin
-irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex
-# Windows (cmd): the same installer, through PowerShell
-powershell -c "irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex"
-
-# Homebrew (macOS, Linux)
-brew install cocycles/tap/bitx
-
-# cargo: the release's prebuilt binary with cargo-binstall, or a build from source
-# (both name the command `bit`, the crate's binary name, not `bitx`)
-cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli
-cargo install --git https://github.com/Cocycles/bitx --tag v<version> --locked bit-cli
-```
-
-npm suits JS teams (pin it as a devDependency, upgrade with the rest); the installers suit everyone else, CI
-included (`--version` pins one; each download is checked against the release's `SHA256SUMS`). `bitx upgrade`
-upgrades the way you installed (`npm i -g @cocycles/bitx@latest`, `brew upgrade bitx`, the installer again, or
-cargo), printing the command it runs; `--check` only says whether there's a newer release, and
-`bitx version --verbose` says which way this copy came.
+Without Node: `curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh | sh` or
+`brew install cocycles/tap/bitx`. Windows, cargo, pinning and upgrades: [install](docs/install.md).
 
 Then see them, with each unit's kind, version, API and dependents:
 
@@ -65,7 +42,8 @@ $ bitx status
 
 On a branch with changes, `bitx impact` shows what they do to the APIs, and to everything that uses them.
 
-Works with pnpm, npm, Yarn, Bun and Cargo workspaces. One native binary for macOS, Linux and Windows; no
+Works with TypeScript and JavaScript (pnpm, npm, Yarn and Bun workspaces) and Rust (Cargo workspaces); Python,
+Java and Kotlin are in alpha ([languages](docs/languages.md)). One native binary for macOS, Linux and Windows; no
 install scripts; from npm, Node 18+ only starts it.
 
 ## Understand your software
@@ -73,7 +51,7 @@ install scripts; from npm, Node 18+ only starts it.
 A unit is an application, service or library, with:
 
 - **An identity:** `acme/payments`, independent of the path or the repository it lives in.
-- **A contract:** its public API, read from source without a build (TypeScript and Rust today).
+- **A contract:** its public API, read from source without a build (TypeScript, Rust, Python, Java and Kotlin today).
 - **Versions of its own:** a history per unit, not per repository.
 - **Dependents:** the units that use it, in your workspace, in repositories you name, and on Bit Cloud.
 

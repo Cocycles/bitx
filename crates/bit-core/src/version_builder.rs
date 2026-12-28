@@ -221,7 +221,9 @@ pub fn build(
                     // (a crate, a Python project, a Java module: its own package - the name users install it by, where
                     // its manifest says it's published - not an npm name derived from its id)
                     let dir = ctx.root.join(entry.root_dir());
-                    let native = crate::core_envs::for_dir(&ctx.root, &dir).and_then(|env| env.package(&ctx.root, &dir));
+                    // (a core env's own component: its Bit name, `@cocycles/envs.rust`, never its crate's - it isn't
+                    // published to any ecosystem)
+                    let native = if crate::core_envs::is_env_component(&id) { None } else { crate::core_envs::for_dir(&ctx.root, &dir).and_then(|env| env.package(&ctx.root, &dir)) };
                     let pkg_name = match &native {
                         Some(p) => p["name"].clone(),
                         None => pkg_name,
@@ -268,17 +270,80 @@ pub fn build(
                     }
                     e["data"] = json!({ "compositions": comps });
                 }
+                ENVS_ASPECT => {
+                    // a component on one of bitx's core envs records the env as its descriptor describes it now (legacy
+                    // recomputes the envs data on every load): its badge on Bit Cloud, also on a version first snapped
+                    // before the descriptor had one; an env component's own descriptor (`self`) stays. Keyed on its env
+                    // now: one whose env changed (`bitx env set`) loses the old env's badge but keeps the recorded id, so
+                    // the snap's env alignment (snap::align_env_data) sees the change and records the new env's data
+                    let recorded = e["data"]["id"].as_str().map(|r| r.split('@').next().unwrap_or(r).to_string());
+                    let now = env_bare.as_deref().and_then(crate::core_envs::descriptor_of).filter(|_| !crate::core_envs::is_env_component(&id));
+                    match now {
+                        Some(d) if recorded.as_deref() == Some(d.id) => {
+                            let keep_self = e["data"].get("self").cloned();
+                            e["data"] = crate::env_aspects::core_envs_aspect_data(d);
+                            if let Some(s) = keep_self {
+                                e["data"]["self"] = s;
+                            }
+                        }
+                        _ if recorded.as_deref().and_then(crate::core_envs::descriptor_of).is_some() => {
+                            if let Some(d) = e["data"].as_object_mut() {
+                                for k in ["type", "name", "icon", "description"] {
+                                    d.shift_remove(k);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 "teambit.docs/docs" => {
                     let set = groups.iter().find(|(k, _, _)| k == "teambit.docs/docs").map(|g| &g.2);
-                    if let Some(f) = files.iter().find(|f| set.is_some_and(|s| s.is_match(&f.relative_path))) {
+                    let mut doc: Option<(String, bool, Vec<Value>)> = files.iter().find(|f| set.is_some_and(|s| s.is_match(&f.relative_path))).map(|f| {
                         let src = std::fs::read_to_string(&f.abs).unwrap_or_default();
                         // .md/.mdx: frontmatter; .ts/.tsx/.js/.jsx: legacy's DefaultDocReader exports
                         let is_code = [".ts", ".tsx", ".js", ".jsx"].iter().any(|e| f.relative_path.ends_with(e));
                         let pairs = if is_code { docs_module_props(&src) } else { frontmatter(&src) };
                         // legacy's DocPropList.from: falsy values aren't props
                         let props: Vec<Value> = pairs.into_iter().filter(|(_, v)| !js_falsy(v)).map(|(k, v)| json!({ "name": k, "value": v })).collect();
+                        (f.relative_path.clone(), is_code, props)
+                    });
+                    // a component on a core env (a Python project, a Java module, a crate): what its manifest says about
+                    // it is its description and labels, unless its docs file sets them - without a docs file, the doc
+                    // is the manifest's
+                    let language = env_bare.as_deref().and_then(crate::core_envs::descriptor_of).filter(|_| !crate::core_envs::is_env_component(&id));
+                    if let Some(d) = language {
+                        let about = crate::core_envs::of_env(d.id).map(|env| env.about(&ctx.root, &ctx.root.join(entry.root_dir()))).unwrap_or_default();
+                        let manifest = d.manifests.iter().find(|m| files.iter().any(|f| f.relative_path == **m));
+                        if let (None, Some(m)) = (&doc, manifest) {
+                            if about != Default::default() {
+                                doc = Some((m.to_string(), false, Vec::new()));
+                            }
+                        }
+                        if let Some((_, _, props)) = doc.as_mut() {
+                            add_manifest_props(props, &about);
+                        } else {
+                            e["data"] = json!({});
+                        }
+                    } else {
+                        // otherwise a manifest-mode package (no .bitmap, its own package.json): its package.json's
+                        // description and keywords are its doc's description and labels, unless its docs file sets
+                        // them - without a docs file, the doc is the package.json's
+                        let own_pj = files.iter().find(|f| f.relative_path == "package.json").filter(|_| !ctx.root.join(crate::workspace::BITMAP).is_file());
+                        if let Some(pj) = own_pj.and_then(|f| std::fs::read_to_string(&f.abs).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                            let about = package_json_about(&pj);
+                            if !about.is_empty() {
+                                let (_, _, props) = doc.get_or_insert_with(|| ("package.json".to_string(), false, Vec::new()));
+                                for (name, value) in about {
+                                    if !props.iter().any(|p| p["name"] == name) {
+                                        props.push(json!({ "name": name, "value": value }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((path, is_code, props)) = doc {
                         // a docs module exporting none of those: legacy records no doc
-                        e["data"] = if is_code && props.is_empty() { json!({}) } else { json!({ "doc": { "filePath": f.relative_path, "props": props } }) };
+                        e["data"] = if is_code && props.is_empty() { json!({}) } else { json!({ "doc": { "filePath": path, "props": props } }) };
                     }
                 }
                 _ => {}
@@ -296,16 +361,27 @@ pub fn build(
         // lodash's unionWith, which keeps the first entry of an id
         let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         exts.retain(|e| ext_id(e).is_none_or(|n| seen_ids.insert(n)));
+        // the component itself configured as an aspect (an env under a variant that sets it on `*`) isn't one of its
+        // aspects: legacy's aspects-merger drops it (extsWithoutSelf) - a Version recording it would miss it from its
+        // flattened dependencies, which bit.cloud refuses
+        let own = id.to_string();
+        exts.retain(|e| !(e.get("extensionId").is_some_and(|x| x.is_object()) && ext_id(e).as_deref() == Some(own.as_str())));
         add_extension_dependencies(exts, &issues);
     }
-    let _ = (ENVS_ASPECT, id);
+    // a Python, Java or Rust component's overview on Bit Cloud is the README page its build writes (lang_overview): the
+    // preview data that points the overview at it is the version's own, recorded with it as legacy records preview data
+    // on load - bit.cloud keeps a version's aspects as exported, a sign updates only its build
+    if !crate::core_envs::is_env_component(&id) && crate::core_envs::for_dir(&ctx.root, &ctx.root.join(entry.root_dir())).is_some() {
+        crate::lang_overview::set_preview_data(&mut v);
+    }
     Ok(Built { value: v, issues })
 }
 
 /// Every component aspect the Version records is a dev dependency of the component, not only its env (legacy's
 /// ComponentDependencyFactory.fromLegacyComponent: transformLegacyComponentExtensionToSerializedDependency for each
 /// extension with an extensionId, in the extensions' order, after the runtime, dev and peer components). The env's
-/// entry ([`env_dependency`]) keeps its place among them; the others are added around it.
+/// entry ([`env_dependency`]) keeps its place among them; the others are added around it. Not bitx's core envs
+/// (`cocycles.envs/python@1.0.0`): built into bitx, never a package to install.
 fn add_extension_dependencies(exts: &mut [Value], issues: &FsIssues) {
     let aspects: Vec<(ComponentId, String)> = exts
         .iter()
@@ -314,6 +390,7 @@ fn add_extension_dependencies(exts: &mut [Value], issues: &FsIssues) {
             let id = ComponentId::new(x["scope"].as_str()?, x["name"].as_str()?);
             Some((id, x["version"].as_str().unwrap_or_default().to_string()))
         })
+        .filter(|(id, _)| !crate::env_policy::is_bitx_env(&id.to_string()))
         .collect();
     if aspects.is_empty() {
         return;
@@ -468,6 +545,29 @@ fn source_of(policy: &[crate::env_policy::PolicyEntry], name: &str, detected: &s
 
 /// A component dependency's `id`, `version` and `componentId` as legacy records them: an unversioned (new)
 /// dependency is `latest`, its id and componentId without a version.
+/// A Version a snap makes, of a component whose env is configured without a version and installed (`installed`:
+/// `id@<installed version>`, [`FsIssues::installed_env`]): the env at that version where the Version names it without
+/// one - its extension entry and its dependency - as legacy records the env it loaded from the package. Only the snap
+/// does this: the Version `show` builds (what start's preview servers and the UI read) keeps the env as configured.
+pub(crate) fn pin_installed_env(v: &mut Value, installed: &str) {
+    let Some((env, version)) = installed.split_once('@') else { return };
+    let same = |x: &Value| format!("{}/{}", x["scope"].as_str().unwrap_or_default(), x["name"].as_str().unwrap_or_default()) == env;
+    let lacks = |x: &Value| x["version"].as_str().is_none_or(str::is_empty);
+    for e in v["extensions"].as_array_mut().into_iter().flatten() {
+        if let Some(x) = e.get_mut("extensionId").filter(|x| x.is_object() && same(x) && lacks(x)) {
+            x["version"] = version.into();
+        }
+        if ext_id(e).as_deref() == Some(DEP_RESOLVER_ASPECT) {
+            for d in e["data"]["dependencies"].as_array_mut().into_iter().flatten().filter(|d| d["__type"] == "component" && same(&d["componentId"]) && lacks(&d["componentId"])) {
+                let (id, ver, cid) = comp_dep_fields(&ComponentId::parse_scoped(env).0, version);
+                d["id"] = id.into();
+                d["version"] = ver.into();
+                d["componentId"] = cid;
+            }
+        }
+    }
+}
+
 fn comp_dep_fields(id: &ComponentId, version: &str) -> (String, String, Value) {
     if version.is_empty() {
         (id.to_string(), "latest".into(), json!({ "scope": id.scope, "name": id.name }))
@@ -500,6 +600,8 @@ fn env_dependency(ctx: &WorkspaceContext, issues: &FsIssues, env: Option<&str>) 
         .iter()
         .find(|(k, _, _)| k == env)
         .and_then(|(_, _, v)| v.clone())
+        // (the version the envs aspect's `env` names, with no entry of the env's own: `"env": "org.envs/my-env@1.0.0"`)
+        .or_else(|| issues.env.as_deref().and_then(|e| e.split_once('@')).filter(|(b, _)| *b == env).map(|(_, v)| v.to_string()))
         .or_else(|| ctx.components.get(&cid).map(|(v, _)| v.clone()))
         .unwrap_or_default();
     let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).filter(|v| !v.is_empty()).unwrap_or(ver);
@@ -620,6 +722,19 @@ fn docs_module_props(src: &str) -> Vec<(String, Value)> {
     out
 }
 
+/// A package.json's `description` and `keywords` as doc props (`description`, `labels`): the ones it sets, non-empty.
+fn package_json_about(pj: &Value) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    if let Some(d) = pj["description"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+        out.push(("description", Value::String(d.to_string())));
+    }
+    let keywords: Vec<Value> = pj["keywords"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::trim)).filter(|k| !k.is_empty()).map(|k| Value::String(k.to_string())).collect();
+    if !keywords.is_empty() {
+        out.push(("labels", Value::Array(keywords)));
+    }
+    out
+}
+
 /// `export const|function|let|var|class X` names, in source order.
 fn exported_names(src: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -733,6 +848,20 @@ fn composition_names(src: &str) -> std::collections::HashMap<String, String> {
 /// Front matter `key: value` pairs (strings and simple `[a, b]` lists), in order.
 /// A list's items, split at commas outside quotes: `'banner, enterprise', "x"` is two items, the first
 /// with its comma (YAML flow sequences and JS array literals alike).
+/// A language component's manifest description and keywords as its doc's `description` and `labels` props, each only
+/// when its docs file doesn't set it (legacy reads both from the docs file alone).
+fn add_manifest_props(props: &mut Vec<Value>, about: &crate::core_envs::About) {
+    let has = |props: &[Value], name: &str| props.iter().any(|p| p["name"] == name);
+    if let Some(d) = &about.description {
+        if !has(props, "description") {
+            props.push(json!({ "name": "description", "value": d }));
+        }
+    }
+    if !about.keywords.is_empty() && !has(props, "labels") {
+        props.push(json!({ "name": "labels", "value": about.keywords }));
+    }
+}
+
 fn split_list(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -795,6 +924,22 @@ fn frontmatter(src: &str) -> Vec<(String, Value)> {
 #[cfg(test)]
 mod derived_package_name_tests {
     use super::*;
+
+    /// a language component's manifest description and keywords are its doc's description and labels, unless its
+    /// docs file's frontmatter sets them
+    #[test]
+    fn manifest_props_fill_what_the_docs_file_leaves_out() {
+        let about = crate::core_envs::About::new(Some("From the manifest"), vec!["a".into(), "b".into()]);
+        let mut props = Vec::new();
+        add_manifest_props(&mut props, &about);
+        assert_eq!(Value::Array(props), json!([{ "name": "description", "value": "From the manifest" }, { "name": "labels", "value": ["a", "b"] }]));
+        let mut from_readme = vec![json!({ "name": "description", "value": "From the README" })];
+        add_manifest_props(&mut from_readme, &about);
+        assert_eq!(Value::Array(from_readme), json!([{ "name": "description", "value": "From the README" }, { "name": "labels", "value": ["a", "b"] }]));
+        let mut none = Vec::new();
+        add_manifest_props(&mut none, &Default::default());
+        assert!(none.is_empty());
+    }
 
     #[test]
     fn only_a_name_bit_derives_is_left_out() {

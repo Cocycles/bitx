@@ -44,6 +44,42 @@ pub enum Ref {
     Name(String),
 }
 
+/// What a component's manifest says about it: its description and keywords (Bit's doc `description` and `labels`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct About {
+    pub description: Option<String>,
+    pub keywords: Vec<String>,
+}
+
+impl About {
+    /// A description on one line (a pom's spans several, indented), none when blank; the non-blank keywords.
+    pub fn new(description: Option<&str>, keywords: Vec<String>) -> Self {
+        let description = description.map(|d| d.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|d| !d.is_empty());
+        About { description, keywords: keywords.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect() }
+    }
+}
+
+/// A TOML array's strings.
+pub fn toml_strings(v: Option<&toml::Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect()
+}
+
+/// A core env's test run: whether it passed, and the results of the components it reported on (by their directory,
+/// as given), recorded in their builds for Bit's Tests tab.
+#[derive(Debug, Default)]
+pub struct TestRun {
+    pub passed: bool,
+    pub results: Vec<(String, crate::tests_result::TestsResult)>,
+}
+
+impl TestRun {
+    /// A run that says only whether it passed (the repository's own test command): each component with no test files
+    /// reported, its success the run's.
+    fn unreported(passed: bool, components: &[(String, Vec<String>)], start: u64) -> Self {
+        TestRun { passed, results: components.iter().map(|(d, _)| (d.clone(), crate::tests_result::TestsResult::new(Vec::new(), passed, Some(start)))).collect() }
+    }
+}
+
 pub trait CoreEnv: Sync {
     /// The toolchain it is (its manifest, its name in reports).
     fn toolchain(&self) -> Toolchain;
@@ -102,6 +138,11 @@ pub trait CoreEnv: Sync {
         let name = self.package_name(dir)?;
         Some(serde_json::json!({ "ecosystem": self.toolchain().name(), "name": name }))
     }
+    /// What the component at `dir` says about itself in its manifest (a description, keywords): its doc props on
+    /// Bit Cloud when its docs file doesn't set them.
+    fn about(&self, _root: &Path, _dir: &Path) -> About {
+        About::default()
+    }
     /// What the component at `dir` provides for import: a Python project's top-level packages and modules, a Java
     /// module's packages.
     fn provides(&self, _dir: &Path) -> Vec<String> {
@@ -155,6 +196,12 @@ pub trait CoreEnv: Sync {
 
     /// Its test files (globs relative to a component), None when bitx doesn't run its tests.
     fn test_patterns(&self) -> Option<&'static [&'static str]>;
+    /// Of a component's test files (relative to its folder `dir`), the ones its own test runner runs (Python: none in
+    /// a nested project's folder, only those under its configured `testpaths`), and the note on those it doesn't
+    /// run that a developer would expect to (`component`: its name in it).
+    fn select_tests(&self, _dir: &Path, files: Vec<String>, _component: &str) -> (Vec<String>, Option<String>) {
+        (files, None)
+    }
     /// A test file its patterns don't name, by its content (`abs`: the file): a Rust source with `#[test]`s.
     fn is_test_file(&self, _rel: &str, _abs: &Path) -> bool {
         false
@@ -172,9 +219,9 @@ pub trait CoreEnv: Sync {
     fn test_ready(&self, _ws: &Workspace) -> Result<()> {
         Ok(())
     }
-    /// Run the components' tests (`specs`: per component, its test files relative to the workspace): `Ok(true)`
-    /// when they passed.
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool>;
+    /// Run the components' tests (`specs`: per component, its test files relative to the workspace): whether they
+    /// passed, and (`record`: a build, which records them) each component's results as its tool reported them.
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], record: bool) -> Result<TestRun>;
 
     /// The isolated builds of the components into `out` (as CI and Ripple build them; `dirs`: rootDir and unit
     /// name), each result handed to `done` as it finishes.
@@ -204,12 +251,105 @@ pub trait CoreEnv: Sync {
 /// Every core env, in the order commands run them.
 /// The env id a core env's components record: `cocycles.envs/python`, `cocycles.envs/java`, `cocycles.envs/rust`.
 pub fn env_id(t: Toolchain) -> String {
-    let lang = match t {
-        Toolchain::Python => "python",
-        Toolchain::Java => "java",
-        Toolchain::Cargo => "rust",
-    };
-    format!("{}/{lang}", crate::env_policy::BITX_ENVS_SCOPE)
+    descriptor(t).id.to_string()
+}
+
+/// A core env's descriptor (its crate's: `crates/envs/<lang>`), the env component's id and version among it.
+pub fn descriptor(t: Toolchain) -> &'static bitx_env::Descriptor {
+    match t {
+        Toolchain::Python => &bitx_env_python::DESCRIPTOR,
+        Toolchain::Java => &bitx_env_java::DESCRIPTOR,
+        Toolchain::Cargo => &bitx_env_rust::DESCRIPTOR,
+    }
+}
+
+/// The core env a recorded env id names (`cocycles.envs/python`, with a version or not).
+pub fn descriptor_of(id: &str) -> Option<&'static bitx_env::Descriptor> {
+    let bare = id.split('@').next().unwrap_or(id);
+    [Toolchain::Python, Toolchain::Java, Toolchain::Cargo].into_iter().map(descriptor).find(|d| d.id == bare)
+}
+
+/// The core env a recorded env id names, as the services it runs.
+pub fn of_env(id: &str) -> Option<&'static dyn CoreEnv> {
+    let bare = id.split('@').next().unwrap_or(id);
+    [Toolchain::Python, Toolchain::Java, Toolchain::Cargo].into_iter().find(|t| descriptor(*t).id == bare).map(of)
+}
+
+/// The version of a core env this bitx ships (its crate's). `BITX_TEST_CORE_ENV_VERSION` stands in for it where a
+/// component's env version is settled (crate::fs_version), so tests can play a bitx upgrade.
+pub fn shipped_version(d: &bitx_env::Descriptor) -> String {
+    std::env::var("BITX_TEST_CORE_ENV_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| d.version.to_string())
+}
+
+/// A core env asked for at a version this bitx doesn't ship (`cocycles.envs/python@0.9.0` configured): said once per
+/// command - the components record the version it runs.
+pub fn warn_unshipped_version(d: &bitx_env::Descriptor, requested: &str, shipped: &str) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(format!("{}@{requested}", d.id)) {
+        crate::ui::console::get().line(&format!(" ⚠ {}@{requested} is configured, but this bitx runs {}@{shipped}: its components record {shipped}", d.id, d.id));
+    }
+}
+
+/// When a version recorded one of bitx's core envs at a version later than this bitx has (`cocycles.envs/python@1.2.0`
+/// built by a bitx whose Python env is 1.0.0): what to tell, as this bitx builds it with its own, older env.
+pub fn newer_than_this_bitx(env: &str) -> Option<String> {
+    let (id, ver) = env.split_once('@')?;
+    let d = descriptor_of(id)?;
+    let (want, have) = (crate::semver::Semver::parse(ver)?, crate::semver::Semver::parse(d.version)?);
+    (want > have).then(|| format!("recorded with {env}, newer than this bitx's ({id}@{}): upgrade bitx to build it with the env it recorded", d.version))
+}
+
+/// Whether something besides the component's own config gives the component at `rel` (workspace-relative) its env:
+/// its component.json, or a workspace variant aimed at it - what the implied core env must not override.
+pub fn env_configured_elsewhere(root: &Path, ws_config: Option<&serde_json::Value>, id: &crate::models::ComponentId, rel: &str) -> bool {
+    let component_json = std::fs::read_to_string(root.join(rel).join("component.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let in_component_json = component_json.is_some_and(|c| c["extensions"].as_object().is_some_and(|e| e.keys().any(|k| k == crate::fs_version::ENVS_ASPECT || crate::env_policy::is_core_env(k.split('@').next().unwrap_or(k)) || k.contains('@'))));
+    in_component_json || ws_config.is_some_and(|c| crate::fs_version::variant_sets_env(c, id, rel))
+}
+
+/// In manifest mode, a language component's env config (`config`: its bit.lock entry's) naming another env than its
+/// own core env (`bitx env set` / `env replace` to Node): the env keys - the envs aspect and the env's entry - that a
+/// tag keeps in bit.lock. The user's choice stays configured, as the manifest implies a versioned Python project or Java
+/// module its core env otherwise; set back to its core env (or unset), nothing is kept and it's implied again. None
+/// otherwise (a .bitmap workspace's version records the env, as legacy's).
+pub fn chosen_env_config(ws: &Workspace, root_dir: &str, config: &serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if !ws.is_manifest_mode() {
+        return None;
+    }
+    let env = config.get(crate::fs_version::ENVS_ASPECT)?.get("env")?.as_str()?;
+    let bare = env.split('@').next().unwrap_or(env);
+    let own = for_dir(&ws.root, &ws.root.join(root_dir))?;
+    if descriptor(own.toolchain()).id == bare {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (k, v) in config.as_object()? {
+        if k == crate::fs_version::ENVS_ASPECT || k.split('@').next() == Some(bare) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Whether `id` is one of the core envs' own components (`cocycles.envs/rust`, the contract `cocycles.envs/env`): no
+/// implied core env for those - an env isn't its own env (Bit Cloud refuses a version that records itself as its env,
+/// and the contract and the Rust env would be each other's) - they keep the env a crate had before core envs.
+pub fn is_env_component(id: &crate::models::ComponentId) -> bool {
+    crate::env_policy::is_bitx_env(&id.to_string())
+}
+
+/// The env config a core env's component gets when it has none configured: its env at the version this bitx has
+/// (`cocycles.envs/python@1.0.0` and the envs aspect naming it) - only while it was never versioned (`new`). A
+/// versioned one keeps the env and version it recorded (an old crate its Node env): upgrading bitx never changes how
+/// a version builds, nor marks a component modified. `dir`: the component's, absolute. (The env's own entry carries
+/// `__env`, as manifest discovery's implied envs do: left out when the component configures an env.)
+pub fn implied_env_config(root: &Path, dir: &Path, new: bool) -> Vec<(String, serde_json::Value)> {
+    if !new {
+        return Vec::new();
+    }
+    let Some(t) = Toolchain::of(root, dir) else { return Vec::new() };
+    let d = descriptor(t);
+    vec![(d.id_at_version(), serde_json::json!({ "__env": true })), (crate::fs_version::ENVS_ASPECT.to_string(), serde_json::json!({ "env": d.id }))]
 }
 
 /// A version's `package` record: `{ ecosystem, name, registries?, publish? }` (registries only when the manifest
@@ -288,9 +428,10 @@ impl CoreEnv for Python {
         crate::python::uv_workspace(root).is_some()
     }
     fn read_version(&self, _root: &Path, dir: &Path) -> Option<String> {
-        // `[project] version`, else where a dynamic one lives (a file, git tags)
+        // `[project] version`, else where a dynamic one lives (a file, git tags); a PEP 440 one in semver
         let v = crate::python::read_pyproject(dir)?;
-        crate::python::project_version(&v).or_else(|| crate::python::read_version_source(dir, &crate::python::version_source(dir, &v)?))
+        let version = crate::python::project_version(&v).or_else(|| crate::python::read_version_source(dir, &crate::python::version_source(dir, &v)?))?;
+        Some(crate::pep440::to_semver(&version).unwrap_or(version))
     }
     fn write_versions(&self, w: VersionWrite) -> Result<()> {
         crate::workspace::manifest_version::python_write(w)
@@ -315,6 +456,9 @@ impl CoreEnv for Python {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::python::read_pyproject(dir).as_ref().and_then(crate::python::project_name)
+    }
+    fn about(&self, _root: &Path, dir: &Path) -> About {
+        crate::python::read_pyproject(dir).map(|v| crate::python::project_about(&v)).unwrap_or_default()
     }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // its PyPI name; the indexes it publishes to: uv's `[[tool.uv.index]]` entries with a `publish-url` (the
@@ -394,6 +538,10 @@ impl CoreEnv for Python {
     fn test_patterns(&self) -> Option<&'static [&'static str]> {
         Some(crate::python::TEST_PATTERNS)
     }
+    fn select_tests(&self, dir: &Path, files: Vec<String>, component: &str) -> (Vec<String>, Option<String>) {
+        let (files, skipped) = crate::tests_result::pytest_collects(dir, files);
+        (files, crate::tests_result::nested_tests_note(component, &skipped))
+    }
     fn tests_off(&self, dir: &Path) -> bool {
         crate::python::read_pyproject(dir).and_then(|v| v.get("tool")?.get("bit")?.get("test")?.as_bool()) == Some(false)
     }
@@ -403,17 +551,58 @@ impl CoreEnv for Python {
     fn test_ready(&self, ws: &Workspace) -> Result<()> {
         crate::python::pytest(&ws.root).map(|_| ())
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], record: bool) -> Result<TestRun> {
         // (the repository's own test command, when its root pyproject.toml declares one)
+        let start = crate::local_build::now();
         if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Python).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Python, components)) {
-            return run_repo_command(&ws.root, &cmd);
+            return run_repo_command(&ws.root, &cmd).map(|ok| TestRun::unreported(ok, components, start));
         }
         let python = crate::python::pytest(&ws.root)?;
-        let specs: Vec<&String> = components.iter().flat_map(|(_, s)| s).collect();
-        let status = crate::test_runner::exec(
-            std::process::Command::new(python).args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&ws.root),
-        )?;
-        Ok(status.success())
+        // each project's tests from its own folder, as its own `pytest` runs them: what its code and tests read
+        // relative to the working directory (a settings file `../.env`, fixtures) is found
+        // (a build's run: pytest's JUnit report too, the project's results - written where its pytest options say,
+        // relative to its folder, else in the scope's tmp: this run's own file, there while pytest names it)
+        let mut codes = Vec::new();
+        let mut reported: Vec<(String, Option<i32>, Vec<crate::tests_result::TestsFile>)> = Vec::new();
+        let mut unplaced: Vec<String> = Vec::new();
+        for (dir, specs) in components {
+            let prefix = format!("{}/", dir.trim_end_matches('/'));
+            let specs: Vec<String> = specs.iter().map(|s| s.strip_prefix(prefix.as_str()).unwrap_or(s).to_string()).collect();
+            let cwd = ws.root.join(dir);
+            let mut cmd = std::process::Command::new(&python);
+            cmd.args(["-m", "pytest"]).args(&specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&cwd);
+            let config = record.then(|| crate::tests_result::pytest_config(&cwd, &specs));
+            let ours = ws.scope_path.join("tmp").join("tests").join(format!("pytest-junit-{}-{}.xml", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
+            let read_from = match config.as_ref().map(|c| crate::tests_result::pytest_report(c, &cwd, ours.clone())) {
+                Some(crate::tests_result::PytestReport::Ours(p)) => {
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    cmd.arg(format!("--junitxml={}", p.display()));
+                    Some(p)
+                }
+                Some(crate::tests_result::PytestReport::Theirs(p)) => Some(p),
+                Some(crate::tests_result::PytestReport::Off) | None => None,
+            };
+            let since = std::time::SystemTime::now();
+            let status = crate::test_runner::exec(&mut cmd)?;
+            codes.push(status.code());
+            // (theirs only as this run wrote it)
+            let xml = read_from.filter(|p| crate::tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
+            let _ = std::fs::remove_file(&ours);
+            if let (Some(xml), Some(config)) = (xml, config) {
+                let split = crate::tests_result::pytest_results(&xml, &cwd, &config.rootdir, &[(".".to_string(), specs.clone())]);
+                unplaced.extend(split.unplaced);
+                reported.push((dir.clone(), status.code(), split.components.into_iter().flat_map(|(_, f)| f).collect()));
+            }
+        }
+        if !unplaced.is_empty() {
+            eprintln!("warning: {} pytest result(s) aren't recorded - no component's test file collected them: {}", unplaced.len(), unplaced.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+        }
+        let passed = pytest_runs_passed(&codes);
+        // (a project whose files collected no test passes as the whole run does)
+        let results = reported.into_iter().map(|(d, code, files)| (d, crate::tests_result::TestsResult::new(files, code == Some(0) || (code == Some(5) && passed), Some(start)))).collect();
+        Ok(TestRun { passed, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
@@ -451,6 +640,15 @@ impl CoreEnv for Python {
     fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
         crate::api_python::project_api(dir, main_file, problems)
     }
+}
+
+/// Whether the projects' pytest runs (their exit codes) passed, as one run of all of them would have: a project whose
+/// files collected no test (pytest's 5 - fixture-only `test_*.py` files, an `addopts` marker deselecting them all)
+/// passes when another project's tests ran; every run collecting none is pytest's own failure.
+fn pytest_runs_passed(codes: &[Option<i32>]) -> bool {
+    const NO_TESTS: i32 = 5;
+    let all_empty = !codes.is_empty() && codes.iter().all(|c| *c == Some(NO_TESTS));
+    !all_empty && codes.iter().all(|c| matches!(c, Some(0) | Some(NO_TESTS)))
 }
 
 // ---- java ------------------------------------------------------------------------------------------------------
@@ -501,6 +699,9 @@ impl CoreEnv for Java {
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::java::read_pom(dir).and_then(|p| p.artifact_id)
     }
+    fn about(&self, _root: &Path, dir: &Path) -> About {
+        crate::java::module_about(dir)
+    }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // `groupId:artifactId`; the repositories it deploys to: the pom's `distributionManagement` (its own, else its
         // parents' up the repository), Gradle's `publishing { repositories { maven { url … } } }`
@@ -514,8 +715,9 @@ impl CoreEnv for Java {
     fn provides(&self, dir: &Path) -> Vec<String> {
         // its packages, and its classes (`com.acme.money.Money` from Money.java / Money.kt): a package split across
         // modules (Maven's, Jenkins') is resolved by class
-        let mut out: Vec<String> = source_files(&dir.join("src/main"), &["java", "kt"], &JAVA)
+        let mut out: Vec<String> = crate::java::main_source_dirs(dir)
             .into_iter()
+            .flat_map(|d| source_files(&d, &["java", "kt"], &JAVA))
             .filter_map(|(rel, src)| {
                 let pkg = crate::java::declared_package(&src)?;
                 let stem = rel.rsplit('/').next()?.rsplit_once('.')?.0.to_string();
@@ -544,12 +746,21 @@ impl CoreEnv for Java {
         // module's in a split package) isn't pinned on one that happens to share the package
         import.strip_prefix(provided).and_then(|rest| rest.strip_prefix('.')).is_some_and(|rest| rest == "*" || (!rest.contains('.') && !class(rest)))
     }
-    fn installs(&self, ws: &Workspace, _dir: &str) -> bool {
-        // (a module needs the build at the root: one nested in another workspace's isn't installed here)
-        crate::java::root_tool(&ws.root).is_some()
+    fn installs(&self, ws: &Workspace, dir: &str) -> bool {
+        // (a module builds through its build: the root's, or the one above it in a folder)
+        crate::java::build_root(&ws.root, &ws.root.join(dir)).is_some()
     }
     fn install(&self, ws: &Workspace, dirs: &[String], force: bool) -> Result<Installed> {
-        crate::java::install(&ws.root, dirs, &ws.scope_path.join("tmp").join("java-install"), force)
+        let mut result = Installed::UpToDate;
+        for (i, (root, rels, _)) in crate::java::by_build_root(&ws.root, dirs).into_iter().enumerate() {
+            let stamp = ws.scope_path.join("tmp").join(if i == 0 { "java-install".to_string() } else { format!("java-install-{i}") });
+            match crate::java::install(&root, &rels, &stamp, force)? {
+                Installed::Failed => result = Installed::Failed,
+                Installed::Done if !matches!(result, Installed::Failed) => result = Installed::Done,
+                _ => {}
+            }
+        }
+        Ok(result)
     }
     fn install_command(&self) -> &'static str {
         "the build tool"
@@ -558,8 +769,14 @@ impl CoreEnv for Java {
         format!("dependencies of {} (Java) {}", plural(n, "module"), if up_to_date { "up to date" } else { "fetched" })
     }
     fn compile(&self, ws: &Workspace, dirs: &[String]) -> Result<Vec<Failure>> {
-        let failed = crate::java::compile(&ws.root, dirs)?;
-        Ok(failed.into_iter().map(|d| (d, "doesn't compile (the build tool's output above)".to_string())).collect())
+        let mut failed = Vec::new();
+        for (root, rels, origs) in crate::java::by_build_root(&ws.root, dirs) {
+            for f in crate::java::compile(&root, &rels)? {
+                let orig = rels.iter().position(|r| *r == f).map(|i| origs[i].clone()).unwrap_or(f);
+                failed.push((orig, "doesn't compile (the build tool's output above)".to_string()));
+            }
+        }
+        Ok(failed)
     }
     fn compile_label(&self, ws: &Workspace) -> &'static str {
         if gradle(ws) { "gradle classes" } else { "mvn compile" }
@@ -573,14 +790,70 @@ impl CoreEnv for Java {
     fn test_label(&self, ws: &Workspace) -> String {
         if gradle(ws) { "gradle test" } else { "mvn test" }.into()
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], record: bool) -> Result<TestRun> {
+        let start = crate::local_build::now();
         let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();
-        crate::java::test(&ws.root, &dirs)
+        // a build's run: each module's JUnit reports read after it (its build tool's: Surefire's, cleared first - it
+        // never removes one - or Gradle's, which it replaces itself)
+        let gradle_module = |d: &String| {
+            let abs = ws.root.join(d);
+            let root = crate::java::build_root(&ws.root, &abs).unwrap_or_else(|| ws.root.clone());
+            crate::java::root_tool(&root) == Some(crate::java::BuildTool::Gradle)
+        };
+        if record {
+            for d in dirs.iter().filter(|d| !gradle_module(d)) {
+                crate::tests_result::clear_surefire_reports(&ws.root.join(d));
+            }
+        }
+        let since = std::time::SystemTime::now();
+        let mut ok = true;
+        // (each build root's run: whether it passed)
+        let mut passed: Vec<(std::path::PathBuf, bool)> = Vec::new();
+        for (root, rels, _) in crate::java::by_build_root(&ws.root, &dirs) {
+            let p = crate::java::test(&root, &rels)?;
+            ok &= p;
+            passed.push((root, p));
+        }
+        let passed_of = |d: &String| {
+            let abs = ws.root.join(d);
+            let root = crate::java::build_root(&ws.root, &abs).unwrap_or_else(|| ws.root.clone());
+            passed.iter().find(|(r, _)| *r == root).map(|(_, p)| *p).unwrap_or(ok)
+        };
+        let results = if !record {
+            Vec::new()
+        } else {
+            dirs.iter()
+                .map(|d| {
+                    let p = passed_of(d);
+                    (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d), since, p), p, Some(start)))
+                })
+                .collect()
+        };
+        Ok(TestRun { passed: ok, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
+        // (the components' versions: a module's jar carries its own - the poms rewritten in one copy per build where
+        // they differ, removed after)
+        let entries: Vec<(std::path::PathBuf, String)> = ws.bitmap().map(|b| b.entries.iter().map(|e| (ws.root.join(e.root_dir()), e.version().to_string())).collect()).unwrap_or_default();
+        let mut copies: Vec<(std::path::PathBuf, Option<crate::java::VersionedBuild>)> = Vec::new();
         for (dir, name) in dirs {
-            let (ok, secs) = timed(|| crate::java::jar(&ws.root, dir, &out.join(name)))?;
-            done(Built { name: name.clone(), ok, how: "jar", secs });
+            let abs = ws.root.join(dir);
+            let root = crate::java::build_root(&ws.root, &abs).unwrap_or_else(|| ws.root.clone());
+            let rel = abs.strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| dir.clone());
+            let rel = if rel.is_empty() { ".".to_string() } else { rel };
+            if !copies.iter().any(|(r, _)| *r == root) {
+                let versions: Vec<(String, String)> = entries
+                    .iter()
+                    .filter_map(|(d, v)| {
+                        let r = d.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/");
+                        Some((if r.is_empty() { ".".to_string() } else { r }, v.clone()))
+                    })
+                    .collect();
+                let scratch = ws.root.join(".bitx-core-build").join(format!("java-tree-{}", copies.len()));
+                copies.push((root.clone(), crate::java::VersionedBuild::of(&root, &versions, &scratch)?));
+            }
+            let built_in = copies.iter().find(|(r, _)| *r == root).and_then(|(_, c)| c.as_ref().map(|c| c.dir.clone())).unwrap_or_else(|| root.clone());
+            let (ok, secs) = timed(|| crate::java::jar(&built_in, &rel, &out.join(name)))?;            done(Built { name: name.clone(), ok, how: "jar", secs });
         }
         Ok(())
     }
@@ -697,6 +970,9 @@ impl CoreEnv for Cargo {
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::cargo::crate_name(dir)
     }
+    fn about(&self, root: &Path, dir: &Path) -> About {
+        crate::cargo::crate_about(root, dir)
+    }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // its crate name; `publish = ["acme"]` the registries it publishes to (their index from the workspace's
         // .cargo/config.toml), `publish = false` never published
@@ -768,7 +1044,7 @@ impl CoreEnv for Cargo {
     }
     fn test_patterns(&self) -> Option<&'static [&'static str]> {
         // integration tests; unit tests live in the sources (`is_test_file`)
-        Some(&["tests/**/*.rs"])
+        Some(bitx_env_rust::TEST_PATTERNS)
     }
     fn tests_off(&self, dir: &Path) -> bool {
         std::fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()).and_then(|v| v.get("package")?.get("metadata")?.get("bit")?.get("test")?.as_bool()) == Some(false)
@@ -780,12 +1056,13 @@ impl CoreEnv for Cargo {
         "cargo test".into()
     }
     fn test_ready(&self, _ws: &Workspace) -> Result<()> {
-        crate::platform::which("cargo").map(|_| ()).ok_or_else(|| anyhow::anyhow!("cargo isn't installed (is the Rust toolchain installed?)"))
+        crate::tools::require(crate::tools::Tool::Cargo, "building and testing crates").map(|_| ())
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], _record: bool) -> Result<TestRun> {
+        let start = crate::local_build::now();
         // (the repository's own test command, when its root Cargo.toml declares one: run as its CI runs it)
         if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Cargo).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Cargo, components)) {
-            return run_repo_command(&ws.root, &cmd);
+            return run_repo_command(&ws.root, &cmd).map(|ok| TestRun::unreported(ok, components, start));
         }
         // one `cargo test` of the crates, in the Cargo workspace
         let mut cmd = std::process::Command::new("cargo");
@@ -793,7 +1070,8 @@ impl CoreEnv for Cargo {
         for name in components.iter().filter_map(|(d, _)| crate::cargo::crate_name(&ws.root.join(d))) {
             cmd.arg("-p").arg(name);
         }
-        Ok(crate::test_runner::exec(&mut cmd)?.success())
+        // (streamed as cargo prints it: `bitx test` records no results - a build's run does, crate by crate)
+        Ok(TestRun { passed: crate::test_runner::exec(&mut cmd)?.success(), results: Vec::new() })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         // the crates laid out together in one isolated workspace (as sign lays them out from their versions), each
@@ -976,6 +1254,17 @@ fn source_files(dir: &Path, exts: &[&str], env: &'static dyn CoreEnv) -> Vec<(St
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_project_collecting_no_test_passes_beside_ones_that_ran() {
+        assert!(pytest_runs_passed(&[Some(0), Some(5)]));
+        assert!(pytest_runs_passed(&[Some(0)]));
+        assert!(!pytest_runs_passed(&[Some(5)]), "nothing collected anywhere: pytest's own failure");
+        assert!(!pytest_runs_passed(&[Some(5), Some(5)]));
+        assert!(!pytest_runs_passed(&[Some(0), Some(1)]));
+        assert!(!pytest_runs_passed(&[Some(5), Some(2)]));
+        assert!(!pytest_runs_passed(&[Some(0), None]), "killed by a signal");
+    }
+
     /// `test = false` in a component's own manifest turns its tests off for bitx, in each language's place for Bit
     /// settings; anything else leaves them on
     #[test]
@@ -998,5 +1287,20 @@ mod tests {
         assert!(!env("py2").tests_off(&d.join("py2")));
         assert!(env("jv").tests_off(&d.join("jv")));
         std::fs::remove_dir_all(&d).ok();
+    }
+}
+
+#[cfg(test)]
+mod env_version_tests {
+    use super::*;
+
+    #[test]
+    fn a_version_recorded_with_a_newer_core_env_is_told() {
+        let have = descriptor(Toolchain::Python).version;
+        assert_eq!(newer_than_this_bitx(&format!("cocycles.envs/python@{have}")), None);
+        assert!(newer_than_this_bitx("cocycles.envs/python@999.0.0").is_some_and(|m| m.contains("upgrade bitx")));
+        assert_eq!(newer_than_this_bitx("cocycles.envs/python"), None);
+        assert_eq!(newer_than_this_bitx("teambit.react/react@1.0.0"), None);
+        assert_eq!(descriptor_of("cocycles.envs/rust@1.0.0").map(|d| d.language), Some("Rust"));
     }
 }

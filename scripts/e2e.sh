@@ -14,6 +14,8 @@
 #   E2E_PACK       a directory: build the test binaries, copy them there with a list (bins.txt), and stop - CI's build
 #                  job hands them to its shards
 #   E2E_BINS       such a list: run its binaries instead of building (a shard of CI's)
+#   BITX_E2E_REGISTRY_CACHE  the registry proxy's cache directory (default: a fresh one per run, removed after it)
+#   BITX_E2E_REGISTRY_PROXY  `off`: the cases reach bit.cloud's and npm's registries directly
 #   filter…        only the test files whose names contain one of these (`ci install_`)
 #
 # Each file's output goes to target/e2e-logs/<file>.log; timings to target/e2e-timings.tsv (the next run's
@@ -30,6 +32,12 @@ TIMINGS=$TARGET/e2e-timings.tsv
 # the last local run's timings, else the ones committed with the suite (CI: a fresh checkout has no target)
 [ -f "$TIMINGS" ] || TIMINGS_IN=scripts/e2e-timings.tsv
 TIMINGS_IN=${TIMINGS_IN:-$TIMINGS}
+# and this platform's own, over those, when committed: Windows runs some files 50 times longer than Linux
+# (build_task_cache: 41 s there, ~2,200 s on Windows), so its shards dealt out by Linux's seconds put ~7,000 s in one
+# - past the 2-hour job limit - and under an hour in others
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) PLATFORM=windows ;; Darwin) PLATFORM=macos ;; *) PLATFORM=linux ;; esac
+TIMINGS_PLATFORM=
+[ "$TIMINGS_IN" = scripts/e2e-timings.tsv ] && [ -f "scripts/e2e-timings-$PLATFORM.tsv" ] && TIMINGS_PLATFORM=scripts/e2e-timings-$PLATFORM.tsv
 # a Python that runs: python3, else python (Windows has a `python3` that only opens the Microsoft Store)
 PY=
 for c in python3 python; do
@@ -111,14 +119,16 @@ fi
 # share - the files dealt out slowest first, each to the shard with the least time so far
 ORDERED=$(mktemp)
 # (Python on Windows ends its lines with \r\n: stripped, or each executable's path ends with a \r)
-"$PY" - "$LIST" "$TIMINGS_IN" "${SHARD:-}" <<'PY' | tr -d '\r' >"$ORDERED"
+"$PY" - "$LIST" "$TIMINGS_IN" "${SHARD:-}" "$TIMINGS_PLATFORM" <<'PY' | tr -d '\r' >"$ORDERED"
 import sys, os
 binaries = [l.split(" ", 1) for l in open(sys.argv[1]).read().splitlines() if l.strip()]
 times = {}
-if os.path.exists(sys.argv[2]):
-    for l in open(sys.argv[2]):
-        n, t = l.rstrip("\n").split("\t")
-        times[n] = float(t)
+# (the platform's own seconds over the shared ones; a file it has none for yet keeps the shared one)
+for path in sys.argv[2], sys.argv[4]:
+    if path and os.path.exists(path):
+        for l in open(path):
+            n, t = l.rstrip("\n").split("\t")
+            times[n] = float(t)
 ordered = sorted(binaries, key=lambda b: (-times.get(b[0], 1e9), b[0]))
 if sys.argv[3]:
     i, n = (int(x) for x in sys.argv[3].split("/"))
@@ -133,6 +143,18 @@ if sys.argv[3]:
 for name, exe in ordered:
     print(name, exe)
 PY
+
+# the registries' answers, shared by every case of this run (tests/common/registry_proxy.rs): each URL of bit.cloud's
+# and npm's registries is fetched once per run - a CI shard's, once per shard - not once per case. A fresh directory
+# each run (absolute: the test binaries read it; Git Bash's `pwd -W` gives Windows' form), removed at the end
+if [ -z "${BITX_E2E_REGISTRY_CACHE:-}" ]; then
+  case $TARGET in /*|?:*) abs=$TARGET ;; *) abs="$(pwd -W 2>/dev/null || pwd)/$TARGET" ;; esac
+  BITX_E2E_REGISTRY_CACHE=$abs/e2e-registry-cache
+  rm -rf "$BITX_E2E_REGISTRY_CACHE"
+  OWN_REGISTRY_CACHE=1
+fi
+mkdir -p "$BITX_E2E_REGISTRY_CACHE"
+export BITX_E2E_REGISTRY_CACHE
 
 N=$(wc -l <"$ORDERED" | tr -d ' ')
 echo "e2e: $N test files${SHARD:+ (shard $SHARD)}, $JOBS at once, $THREADS tests each · logs in $LOGS"
@@ -162,6 +184,16 @@ xargs -P "$JOBS" -L 1 bash -c 'run_one "$0" "$1"' <"$ORDERED"
 WALL=$(( $(date +%s) - START ))
 
 cat "$LOGS"/*.time >"$TIMINGS" 2>/dev/null
+ASKED=$(cat "$BITX_E2E_REGISTRY_CACHE/requests.log" 2>/dev/null | wc -l | tr -d ' ')
+UPSTREAM=$(cat "$BITX_E2E_REGISTRY_CACHE/upstream.log" 2>/dev/null | wc -l | tr -d ' ')
+echo "registry proxy: $ASKED requests from the cases, $UPSTREAM sent upstream"
+# (a response the proxy couldn't send whole: the case that asked saw it cut off)
+if [ -s "$BITX_E2E_REGISTRY_CACHE/errors.log" ]; then
+  echo "registry proxy: $(wc -l <"$BITX_E2E_REGISTRY_CACHE/errors.log" | tr -d ' ') responses not sent whole:"
+  head -20 "$BITX_E2E_REGISTRY_CACHE/errors.log" | sed 's/^/  /'
+fi
+[ -s "$BITX_E2E_REGISTRY_CACHE/errors.log" ] && cp "$BITX_E2E_REGISTRY_CACHE/errors.log" "$LOGS/registry-proxy-errors.txt"  # (not .log: those are test files)
+[ -n "${OWN_REGISTRY_CACHE:-}" ] && rm -rf "$BITX_E2E_REGISTRY_CACHE"
 "$PY" - "$LOGS" "$WALL" <<'PY'
 import sys, os, re
 logs, wall = sys.argv[1], int(sys.argv[2])

@@ -683,6 +683,42 @@ fn newer_version_found(newer: &[(ComponentId, String, String)]) -> String {
     format!("{}\nuse checkout to merge latest versions with current changes. you can also tag current changes as a newer version with the --ignore-newest-version flag", each.join("\n"))
 }
 
+/// A Version's direct component dependencies (runtime and dev): `(id, version)`.
+fn direct_component_deps(v: &Value) -> Vec<(ComponentId, String)> {
+    ["dependencies", "devDependencies"]
+        .iter()
+        .flat_map(|k| v[*k].as_array().cloned().unwrap_or_default())
+        .filter_map(|d| {
+            let id = &d["id"];
+            let (scope, name, version) = (id["scope"].as_str().or(d["scope"].as_str())?, id["name"].as_str().or(d["name"].as_str())?, id["version"].as_str().or(d["version"].as_str())?);
+            Some((ComponentId::new(scope, name), version.to_string()))
+        })
+        .collect()
+}
+
+/// Every component a Version builds with, transitively: a dependency this snap makes gives its own direct ones, one
+/// already in the scope its stored flattened dependencies.
+fn java_closure(v: &Value, snapped: &HashMap<(ComponentId, String), Vec<(ComponentId, String)>>, repo: &Repository) -> Vec<(ComponentId, String)> {
+    let mut out: Vec<(ComponentId, String)> = Vec::new();
+    let mut todo = direct_component_deps(v);
+    while let Some(d) = todo.pop() {
+        if out.contains(&d) {
+            continue;
+        }
+        out.push(d.clone());
+        if let Some(next) = snapped.get(&d) {
+            todo.extend(next.iter().cloned());
+        } else if let Some(stored) = ModelComponent::load(repo, &d.0).ok().flatten().and_then(|m| m.resolve(&d.1)).and_then(|h| Version::load(repo, &h).ok().flatten()) {
+            for f in stored.value["flattenedDependencies"].as_array().into_iter().flatten() {
+                if let (Some(s), Some(n), Some(ver)) = (f["scope"].as_str(), f["name"].as_str(), f["version"].as_str()) {
+                    todo.push((ComponentId::new(s, n), ver.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) const WORKSPACE_ROOT_ASPECT: &str = "teambit.workspace/workspace-root";
 
 fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option<&TagOpts>, ignore_issues: Option<&str>, snap_unmodified: bool) -> Result<SnapReport> {
@@ -1049,11 +1085,27 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         let mut notes = Vec::new();
         if ws.is_manifest_mode() {
             let planned: Vec<(ComponentId, String)> = soft.iter().filter_map(|x| Some((x.id.clone(), x.tag.clone()?))).filter(|(_, v)| Semver::parse(v).is_some()).collect();
+            // (each one's manifest version before, for `bitx reset --soft`)
+            let tagged: Vec<crate::workspace::tag_manifests::Tagged> = planned
+                .iter()
+                .filter_map(|(id, v)| {
+                    let dir = bitmap.entries.iter().find(|e| e.id() == *id)?.root_dir().to_string();
+                    Some(crate::workspace::tag_manifests::Tagged { id: id.clone(), hash: String::new(), from: crate::workspace::manifest_version::read(&ws.root, &dir), to: v.clone() })
+                })
+                .collect();
             let written = crate::workspace::manifest_version::write(&ws.root, &bitmap, &planned)?;
+            // the manifests and their record in one transaction, under the records' lock
+            let _records_lock = crate::workspace::tag_manifests::lock(&ws.scope_path);
+            let staged = crate::workspace::tag_manifests::staged_versions(&repo, &bitmap);
+            let mut txn = Transaction::new();
+            if let Some((path, content)) = crate::workspace::tag_manifests::record(&ws.scope_path, &ws.root, &bitmap, &written, &tagged, staged.as_ref(), true)? {
+                txn.file(path, content);
+            }
             for (path, content) in &written.files {
-                std::fs::write(path, content)?;
+                txn.file(path.clone(), content.clone());
                 manifests.push(path.strip_prefix(&ws.root).unwrap_or(path).to_string_lossy().replace('\\', "/"));
             }
+            txn.commit(&repo)?;
             notes = written.notes;
         }
         return Ok(SnapReport { snapped: soft, lane: lane_id, skipped, manifests, notes });
@@ -1184,8 +1236,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // manifest mode: the tags go into the package.json / Cargo.toml versions (and the ranges on them). Computed
     // before the files are read for the versions: a version holds its manifest with its own version in it (else
     // every package tagged would read as modified right after)
+    // (and each one's manifest version before: what `bitx reset` puts back)
+    let mut manifest_before: HashMap<ComponentId, Option<String>> = HashMap::new();
+    // (and what a reset can still undo, before these versions: the records of exported ones go)
+    let mut staged_before: Option<std::collections::HashSet<String>> = None;
     let manifest_edits = if tagging.is_some() && ws.is_manifest_mode() {
+        staged_before = crate::workspace::tag_manifests::staged_versions(&repo, &bitmap);
         let tagged: Vec<(ComponentId, String)> = preps.iter().filter_map(|p| Some((p.s.id.clone(), p.tag.clone()?))).collect();
+        for p in preps.iter().filter(|p| p.tag.is_some()) {
+            manifest_before.insert(p.s.id.clone(), crate::workspace::manifest_version::read(&ws.root, p.entry.root_dir()));
+        }
         crate::workspace::manifest_version::write(&ws.root, &bitmap, &tagged)?
     } else {
         Default::default()
@@ -1260,7 +1320,28 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         Some(c) => c.as_bytes().to_vec(),
                         None => std::fs::read(&f.abs)?,
                     };
-                    let src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
+                    let mut src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
+                    // (a crate an import wrote (cargo::may_be_built_here), its Cargo.toml: as its repository has it, not as built
+                    // here - exactly the previous version's built here is that one; an edit, with what building here
+                    // rewrote undone - cargo::built_here)
+                    if f.relative_path == "Cargo.toml" {
+                        if let Some(old) = old_files.get("Cargo.toml").and_then(|o| o["file"].as_str()).filter(|h| *h != src.hash) {
+                            // (a crate without the mark, its Cargo.toml as an import rewrites it: never guessed - status's
+                            // ImportedCrateRewriteUnmarked blocks it above, unless ignored, and then it's recorded as it is)
+                            if let Some(rec) = repo.load(old).ok().flatten().filter(|rec| crate::cargo::may_be_built_here(&p.entry.value, &rec.body, p.entry.root_dir())) {
+                                let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ws.root.join(d)).map(|n| (n, d.clone()))).collect();
+                                let dir = p.entry.root_dir();
+                                if crate::cargo::is_built_here(&rec.body, &src.body, dir, &crate_dirs) {
+                                    src = RawObject::source(rec.body);
+                                } else if let (Ok(here), Ok(recorded)) = (std::str::from_utf8(&src.body), std::str::from_utf8(&rec.body)) {
+                                    let back = crate::cargo::as_recorded(here, recorded, dir, &crate_dirs);
+                                    if back != here {
+                                        src = RawObject::source(back.into_bytes());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     hashes.insert(f.relative_path.clone(), src.hash.clone());
                     let name = f.relative_path.rsplit('/').next().unwrap_or(&f.relative_path).to_string();
                     let test = old_files.get(&f.relative_path).and_then(|o| o["test"].as_bool()).unwrap_or(false);
@@ -1269,7 +1350,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 }
                 let built = crate::version_builder::build(&ctx, &p.entry, &files, &hashes, &base, file_entries)?;
                 let mut v = built.value;
-                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.env.as_deref());
+                // (an env configured without a version, installed: this Version records it at the installed version)
+                if let Some(installed) = built.issues.installed_env.as_deref() {
+                    crate::version_builder::pin_installed_env(&mut v, installed);
+                }
+                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.installed_env.as_deref().or(built.issues.env.as_deref()));
                 // the resolved package tree (legacy dependenciesGraphRef): computed below, once every version is built
                 v.as_object_mut().unwrap().shift_remove("dependenciesGraphRef");
                 Ok(BuiltVersion { v, base, sources, files: files.len() })
@@ -1287,6 +1372,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // root - from what bitx install resolved, shared by every component of the snap
     if let Some(mut g) = installed {
         let t = std::time::Instant::now();
+        // (an entry pinned to a tarball on a private host is recorded with its integrity only while the workspace's
+        // configured registry publishes that integrity for its name and version - see deps_graph::portable_resolution)
+        {
+            let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+            let downloader = crate::install::registry::Downloader::new();
+            g.check_integrity_with(Box::new(move |name, version| downloader.dist_integrity(&regs, name, version).ok()));
+        }
         let in_batch: HashMap<ComponentId, usize> = preps.iter().enumerate().filter(|(_, p)| !p.s.pending_delete).map(|(i, p)| (p.s.id.clone(), i)).collect();
         let entries: Vec<&crate::workspace::BitMapEntry> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
         // every workspace component's Version: the one built here, else the one checked out
@@ -1371,6 +1463,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             }
         }
         crate::progress::log(&format!("snap: {n} dependencies graphs in {:?}", t.elapsed()));
+        // (said once: what the graphs leave for importers to resolve from their own registry)
+        let unportable = g.unportable();
+        if !unportable.is_empty() {
+            let more = unportable.len().saturating_sub(5);
+            let list = unportable.iter().take(5).cloned().collect::<Vec<_>>().join("; ") + &if more > 0 { format!("; + {more} more") } else { String::new() };
+            eprintln!(" ⚠ dependency graphs recorded without these packages' source (importers resolve them from their registry): {list}");
+        }
     }
     // crates, Python projects: each version's dependency graph, read from its language's own lock (uv.lock,
     // Cargo.lock - the tool's source of truth) - in bitx's own schema, which legacy Bit skips
@@ -1423,6 +1522,10 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 components.entry(key.clone()).or_default().insert(old.to_string(), (format!("{}@{version}", e.id()), renamed));
             }
         }
+        // each version of this snap: its direct component dependencies `(id, version)` (a Java module's graph walks
+        // them: the flattened ones are computed later)
+        let snapped_deps: HashMap<(ComponentId, String), Vec<(ComponentId, String)>> =
+            built.iter().zip(preps.iter()).map(|(b, p)| ((p.s.id.clone(), p.name.clone()), direct_component_deps(&b.v))).collect();
         for (b, p) in built.iter_mut().zip(preps.iter()) {
             if p.s.pending_delete {
                 continue;
@@ -1431,6 +1534,61 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
             let key = (env.toolchain(), env.lock_root(&ws.root, &dir));
             let t = env.toolchain();
+            // a Java module: no lock - its graph is its directory, the workspace modules it builds with (all of them,
+            // transitively: Maven's reactor and Gradle's project references need each) and the root build it needs
+            if t == crate::toolchain::Toolchain::Java {
+                let deps: Vec<(String, String)> = java_closure(&b.v, &snapped_deps, &repo)
+                    .into_iter()
+                    .filter_map(|(dep, version)| {
+                        let entry = bitmap.entries.iter().find(|e| e.id() == dep)?;
+                        Some((format!("{dep}@{version}"), crate::core_envs::normalize(entry.root_dir())))
+                    })
+                    .collect();
+                let mut deps = deps;
+                // a Gradle build: also the projects its scripts name (`project(":moshi-kotlin")` in the module's script,
+                // the root's, and theirs in turn) - Gradle configures every script it's given, and a project one names
+                // must be there, a dependency in the components' graph or not (a lane's snap: those at their main versions)
+                if crate::java::root_tool(&ws.root) == Some(crate::java::BuildTool::Gradle) {
+                    let own = crate::core_envs::normalize(p.entry.root_dir());
+                    let mut todo: Vec<String> = vec![own.clone(), ".".to_string()];
+                    let mut seen: Vec<String> = Vec::new();
+                    while let Some(d) = todo.pop() {
+                        if seen.contains(&d) {
+                            continue;
+                        }
+                        seen.push(d.clone());
+                        for r in crate::java::gradle_projects_named(&ws.root.join(&d)) {
+                            let r = crate::core_envs::normalize(&r);
+                            if r == own || deps.iter().any(|(_, x)| *x == r) {
+                                todo.push(r);
+                                continue;
+                            }
+                            let Some(e) = bitmap.entries.iter().find(|e| crate::core_envs::normalize(e.root_dir()) == r) else { continue };
+                            let version = version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string());
+                            if !version.is_empty() {
+                                deps.push((format!("{}@{version}", e.id()), r.clone()));
+                            }
+                            todo.push(r);
+                        }
+                    }
+                }
+                // (the workspace-root component - the root build's files - at the version it has after this snap)
+                if let Some(r) = bitmap.entries.iter().find(|e| e.is_workspace_root()).filter(|_| crate::java::root_tool(&ws.root).is_some()) {
+                    let version = version_of.get(&r.id()).cloned().unwrap_or_else(|| r.version().to_string());
+                    if !version.is_empty() {
+                        deps.push((format!("{}@{version}", r.id()), crate::workspace::files::WORKSPACE_ROOT_DIR.to_string()));
+                    }
+                }
+                if let Some(bytes) = crate::java::version_graph(&ws.root, &crate::core_envs::normalize(p.entry.root_dir()), &p.s.id.to_string(), &deps) {
+                    // (the root build files as this tag writes them: a lockstep version moved in gradle.properties or
+                    // a parent pom is the one the modules build with)
+                    let bytes = crate::java::with_edited_root_files(bytes, &ws.root, &|key: &str| edited.get(&rel_key(&ws.root.join(key))).map(|c| c.to_string()));
+                    let src = RawObject::source(bytes);
+                    b.v["dependenciesGraphRef"] = src.hash.clone().into();
+                    b.sources.push(src);
+                }
+                continue;
+            }
             let (Some(Some(lock)), Some(name)) = (locks.get(&key), env.lock_name(&dir)) else { continue };
             let Some(root) = lock["roots"][name.as_str()].as_str() else { continue };
             // (the toolchain's version, asked once per workspace; the requirement, the component's own)
@@ -1970,6 +2128,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             };
             s
         });
+        // an env component's answer for the components on it (its build tasks, dev patterns, package.json props...),
+        // stored on its Version so their snaps read it instead of asking the env in Bit's runtime (a fresh CI runner
+        // has nothing cached); left out when it isn't known for the env's build as installed
+        let env_stored = env_component
+            .then(|| {
+                let envs = so_far["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT)));
+                let parent = envs.map(|e| e["data"][crate::env_aspects::STORED_ENV_DATA].clone()).unwrap_or(Value::Null);
+                crate::env_aspects::env_data_to_store(&ws.root, &p.s.id.to_string(), &parent)
+            })
+            .flatten();
         // an env component's env.jsonc as recorded (legacy calculateEnvManifest); one that extends another env
         // keeps the merged manifest it had
         // (resolved: what it `extends` merged in, legacy recursivelyMergeWithParentManifest)
@@ -2080,6 +2248,15 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         e["data"]["resolvedEnvJsonc"] = j.clone();
                     }
                 }
+                if ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT) {
+                    if let Some(d) = e["data"].as_object_mut() {
+                        // (last: what legacy records keeps its place; a base's entry not for this build goes)
+                        d.shift_remove(crate::env_aspects::STORED_ENV_DATA);
+                        if let Some(stored) = &env_stored {
+                            d.insert(crate::env_aspects::STORED_ENV_DATA.into(), stored.clone());
+                        }
+                    }
+                }
             }
         }
         // never silently: a version of a component on a non-core env without the env's package.json props (`type:
@@ -2093,7 +2270,14 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 ));
             }
         }
-        txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &reorder_version(v))?);
+        // a Version bit.cloud would refuse to store (legacy's validateVersionInstance - e.g. a custom env configured
+        // without a version): bit.cloud finds it only when it persists the export it queued, holding the scope's
+        // export queue - so it's never written (nothing is, yet)
+        let v = reorder_version(v);
+        if let Err(errors) = crate::version_validator::validate_version(&v, &p.hash, Some(crate::version_validator::Of { id: &p.s.id.to_string(), version: &p.name })) {
+            bail!("{}", invalid_version_message(&p.s.id, &v, &errors, if tagging.is_some() { "tag" } else { "snap" }));
+        }
+        txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &v)?);
 
         // .bitmap points at the snap (or tag); the lane head moves
         for be in bitmap.entries.iter_mut().filter(|e| e.id() == p.s.id) {
@@ -2199,7 +2383,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 log.insert("date".into(), now_ms().into());
                 o.insert("log".into(), Value::Object(log));
                 let nh = random_hash();
-                txn.object(RawObject::json(ObjectType::Version, nh.clone(), &reorder_version(val))?);
+                let val = reorder_version(val);
+                if let Err(errors) = crate::version_validator::validate_version(&val, &nh, Some(crate::version_validator::Of { id: hid, version: &nh })) {
+                    bail!("the lane's {hid} (snapped again on top of what was snapped) would get a version bit.cloud refuses to store, so nothing was snapped:\n{}", crate::version_validator::bullet_list(&errors, "  "));
+                }
+                txn.object(RawObject::json(ObjectType::Version, nh.clone(), &val)?);
                 new_heads.insert(hid.clone(), nh.clone());
                 cascaded.push((hid.clone(), nh.clone(), hh.clone()));
                 *hh = nh;
@@ -2272,17 +2460,18 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         for sn in snapped.iter().filter(|sn| !sn.previous.is_empty()) {
             let model = ModelComponent::load(&repo, &sn.id)?.unwrap();
             let mut mv = model.value.clone();
-            // --detach-head: the head stays; the new version is the current detached head
-            if (tagging.is_some_and(|o| o.detach_head) || DETACH.with(|d| d.get())) && !sn.auto {
-                let history = mv["detachedHeads"]["history"].as_array().cloned().unwrap_or_default();
-                let mut history = history;
-                if let Some(cur) = mv["detachedHeads"]["current"].as_str() {
-                    history.push(cur.into());
-                }
-                mv["detachedHeads"] = json!({ "current": sn.hash, "history": history });
+            // --detach-head, on a version that isn't the head: the head stays; the new version is the current detached
+            // head - an auto-snapped dependent's too. On the head, the head moves, and a regular version ends the
+            // current detached head (legacy ModelComponent.addVersion: setHead + clearCurrent)
+            let mut detached = crate::models::DetachedHeads::of(&mv);
+            let detach = tagging.is_some_and(|o| o.detach_head) || DETACH.with(|d| d.get());
+            if detach && model.head().is_some_and(|h| h != sn.previous) {
+                detached.set_head(&sn.hash);
             } else {
                 mv["head"] = sn.hash.clone().into();
+                detached.current = None;
             }
+            detached.write_to(&mut mv);
             if let Some(t) = &sn.tag {
                 let versions = mv.as_object_mut().unwrap().entry("versions").or_insert_with(|| json!({}));
                 versions[t] = sn.hash.clone().into();
@@ -2353,9 +2542,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 // a deletion meant for main (--update-main, a rename on a lane) keeps its marker: the entry stays in
                 // the workspace as deleted until merging it into main removes it
                 let keep = o.get("config").and_then(|c| c.get("teambit.component/remove")).filter(|r| r["removeOnMain"] == true).cloned();
+                // (manifest mode: a language component set to another env than its own core env keeps that choice in
+                // bit.lock, else its manifest would imply its core env again - crate::core_envs::chosen_env_config)
+                let chosen = o.get("config").and_then(|c| crate::core_envs::chosen_env_config(ws, be_root_dir(o), c));
                 o.shift_remove("config");
+                let mut kept = chosen.unwrap_or_default();
                 if let Some(r) = keep {
-                    o.insert("config".into(), json!({ "teambit.component/remove": r }));
+                    kept.insert("teambit.component/remove".into(), r);
+                }
+                if !kept.is_empty() {
+                    o.insert("config".into(), Value::Object(kept));
                 }
             }
         }
@@ -2389,6 +2585,17 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         txn.file(path.clone(), content.clone());
     }
     manifests.sort();
+    let tagged_manifests: Vec<crate::workspace::tag_manifests::Tagged> = snapped
+        .iter()
+        .filter_map(|sn| Some(crate::workspace::tag_manifests::Tagged { id: sn.id.clone(), hash: sn.hash.clone(), from: manifest_before.get(&sn.id)?.clone(), to: sn.tag.clone()? }))
+        .collect();
+    // (under the records' lock until the transaction commits)
+    let _records_lock = (!tagged_manifests.is_empty()).then(|| crate::workspace::tag_manifests::lock(&ws.scope_path));
+    if !tagged_manifests.is_empty() {
+        if let Some((path, content)) = crate::workspace::tag_manifests::record(&ws.scope_path, &ws.root, &bitmap, &manifest_edits, &tagged_manifests, staged_before.as_ref(), false)? {
+            txn.file(path, content);
+        }
+    }
     let manifest_notes = manifest_edits.notes.clone();
     let t_commit = std::time::Instant::now();
     txn.commit(&repo)?;
@@ -3181,7 +3388,8 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
     if configured == recorded {
         return;
     }
-    // the env with the version its extension entry pins (a custom env), else as configured (a core env)
+    // the env with the version its extension entry pins (a custom env), else the version the config resolved to (an
+    // installed env configured without one, at its installed version), else as configured (a core env)
     let env = exts
         .iter()
         .find_map(|e| {
@@ -3190,6 +3398,7 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
                 .then(|| x["version"].as_str().map(|ver| format!("{configured}@{ver}")))
                 .flatten()
         })
+        .or_else(|| calculated.filter(|c| c.contains('@') && bare(c) == configured).map(String::from))
         .unwrap_or_else(|| configured.clone());
     // an exported env is asked the way the snap asks envs (the batch probe, which loads it as the workspace does) before
     // its data is read; one at a time, so components realigned to the same env share one answer
@@ -3198,7 +3407,13 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
         let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
         let _ = crate::env_aspects::prewarm(&ctx.root, &[(env.clone(), false, main_file.to_string())]);
     }
-    let wanted = crate::env_aspects::for_new_component(&ctx.root, repo, &ctx.components, id, &env, main_file);
+    let mut wanted = crate::env_aspects::for_new_component(&ctx.root, repo, &ctx.components, id, &env, main_file);
+    // an env that couldn't be asked (not installed: its NonLoadedEnv issue ignored) tells nothing of itself - the envs
+    // data still names it, not the env the component was on before (a custom env set over a core one recorded under
+    // the core env's id, which Bit Cloud and legacy then read as the component's env)
+    if !wanted.iter().any(|(n, _)| *n == crate::fs_version::ENVS_ASPECT) {
+        wanted.push((crate::fs_version::ENVS_ASPECT, json!({ "id": configured })));
+    }
     let rel_paths: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["relativePath"].as_str().map(String::from)).collect();
     let Some(exts) = v["extensions"].as_array_mut() else { return };
     for (name, data) in wanted {
@@ -3398,9 +3613,14 @@ pub(crate) fn new_component_base(repo: &Repository, ctx: &crate::fs_version::Wor
     Ok(Version { hash: String::new(), value: skeleton(exts) })
 }
 
+/// An entry's rootDir, from its raw object.
+fn be_root_dir(o: &Map<String, Value>) -> &str {
+    o.get("rootDir").and_then(|r| r.as_str()).unwrap_or_default()
+}
+
 /// ModelComponent.toObject key order (state before head); unknown keys keep their place after.
 pub(crate) fn component_order(v: Value) -> Value {
-    const ORDER: &[&str] = &["name", "scope", "versions", "lang", "deprecated", "bindingPrefix", "remotes", "schema", "state", "head"];
+    const ORDER: &[&str] = &["name", "scope", "versions", "lang", "deprecated", "bindingPrefix", "remotes", "schema", "detachedHeads", "state", "head"];
     let Value::Object(mut m) = v else { return v };
     let mut out = Map::new();
     for k in ORDER {
@@ -3810,6 +4030,28 @@ mod version_order_tests {
     }
 }
 
+/// The new Version `v` of `id` that bit.cloud would refuse to store ([`crate::version_validator`]): each failure, and
+/// how to fix it where it's known (`verb`: snap or tag).
+pub(crate) fn invalid_version_message(id: &ComponentId, v: &Value, errors: &[String], verb: &str) -> String {
+    let done = if verb == "tag" { "tagged" } else { "snapped" };
+    format!(
+        "{id} can't be {done}: bit.cloud would refuse to store its new version, so nothing was {done}:\n{}\n  {}",
+        crate::version_validator::bullet_list(errors, "  "),
+        fix_hint(id, v, &format!("then {verb} again"))
+    )
+}
+
+/// How to fix an invalid Version of `id` (`then`: what to do after): an aspect recorded without a version is pinned
+/// where it's configured; anything else is fixed in the component or its configuration.
+pub(crate) fn fix_hint(id: &ComponentId, v: &Value, then: &str) -> String {
+    match crate::version_validator::unversioned_aspects(v).first() {
+        Some(aspect) => format!(
+            "Pin the version where it's configured (.bitmap, component.json or workspace.jsonc variants): for an env, `{BIT} env set {id} {aspect}` sets it at its latest version (or `{aspect}@<version>`); for another aspect, `{BIT} aspect set {id} {aspect}@<version>`; {then}."
+        ),
+        None => format!("Fix what's listed in the component's files or its configuration (.bitmap, component.json or workspace.jsonc), {then}."),
+    }
+}
+
 #[allow(dead_code)]
 fn ensure(cond: bool, msg: &str) -> Result<()> {
     if !cond {
@@ -3836,7 +4078,7 @@ pub(crate) fn blocking_issues_message(blocked: &[(ComponentId, Vec<(&'static str
             let description = if description == "issue" { *t } else { description };
             let noun = match *t {
                 "MissingPackagesDependenciesOnFs" | "MissingManuallyConfiguredPackages" => "packages",
-                "NonLoadedEnv" | "MultipleEnvs" | "RemovedEnv" => "envs",
+                "NonLoadedEnv" | "ExternalEnvWithoutVersion" | "MultipleEnvs" | "RemovedEnv" => "envs",
                 _ => "",
             };
             match data.len() {

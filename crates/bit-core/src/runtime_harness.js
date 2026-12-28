@@ -183,6 +183,40 @@ const logLine = (() => {
 // (Node's version in bitx's log, from a process bitx runs anyway: bitx never starts one just to ask)
 logLine(`node ${process.version} (${process.execPath})`);
 
+/** What to do about an error that is a request failing on the network's proxy - refused by the proxy bitx sent it
+ * through (node_env.rs' preload), or a TLS connection answered in plain HTTP (a network that only lets a proxy out) -
+ * naming the proxy settings; null: an error of another kind. `cmd`: the command name (`bit`, `bitx`). */
+function networkHint(err, cmd) {
+  const text = String((err && (err.stack || err.message)) || err);
+  // (the preload took the settings out of the environment: what it kept for this, no credentials)
+  const proxy = process[Symbol.for('bitx.httpsProxy')];
+  const source = (proxy && proxy.source) || 'HTTPS_PROXY';
+  const set = `${cmd} config set https_proxy http://user:password@host:port (credentials percent-encoded), or HTTPS_PROXY`;
+  if (proxy && /the proxy \S+ \(.*\) (refused|closed|didn't answer|sent no valid)|couldn't reach the proxy/.test(text)) {
+    return `the request went through the proxy from ${source} and the proxy failed it: check its address and credentials (${set}); a host that should go direct goes in NO_PROXY or ${cmd} config set proxy.no_proxy`;
+  }
+  if (!/EPROTO|wrong version number|packet length too long|unknown protocol/i.test(text)) return null;
+  if (proxy) {
+    const direct = proxy.noProxy ? ` (the hosts that go direct: ${proxy.noProxy})` : '';
+    return `a TLS connection was answered in plain HTTP: the request didn't go through the proxy from ${source} - is its host in NO_PROXY or proxy.no_proxy${direct}?`;
+  }
+  const named = ['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'HTTP_PROXY', 'http_proxy'].filter((k) => process.env[k]);
+  if (named.length) {
+    return `a TLS connection was answered in plain HTTP: ${named.join(', ')} ${named.length > 1 ? 'are' : 'is'} set but wasn't used (a SOCKS proxy, or BITX_NODE_PROXY=off): set an http:// proxy with ${set}`;
+  }
+  // (no proxy anywhere: nothing to say about one - the error and its stack as they are)
+  return null;
+}
+
+/** What to do about an error that reads as bit.cloud refusing a request - "the remote scope … was not found" is how
+ * its denial shows, or a 401 / 403 (bitx passes its saved login on as BIT_CONFIG_USER_TOKEN: an expired one is
+ * refused); null: an error of another kind. The same test as remote.rs' `runtime_auth_hint`. */
+function authHint(err, cmd) {
+  const text = String((err && (err.stack || err.message)) || err);
+  if (!/remote scope .* was not found|unauthori[sz]ed|forbidden|(^|[^a-z0-9])40[13]([^a-z0-9]|$)/i.test(text)) return null;
+  return `bit.cloud may have refused access (an expired or missing login): try ${cmd} login --refresh-token`;
+}
+
 /** A failed aspect load makes Bit recompile the aspect and its env's whole graph with its own compiler,
  * overwriting bitx's output: bitx compiled the workspace already. */
 function skipCompileCascade(bitDir) {

@@ -130,9 +130,10 @@ fn api_impact_locates_the_changes_and_the_uses_they_break() {
     let size = change("Box.size");
     assert_eq!((size["line"].clone(), size["column"].clone()), (json!(4), json!(3)), "{r}");
     assert_eq!(pay["dependents"], json!(["my-scope/checkout"]), "{r}");
-    // the call passing one argument, in the dependent
+    // the call passing one argument, in the dependent (no TypeScript here: to review, syntax can't tell)
     let uses = pay["uses"].as_array().unwrap();
-    let call = uses.iter().find(|u| u["export"] == "retry" && u["verdict"] == "breaks").unwrap_or_else(|| panic!("{r}"));
+    let call = uses.iter().find(|u| u["export"] == "retry" && u["verdict"] == "review").unwrap_or_else(|| panic!("{r}"));
+    assert!(call["note"].as_str().unwrap().starts_with("can't tell without a type check"), "{r}");
     assert_eq!(call["dependent"], "my-scope/checkout", "{r}");
     assert_names(&h, &call["file"], "checkout/index.ts");
     assert_eq!(call["line"], 2, "{r}");
@@ -161,8 +162,9 @@ fn assert_breaks_app(h: &Helper, r: &Value) {
     assert_eq!(lib["bump"], "major", "{r}");
     assert_names(h, &lib["changes"][0]["file"], "packages/lib/index.ts");
     assert_eq!(lib["changes"][0]["line"], 1, "{r}");
+    // (no TypeScript here: the call is to review, syntax can't tell)
     let call = &lib["uses"][0];
-    assert_eq!(call["verdict"], "breaks", "{r}");
+    assert_eq!(call["verdict"], "review", "{r}");
     assert_names(h, &call["file"], "packages/app/index.ts");
     assert_eq!(call["line"], 2, "{r}");
     // the package names, how a repository without Bit names its packages

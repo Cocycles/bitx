@@ -20,6 +20,9 @@ pub struct Flags {
 
 pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
+    if opts.check {
+        return check(&ws, opts);
+    }
     let st = Style::detect();
     let started = Instant::now();
     let remote = Remote::new();
@@ -74,6 +77,19 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
         crate::pkg_view::eject(&ids.join(","), false, false, false, false)?;
     }
     Ok(())
+}
+
+/// `export --check`: the Versions the export would send, validated as bit.cloud validates a Version it stores - no
+/// remote contacted, nothing written. `RESULT: ok, N versions checked`, else each failure and an error.
+fn check(ws: &Workspace, opts: &ExportOptions) -> Result<()> {
+    let r = bit_core::export::export_with(ws, &Remote::new(), opts)?;
+    let check = r.version_check.unwrap_or_default();
+    if check.invalid.is_empty() {
+        println!("RESULT: ok, {} {} checked", check.checked, if check.checked == 1 { "version" } else { "versions" });
+        return Ok(());
+    }
+    println!("{}", check.message("the export would be refused"));
+    anyhow::bail!("RESULT: failed, {} of {} versions invalid", check.invalid.len(), check.checked)
 }
 
 fn print_json(r: &ExportReport, ripple_urls: &[String], ejected: Option<serde_json::Value>) -> Result<()> {
@@ -153,6 +169,20 @@ fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verb
         for (i, url) in ripple_urls.iter().enumerate() {
             let label = if i == 0 { "ripple" } else { "      " };
             println!("   {} {}  {}", st.dim(label), st.cyan(url), st.dim("building"));
+        }
+        // (language components Ripple won't build: what does)
+        if !ripple_urls.is_empty() {
+            let languages = crate::remote_cmds::language_components(ws, r.by_scope.values().flatten().map(|c| &c.id));
+            if !languages.is_empty() {
+                println!("   {}", st.dim(&crate::remote_cmds::language_build_hint(&languages)));
+            }
+            let scripted = crate::remote_cmds::own_build_components(ws, r.by_scope.values().flatten().map(|c| &c.id));
+            if !scripted.is_empty() {
+                println!("   {}", st.dim(&crate::remote_cmds::own_build_hint(&scripted)));
+            }
+        }
+        if let Some(n) = crate::remote_cmds::left_out_env_note(ws, st) {
+            println!("   {n}");
         }
         print_custom_packages(st, r);
         return;

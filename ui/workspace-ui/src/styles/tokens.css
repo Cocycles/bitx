@@ -1,0 +1,34 @@
+/* Text tiers hold WCAG AA (4.5:1) on every surface they sit on: --fg3 everywhere, --fg4 on the page and cards (labels
+   12px and up; pure decoration uses lines, not dim text). Surfaces separate by a step, so hierarchy needn't come from
+   dimming text. */
+/* The design tokens: every colour, font and radius the UI uses, dark by default and light on <html data-theme="light">.
+   Global on purpose - components read them with var(--…); nothing else belongs here. */
+:root {
+  --bg: #060414; --bg1: #0e0c27; --bg2: #15133a; --bg3: #1d1a4a; --bg4: #24205a;
+  --line: rgba(160, 148, 255, 0.16); --line2: rgba(160, 148, 255, 0.30);
+  --fg: #e9e7f7; --fg2: #bcb8de; --fg3: #9792c0; --fg4: #7e79a8;
+  --violet: #8b7bff; --violet2: #a594ff; --violet-bg: rgba(139, 123, 255, 0.14);
+  --pink: #ff5c8a; --orange: #ffa94d; --green: #4ade80; --amber: #fbbf24; --red: #ff5c6c; --blue: #60a5fa;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'SF Pro Text', sans-serif;
+  --r: 12px;
+  --glass: rgba(6,4,20,.75); --popover: rgba(18,16,49,.97); --code-bg: #05040f; --halo: rgba(6,4,20,.88);
+  --t-red: #ff9aa5; --t-green: #86efac; --t-amber: #fcd34d; --t-peach: #ffd9c2;
+  --edge: rgba(170,160,255,.38); --edge-near: rgba(165,148,255,.7);
+  --tk-com: #8a85b3; --tk-str: #a5e3a0; --tk-num: #f5b77a; --tk-kw: #c792ff; --tk-type: #7ec8ff; --tk-fn: #ffd27a;
+  --shadow: rgba(0,0,0,.6);
+  color-scheme: dark;
+}
+:root[data-theme='light'] {
+  --bg: #ffffff; --bg1: #f8f7fc; --bg2: #f1eff8; --bg3: #e7e4f3; --bg4: #d8d4ee;
+  --line: rgba(45,32,130,.10); --line2: rgba(45,32,130,.18);
+  --fg: #16132c; --fg2: #46425f; --fg3: #5d5878; --fg4: #6b6684;
+  --violet: #6c5ce7; --violet2: #5b4bd8; --violet-bg: rgba(108,92,231,.10);
+  --pink: #e63e6d; --orange: #e5801a; --green: #16a34a; --amber: #c27803; --red: #dc2626; --blue: #2563eb;
+  --glass: rgba(255,255,255,.85); --popover: rgba(255,255,255,.98); --code-bg: #f8f7fc; --halo: rgba(255,255,255,.9);
+  --t-red: #b4182f; --t-green: #126b34; --t-amber: #8a5405; --t-peach: #9a3412;
+  --edge: rgba(80,64,190,.32); --edge-near: rgba(90,75,216,.65);
+  --tk-com: #6e6a88; --tk-str: #1a7f37; --tk-num: #b35900; --tk-kw: #8b3fd9; --tk-type: #0b67c2; --tk-fn: #a15c00;
+  --shadow: rgba(30,20,90,.15);
+  color-scheme: light;
+}

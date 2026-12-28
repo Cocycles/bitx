@@ -4,7 +4,8 @@
 //! them (scopes/scope/update-dependencies/update-dependencies.main.runtime.ts and snapping's tagFromScope, removed
 //! from the public Bit repo in #9654 / #9658, and SnappingMain/VersionMaker of 2.2.164 that they call). Legacy's
 //! commands aren't in any released Bit since (they live in Bit Cloud's CLI), so these assert legacy's semantics read
-//! from its source instead of running it. JavaScript builds run with `--partial` (the preview isn't native yet).
+//! from its source instead of running it. JavaScript builds mostly run with `--partial` (natively, the preview skipped):
+//! without it a pipeline bitx doesn't run natively is built through Bit's runtime.
 
 use crate::common;
 
@@ -197,22 +198,61 @@ fn the_data_is_validated() {
     assert!(!ok && out.contains("expect data item to have \"componentId\" prop"), "{out}");
 }
 
-/// A build that fails (here: a pipeline bitx doesn't run natively yet, without --partial) fails the command and
-/// saves nothing, as legacy's (`throwOnError`): the scope's Component keeps its head, the remote gets nothing.
+/// A build that fails (here: the dependent's type error, its pipeline run through Bit's runtime - the preview isn't
+/// native yet) fails the command and saves nothing, as legacy's (`throwOnError`): the scope's Component keeps its
+/// head, the remote gets nothing.
 #[test]
 fn a_failed_build_saves_nothing() {
-    let h = dependent_behind();
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\n");
+    h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: string = one + 1;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    h.write("comp1/index.ts", "export const one: number = 10;\n");
+    // (built: its package is what the dependent's build installs, as a scope serves a built version's)
+    h.bit("tag comp1 --skip-auto-tag -m second");
+    h.bit("export");
     let scope = bare(&h, "updater");
     let before = remote_component(&h, "remote-scope/comp2");
     let data = r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
     let code_file = h.root.join("exit-code.json");
     let (ok, out) = bitx(&h, &scope, &["update-dependencies", data, "--tag", "--push", "--save-exit-code-file", code_file.to_str().unwrap()]);
-    assert!(!ok && out.contains("can't build these components natively yet"), "{out}");
+    assert!(!ok && out.contains("TS2322"), "{out}");
     assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&code_file).unwrap()).unwrap(), json!({ "exitCode": 1 }));
     let local = cat(&h, &scope, &format!("cat-object {} --scope {}", sha1("remote-scope/comp2"), scope.display()));
     assert_eq!(local["head"], before["head"], "{local}");
     assert!(local["versions"].get("0.0.2").is_none(), "{local}");
     assert_eq!(remote_component(&h, "remote-scope/comp2")["head"], before["head"]);
+}
+
+/// Without `--partial`, the dependent's new tag is built through Bit's runtime (its pipeline has the preview, which
+/// bitx doesn't build natively), against the dependency's package, and pushed built: the tag pipeline's package at
+/// the new version, the preview in the pipeline report.
+#[test]
+fn the_new_tag_is_built_through_bits_runtime_without_partial() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\n");
+    h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    h.write("comp1/index.ts", "export const one: number = 10;\n");
+    h.bit("tag comp1 --skip-auto-tag -m second");
+    h.bit("export");
+    let scope = bare(&h, "updater");
+    let data = r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
+    let (ok, out) = bitx(&h, &scope, &["update-dependencies", data, "--tag", "--push"]);
+    assert!(ok, "{out}");
+    let t = remote_version(&h, "remote-scope/comp2", "0.0.2");
+    assert_eq!(t["buildStatus"], "succeed", "{t}");
+    let builder = &ext(&t, "teambit.pipelines/builder")["data"];
+    let tasks: Vec<&str> = builder["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    assert!(tasks.contains(&"GeneratePreview") && tasks.contains(&"PackComponents"), "{builder}");
+    let pkg = builder["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "package tar file").cloned().unwrap_or_else(|| panic!("{builder}"));
+    assert!(pkg["files"][0]["relativePath"].as_str().unwrap().ends_with("comp2-0.0.2.tgz"), "{pkg}");
 }
 
 /// On a lane: the dependency's version is the lane's head (whatever the range), the dependent is snapped on the lane
@@ -330,8 +370,9 @@ fn tagging_an_older_snap_needs_ignore_newest_version() {
     assert_eq!(c["head"], c["versions"]["0.0.1"]);
 }
 
-/// A snap that wasn't built (or `--rebuild`): the tag is built again; a failed build saves nothing (legacy's
-/// throwOnError), `--partial` records it.
+/// A snap that wasn't built (or `--rebuild`): the tag is built again - its whole pipeline, through Bit's runtime (the
+/// preview isn't native yet), the tag pipeline packing the tag's own package; `--partial` builds natively what it can
+/// and records a failed build.
 #[test]
 fn an_unbuilt_snap_is_built_again() {
     let h = Helper::with_remote(R);
@@ -340,16 +381,23 @@ fn an_unbuilt_snap_is_built_again() {
     h.bit("snap --skip-build -m first");
     h.bit("export");
     let s1 = remote_component(&h, "remote-scope/comp1")["head"].as_str().unwrap().to_string();
-    let scope = bare(&h, "tagger");
     let data = format!(r#"[{{"componentId":"remote-scope/comp1@{s1}"}}]"#);
-    let (ok, out) = bitx(&h, &scope, &["_tag", &data, "--push"]);
-    assert!(!ok && out.contains("can't build these components natively yet"), "{out}");
+    // --partial (not pushed): the tag recorded as failed
+    let partial = bare(&h, "partial-tagger");
+    let (ok, out) = bitx(&h, &partial, &["_tag", &data, "--rebuild", "--partial"]);
+    assert!(ok, "{out}");
+    let t = cat(&h, &partial, &format!("cat-component remote-scope/comp1@0.0.1 --scope {}", partial.display()));
+    assert_eq!(t["buildStatus"], "failed", "--partial: {t}");
     assert!(remote_component(&h, "remote-scope/comp1")["versions"].get("0.0.1").is_none());
-    let (ok, out) = bitx(&h, &scope, &["_tag", &data, "--push", "--rebuild", "--partial"]);
+    let scope = bare(&h, "tagger");
+    let (ok, out) = bitx(&h, &scope, &["_tag", &data, "--push"]);
     assert!(ok, "{out}");
     let t = remote_version(&h, "remote-scope/comp1", "0.0.1");
-    assert_eq!(t["buildStatus"], "failed", "--partial");
-    let pkg = ext(&t, "teambit.pipelines/builder")["data"]["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "package tar file").cloned().unwrap();
+    assert_eq!(t["buildStatus"], "succeed", "{t}");
+    let data = &ext(&t, "teambit.pipelines/builder")["data"];
+    let tasks: Vec<&str> = data["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    assert!(tasks.contains(&"GeneratePreview") && tasks.contains(&"PackComponents"), "{data}");
+    let pkg = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "package tar file").cloned().unwrap();
     assert!(pkg["files"][0]["relativePath"].as_str().unwrap().ends_with("comp1-0.0.1.tgz"), "the tag's own package: {pkg}");
     // an unbuilt snap isn't hidden
     assert!(remote_version(&h, "remote-scope/comp1", &s1).get("hidden").is_none_or(|x| x.is_null()));

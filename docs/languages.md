@@ -3,8 +3,9 @@
 A bitx workspace can hold Python projects, Java (and Kotlin) modules and Rust crates next to npm packages. Each is a
 component built by its language's own tools — pip or uv, Maven or Gradle, cargo — with nothing extra to install.
 
-> **Alpha.** Not exported to bit.cloud yet: components in these languages are built and versioned locally, and
-> `bitx sign` builds them, but recording their env and the files a build needs from the repo is still in progress.
+> **Alpha.** Components in these languages need bitx: the classic `bit` CLI doesn't support them (JavaScript
+> components work with both). They export to bit.cloud once their env is on its scope (`cocycles.envs`); until then
+> they're built and versioned locally, and `bitx sign` builds them.
 
 ## Enable the languages
 

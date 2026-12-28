@@ -15,7 +15,9 @@ use crate::repo::{read_json_opt, Repository, Transaction};
 use crate::remote::GlobalConfig;
 use crate::workspace::Workspace;
 
-/// Who is acting: Bit's `user.name`/`user.email`, falling back to git's config (like legacy's getConfig).
+/// Who is acting: Bit's `user.name`/`user.email`, then - in CI - the user who started the run, then git's config
+/// (like legacy's getConfig).
+#[derive(Debug, PartialEq)]
 pub struct Identity {
     pub username: Option<String>,
     pub email: Option<String>,
@@ -24,12 +26,32 @@ pub struct Identity {
 impl Identity {
     pub fn load(ws_root: &Path) -> Self {
         let cfg = GlobalConfig::load();
-        let git = git_user(ws_root);
-        Identity {
-            username: cfg.get("user.name").or_else(|| git.0.clone()),
-            email: cfg.get("user.email").or(git.1),
+        Self::resolve(cfg.get("user.name"), cfg.get("user.email"), ci_actor(), git_user(ws_root))
+    }
+
+    /// Bit's config wins (`BIT_CONFIG_USER_NAME` included). Without it, a CI run is authored by who started it: a
+    /// runner's git config, when set, is a bot's (for commit-back), not the pusher. The CI actor comes without git's
+    /// email - that email is the bot's - and none of its own: a runner's env has no verified one to publish.
+    fn resolve(name: Option<String>, email: Option<String>, ci: Option<String>, git: (Option<String>, Option<String>)) -> Self {
+        match (name, ci) {
+            (Some(name), _) => Identity { username: Some(name), email: email.or(git.1) },
+            (None, Some(actor)) => Identity { username: Some(actor), email },
+            (None, None) => Identity { username: git.0, email: email.or(git.1) },
         }
     }
+}
+
+/// The user who started this CI run, as the CI provider names them: GitHub Actions `GITHUB_ACTOR`, GitLab CI
+/// `GITLAB_USER_LOGIN`. None outside these CIs.
+fn ci_actor() -> Option<String> {
+    let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if var("GITHUB_ACTIONS").as_deref() == Some("true") {
+        return var("GITHUB_ACTOR");
+    }
+    if var("GITLAB_CI").is_some() {
+        return var("GITLAB_USER_LOGIN");
+    }
+    None
 }
 
 /// `[user] name/email` from the repo's `.git/config`, then `~/.gitconfig` (no git process).
@@ -1038,4 +1060,37 @@ pub fn adopt_remote_lane(ws: &Workspace, remote: &crate::remote::Remote, lane_id
     }
     txn.commit(&repo)?;
     Ok(rebased)
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::Identity;
+
+    fn s(v: &str) -> Option<String> {
+        Some(v.to_string())
+    }
+
+    #[test]
+    fn bit_config_wins_over_the_ci_actor() {
+        let who = Identity::resolve(s("ran"), None, s("octocat"), (s("bot"), s("bot@x.com")));
+        assert_eq!(who, Identity { username: s("ran"), email: s("bot@x.com") });
+    }
+
+    #[test]
+    fn a_ci_run_is_authored_by_its_actor_not_the_runner_git_bot() {
+        let who = Identity::resolve(None, None, s("octocat"), (s("github-actions[bot]"), s("41898282+github-actions[bot]@users.noreply.github.com")));
+        assert_eq!(who, Identity { username: s("octocat"), email: None });
+    }
+
+    #[test]
+    fn a_configured_email_stays_with_the_ci_actor() {
+        let who = Identity::resolve(None, s("ci@acme.com"), s("octocat"), (None, None));
+        assert_eq!(who, Identity { username: s("octocat"), email: s("ci@acme.com") });
+    }
+
+    #[test]
+    fn outside_ci_git_config_is_the_fallback() {
+        let who = Identity::resolve(None, None, None, (s("ran"), s("ran@bit.dev")));
+        assert_eq!(who, Identity { username: s("ran"), email: s("ran@bit.dev") });
+    }
 }

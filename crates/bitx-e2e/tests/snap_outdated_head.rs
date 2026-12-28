@@ -109,3 +109,117 @@ fn snap_after_checkout_head() {
     h.write("comp1/index.js", "module.exports = () => 'comp1 v3';");
     h.bit("snap -m x");
 }
+
+// ---------------------------------------------------------------- snap --detach-head with dependents
+
+/// comp1 → comp2, and comp3 → comp2, tagged 0.0.1 and exported. A second workspace with comp1 and comp2 changes comp2
+/// and tags (comp2 0.0.2, comp1 auto-tagged 0.0.2) and exports; the first one imports the objects without a checkout:
+/// comp1 and comp2 are outdated (head 0.0.2, workspace 0.0.1), comp3 isn't (0.0.1 both). Then comp2 changes and is
+/// snapped with --detach-head: comp1 and comp3 are auto-snapped. Returns the first workspace.
+fn detached_with_dependents() -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.js", &format!("const comp2 = require('@{R}/comp2');\nmodule.exports = () => 'comp1 and ' + comp2();"));
+    h.write("comp2/index.js", "module.exports = () => 'comp2';");
+    h.write("comp3/index.js", &format!("const comp2 = require('@{R}/comp2');\nmodule.exports = () => 'comp3 and ' + comp2();"));
+    for c in ["comp1", "comp2", "comp3"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("link");
+    h.bit("tag -m first");
+    h.bit("export");
+    let b = h.another_workspace("ws2", R);
+    b.bit(&format!("import {R}/comp1 {R}/comp2 -x"));
+    let dir = b.bitmap()["comp2"]["rootDir"].as_str().unwrap().to_string();
+    b.write(&format!("{dir}/index.js"), "module.exports = () => 'comp2 v2';");
+    b.bit("tag -m second");
+    assert_eq!(b.bitmap()["comp1"]["version"], "0.0.2", "comp1 is auto-tagged in the second workspace");
+    b.bit("export");
+    h.bit("import");
+    h.write("comp2/index.js", "module.exports = () => 'comp2 v3';");
+    h.bit("snap -m detached --detach-head");
+    h
+}
+
+/// `bit <line>`, its output JSON
+fn raw(h: &Helper, line: &str) -> Value {
+    let out = h.bit(line);
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
+}
+
+fn component(h: &Helper, name: &str) -> Value {
+    raw(h, &format!("cat-component {R}/{name}"))
+}
+
+fn version(h: &Helper, hash: &str) -> Value {
+    raw(h, &format!("cat-object {hash}"))
+}
+
+/// The explicitly snapped component and an outdated auto-snapped dependent alike: the head stays at 0.0.2, the new snap
+/// is on top of 0.0.1 and is the current detached head (legacy ModelComponent.addVersion with detachHead, for every
+/// component the snap versions). `detachedHeads` has legacy's shape: `{heads, current}`.
+#[test]
+fn detach_head_keeps_the_head_of_outdated_dependents() {
+    let h = detached_with_dependents();
+    for name in ["comp1", "comp2"] {
+        let c = component(&h, name);
+        let snap = h.bitmap()[name]["version"].as_str().unwrap().to_string();
+        assert_eq!(c["head"], c["versions"]["0.0.2"], "{name}: the head stays at 0.0.2: {c}");
+        assert_ne!(snap, c["head"].as_str().unwrap(), "{name}");
+        assert_eq!(c["detachedHeads"], json!({ "heads": [snap], "current": snap }), "{name}: {c}");
+        let keys: Vec<&String> = c["detachedHeads"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["heads", "current"], "{name}: legacy's key order");
+        let v = version(&h, &snap);
+        assert_eq!(v["parents"], json!([c["versions"]["0.0.1"]]), "{name}: the snap is on top of the workspace's 0.0.1");
+    }
+}
+
+/// A dependent the workspace has at its head (comp3) gets a regular snap: its head moves, no detached head.
+#[test]
+fn detach_head_moves_the_head_of_up_to_date_dependents() {
+    let h = detached_with_dependents();
+    let c = component(&h, "comp3");
+    let snap = h.bitmap()["comp3"]["version"].as_str().unwrap().to_string();
+    assert_eq!(c["head"], snap.as_str(), "{c}");
+    assert!(c.get("detachedHeads").is_none(), "{c}");
+    assert_eq!(version(&h, &snap)["parents"], json!([c["versions"]["0.0.1"]]));
+}
+
+/// `reset` takes the detached snaps back: .bitmap on 0.0.1, the heads where they were, the detached heads gone.
+#[test]
+fn reset_after_detach_head_with_dependents() {
+    let h = detached_with_dependents();
+    h.bit("reset --all");
+    for name in ["comp1", "comp2", "comp3"] {
+        let c = component(&h, name);
+        assert_eq!(h.bitmap()[name]["version"], "0.0.1", "{name}");
+        assert!(c.get("detachedHeads").is_none(), "{name}: {c}");
+        let head = if name == "comp3" { "0.0.1" } else { "0.0.2" };
+        assert_eq!(c["head"], c["versions"][head], "{name}: {c}");
+    }
+}
+
+/// `export` sends the detached snaps and leaves the remote's heads at 0.0.2 (comp3's moves to its snap). As in legacy,
+/// the detached snaps stay staged: status compares the .bitmap version (the detached snap) with the remote's head.
+#[test]
+fn export_after_detach_head_with_dependents() {
+    let h = detached_with_dependents();
+    let snaps: Vec<(&str, String)> = ["comp1", "comp2", "comp3"].into_iter().map(|n| (n, h.bitmap()[n]["version"].as_str().unwrap().to_string())).collect();
+    h.bit("export");
+    let remote = h.root.join(R);
+    for (name, snap) in &snaps {
+        let rc = raw(&h, &format!("cat-component {R}/{name} --scope {}", remote.display()));
+        let head = if *name == "comp3" { snap.clone() } else { component(&h, name)["versions"]["0.0.2"].as_str().unwrap().to_string() };
+        assert_eq!(rc["head"], head.as_str(), "{name}: {rc}");
+        // (legacy's remote merge doesn't keep the exporter's current detached head)
+        assert!(rc["detachedHeads"].get("current").is_none(), "{name}: {rc}");
+        assert!(h.run(&format!("cat-object {snap} --scope {}", remote.display())).ok, "{name}: the snap is on the remote");
+        let local = component(&h, name);
+        assert!(local.get("state").is_none(), "{name}: {local}");
+        if *name != "comp3" {
+            assert_eq!(local["detachedHeads"], json!({ "heads": [snap], "current": snap }), "{name}: {local}");
+        }
+    }
+    let staged: Vec<Value> = h.status()["stagedComponents"].as_array().cloned().unwrap_or_default();
+    let staged: Vec<&str> = staged.iter().filter_map(|s| s["id"].as_str()).collect();
+    assert_eq!(staged, [format!("{R}/comp1"), format!("{R}/comp2")]);
+}

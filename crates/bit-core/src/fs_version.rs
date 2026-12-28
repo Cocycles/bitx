@@ -654,6 +654,18 @@ pub fn variant_aspect_config(workspace_config: &Value, id: &ComponentId, root_di
 /// `*` (everything, least specific), `{glob}` matched against the component name without its scope
 /// (`*` within one namespace level, `**` across: `{*/**}` = names with a namespace), or a directory the
 /// rootDir is inside of.
+/// Whether workspace.jsonc's variants configure an env for the component at `root_dir` - one aimed at it, not the
+/// catch-all `*` (which sets the JavaScript default and never meant a crate or a Python project): the envs aspect, or
+/// an env configured by its own id (legacy's findFirstEnv: a key that's one of Bit's core envs).
+pub(crate) fn variant_sets_env(workspace_config: &Value, id: &ComponentId, root_dir: &str) -> bool {
+    let Some(variants) = workspace_config["teambit.workspace/variants"].as_object() else { return false };
+    variants.iter().any(|(pattern, cfg)| {
+        pattern.trim() != "*"
+            && variant_specificity(pattern, id, root_dir).is_some()
+            && cfg.as_object().is_some_and(|c| c.keys().any(|k| k == ENVS_ASPECT || crate::env_policy::is_core_env(k)))
+    })
+}
+
 fn variant_specificity(pattern: &str, id: &ComponentId, root_dir: &str) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut excluded = false;
@@ -756,6 +768,26 @@ fn globset_of<'a>(patterns: impl Iterator<Item = &'a str>) -> GlobSet {
         }
     }
     b.build().unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap())
+}
+
+/// A core env's test file patterns (`**/test_*.py`, `src/test/**/Test*.java`), as its own test tool reads them: a
+/// `*` stays within one path segment - `tests/test_apps/app.py` is no test file, only a file in a folder named like
+/// one.
+pub fn strict_globset(patterns: &[String]) -> DevGlobs {
+    let set = |ps: Vec<&str>| {
+        let mut b = GlobSetBuilder::new();
+        for p in ps {
+            for e in expand_extglob(p) {
+                if let Ok(g) = globset::GlobBuilder::new(&e).literal_separator(true).build() {
+                    b.add(g);
+                }
+            }
+        }
+        b.build().unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap())
+    };
+    let include = set(patterns.iter().filter(|p| !p.starts_with('!')).map(String::as_str).collect());
+    let exclude = set(patterns.iter().filter_map(|p| p.strip_prefix('!')).collect());
+    DevGlobs { groups: vec![(include, exclude)] }
 }
 
 /// One group of patterns.
@@ -917,6 +949,12 @@ pub struct FsIssues {
     /// envs a lower-priority config source still carries after a higher one set another env (legacy's
     /// filterEnvsFromExtensionsIfNeeded): their extension entries leave the Version
     pub dropped_envs: BTreeSet<String>,
+    /// the env configured now, external (neither core nor a workspace component) and without a version from any
+    /// source: legacy's ExternalEnvWithoutVersion, a snap blocker
+    pub env_without_version: Option<String>,
+    /// that env when it's installed: `id@<installed version>`, what a Version made now records (`env` keeps it as
+    /// configured, for everything the workspace keys by it)
+    pub installed_env: Option<String>,
     /// (file, specifier, classification) for debugging
     pub trace: Vec<(String, String, String)>,
     pub missing_packages: BTreeSet<String>,
@@ -1153,6 +1191,60 @@ pub fn from_filesystem(
     // (an env dropped by one source and set by a later one stays)
     dropped_envs.retain(|e| !final_ext.contains_key(e));
     issues.dropped_envs = dropped_envs;
+    // one of bitx's core envs: recorded at a version - a bare id names no version an export can check its scope for,
+    // nor one Bit resolves the env by. The version its Version records stays (whatever `propagate` let through: a
+    // bitx upgrade never marks it modified); else the one this bitx ships, as a new component gets it (a versioned
+    // Python project or Java module its manifest implies its env by id, a component set back to it). A version asked for
+    // explicitly (`env: cocycles.envs/python@0.9.0`, a pinned key) that isn't the recorded one is told, not silently
+    // replaced: bitx runs only its own env, so that's the one recorded.
+    let core_env = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).and_then(|e| Some((e.to_string(), crate::core_envs::descriptor_of(e)?)));
+    if let Some((env_cfg, d)) = core_env.filter(|(_, d)| !removed.contains(d.id) && !crate::core_envs::is_env_component(&id)) {
+        let shipped = crate::core_envs::shipped_version(d);
+        let model_entry = model_exts.iter().find(|e| ext_id(e).as_deref() == Some(d.id));
+        let recorded = model_entry.and_then(|e| model_ext_version(e));
+        let configured = final_ext.get(d.id).cloned();
+        let requested = env_cfg.split_once('@').map(|(_, v)| v.to_string()).or_else(|| configured.as_ref().and_then(|(_, v)| v.clone()));
+        let version = match (requested, recorded) {
+            (Some(r), Some(rec)) if r == rec => rec,
+            (Some(r), _) if r != shipped => {
+                crate::core_envs::warn_unshipped_version(d, &r, &shipped);
+                shipped
+            }
+            (Some(r), _) => r,
+            (None, Some(rec)) => rec,
+            (None, None) => shipped,
+        };
+        let cfg = configured.map(|(c, _)| c).or_else(|| model_entry.map(|e| e["config"].clone())).unwrap_or_else(|| serde_json::json!({}));
+        final_ext.insert(d.id.to_string(), (cfg, Some(version)));
+        // the envs aspect names the env without a version (its entry above carries the one recorded), as legacy's
+        // config merge leaves it: its data names the env bare, and a Version whose envs config and data differ
+        // (`cocycles.envs/python@0.9.0` against `cocycles.envs/python`) is one bit.cloud refuses
+        if env_cfg.contains('@') {
+            if let Some((envs_cfg, _)) = final_ext.get_mut(ENVS_ASPECT) {
+                envs_cfg["env"] = d.id.into();
+            }
+        }
+    }
+    // one of bitx's env crates: the workspace crates its Cargo.toml depends on (the env contract) as its dependency
+    // policy, at the workspace's current version of them (legacy refuses `*` for a component) - what legacy, which reads no Rust, computes its component dependencies from, so the
+    // dependencies recorded below are the ones it sees (not a change the moment it imports the env)
+    if crate::core_envs::is_env_component(&id) && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) == Some(crate::toolchain::Toolchain::Cargo) {
+        let deps = crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir);
+        if !deps.is_empty() {
+            let entry = final_ext.entry(DEP_RESOLVER_ASPECT.to_string()).or_insert_with(|| (serde_json::json!({}), None));
+            if !entry.0.is_object() {
+                entry.0 = serde_json::json!({});
+            }
+            for (cid, dev) in deps {
+                let Some(ver) = ctx.components.get(&cid).map(|(v, _)| v.clone()).filter(|v| !v.is_empty()) else { continue };
+                let field = if dev { "devDependencies" } else { "dependencies" };
+                let name = crate::deps::detect::component_package_name(&cid);
+                // always the workspace's version now (a stored version's policy pins the one it was tagged with);
+                // a snap as `0.0.0-<hash>`, the form legacy expects in a policy
+                entry.0["policy"][field][name] = crate::config_merge::snap_to_semver(&ver).into();
+            }
+        }
+    }
     // only the first env counts
     if let Some((cfg, _)) = final_ext.get(ENVS_ASPECT) {
         env_seen = cfg["env"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string());
@@ -1300,10 +1392,43 @@ pub fn from_filesystem(
         .or_else(|| model.env());
     // a workspace env is at its .bitmap version (as loaded before a snap makes its new one), else as configured
     let ws_env_version = |e: &str| ctx.bitmap_versions.get(&ctx.parse_id(e).0).cloned().filter(|v| !v.is_empty());
-    issues.env = env_id.as_ref().map(|e| match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())) {
-        Some(v) => format!("{e}@{v}"),
-        None => e.clone(),
+    // (the envs aspect's `env` may name the version itself: `{ "env": "org.envs/my-env@1.0.0" }`)
+    let configured_env = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).map(String::from);
+    let configured_env_version = configured_env.as_deref().and_then(|s| s.split_once('@')).map(|(_, v)| v.to_string()).filter(|v| !v.is_empty());
+    issues.env = env_id.as_ref().map(|e| match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())).or(configured_env_version) {
+        Some(v) if !e.contains('@') => format!("{e}@{v}"),
+        _ => e.clone(),
     });
+    // the env configured now (the envs aspect, or an env aspect key), external (neither core nor a workspace component),
+    // with no version from any source
+    let unversioned_env = issues.env.as_deref().filter(|e| {
+        !e.contains('@')
+            && (configured_env.is_some() || final_ext.contains_key(*e))
+            && !crate::env_policy::is_core_env(e)
+            && !is_core_aspect_id(e)
+            && !ctx.components.contains_key(&ctx.parse_id(e).0)
+    });
+    // installed, it loads (legacy loads it from its package, the package.json's componentId, and registers it at that
+    // version): a Version made now records it at the installed version (`installed_env`). Only the snap reads that -
+    // what the workspace keys by the env (start's preview servers, the env-data cache, install's env roots) keeps the
+    // env as configured
+    let installed_version = |e: &str| -> Option<String> {
+        let cid = ctx.parse_id(e).0;
+        let pj = ctx.package_json(&comp_dir, &component_package_name(&cid))?;
+        let same = pj["componentId"]["scope"].as_str().is_none_or(|s| s == cid.scope) && pj["componentId"]["name"].as_str().is_none_or(|n| n == cid.name);
+        same.then(|| pj["componentId"]["version"].as_str().or(pj["version"].as_str()).filter(|v| !v.is_empty()).map(String::from)).flatten()
+    };
+    issues.installed_env = unversioned_env.and_then(|e| Some(format!("{e}@{}", installed_version(e)?)));
+    // (the Version records the env's own entry at that version: compared at it too, else it reads as modified after)
+    if let Some((env, v)) = issues.installed_env.as_deref().and_then(|e| e.split_once('@')) {
+        if final_ext.get(env).is_some_and(|(_, ver)| ver.is_none()) && c.extension_dependencies.remove(env) {
+            c.extension_dependencies.insert(format!("{env}@{v}"));
+        }
+    }
+    // legacy's ExternalEnvWithoutVersion (a snap blocker): that env, installed nowhere - `"env": "org.envs/my-env"` in
+    // variants or component.json, a `.bitmap` key without its `@version`. Its Version would record the env without a
+    // version, which bit.cloud refuses (only after queuing the export)
+    issues.env_without_version = unversioned_env.filter(|_| issues.installed_env.is_none()).map(String::from);
     // the env's env.jsonc `patterns` (a workspace env's, or the installed env's) make dev files as they are now:
     // legacy reads the env's current manifest, its groups replacing the ones the version recorded
     if let Some((env, named)) = issues.env.as_deref().and_then(|e| Some((e, env_jsonc_named_patterns_of(ctx, e)?))) {
@@ -1410,8 +1535,12 @@ pub fn from_filesystem(
             && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_none();
         default_applies.then(|| "teambit.harmony/node".to_string())
     });
-    match policy_env.as_deref().and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
+    // a crate, a Python project, a Java module: its manifest says what it depends on - an npm env's policy (a crate
+    // tagged before core envs had versions records the Node env: its `@types/jest`, `@types/node`) isn't its
+    let toolchain_built = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some() && !entry.is_workspace_root();
+    match policy_env.as_deref().filter(|_| !toolchain_built).and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
         Some(entries) => policy.extend(entries),
+        None if toolchain_built => {}
         None => policy.extend(stored.iter().filter(|p| p.source == "env").cloned()),
     }
     // other recorded sources (slots, root policy…) are kept as stored
@@ -1440,7 +1569,10 @@ pub fn from_filesystem(
     // project's or a Java module's: their manifests say what they depend on, and a script or web asset they carry
     // (a bundled UI, a minified app.js) isn't an npm package's code
     let core_env_component = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some();
-    let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component { Vec::new() } else { files.iter().collect() };
+    // (nor a Java build's root imported into a folder of another workspace: the repository's root build, its docs and
+    // site with it - a JavaScript repository's root component is parsed as any)
+    let root_version = crate::import::is_workspace_root_version(model) && crate::java::root_tool(&comp_dir).is_some();
+    let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component || root_version { Vec::new() } else { files.iter().collect() };
     walk.sort_by(|a, b| a.relative_path.matches('/').count().cmp(&b.relative_path.matches('/').count()).then_with(|| a.relative_path.cmp(&b.relative_path)));
     // manifest mode: a file in a folder with its own package.json (a project template create-vite ships, a test
     // fixture package) belongs to that package - its imports aren't this one's dependencies
@@ -1493,6 +1625,15 @@ pub fn from_filesystem(
         }
         false
     };
+    // a .bitmap component whose Version recorded its own package.json with `exports` (a package from a manifest-mode
+    // repository): its tests may import it by its name, as Node resolves a package's self-reference through its exports
+    let mut own_exports: Option<bool> = None;
+    let mut self_reference_resolves = || -> bool {
+        *own_exports.get_or_insert_with(|| {
+            crate::workspace::files::recorded_root_files(&ctx.root, root_dir).contains("package.json")
+                && std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| !v["exports"].is_null())
+        })
+    };
     for f in walk {
         if manifest_mode && in_nested_package(&f.relative_path) {
             continue;
@@ -1536,7 +1677,9 @@ pub fn from_filesystem(
                 Import::MissingFile => issues.missing_files.entry(f.relative_path.clone()).or_default().push(spec.clone()),
                 Import::Untracked => issues.untracked.entry(f.relative_path.clone()).or_default().push(spec.clone()),
                 // (manifest mode: a package importing its own name - Node resolves it through its exports)
-                Import::SelfReference if manifest_mode => {}
+                // (and, in a .bitmap workspace, a test of a package that recorded its own package.json with `exports`
+                // importing it by name - its type tests do; any other component keeps legacy's issue, tests included)
+                Import::SelfReference if manifest_mode || (is_dev && self_reference_resolves()) => {}
                 Import::SelfReference => issues.self_reference = true,
                 Import::RelativeComponent(other, ver) => {
                     file_comps.push(other.clone());
@@ -1639,8 +1782,10 @@ pub fn from_filesystem(
 
     // a Python project's, a Java module's component dependencies: what its manifest declares (optional ones - dev,
     // test, extras - as dev dependencies). (Crates switch with their env, once `cocycles.envs` is on bit.cloud:
-    // recording them now would mark every existing crate modified.)
-    if core_env_component && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) != Some(crate::toolchain::Toolchain::Cargo) {
+    // recording them now would mark every existing crate modified - but bitx's env crates, new with their env, record
+    // theirs: the env contract they build on, so importing an env brings it.)
+    let records_manifest_deps = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) != Some(crate::toolchain::Toolchain::Cargo) || crate::core_envs::is_env_component(&id);
+    if core_env_component && records_manifest_deps {
         for (cid, dev) in crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir) {
             let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).unwrap_or_default();
             if dev {
@@ -2253,17 +2398,24 @@ mod ts_alias {
         paths: Vec<(String, Vec<PathBuf>)>,
     }
 
-    static CACHE: Mutex<Option<HashMap<PathBuf, Aliases>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<HashMap<(PathBuf, bool), Aliases>>> = Mutex::new(None);
 
     /// One config's options merged over what it extends (a relative `extends` only: a package's config sets no
-    /// workspace aliases); `baseUrl` and `paths` resolve against the config that sets them
-    fn read(file: &Path, depth: usize) -> Aliases {
+    /// workspace aliases); `baseUrl` and `paths` resolve against the config that sets them. `within`: an `extends`
+    /// leaving that folder isn't followed (a .bitmap component's own config: what it extends there isn't its own)
+    fn read(file: &Path, depth: usize, within: Option<&Path>) -> Aliases {
         let Some(v) = std::fs::read_to_string(file).ok().and_then(|s| crate::env_policy::parse_env_jsonc(&s)) else { return Aliases::default() };
         let dir = file.parent().unwrap_or(Path::new("."));
         let mut out = match v["extends"].as_str() {
             Some(e) if depth < 5 && e.starts_with('.') => {
                 let p = dir.join(e);
-                read(&if p.extension().is_some() { p } else { p.with_extension("json") }, depth + 1)
+                let p = if p.extension().is_some() { p } else { p.with_extension("json") };
+                // (a base that isn't there: the config is read as if it were missing too - what it'd set is unknown)
+                if !p.is_file() {
+                    return Aliases::default();
+                }
+                let inside = within.is_none_or(|w| super::normalize_path(&p).starts_with(w));
+                if inside { read(&p, depth + 1, within) } else { Aliases::default() }
             }
             _ => Aliases::default(),
         };
@@ -2281,32 +2433,36 @@ mod ts_alias {
         out
     }
 
-    fn aliases(root: &Path, comp_dir: &Path) -> Aliases {
+    fn aliases(root: &Path, comp_dir: &Path, own_only: bool) -> Aliases {
         let mut cache = CACHE.lock().unwrap();
         let cache = cache.get_or_insert_with(HashMap::new);
-        if let Some(a) = cache.get(comp_dir) {
+        let key = (comp_dir.to_path_buf(), own_only);
+        if let Some(a) = cache.get(&key) {
             return a.clone();
         }
         let mut dir = Some(comp_dir);
         let mut found = Aliases::default();
         while let Some(d) = dir {
             if let Some(f) = ["tsconfig.json", "jsconfig.json"].iter().map(|n| d.join(n)).find(|f| f.is_file()) {
-                found = read(&f, 0);
+                let within = own_only.then(|| super::normalize_path(comp_dir));
+                found = read(&f, 0, within.as_deref());
                 break;
             }
-            if d == root {
+            if d == root || own_only {
                 break;
             }
             dir = d.parent().filter(|p| p.starts_with(root));
         }
-        cache.insert(comp_dir.to_path_buf(), found.clone());
+        cache.insert(key, found.clone());
         found
     }
 
-    /// `spec` resolves to a file through the aliases
-    pub fn resolves(root: &Path, comp_dir: &Path, spec: &str) -> bool {
-        let a = aliases(root, comp_dir);
-        let exists = |p: &Path| super::relative_target_exists(p) || p.is_dir();
+    /// `spec` resolves to a file through the aliases (`own_only`: only the component's own config, at its root, and
+    /// nothing it extends from outside it). A file, not a folder of that name (`baseUrl: "."` and a local `lodash/`
+    /// folder: `lodash` is still the package)
+    pub fn resolves(root: &Path, comp_dir: &Path, spec: &str, own_only: bool) -> bool {
+        let a = aliases(root, comp_dir, own_only);
+        let exists = |p: &Path| super::file_target_exists(p);
         for (pattern, targets) in &a.paths {
             let hit = match pattern.split_once('*') {
                 Some((pre, suf)) => spec.len() >= pre.len() + suf.len() && spec.starts_with(pre) && spec.ends_with(suf),
@@ -2322,6 +2478,58 @@ mod ts_alias {
         }
         a.base_url.is_some_and(|b| exists(&b.join(spec)))
     }
+}
+
+/// `p` names a file (as is, or with a source extension): not a folder, nor a folder's index file
+fn file_target_exists(p: &Path) -> bool {
+    const EXTS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "d.ts", "css", "scss", "sass", "less", "mdx", "md", "node", "vue", "svelte", "astro"];
+    if p.is_file() {
+        return true;
+    }
+    let s = p.as_os_str().to_string_lossy();
+    EXTS.iter().any(|e| Path::new(&format!("{s}.{e}")).is_file())
+}
+
+/// `p` with its `.` and `..` segments resolved (lexically)
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A .bitmap component whose Version recorded its own tsconfig.json at its root (a manifest-mode repository's package)
+/// The `extends` of the component's own recorded tsconfig.json that leaves its folder (`../../tsconfig.base.json`):
+/// the base isn't a file of the component, so a build from the scope (Ripple, `bitx sign`) can't read it. None when
+/// the component records no tsconfig.json, or it extends nothing outside.
+pub fn tsconfig_base_outside(root: &Path, comp_dir: &Path) -> Option<String> {
+    let recorded = !root.join(crate::workspace::BITMAP).is_file() || own_tsconfig_recorded(root, comp_dir);
+    if !recorded {
+        return None;
+    }
+    let v = std::fs::read_to_string(comp_dir.join("tsconfig.json")).ok().and_then(|s| crate::env_policy::parse_env_jsonc(&s))?;
+    let all: Vec<String> = match &v["extends"] {
+        serde_json::Value::String(e) => vec![e.clone()],
+        serde_json::Value::Array(a) => a.iter().filter_map(|e| e.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    let dir = normalize_path(comp_dir);
+    all.into_iter().find(|e| e.starts_with('.') && !normalize_path(&comp_dir.join(e)).starts_with(&dir))
+}
+
+fn own_tsconfig_recorded(root: &Path, comp_dir: &Path) -> bool {
+    if !comp_dir.join("tsconfig.json").is_file() {
+        return false;
+    }
+    let Ok(rel) = comp_dir.strip_prefix(root) else { return false };
+    crate::workspace::files::recorded_root_files(root, &rel.to_string_lossy().replace('\\', "/")).contains("tsconfig.json")
 }
 
 fn relative_target_exists(p: &Path) -> bool {
@@ -2378,9 +2586,20 @@ fn classify(
     }
     // manifest mode: an import the component's tsconfig / jsconfig maps to its own files (`baseUrl: "src"` with
     // `components/nav`, `paths: { "@/*": ["./src/*"] }`) is a file of it, not a package - TypeScript and the bundlers
-    // resolve it there before node_modules. (A .bitmap workspace keeps legacy's reading: a missing package.)
-    if !ctx.root.join(crate::workspace::BITMAP).exists() && (ts_alias::resolves(&ctx.root, comp_dir, spec) || !npm_name_valid(package_name(spec.strip_prefix('~').unwrap_or(spec)))) {
-        return Import::Ignored;
+    // resolve it there before node_modules. A .bitmap workspace keeps legacy's reading (a missing package), but for a
+    // component whose Version recorded its own tsconfig.json (one from a manifest-mode repository): its own aliases
+    // only, never what it extends from outside itself. Never a workspace component's package: an alias pointing at
+    // one (`@acme/*` → `comps/*`) is still that component dependency.
+    let bare_spec = spec.strip_prefix('~').unwrap_or(spec);
+    let known = |n: &str| ctx.packages.contains_key(n) || known_packages.contains_key(n);
+    if !known(package_name(bare_spec)) {
+        let manifest_mode = !ctx.root.join(crate::workspace::BITMAP).exists();
+        if manifest_mode && (ts_alias::resolves(&ctx.root, comp_dir, spec, false) || !npm_name_valid(package_name(bare_spec))) {
+            return Import::Ignored;
+        }
+        if !manifest_mode && own_tsconfig_recorded(&ctx.root, comp_dir) && ts_alias::resolves(&ctx.root, comp_dir, spec, true) {
+            return Import::Ignored;
+        }
     }
     let spec = spec.strip_prefix('~').unwrap_or(spec);
     let name = package_name(spec).to_string();
