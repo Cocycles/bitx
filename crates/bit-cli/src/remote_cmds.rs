@@ -40,6 +40,7 @@ pub fn init(dir: Option<PathBuf>, mut opts: InitOptions, agent_flags: crate::age
     if ws.is_manifest_mode() && !agents.requested {
         agents.only_asked = true;
     }
+    agents.manifest_mode |= ws.is_manifest_mode();
     let st = Style::detect();
     println!(" {} {} {}", st.green("✓"), st.bold("initialized a bit workspace"), st.dim(&ws.root.display().to_string()));
     match scope_from {
@@ -829,7 +830,17 @@ pub fn ws_config_write(opts: bit_core::ws_config::WsConfigOptions, verbose: bool
     let started = Instant::now();
     let r = bit_core::ws_config::write(&ws, &opts)?;
     let rel = |p: &PathBuf| p.strip_prefix(&ws.root).unwrap_or(p).to_string_lossy().to_string();
+    // the files it generated in .gitignore's bitx block, each at its exact path (never one git tracks), and those it
+    // cleaned out of it
+    let gitignore = if opts.dry_run {
+        Ok(bit_core::agents::GitignoreChange::default())
+    } else {
+        let add = bit_core::agents::gitignore_patterns_for(&ws.root, &r.files);
+        let remove = bit_core::agents::gitignore_patterns_for(&ws.root, &r.cleaned);
+        bit_core::agents::update_managed_gitignore(&ws.root, &add, &remove)
+    };
     if json_out {
+        let gi = gitignore.as_ref().ok();
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({
             "writers": r.writers.iter().map(|(w, a, b)| serde_json::json!({ "id": w, "realConfigFiles": a, "extendingConfigFiles": b })).collect::<Vec<_>>(),
             "changed": r.changed.iter().map(rel).collect::<Vec<_>>(),
@@ -838,6 +849,7 @@ pub fn ws_config_write(opts: bit_core::ws_config::WsConfigOptions, verbose: bool
             "cleaned": r.cleaned.iter().map(rel).collect::<Vec<_>>(),
             "envsFailed": r.envs_failed.iter().map(|(e, w)| serde_json::json!({ "env": e, "reason": w })).collect::<Vec<_>>(),
             "dryRun": opts.dry_run,
+            "gitignore": { "added": gi.map(|c| c.added.clone()), "removed": gi.map(|c| c.removed.clone()), "tracked": gi.map(|c| c.tracked.clone()) },
         }))?);
         return Ok(());
     }
@@ -874,6 +886,10 @@ pub fn ws_config_write(opts: bit_core::ws_config::WsConfigOptions, verbose: bool
     }
     for (env, why) in &r.envs_failed {
         println!("   {} {env}  {}", st.yellow("·"), st.dim(why));
+    }
+    match gitignore {
+        Ok(c) => crate::agents_view::print_gitignore_change(&c, &st),
+        Err(e) => eprintln!("{}", st.yellow(&format!("Warning: .gitignore not updated: {e:#}"))),
     }
     Ok(())
 }
@@ -920,6 +936,8 @@ pub fn ws_config_clean(writers: Option<Vec<String>>, dry_run: bool, silent: bool
         }
     }
     let (removed, _) = bit_core::ws_config::clean(&ws, &bit_core::ws_config::CleanOptions { writers, dry_run: false })?;
+    // (their lines in .gitignore's bitx block go with them)
+    let gitignore = bit_core::agents::update_managed_gitignore(&ws.root, &[], &bit_core::agents::gitignore_patterns_for(&ws.root, &removed));
     if json_out {
         println!("{}", serde_json::to_string_pretty(&removed.iter().map(rel).collect::<Vec<_>>())?);
         return Ok(());
@@ -927,6 +945,10 @@ pub fn ws_config_clean(writers: Option<Vec<String>>, dry_run: bool, silent: bool
     println!(" {} {}", st.green("✓"), st.bold(&format!("removed {} bit-generated config files", removed.len())));
     for (env, why) in &failed {
         println!("   {} {env}  {}", st.yellow("·"), st.dim(why));
+    }
+    match gitignore {
+        Ok(c) => crate::agents_view::print_gitignore_change(&c, &st),
+        Err(e) => eprintln!("{}", st.yellow(&format!("Warning: .gitignore not updated: {e:#}"))),
     }
     Ok(())
 }

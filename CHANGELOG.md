@@ -64,29 +64,42 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
+  whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
+  so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
+  one block between `# bitx (managed)` and `# end bitx` with only what bitx itself writes at the workspace root:
+  `/.bit/`, `/.bitx-capsules/` and `/.bitx-preview/`. It writes the same block with or without the interactive setup,
+  rewrites only the lines inside it (running init again changes nothing), and replaces the old block where it finds
+  it exactly as it was written. Lines outside the block are never touched, and a path git tracks is never added.
+  Init prints each pattern it adds or removes. A manifest-mode workspace only gets the old block replaced, and
+  outside a Git repository nothing is written. `bitx ws-config write` adds the exact paths of the files it writes
+  (not those under `node_modules`), and `ws-config clean` removes them again.
+- `impact --repo` no longer reports a real break as safe in four cases:
+  - An import of a subpath through a wildcard export (`@modelcontextprotocol/sdk/server/index.js`, `/types.js`, from
+    `"./*": "./dist/esm/*"` or `typesVersions`) is resolved to the library's source, so TypeScript checks it. Before,
+    it read "safe", "0 files reaching the changes" and "its imports find another copy".
+  - The API diff includes the modules a wildcard export serves (`./types.js:isJSONRPCError`, export removed:
+    breaking). A file an explicit subpath also serves (`./server/index.js` for `./server`) is listed once.
+  - A repository that imports what changed, where nothing was found but TypeScript checked none of it (TypeScript
+    didn't run, or couldn't reach the changed code), is "not checked", never "safe", in the terminal and markdown.
+    The JSON's consumers get a `verdict` field: `breaks`, `review`, `safe`, `not-checked` or `unknown`. No existing
+    field changed. Files where syntax found nothing aren't said to use the package "safely" unless TypeScript
+    checked them.
+  - The repository's own TypeScript is found in pnpm's store (`node_modules/.pnpm/typescript@x/…`) and in the
+    directories above it. When none is found, the message names the repository, not a path in the library's
+    repository. The TypeScript worker's heap scales with the repository's files and the machine's memory (8 GB at
+    least, as before). `BITX_IMPACT_TS_HEAP_MB` sets it. Running out of memory says at what heap and how to raise it.
+- `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
+  (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
+  the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and
+  failed: "1 package couldn't be fetched … isn't published". This failed `lane import` and every `install` after it.
+  A snap hash asked of a registry is now always its package version, `0.0.0-<hash>`, and a package that can't be
+  fetched names what asked for it: the depending packages, components and stored dependency graphs (all of them with
+  `--verbose`).
 - Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
   the way out.
 - After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
   background, instead of waiting for every env to answer first.
-- `lane merge` works in a manifest-mode workspace (bit.lock, no .bitmap). It failed with "No such file or
-  directory" because it saved .bitmap for `lane merge-abort` without checking it was there. It now saves bit.lock and
-  the local lane state, and `lane merge-abort` puts them back. Before writing, the merge backs up every file it
-  will overwrite or delete. merge-abort puts back exactly those files, removes the files and directories the merge
-  created, and touches nothing else: packages and files you added before or after the merge stay. A file changed
-  since the merge, or a created directory holding files the merge didn't write, stays, and merge-abort says so. A
-  merge that would overwrite files of a package Bit doesn't version here, where they differ from the merged ones
-  and from the version they were checked out at, stops before writing anything.
-- `reset` in a manifest-mode workspace puts back the versions the reset tags wrote into the manifests: each
-  package's version in pyproject.toml, package.json, Cargo.toml or pom.xml, the pins other packages have on it, and
-  Cargo.lock. It used to leave them at the tag's versions and say "your files are unchanged". A manifest still as
-  the tag left it goes back whole. In a file edited since, only the lines the tag wrote that are still as it left
-  them go back: versions, pins and lock entries, also when they moved or a key was added next to them. A reset of
-  some of the tagged packages undoes only their versions, even on a line shared with another package. A pin or
-  version changed since the tag, or a line whose twin elsewhere leaves its place unclear (Cargo.lock, where a
-  registry crate of the same name is a different crate), stays as it is, and reset says so. The files are written in
-  the same transaction as the reset itself. The message now names the files it put back. `reset --soft` does the
-  same for the versions `tag --soft` wrote. Once `tag --persist` makes a soft tag real, a reset of that tag puts
-  back what the soft tag wrote.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
@@ -114,6 +127,25 @@ version this file doesn't describe, and the section becomes the GitHub release's
   one isn't (a Python, Java or Rust component before its env is released), instead of passing.
 - A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
   with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+- `lane merge` works in a manifest-mode workspace (bit.lock, no .bitmap). It failed with "No such file or
+  directory" because it saved .bitmap for `lane merge-abort` without checking it was there. It now saves bit.lock and
+  the local lane state, and `lane merge-abort` puts them back. Before writing, the merge backs up every file it
+  will overwrite or delete. merge-abort puts back exactly those files, removes the files and directories the merge
+  created, and touches nothing else: packages and files you added before or after the merge stay. A file changed
+  since the merge, or a created directory holding files the merge didn't write, stays, and merge-abort says so. A
+  merge that would overwrite files of a package Bit doesn't version here, where they differ from the merged ones
+  and from the version they were checked out at, stops before writing anything.
+- `reset` in a manifest-mode workspace puts back the versions the reset tags wrote into the manifests: each
+  package's version in pyproject.toml, package.json, Cargo.toml or pom.xml, the pins other packages have on it, and
+  Cargo.lock. It used to leave them at the tag's versions and say "your files are unchanged". A manifest still as
+  the tag left it goes back whole. In a file edited since, only the lines the tag wrote that are still as it left
+  them go back: versions, pins and lock entries, also when they moved or a key was added next to them. A reset of
+  some of the tagged packages undoes only their versions, even on a line shared with another package. A pin or
+  version changed since the tag, or a line whose twin elsewhere leaves its place unclear (Cargo.lock, where a
+  registry crate of the same name is a different crate), stays as it is, and reset says so. The files are written in
+  the same transaction as the reset itself. The message now names the files it put back. `reset --soft` does the
+  same for the versions `tag --soft` wrote. Once `tag --persist` makes a soft tag real, a reset of that tag puts
+  back what the soft tag wrote.
 - `sign` of a crate snapped on a lane succeeds: its Cargo version is a snap's package version, `0.0.0-<hash>` (as
   legacy publishes snaps), in the Cargo.toml and Cargo.lock it builds with, and the path dependencies on the crates laid
   out with it require their versions there. The snap's hash went into Cargo.lock, which Cargo refuses. A lane-only
@@ -297,13 +329,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
   implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
   written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
   `strictFunctionTypes`, so widening what it receives is breaking.
-- `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
-  (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
-  the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and
-  failed: "1 package couldn't be fetched … isn't published". This failed `lane import` and every `install` after it.
-  A snap hash asked of a registry is now always its package version, `0.0.0-<hash>`, and a package that can't be
-  fetched names what asked for it: the depending packages, components and stored dependency graphs (all of them with
-  `--verbose`).
 - A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
   no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
   which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),

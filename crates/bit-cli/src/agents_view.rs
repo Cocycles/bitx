@@ -54,6 +54,9 @@ pub struct InitAgentSetup {
     editor: Option<CloudEditor>,
     /// the instructions file the MCP step wrote
     rules_written: Option<String>,
+    /// a manifest-mode workspace: its `.gitignore` gets bitx's block only in place of the old one (as `--manifest`, it
+    /// writes none of the user's files otherwise)
+    pub manifest_mode: bool,
 }
 
 /// `vscode` is GitHub Copilot's editor (legacy's rules editor for Copilot).
@@ -73,10 +76,7 @@ pub fn before_init(dir: &Path, opts: &mut InitOptions, flags: &InitAgentFlags) -
     if mcp.is_none() && runs_interactive(dir, opts, flags) {
         println!("{}\n", st.cyan("🔧 Interactive setup for existing Git repository"));
         let stdin = std::io::stdin();
-        match prompt_all(&mut stdin.lock(), &mut std::io::stdout()).and_then(|i| {
-            agents::update_gitignore(dir)?;
-            Ok(i)
-        }) {
+        match prompt_all(&mut stdin.lock(), &mut std::io::stdout()) {
             Ok(i) => interactive = Some(i),
             Err(e) => eprintln!("{}", st.yellow(&format!("Warning: Interactive setup failed: {e:#}"))),
         }
@@ -98,7 +98,7 @@ pub fn before_init(dir: &Path, opts: &mut InitOptions, flags: &InitAgentFlags) -
     if interactive.as_ref().is_some_and(|i| i.external_package_manager) {
         opts.external_package_manager = true;
     }
-    Ok(InitAgentSetup { only_asked: opts.manifest && flags.agent.is_none() && mcp.is_none(), requested: flags.agent.is_some() || mcp.is_some() || interactive.is_some(), agent, interactive, editor, rules_written })
+    Ok(InitAgentSetup { only_asked: opts.manifest && flags.agent.is_none() && mcp.is_none(), requested: flags.agent.is_some() || mcp.is_some() || interactive.is_some(), agent, interactive, editor, rules_written, manifest_mode: opts.manifest })
 }
 
 /// Interactive setup runs for a new workspace in a Git repository, on a terminal, unless a flag says what it would ask
@@ -158,6 +158,15 @@ pub fn after_init(dir: &Path, created: bool, setup: &InitAgentSetup) -> Result<(
     if let Some(f) = mcp_file {
         println!("   Created {} — Bit Cloud MCP for AI agents (picked up by Claude Code, Visual Studio)", st.cyan(f));
     }
+    // .gitignore, the same with or without the interactive setup: bitx's own state, anchored to the root (in a Git
+    // repository; outside one nothing is written)
+    if !own_dir {
+        let change = if setup.manifest_mode { agents::migrate_legacy_gitignore(dir) } else { agents::update_gitignore(dir) };
+        match change {
+            Ok(c) => print_gitignore_change(&c, &st),
+            Err(e) => eprintln!("{}", st.yellow(&format!("Warning: .gitignore not updated: {e:#}"))),
+        }
+    }
     let Some(i) = &setup.interactive else {
         if let Some(editor) = setup.editor {
             print_connected(editor, &st);
@@ -180,6 +189,19 @@ pub fn after_init(dir: &Path, created: bool, setup: &InitAgentSetup) -> Result<(
         println!("   Run {} to install dependencies", st.cyan(bit_core::cmds!("{BIT} install")));
     }
     Ok(())
+}
+
+/// What a `.gitignore` update changed, a line a pattern (nothing when nothing changed).
+pub fn print_gitignore_change(c: &agents::GitignoreChange, st: &Style) {
+    for p in &c.removed {
+        println!("   {} {} {}", st.dim(".gitignore"), st.red("-"), p);
+    }
+    for p in &c.added {
+        println!("   {} {} {}", st.dim(".gitignore"), st.green("+"), p);
+    }
+    for p in &c.tracked {
+        println!("   {} {} {} {}", st.dim(".gitignore"), st.yellow("·"), p, st.dim("not added: git tracks it"));
+    }
 }
 
 fn print_connected(editor: CloudEditor, st: &Style) {
