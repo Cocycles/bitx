@@ -1,7 +1,8 @@
 //! `bitx sign` (legacy `teambit.scope/sign`, what Ripple CI runs): from a bare scope, the components snapped without
-//! a build are imported and built natively (never Bit's runtime), their Versions recorded as legacy records them: the
-//! builder data, `buildStatus`, and a `modified` entry `sign. buildStatus: <status>`. A pipeline with tasks bitx
-//! doesn't run yet is refused (`--partial` builds what it can and records a failed build, never to bit.cloud).
+//! a build are imported and built (natively where their whole pipeline runs natively, else through Bit's runtime),
+//! their Versions recorded as legacy records them: the builder data, `buildStatus`, and a `modified` entry
+//! `sign. buildStatus: <status>`. `--partial` builds natively what it can, skipping the rest, and records a failed
+//! build, never to bit.cloud.
 //! Without `--save-locally` the scope keeps its Versions as they were; an already-built version is skipped unless
 //! `--rebuild`; a workspace is refused; `--save-exit-code-file` writes the exit code as Ripple reads it.
 
@@ -20,10 +21,16 @@ fn exported_unbuilt() -> (Helper, String) {
     h.write("comp1/index.ts", "export const answer: number = 42;\n");
     h.bit("add comp1");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/comp1"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/comp1@{head}"))
+}
+
+/// `bitx export`, its core envs' scope not checked (they're built into bitx; no `cocycles.envs` scope in these cases).
+fn export_without_envs(h: &Helper) {
+    let r = h.run_with("export", &[("BITX_EXPORT_BITX_ENVS", "1")]);
+    assert!(r.ok, "bit export failed:\n{}", r.out);
 }
 
 /// A fresh bare scope (Ripple's `/tmp/scope-fs`) connected to the remote.
@@ -41,7 +48,12 @@ fn signer(h: &Helper, name: &str) -> PathBuf {
 
 /// `bitx <line>` in `dir` as the case's user: (succeeded, stdout and stderr).
 fn bitx(h: &Helper, dir: &Path, line: &str) -> (bool, String) {
-    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env_remove("BITX_DEBUG").output().unwrap();
+    bitx_home(&h.root.join("home"), dir, line)
+}
+
+/// [`bitx`] with HOME at `home`.
+fn bitx_home(home: &Path, dir: &Path, line: &str) -> (bool, String) {
+    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", home).env("USERPROFILE", home).env("LOCALAPPDATA", home.join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env_remove("BITX_DEBUG").output().unwrap();
     (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
 }
 
@@ -52,6 +64,14 @@ fn cat(h: &Helper, dir: &Path, line: &str) -> Value {
     serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bitx {line}: {e}\n{out}"))
 }
 
+/// An object's content in `scope` (`bitx cat-object <hash>`: a Source's bytes as they are).
+fn cat_raw(h: &Helper, scope: &Path, hash: &str) -> Vec<u8> {
+    let home = h.root.join("home");
+    let out = Command::new(bin()).current_dir(scope).args(["cat-object", hash]).env("HOME", &home).env("USERPROFILE", &home).env("CI", "1").env_remove("BITX_DEBUG").output().unwrap();
+    assert!(out.status.success(), "cat-object {hash}: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
 fn version(h: &Helper, scope: &Path, id: &str) -> Value {
     cat(h, scope, &format!("cat-component {id} --scope {}", scope.display()))
 }
@@ -60,19 +80,288 @@ fn builder_data(v: &Value) -> Value {
     v["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder").map(|e| e["data"].clone()).unwrap_or(Value::Null)
 }
 
-/// Until every task of a pipeline runs natively, a sign refuses: it names the tasks and records nothing.
+/// A pipeline with tasks bitx doesn't run natively (here the env's preview) is built through Bit's runtime, its whole
+/// pipeline as `bitx build` runs it, and recorded as legacy's sign records it: the builder data (the pipeline report
+/// with GeneratePreview, the artifacts with their files, the aspects data), `buildStatus`, the `modified` entry.
 #[test]
-fn sign_refuses_a_pipeline_with_tasks_it_does_not_run() {
+fn sign_builds_a_pipeline_with_tasks_it_does_not_run_natively_through_bits_runtime() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
     let exit_file = h.root.join("exit-code.json");
-    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --save-exit-code-file {}", exit_file.display()));
-    // (the schema is extracted natively now: the preview is what bitx doesn't build yet)
-    assert!(!ok && out.contains("can't build these components natively yet") && out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
-    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap(), json!({ "exitCode": 1 }));
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --legacy-output --save-exit-code-file {}", exit_file.display()));
+    assert!(ok, "{out}");
+    assert!(!out.contains("can't build these components natively yet") && !out.contains("--partial"), "{out}");
+    assert!(out.contains("the following 1 component(s) were signed with build-status \"succeed\""), "{out}");
+    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap(), json!({ "exitCode": 0 }));
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{v}");
+    assert_eq!(v["modified"].as_array().and_then(|m| m.last()).map(|e| e["message"].clone()), Some(json!("sign. buildStatus: succeed")), "{v}");
+    let data = builder_data(&v);
+    let tasks: Vec<&str> = data["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    for task in ["GeneratePreview", "PackComponents"] {
+        assert!(tasks.contains(&task), "{task}: {data}");
+    }
+    assert!(data["pipeline"].as_array().unwrap().iter().all(|t| t["errors"].as_array().is_none_or(|e| e.is_empty())), "{data}");
+    // the artifacts' files are objects of the scope (the package tarball among them), the pkg task's aspects data
+    let artifacts = data["artifacts"].as_array().unwrap_or_else(|| panic!("no artifacts: {data}"));
+    let pkg = artifacts.iter().find(|a| a["name"] == "package tar file").unwrap_or_else(|| panic!("no package: {data}"));
+    let tgz = pkg["files"][0]["file"].as_str().unwrap();
+    assert!(scope.join("objects").join(&tgz[..2]).join(&tgz[2..]).exists(), "{pkg}");
+    assert!(data["aspectsData"].as_array().into_iter().flatten().any(|d| d["aspectId"] == "teambit.pkg/pkg" && d["data"]["pkgJson"].is_object()), "{data}");
+}
+
+/// A build through Bit's runtime that fails is recorded as legacy's sign records one: `buildStatus` failed, the
+/// pipeline report with the failed task's errors.
+#[test]
+fn a_failing_build_through_bits_runtime_records_a_failed_build() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: string = 42;\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
+    let id = format!("{R}/comp1@{head}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(!ok, "{out}");
+    assert!(out.contains("TS2322"), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{v}");
+    assert_eq!(v["modified"].as_array().and_then(|m| m.last()).map(|e| e["message"].clone()), Some(json!("sign. buildStatus: failed")), "{v}");
+    let data = builder_data(&v);
+    let failed = data["pipeline"].as_array().into_iter().flatten().find(|t| t["errors"].as_array().is_some_and(|e| !e.is_empty()));
+    assert!(failed.is_some(), "the failed task in the report: {data}");
+}
+
+/// A sign through Bit's runtime (a classic workspace, its env's pipeline run by the env runtime) records a tested
+/// component's test results as legacy's TesterTask does: the tester's aspects data `{ tests }` and the `junit`
+/// artifact (`artifacts/__bit_junit.xml`), its file an object of the scope.
+#[test]
+fn a_sign_through_bits_runtime_records_the_junit_artifact() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: number = 42;\n");
+    h.write("comp1/index.spec.ts", "import { answer } from './index';\n\nit('answers', () => {\n  expect(answer).toBe(42);\n});\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
+    let id = format!("{R}/comp1@{head}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(ok, "{out}");
+    let data = builder_data(&version(&h, &scope, &id));
+    let tests = data["aspectsData"].as_array().into_iter().flatten().find(|d| d["aspectId"] == "teambit.defender/tester").cloned();
+    assert!(tests.is_some_and(|t| t["data"]["tests"]["testFiles"].as_array().is_some_and(|f| !f.is_empty())), "no tests recorded: {data}");
+    let junit = data["artifacts"].as_array().into_iter().flatten().filter(|a| a["name"] == "junit").cloned().collect::<Vec<_>>();
+    assert_eq!(junit.len(), 1, "one junit artifact: {data}");
+    assert_eq!(junit[0]["files"][0]["relativePath"], "artifacts/__bit_junit.xml", "{data}");
+    let hash = junit[0]["files"][0]["file"].as_str().unwrap();
+    assert!(scope.join("objects").join(&hash[..2]).join(&hash[2..]).exists(), "{data}");
+}
+
+/// An aspect component registering the app type `local-app`, whose apps' build writes a local file only (nothing
+/// deployed or pushed): its main runtime registers the type with the application aspect.
+const LOCAL_APP_TYPE_MAIN: &str = r#"const fs = require('fs');
+const path = require('path');
+const { MainRuntime } = require('@teambit/cli');
+const { ApplicationAspect } = require('@teambit/application');
+const { LocalAppTypeAspect } = require('./local-app-type.aspect');
+
+class LocalAppType {
+  constructor() {
+    this.name = 'local-app';
+  }
+  createApp(options) {
+    return new LocalApp(options);
+  }
+}
+
+class LocalApp {
+  constructor(options) {
+    this.name = options.name;
+  }
+  async run() {
+    return { port: 0 };
+  }
+  async build(context) {
+    const out = path.join(context.capsule.path, context.artifactsDir, this.name);
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'index.html'), `<h1>${this.name}</h1>\n`);
+    return { metadata: { built: this.name } };
+  }
+}
+
+class LocalAppTypeMain {
+  static async provider([application]) {
+    application.registerAppType(new LocalAppType());
+    return new LocalAppTypeMain();
+  }
+}
+LocalAppTypeMain.runtime = MainRuntime;
+LocalAppTypeMain.dependencies = [ApplicationAspect];
+LocalAppTypeAspect.addRuntime(LocalAppTypeMain);
+exports.LocalAppTypeMain = LocalAppTypeMain;
+"#;
+
+/// The aspect `apptype` (its main runtime `main`: [`LOCAL_APP_TYPE_MAIN`]) tagged with its build and exported, and the
+/// app `my-app` (`my-app.local-app.js`, the aspect among its own aspects - nothing in workspace.jsonc) snapped without
+/// its build and exported: (the case, the app's `id@hash`).
+fn exported_unbuilt_app_of_an_aspects_type(main: &str) -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    h.write("apptype/index.js", "const { LocalAppTypeAspect } = require('./local-app-type.aspect');\nexports.LocalAppTypeAspect = LocalAppTypeAspect;\nexports.default = LocalAppTypeAspect;\n");
+    h.write("apptype/local-app-type.aspect.js", &format!("const {{ Aspect }} = require('@teambit/harmony');\nexports.LocalAppTypeAspect = Aspect.create({{ id: '{R}/apptype' }});\n"));
+    h.write("apptype/local-app-type.main.runtime.js", main);
+    h.bit("add apptype");
+    // (Bit's runtime's own harmony: one copy of it)
+    h.bit("install @teambit/harmony@0.4.12");
+    h.bit("tag apptype -m app-type");
+    h.bit("export");
+    h.write("my-app/my-app.local-app.js", "module.exports = { name: 'my-app' };\nmodule.exports.default = module.exports;\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.local-app.js');\n");
+    h.bit("add my-app");
+    let text = h.read(".bitmap");
+    let start = text.find("{\n").unwrap();
+    let mut bitmap: Value = serde_json::from_str(&text[start..]).unwrap();
+    bitmap["my-app"]["config"] = json!({ format!("{R}/apptype@0.0.1"): {} });
+    h.write(".bitmap", &format!("{}{}\n", &text[..start], serde_json::to_string_pretty(&bitmap).unwrap()));
+    h.bit("snap my-app --skip-build -m app");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/my-app"))["head"].as_str().unwrap().to_string();
+    (h, format!("{R}/my-app@{head}"))
+}
+
+/// An app whose type a non-core aspect registers (one of the component's own aspects): the sign loads the component's
+/// aspects before it builds, as legacy's does, so build_application builds the app - its `app-build-<name>` artifact
+/// with the app's files, the application aspect's data, the task in the pipeline report.
+#[test]
+fn an_app_of_an_aspects_type_is_built_by_the_sign() {
+    let (h, id) = exported_unbuilt_app_of_an_aspects_type(LOCAL_APP_TYPE_MAIN);
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx_home(&canonical_home(&h), &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{v}");
+    let data = builder_data(&v);
+    let tasks: Vec<&str> = data["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    assert!(tasks.contains(&"build_application"), "{data}");
+    let app = data["artifacts"].as_array().into_iter().flatten().find(|a| a["name"] == "app-build-my-app").unwrap_or_else(|| panic!("no app build artifact: {data}"));
+    assert!(app["files"].as_array().unwrap().iter().any(|f| f["relativePath"].as_str().unwrap().ends_with("my-app/index.html")), "{app}");
+    assert!(data["aspectsData"].as_array().into_iter().flatten().any(|d| d["aspectId"] == "teambit.harmony/application"), "{data}");
+}
+
+/// The aspect registering the app's type can't be loaded (its main runtime throws): the sign fails naming it, and
+/// records no build - never a `succeed` without the app's build.
+#[test]
+fn an_app_whose_types_aspect_cant_load_fails_the_sign() {
+    let (h, id) = exported_unbuilt_app_of_an_aspects_type("throw new Error('the app type aspect is broken');\n");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx_home(&canonical_home(&h), &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(!ok, "{out}");
+    assert!(out.contains(&format!("couldn't load the aspects of {R}/my-app")) && out.contains(&format!("{R}/apptype@0.0.1")), "{out}");
     let v = version(&h, &scope, &id);
     assert_ne!(v["buildStatus"], "succeed", "{v}");
     assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
+}
+
+/// The aspect loads but registers no app type (here: never, its registration behind a variable nothing sets), while
+/// the app's Version records the app: build_application builds nothing for it, and the sign fails saying so - the
+/// version is never recorded `succeed` without its app's build.
+#[test]
+fn an_app_build_application_builds_nothing_for_fails_the_sign() {
+    let main = LOCAL_APP_TYPE_MAIN.replace("    application.registerAppType(new LocalAppType());", "    if (process.env.BITX_E2E_NEVER_SET) application.registerAppType(new LocalAppType());");
+    let (h, id) = exported_unbuilt_app_of_an_aspects_type(&main);
+    let app = cat(&h, &h.ws, &format!("cat-component {id}"));
+    let recorded = app["extensions"].as_array().unwrap().iter().any(|e| e["name"] == "teambit.harmony/application" && e["data"]["appName"] == "my-app");
+    assert!(recorded, "the snap records the app: {app}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx_home(&canonical_home(&h), &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(!ok, "{out}");
+    assert!(out.contains("build_application built nothing for the app \"my-app\""), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{v}");
+}
+
+/// A dependency's package the install can't resolve (here: a component version tagged without its build, so its scope
+/// has no package for it) stops the sign at the install, naming it - not a build failing late on its imports. With
+/// `--partial` (build what it can) the sign goes on, as before.
+#[test]
+fn an_unresolved_package_stops_the_sign_at_the_install() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\n");
+    h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    let id = format!("{R}/comp2@0.0.1");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(!ok, "{out}");
+    assert!(out.contains("left 1 package unresolved") && out.contains("@remote-scope/comp1"), "{out}");
+    assert!(!out.contains("TS2307"), "stopped before the build: {out}");
+    let v = version(&h, &scope, &id);
+    assert_ne!(v["buildStatus"], "succeed", "{v}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed"));
+    assert!(ok && !out.contains("unresolved - the build can't run"), "{out}");
+}
+
+/// The case's HOME by its real path: Bit links the core aspects into its aspect capsules (under HOME) by relative
+/// paths computed from HOME as given - through a symlinked temp dir (macOS's /var → /private/var) they'd miss.
+/// Without Windows' verbatim prefix (`\\?\C:\...`, what canonicalize returns there): no user's HOME has it, and Node
+/// can't load the `--require` preload bitx puts under it (`EISDIR: illegal operation on a directory, lstat 'C:'`).
+fn canonical_home(h: &Helper) -> PathBuf {
+    let home = fs::canonicalize(h.root.join("home")).unwrap();
+    match home.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => home,
+    }
+}
+
+/// The tests a native build runs are recorded as legacy's TesterTask records them (what Bit Cloud's Tests tab shows):
+/// per tested component, the builder's aspects data `{ aspectId: <tester task's aspect>, data: { tests: { testFiles:
+/// [{ file, tests: [{ ancestor, name, status, … }], pass, failed, pending, … }], success, start } } }` and the
+/// `junit` artifact (`artifacts/__bit_junit.xml`) - a failing test's too; a component without spec files gets neither.
+#[test]
+fn a_native_sign_records_each_components_test_results() {
+    let passing = "describe('passing', () => {\n  it('adds', () => {\n    expect(1 + 1).toBe(2);\n  });\n});\n";
+    let failing = "describe('failing', () => {\n  it('breaks', () => {\n    expect(1 + 1).toBe(3);\n  });\n});\n";
+    let (h, ids, _reg) = on_getter_env_with(&[("passing", Some(passing)), ("failing", Some(failing)), ("untested", None)]);
+    let scope = signer(&h, "signer");
+    // (--partial: the env's preview isn't built natively yet; its Jest - the React env's - is)
+    let (ok, out) = bitx(&h, &scope, &format!("sign {} --multiple --partial --always-succeed --save-locally", ids.join(" ")));
+    assert!(ok, "{out}");
+    let tester = |data: &Value| data["aspectsData"].as_array().into_iter().flatten().find(|d| d["aspectId"] == "teambit.defender/tester").cloned();
+    let junit = |data: &Value| data["artifacts"].as_array().into_iter().flatten().find(|a| a["name"] == "junit").cloned();
+
+    let data = builder_data(&version(&h, &scope, &ids[0]));
+    let tests = tester(&data).unwrap_or_else(|| panic!("no tests recorded: {data}\n{out}"))["data"]["tests"].clone();
+    let files = tests["testFiles"].as_array().unwrap_or_else(|| panic!("{tests}"));
+    assert_eq!(files.len(), 1, "{tests}");
+    assert_eq!(files[0]["file"], "passing.spec.js", "{tests}");
+    assert_eq!((files[0]["pass"].as_u64(), files[0]["failed"].as_u64(), files[0]["pending"].as_u64()), (Some(1), Some(0), Some(0)), "{tests}");
+    let case = &files[0]["tests"][0];
+    assert_eq!((case["ancestor"].clone(), case["name"].clone(), case["status"].clone()), (json!(["passing"]), json!("adds"), json!("passed")), "{tests}");
+    assert!(tests["start"].is_u64() && tests["success"].is_boolean(), "{tests}");
+    // (before the pkg task's, in the pipeline's order)
+    let order: Vec<&str> = data["aspectsData"].as_array().unwrap().iter().filter_map(|d| d["aspectId"].as_str()).collect();
+    assert_eq!(order, ["teambit.defender/tester", "teambit.pkg/pkg"], "{data}");
+    let j = junit(&data).unwrap_or_else(|| panic!("no junit artifact: {data}"));
+    assert_eq!((j["generatedBy"].clone(), j["task"]["id"].clone(), j["files"][0]["relativePath"].clone()), (json!("teambit.defender/tester"), json!("teambit.defender/tester"), json!("artifacts/__bit_junit.xml")), "{j}");
+    let hash = j["files"][0]["file"].as_str().unwrap();
+    assert!(scope.join("objects").join(&hash[..2]).join(&hash[2..]).exists(), "{j}");
+
+    // a failing test: recorded too, its failure in the case
+    let data = builder_data(&version(&h, &scope, &ids[1]));
+    let tests = tester(&data).unwrap_or_else(|| panic!("no tests recorded: {data}\n{out}"))["data"]["tests"].clone();
+    let file = &tests["testFiles"][0];
+    assert_eq!((file["file"].clone(), file["pass"].clone(), file["failed"].clone()), (json!("failing.spec.js"), json!(0), json!(1)), "{tests}");
+    assert_eq!(file["tests"][0]["status"], "failed", "{tests}");
+    assert!(file["tests"][0]["failureErrOrStr"].as_str().is_some_and(|f| f.contains("toBe")), "{tests}");
+    assert!(junit(&data).is_some(), "{data}");
+
+    // no spec files: nothing of the tester's
+    let data = builder_data(&version(&h, &scope, &ids[2]));
+    assert!(tester(&data).is_none() && junit(&data).is_none(), "{data}");
 }
 
 /// `--partial` (benchmarks, tests): the tasks bitx runs natively, the rest named as skipped and the build recorded
@@ -116,7 +405,7 @@ fn an_already_built_version_is_skipped_unless_rebuild() {
     h.write("comp1/index.ts", "export const answer: number = 42;\n");
     h.bit("add comp1");
     h.bit("snap -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     let id = format!("{R}/comp1@{head}");
     let scope = signer(&h, "signer");
@@ -126,6 +415,20 @@ fn an_already_built_version_is_skipped_unless_rebuild() {
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --rebuild --partial --always-succeed --legacy-output"));
     assert!(ok, "{out}");
     assert!(out.contains("were signed with build-status"), "{out}");
+}
+
+/// Legacy's `--reuse-capsules` passed out of habit, with no kept sign workspace to reuse: one warning line says it's
+/// ignored, and the sign goes on as without it (a new workspace, not kept).
+#[test]
+fn reuse_capsules_without_a_kept_workspace_is_ignored_with_a_warning() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --reuse-capsules --partial --always-succeed --save-locally --legacy-output"));
+    assert!(ok, "{out}");
+    assert_eq!(out.matches("--reuse-capsules is ignored").count(), 1, "{out}");
+    assert!(out.contains("the following 1 component(s) were signed with build-status \"failed\""), "{out}");
+    assert_eq!(version(&h, &scope, &id)["buildStatus"], "failed");
+    assert!(!scope.join("tmp/.bitx-last-sign").exists());
 }
 
 #[test]
@@ -198,6 +501,37 @@ fn push_over_http_records_the_build_on_the_scope_server() {
     assert_eq!(v["buildStatus"], "failed", "{v}");
 }
 
+/// A reader that panics (`BITX_FAULT=api-panic`: injected in the caught section) is the ExtractApi task's warning:
+/// the sign succeeds, says no crash, and bitx.log ends with its normal exit line.
+#[test]
+fn a_panicking_api_reader_is_a_warning_not_a_crash() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let home = h.root.join("home");
+    let report = h.root.join("report.json");
+    let run = |extra: &str| {
+        let line = format!("sign {id} --partial --always-succeed {extra}");
+        let out = Command::new(bin()).current_dir(&scope).args(line.split_whitespace()).env("HOME", &home).env("USERPROFILE", &home).env("LOCALAPPDATA", home.join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env("BITX_FAULT", "api-panic").env_remove("BITX_DEBUG").output().unwrap();
+        (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    };
+    let (ok, out) = run(&format!("--save-report-file {}", report.display()));
+    assert!(ok, "{out}");
+    assert!(!out.contains("bitx crashed") && !out.contains("panicked at"), "{out}");
+    let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    let api = r["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "teambit.semantics/schema:ExtractApi").unwrap_or_else(|| panic!("{r}"));
+    let warnings = api["components"][0]["warnings"].to_string();
+    assert!(warnings.contains("its API reader failed: injected fault: api-panic"), "{r}");
+    let log = fs::read_to_string(home.join(".bitx/logs/bitx.log")).unwrap();
+    assert!(log.contains("warning: a caught panic") && log.contains("injected fault: api-panic"), "{log}");
+    assert!(!log.contains("exit 101 (panic)"), "{log}");
+    let last_exit = log.lines().rev().find(|l| l.contains("exit ") && l.contains(" after ")).unwrap_or_default();
+    assert!(last_exit.contains("exit 0 after"), "{log}");
+    // (Ripple's lines: legacy's tasks, ExtractApi's warning on a line of its own)
+    let (ok, out) = run("--rebuild --legacy-output");
+    assert!(ok, "{out}");
+    assert!(out.contains("⚠ [Schema: ExtractApi]") && out.contains("injected fault: api-panic") && out.contains("total 3 tasks"), "{out}");
+}
+
 /// The default view: each env's steps (✓ native, ◐ ran but not legacy's yet, ○ skipped) and one verdict;
 /// `--save-report-file` writes every step and task as JSON; `--legacy-output` prints legacy's task lines.
 #[test]
@@ -247,7 +581,7 @@ fn exported_unbuilt_python_files(source: &str, lock: Option<&str>, files: &[(&st
     }
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/money@{head}"))
@@ -267,9 +601,122 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
+    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel", "teambit.semantics/schema:ExtractSchema", "teambit.semantics/schema:ExtractApi", "teambit.preview/preview:GeneratePreview"], "{data}");
     let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
+    // the wheel only: not the `.gitignore` `uv build` leaves beside it
+    let files = wheel["files"].as_array().unwrap();
+    assert!(!files.is_empty() && files.iter().all(|f| f["relativePath"].as_str().unwrap().ends_with(".whl")), "{wheel}");
     assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
+    // its API schema, recorded as legacy's ExtractSchema records it: what Bit Cloud's API reference reads
+    let schema = data["artifacts"].as_array().unwrap().iter().find(|a| a["task"]["id"] == "teambit.semantics/schema" && a["task"]["name"] == "ExtractSchema").unwrap_or_else(|| panic!("no schema artifact: {data}"));
+    assert_eq!((schema["name"].as_str(), schema["generatedBy"].as_str(), schema["files"][0]["relativePath"].as_str()), (Some("schema"), Some("teambit.semantics/schema"), Some("artifacts/schema.json")), "{schema}");
+    let api = cat(&h, &scope, &format!("cat-object {}", schema["files"][0]["file"].as_str().unwrap()));
+    assert_eq!(api["__schema"], "APISchema", "{api}");
+    assert_eq!(api["componentId"]["name"], "money", "{api}");
+    let fmt = &api["module"]["exports"][0];
+    assert_eq!((fmt["__schema"].as_str(), fmt["name"].as_str(), fmt["signature"].as_str()), (Some("FunctionLikeSchema"), Some("fmt"), Some("def fmt(amount: int) -> str")), "{api}");
+    assert_eq!(fmt["location"]["filePath"], "src/acme_money/__init__.py", "{api}");
+    // and bitx's own API model beside it, under its own task name (legacy reads the schema task's first file)
+    let model = data["artifacts"].as_array().unwrap().iter().find(|a| a["task"]["id"] == "teambit.semantics/schema" && a["task"]["name"] == "ExtractApi").unwrap_or_else(|| panic!("no api artifact: {data}"));
+    assert_eq!((model["name"].as_str(), model["files"][0]["relativePath"].as_str()), (Some("api"), Some("artifacts/api.json")), "{model}");
+    let model = cat(&h, &scope, &format!("cat-object {}", model["files"][0]["file"].as_str().unwrap()));
+    assert_eq!((model["format"].as_str(), model["language"].as_str()), (Some("bitx-api/1"), Some("python")), "{model}");
+    assert_eq!((model["items"][0]["name"].as_str(), model["items"][0]["kind"].as_str(), model["items"][0]["signature"].as_str()), (Some("fmt"), Some("function"), Some("fmt(amount: int): str")), "{model}");
+}
+
+/// The overview Bit Cloud shows of a Python component: its README as a static page - the `GeneratePreview` artifact
+/// the scope serves as its preview - with the `teambit.preview/preview` data that points the overview at it.
+#[test]
+fn sign_writes_a_python_projects_readme_as_its_overview() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let readme = "# acme-money\n\nMoney, **formatted**.\n\n![logo](docs/logo.png)\n\n## Usage\n\n```python\nfrom acme_money import fmt\nprint(fmt(5))\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<p onclick=\"x()\">hi<script>alert(1)</script></p>\n";
+    let (h, id) = exported_unbuilt_python_files("def fmt(amount: int) -> str:\n    return f\"${amount}\"\n", None, &[("money/README.md", readme), ("money/docs/logo.png", "PNG")]);
+    // the preview data is the version's own, exported with it (bit.cloud keeps a version's aspects as exported)
+    let exported = cat(&h, &h.ws, &format!("cat-component {id}"));
+    let at_export = exported["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.preview/preview").unwrap_or_else(|| panic!("no preview data at export: {exported}"));
+    assert_eq!(at_export["data"]["strategyName"], "env", "{at_export}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let preview = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.preview/preview").unwrap_or_else(|| panic!("no preview data: {v}"));
+    assert_eq!(preview["data"]["strategyName"], "env", "{preview}");
+    assert_eq!(preview["data"]["doesScaling"], true, "{preview}");
+    let data = builder_data(&v);
+    let artifact = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "preview").unwrap_or_else(|| panic!("no preview artifact: {data}"));
+    assert_eq!(artifact["task"], serde_json::json!({ "id": "teambit.preview/preview", "name": "GeneratePreview" }), "{artifact}");
+    assert_eq!(artifact["files"][0]["relativePath"], "artifacts/preview/index.html", "{artifact}");
+    let page = String::from_utf8(cat_raw(&h, &scope, artifact["files"][0]["file"].as_str().unwrap())).unwrap();
+    assert!(page.contains("Money, <strong>formatted</strong>.") && !page.contains("acme-money</h1>"), "{page}");
+    assert!(page.contains("<h2 id=\"usage\">") && page.contains("<span class=\"tok-k\">from</span>") && page.contains("<td>1</td>"), "{page}");
+    // the README's image inlined from the component's files; its HTML without the handler and script
+    assert!(page.contains("src=\"data:image/png;base64,UE5H\""), "{page}");
+    assert!(!page.contains("onclick") && !page.contains("alert(1)"), "{page}");
+    assert!(page.contains("type:'preview-size'") && page.contains("_DOM_LOADED_"), "{page}");
+}
+
+/// A JS component's version records no language overview data (that's a Python, Java or Rust component's own).
+#[test]
+fn a_js_components_version_records_no_language_overview_data() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.write("comp1/README.md", "# comp1\n\nA JS component.\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/comp1"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/comp1@{head}"));
+    let preview = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.preview/preview");
+    assert!(preview.is_none_or(|p| p["data"]["strategyName"] != "env"), "{preview:?}");
+}
+
+/// `tag --build` writes the same overview as the sign: the README page and the preview data.
+#[test]
+fn tag_build_writes_a_python_projects_readme_as_its_overview() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return str(amount)\n");
+    h.write("money/README.md", "# acme-money\n\nBuilt **locally**.\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    let (ok, out) = bitx(&h, &h.ws, "tag --build -m first");
+    assert!(ok, "{out}");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/money@{head}"));
+    let preview = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.preview/preview").unwrap_or_else(|| panic!("no preview data: {v}"));
+    assert_eq!(preview["data"]["strategyName"], "env", "{preview}");
+    let data = builder_data(&v);
+    let artifact = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "preview").unwrap_or_else(|| panic!("no preview artifact: {data}"));
+    let page = String::from_utf8(cat_raw(&h, &h.ws, artifact["files"][0]["file"].as_str().unwrap())).unwrap();
+    assert!(page.contains("Built <strong>locally</strong>."), "{page}");
+}
+
+/// A Python project with no README still gets a page: the overview says there's none.
+#[test]
+fn sign_writes_an_overview_without_a_readme() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_python();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    let data = builder_data(&v);
+    let artifact = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "preview").unwrap_or_else(|| panic!("no preview artifact: {data}"));
+    let page = String::from_utf8(cat_raw(&h, &scope, artifact["files"][0]["file"].as_str().unwrap())).unwrap();
+    assert!(page.contains("has no README.md"), "{page}");
 }
 
 /// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
@@ -288,6 +735,17 @@ fn sign_runs_only_the_tasks_asked_for() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "wheel"), "{data}");
+    // (the overview page is a task too: not asked for, not written - reported as skipped)
+    assert!(!data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview"), "{data}");
+    assert!(!data["pipeline"].as_array().unwrap().iter().any(|t| t["taskName"] == "GeneratePreview"), "{data}");
+    assert!(out.lines().any(|l| l.contains("○ preview") && l.contains("skipped · not among --tasks")), "{out}");
+    assert!(out.lines().any(|l| l.contains("○ test") && l.contains("skipped · not among --tasks")), "{out}");
+    for asked in ["GeneratePreview", "teambit.preview/preview:GeneratePreview", "teambit.preview/preview"] {
+        let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --rebuild --tasks python:install,{asked}"));
+        assert!(ok, "{asked}: {out}");
+        let data = builder_data(&version(&h, &scope, &id));
+        assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview"), "{asked}: {data}");
+    }
 }
 
 #[test]
@@ -363,7 +821,7 @@ fn exported_unbuilt_crates() -> (Helper, String) {
     h.bit("add core --main src/lib.rs");
     h.bit("add cli --main src/lib.rs");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/cli"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/cli@{head}"))
@@ -384,9 +842,115 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate"], "{data}");
+    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate", "teambit.semantics/schema:ExtractSchema", "teambit.semantics/schema:ExtractApi", "teambit.preview/preview:GeneratePreview"], "{data}");
     let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
+}
+
+/// A bare scope connected to the language round trip's remote (`remote`).
+fn signer_of_round_trip(h: &Helper) -> PathBuf {
+    let dir = h.root.join("signer");
+    fs::create_dir_all(&dir).unwrap();
+    let out = bitx(h, &dir, "init --bare signer");
+    assert!(out.0, "{}", out.1);
+    let p = dir.join("scope.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    let remote = crate::language_round_trip::R;
+    v["remotes"][remote] = Value::String(format!("file://{}", h.root.join(remote).display()));
+    fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    dir
+}
+
+/// The round trip's crates by `id@head`, as the remote has them.
+fn round_trip_crates(h: &Helper) -> Vec<String> {
+    let remote = crate::language_round_trip::R;
+    ["rg", "grep-searcher", "grep-matcher"]
+        .iter()
+        .map(|n| {
+            let comp = cat(h, &h.ws, &format!("cat-component {remote}/{n}"));
+            format!("{remote}/{n}@{}", comp["head"].as_str().unwrap_or_else(|| panic!("{comp}")))
+        })
+        .collect()
+}
+
+/// ripgrep's layout - its root crate is its workspace root, the members inherit from it - signed from a bare scope:
+/// the root crate a member of the generated workspace like the others (its [workspace] out, what it inherits written
+/// in), every crate built and tested.
+#[test]
+fn sign_builds_a_workspace_whose_root_is_a_crate_from_a_bare_scope() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = crate::language_round_trip::cargo_workspace();
+    let ids = round_trip_crates(&h);
+    let scope = signer_of_round_trip(&h);
+    let (ok, out) = bitx(&h, &scope, &format!("sign {} --save-locally", ids.join(" ")));
+    assert!(ok && !out.contains("multiple workspace roots"), "{out}");
+    for id in &ids {
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "succeed", "{id}\n{out}");
+        let data = builder_data(&v);
+        let test = data["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "test").unwrap_or_else(|| panic!("no test task: {data}"));
+        assert!(test["errors"].as_array().is_some_and(|e| e.is_empty()), "{id}: {test}");
+    }
+}
+
+/// A cargo step every crate shares failing (here cargo can't read its configuration): its error recorded on every
+/// crate, each failed - none failed without one.
+#[test]
+fn a_shared_cargo_failure_is_recorded_on_every_crate() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = crate::language_round_trip::cargo_workspace();
+    let ids = round_trip_crates(&h);
+    let scope = signer_of_round_trip(&h);
+    // (a configuration cargo reads in every folder below the scope - the build's - and can't parse)
+    fs::create_dir_all(scope.join(".cargo")).unwrap();
+    fs::write(scope.join(".cargo/config.toml"), "this is [not toml\n").unwrap();
+    let (_, out) = bitx(&h, &scope, &format!("sign {} --save-locally", ids.join(" ")));
+    for id in &ids {
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "failed", "{id}\n{out}");
+        let data = builder_data(&v);
+        let errors: Vec<String> = data["pipeline"].as_array().unwrap().iter().flat_map(|t| t["errors"].as_array().cloned().unwrap_or_default()).filter_map(|e| e.as_str().map(String::from)).collect();
+        assert!(errors.iter().any(|e| e.contains("cargo")), "{id}: no error recorded\n{data}\n{out}");
+    }
+}
+
+/// A crate snapped on a lane (its version a hash, no tag) builds from its version: its Cargo version is a snap's,
+/// `0.0.0-<hash>`, in its Cargo.toml and the Cargo.lock its graph lays out - never the hash, which Cargo refuses.
+#[test]
+fn sign_builds_a_crate_snapped_on_a_lane() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"cli\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\n\n[workspace.dependencies]\ncore = { path = \"core\", version = \"0.3.1\" }\n");
+    h.write("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition.workspace = true\n");
+    h.write("core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition.workspace = true\n\n[dependencies]\ncore = { workspace = true }\n");
+    h.write("cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::three(), 3); }\n}\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\ndependencies = [\n \"core\",\n]\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    h.bit("add core --main src/lib.rs");
+    h.bit("add cli --main src/lib.rs");
+    h.bit("lane create dev");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["cli"]["version"].as_str().unwrap().to_string();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/cli@{hash} --lane {R}/dev --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/cli@{hash}"));
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
+    assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(&format!("cli-0.0.0-{hash}.crate")), "{krate}");
 }
 
 #[test]
@@ -403,8 +967,11 @@ fn an_imported_crate_builds_in_the_importing_workspace() {
     assert!(out.contains("Cargo.toml") && out.contains("imported what they build with"), "{out}");
     let root = b.read("Cargo.toml");
     assert!(root.contains("[workspace]") && root.contains(&format!("{R}/cli")) && root.contains(&format!("{R}/core")), "{root}");
-    let cli = b.read(&format!("{R}/cli/Cargo.toml"));
-    assert!(cli.contains("path = \"../core\"") && cli.contains("edition = \"2021\"") && !cli.contains("workspace = true"), "{cli}");
+    // cli's own Cargo.toml, as exported: what it inherits comes from this workspace's root
+    assert_eq!(b.read(&format!("{R}/cli/Cargo.toml")), h.read("cli/Cargo.toml"));
+    assert!(root.contains("[workspace.package]\nedition = \"2021\"") && root.contains("[workspace.dependencies]\ncore = ") && root.contains(&format!("path = \"{R}/core\"")), "{root}");
+    let status = b.bit("status");
+    assert!(status.contains("clean"), "{status}");
     let built = std::process::Command::new("cargo").args(["test", "-q"]).current_dir(&b.ws).output().unwrap();
     assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
 }
@@ -423,7 +990,7 @@ fn an_imported_python_project_joins_the_importing_uv_workspace() {
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("add billing --main src/billing/__init__.py");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     // a consumer with its own uv workspace imports billing: acme-money comes along, both join its members
     let b = h.another_workspace("consumer", "acme.consumer");
     b.write("pyproject.toml", "[tool.uv.workspace]\nmembers = []\n");
@@ -463,7 +1030,7 @@ fn sign_installs_once_with_the_envs_peers_and_the_components_dependencies() {
     h.bit(&format!("env set comp1 {R}/my-env"));
     h.bit("install");
     h.bit("snap comp1 --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     let scope = signer(&h, "signer");
     let (_, out) = bitx(&h, &scope, &format!("sign {R}/comp1@{head} --partial --always-succeed --keep-workspace --log=info"));
@@ -525,6 +1092,13 @@ AspectExtension.dependencies = [AspectAspect, EnvsAspect, TypescriptAspect, Reac
 /// comp1 on the getter-API aspect env (`ci.envs/aspect-env@0.0.1`, from the case's registry), snapped without its
 /// build and exported.
 fn on_getter_env() -> (Helper, String, NpmRegistry) {
+    let (h, mut ids, reg) = on_getter_env_with(&[("comp1", None)]);
+    (h, ids.remove(0), reg)
+}
+
+/// Components on the getter-API aspect env (see [`on_getter_env`]), each with its spec file (`<name>.spec.js`) when
+/// it has one: (the case, their `id@hash`es, the registry).
+fn on_getter_env_with(components: &[(&str, Option<&str>)]) -> (Helper, Vec<String>, NpmRegistry) {
     let h = Helper::with_remote(R);
     let reg = h.npm_registry(&["@ci"]);
     let env = Package::new("@ci/envs.aspect-env", "0.0.1")
@@ -534,28 +1108,40 @@ fn on_getter_env() -> (Helper, String, NpmRegistry) {
         .file("dist/aspect.env.js", GETTER_ENV_CLASS)
         .file("dist/aspect.main.runtime.js", GETTER_ENV_MAIN);
     reg.publish(&h, &env);
-    h.write("comp1/index.ts", "export const answer: number = 42;\n");
-    h.bit("add comp1");
+    for (name, spec) in components {
+        h.write(&format!("{name}/index.ts"), "export const answer: number = 42;\n");
+        if let Some(spec) = spec {
+            h.write(&format!("{name}/{name}.spec.js"), spec);
+        }
+        h.bit(&format!("add {name}"));
+    }
     h.bit("install @ci/envs.aspect-env@0.0.1");
-    h.bit("env set comp1 ci.envs/aspect-env@0.0.1");
+    for (name, _) in components {
+        h.bit(&format!("env set {name} ci.envs/aspect-env@0.0.1"));
+    }
     h.bit("snap --skip-build -m first");
-    h.bit("export");
-    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
-    (h, format!("{R}/comp1@{head}"), reg)
+    export_without_envs(&h);
+    let ids = components.iter().map(|(name, _)| format!("{R}/{name}@{}", cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"].as_str().unwrap())).collect();
+    (h, ids, reg)
 }
 
 /// The getter-API env's pipeline is read (the React env's TypeScript compile and Jest, as Bit 2.2.164 builds it), not
 /// refused with "this.react.getBuildPipe is not a function"; what's left is the preview, which bitx doesn't build for
-/// an aspect-based env yet. The refusal is printed once, under `--log` too.
+/// an aspect-based env yet - so the component is built through Bit's runtime, which can't load this env (its scope,
+/// `ci.envs`, is nowhere: the env is only a package on the case's registry). That error is printed once, under `--log`
+/// too, naming what sent the component there, and the Version keeps no build.
 #[test]
 fn a_getter_api_aspect_envs_pipeline_is_read_and_the_refusal_printed_once() {
     let (h, id, _reg) = on_getter_env();
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --log=info"));
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --log=info --save-locally"));
     assert!(!ok, "{out}");
     assert!(!out.contains("can't be read") && !out.contains("getBuildPipe"), "the env's pipeline isn't read:\n{out}");
     assert!(out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
-    assert_eq!(out.lines().filter(|l| l.starts_with("error: bitx sign can't build")).count(), 1, "the error is printed once:\n{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("error: bitx sign builds these components through Bit's runtime")).count(), 1, "the error is printed once:\n{out}");
+    let v = version(&h, &scope, &id);
+    assert_ne!(v["buildStatus"], "succeed", "{v}");
+    assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
     // --partial runs the env's pipeline: its tester is the React env's Jest
     let report = h.root.join("report.json");
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --save-report-file {}", report.display()));
@@ -584,7 +1170,7 @@ fn report_dir_writes_a_report_per_component() {
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("add ledger --main src/acme_ledger/__init__.py");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = |name: &str| cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"].as_str().unwrap().to_string();
     let (money, ledger) = (format!("{R}/money@{}", head("money")), format!("{R}/ledger@{}", head("ledger")));
     let scope = signer(&h, "signer");
@@ -653,4 +1239,447 @@ fn ripples_config_keys_place_the_build_and_the_store() {
     assert!(ok, "{out}");
     let g: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
     assert_eq!(g["bitx Package Store"], store.display().to_string(), "{g}");
+}
+
+fn tool_available(tool: &str) -> bool {
+    std::process::Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// A Maven build of two modules (`billing` uses `money`), under a parent pom; tagged and exported unbuilt.
+fn exported_unbuilt_maven() -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    let props = "<properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>";
+    h.write("pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging>{props}<modules><module>money</module><module>billing</module></modules><dependencyManagement><dependencies><dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.10.2</version></dependency></dependencies></dependencyManagement><build><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin></plugins></build></project>\n"));
+    h.write("money/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent><artifactId>money</artifactId><version>2.1.0</version></project>\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents / 100 + \".\" + String.format(\"%02d\", cents % 100); }\n}\n");
+    h.write("billing/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent><artifactId>billing</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.acme</groupId><artifactId>money</artifactId><version>2.1.0</version></dependency><dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency></dependencies></project>\n");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return Money.format(cents); }\n}\n");
+    h.write("billing/src/test/java/com/acme/billing/InvoiceTest.java", "package com.acme.billing;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass InvoiceTest {\n  @Test\n  void formats() { assertEquals(\"$9.50\", Invoice.total(950)); }\n}\n");
+    h.bit("add money");
+    h.bit("add billing");
+    h.bit("tag --skip-build -m first");
+    export_without_envs(&h);
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/billing"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/billing@{head}"))
+}
+
+/// A Maven build whose modules take their version from the parent pom (1.0.0), billing depending on money at
+/// `${project.version}`: tagged (0.0.1 each, a `.bitmap` workspace) and exported unbuilt.
+fn exported_inheriting_maven() -> Helper {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    let props = "<properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>";
+    let parent = "<parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent>";
+    h.write("pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging>{props}<modules><module>money</module><module>billing</module></modules></project>\n"));
+    h.write("money/pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>{parent}<artifactId>money</artifactId></project>\n"));
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents / 100; }\n}\n");
+    h.write("billing/pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>{parent}<artifactId>billing</artifactId><dependencies><dependency><groupId>com.acme</groupId><artifactId>money</artifactId><version>${{project.version}}</version></dependency></dependencies></project>\n"));
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return Money.format(cents); }\n}\n");
+    h.bit("add money");
+    h.bit("add billing");
+    h.bit("tag --skip-build -m first");
+    export_without_envs(&h);
+    h
+}
+
+/// The jar files of a version's `jar` artifact.
+fn jar_files(v: &Value) -> Vec<String> {
+    let data = builder_data(v);
+    data["artifacts"].as_array().into_iter().flatten().filter(|a| a["name"] == "jar").flat_map(|a| a["files"].as_array().cloned().unwrap_or_default()).filter_map(|f| f["relativePath"].as_str().map(String::from)).collect()
+}
+
+/// A module that takes its version from its parent pom builds a jar of its own tagged version - in sign and in a local
+/// `--build`, tagged with its sibling or apart from it - its poms rewritten only in the build's copy.
+#[test]
+fn maven_jars_carry_the_tagged_version_of_a_module_inheriting_its_parents() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = exported_inheriting_maven();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/billing@0.0.1 --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/billing@0.0.1"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.1.jar".to_string()], "{out}");
+    // billing alone moves on (a partial move: money and the parent stay)
+    let pom = h.read("billing/pom.xml");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"total \" + Money.format(cents); }\n}\n");
+    let out = h.bit("tag billing -m second --build");
+    assert_eq!(h.read("billing/pom.xml"), pom, "the workspace's pom stays:\n{out}");
+    assert!(!h.path(".bitx-core-build/java-tree-0").exists(), "the build's copy is removed:\n{out}");
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/billing@0.0.2"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.2.jar".to_string()], "{out}");
+    export_without_envs(&h);
+    let scope = signer(&h, "signer2");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/billing@0.0.2 --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/billing@0.0.2"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.2.jar".to_string()], "{out}");
+}
+
+/// A Maven module snapped on a lane whose reactor sibling it depends on isn't on it: sign lays the sibling out at its
+/// main version, and Maven's reactor builds them together.
+#[test]
+fn sign_builds_a_maven_module_on_a_lane_with_a_sibling_from_main() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = exported_inheriting_maven();
+    h.bit("lane create dev");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"lane \" + Money.format(cents); }\n}\n");
+    h.bit("snap --skip-build -m change");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["billing"]["version"].as_str().unwrap().to_string();
+    assert!(!hash.contains('.'), "billing is snapped on the lane: {map}");
+    let scope = signer(&h, "signer");
+    let id = format!("{R}/billing@{hash}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --lane {R}/dev --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    assert_eq!(jar_files(&v).len(), 1, "{out}");
+}
+
+#[test]
+fn sign_builds_a_maven_module_from_its_version_without_the_repository() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_maven();
+    // only billing: money (its dependency) and the parent pom come from the scope
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let jar = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "jar").unwrap_or_else(|| panic!("no jar artifact: {data}"));
+    assert!(jar["files"].as_array().unwrap().iter().any(|f| f["relativePath"].as_str().unwrap().ends_with(".jar")), "{jar}");
+}
+
+/// A Gradle (Kotlin DSL) build of the same two modules; tagged and exported unbuilt.
+fn exported_unbuilt_gradle() -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    h.write("settings.gradle.kts", "rootProject.name = \"shop\"\ninclude(\"money\", \"billing\")\n");
+    h.write("build.gradle.kts", "subprojects {\n  apply(plugin = \"java-library\")\n  group = \"com.acme\"\n  repositories { mavenCentral() }\n  extensions.configure<JavaPluginExtension> { toolchain { languageVersion.set(JavaLanguageVersion.of(17)) } }\n}\n");
+    h.write("money/build.gradle.kts", "version = \"2.1.0\"\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents / 100; }\n}\n");
+    h.write("billing/build.gradle.kts", "version = \"1.0.0\"\n\ndependencies {\n  \"implementation\"(project(\":money\"))\n}\n");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return Money.format(cents); }\n}\n");
+    h.bit("add money");
+    h.bit("add billing");
+    h.bit("tag --skip-build -m first");
+    export_without_envs(&h);
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/billing"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/billing@{head}"))
+}
+
+#[test]
+fn sign_builds_a_gradle_project_from_its_version_without_the_repository() {
+    if !tool_available("gradle") {
+        eprintln!("skipped: no gradle on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_gradle();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "jar"), "{data}");
+}
+
+/// A Gradle project snapped on a lane whose project dependency isn't on it (billing changed, money only on main), in a
+/// build whose root script names another project (tax): sign lays both out at their main versions under the settings,
+/// so Gradle finds `:money` and `:tax`.
+#[test]
+fn sign_builds_a_gradle_project_on_a_lane_with_a_dependency_from_main() {
+    if !tool_available("gradle") {
+        eprintln!("skipped: no gradle on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_gradle();
+    // (a project only the root build script names: Gradle needs it there to configure the build)
+    h.write("settings.gradle.kts", "rootProject.name = \"shop\"\ninclude(\"money\", \"billing\", \"tax\")\n");
+    let root = h.read("build.gradle.kts");
+    h.write("build.gradle.kts", &format!("{root}\nproject(\":tax\") {{\n  group = \"com.acme.tax\"\n}}\n"));
+    h.write("tax/build.gradle.kts", "version = \"0.1.0\"\n");
+    h.write("tax/src/main/java/com/acme/tax/Tax.java", "package com.acme.tax;\n\npublic final class Tax {\n  public static long of(long cents) { return cents / 10; }\n}\n");
+    h.bit("add tax");
+    h.bit("tag --skip-build -m tax");
+    export_without_envs(&h);
+    h.bit("lane create dev");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"total \" + Money.format(cents); }\n}\n");
+    h.bit("snap --skip-build -m change");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["billing"]["version"].as_str().unwrap().to_string();
+    assert!(!hash.contains('.'), "billing is snapped on the lane: {map}");
+    let scope = signer(&h, "signer");
+    let id = format!("{R}/billing@{hash}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --lane {R}/dev --save-locally"));
+    assert!(ok && !out.contains("could not be found"), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+}
+
+/// A local `--build` collects the jars its build makes, not one an earlier build left in build/libs.
+#[test]
+fn a_local_build_stores_only_the_jars_it_built() {
+    if !tool_available("gradle") {
+        eprintln!("skipped: no gradle on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_gradle();
+    h.write("money/build/libs/money-2.0.0-SNAPSHOT.jar", "stale");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"USD \" + cents / 100; }\n}\n");
+    let out = h.bit("tag -m second --build");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/money@{}", comp["head"].as_str().unwrap()));
+    let data = builder_data(&v);
+    let jar = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "jar").unwrap_or_else(|| panic!("no jar artifact: {data}\n{out}"));
+    let files: Vec<&str> = jar["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+    assert!(files.len() == 1 && !files[0].contains("SNAPSHOT"), "{files:?}\n{out}");
+}
+
+#[test]
+fn an_imported_maven_module_joins_the_importing_build() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_maven();
+    // another workspace imports only billing: money comes along, both become modules of its build
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let ws = b.read("workspace.jsonc");
+    b.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    let out = b.bit(&format!("import {R}/billing -x"));
+    assert!(b.path("pom.xml").exists(), "no aggregator pom:\n{out}");
+    let root = b.read("pom.xml");
+    assert!(root.contains(&format!("<module>{R}/billing</module>")) && root.contains(&format!("<module>{R}/money</module>")), "{root}\n{out}");
+    let built = std::process::Command::new("mvn").args(["-q", "-B", "test"]).current_dir(&b.ws).output().unwrap();
+    assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+}
+
+/// A manifest-mode Maven repository whose root holds what its modules build with besides the poms (here a resource
+/// folder `shared/` the module packages, as apache/maven's modules read `src/mdo`): the root is the workspace-root
+/// component, a module's version records it, and sign lays it out under the module.
+#[test]
+fn sign_lays_out_the_workspace_root_component_a_maven_module_builds_with() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    h.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging><properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties><modules><module>money</module></modules></project>\n");
+    h.write("shared/currencies.txt", "USD\nEUR\n");
+    h.write("money/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent><artifactId>money</artifactId><version>2.1.0</version><build><resources><resource><directory>${project.basedir}/../shared</directory></resource></resources></build></project>\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents; }\n}\n");
+    h.bit("tag --skip-build -m first");
+    let lock = h.read("bit.lock");
+    assert!(lock.contains("\".\": {") && lock.contains(&format!("{R}/shop")), "the root is the workspace-root component:\n{lock}");
+    let out = Command::new(bin()).current_dir(&h.ws).args(["export"]).env("HOME", h.root.join("home")).env("CI", "1").env("BITX_EXPORT_BITX_ENVS", "1").envs(toolchain_env()).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let id = format!("{R}/money@{}", comp["head"].as_str().unwrap());
+    let scope = signer(&h, "signer");
+    let run = Command::new(bin()).current_dir(&scope).args(format!("sign {id} --save-locally --tasks install,compile,build").split_whitespace()).env("HOME", h.root.join("home")).env("CI", "1").env("BITX_SIGN_KEEP", "1").envs(toolchain_env()).output().unwrap();
+    let out = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr)));
+    assert!(run.status.success(), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    // the root's files laid out under the module, and what the module took from them in its build
+    let kept = out.lines().find_map(|l| l.split_once("the build's workspace: ").map(|(_, p)| PathBuf::from(p.trim()))).unwrap_or_else(|| panic!("{out}"));
+    assert!(kept.join("repo/shared/currencies.txt").is_file(), "{out}");
+    assert!(kept.join("repo/money/target/classes/currencies.txt").is_file(), "{out}");
+    assert!(!kept.join("repo/bit.lock").exists() && !kept.join("repo/workspace.jsonc").exists(), "bitx's own files aren't the build's");
+}
+
+/// The tester's results a build recorded (`aspectsData` `teambit.defender/tester`, what Bit Cloud's Tests tab reads).
+fn recorded_tests(data: &Value) -> Value {
+    data["aspectsData"].as_array().into_iter().flatten().find(|a| a["aspectId"] == "teambit.defender/tester").map(|a| a["data"]["tests"].clone()).unwrap_or_else(|| panic!("no tester aspectsData: {data}"))
+}
+
+/// The build's JUnit artifact (legacy's `artifacts/__bit_junit.xml`), read from the scope.
+fn junit_artifact(h: &Helper, scope: &Path, data: &Value) -> String {
+    let art = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "junit").unwrap_or_else(|| panic!("no junit artifact: {data}"));
+    assert_eq!(art["files"][0]["relativePath"], "artifacts/__bit_junit.xml", "{art}");
+    let (ok, out) = bitx(h, scope, &format!("cat-object {} --scope {}", art["files"][0]["file"].as_str().unwrap(), scope.display()));
+    assert!(ok, "{out}");
+    out
+}
+
+#[test]
+fn sign_records_a_python_projects_test_results() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[project.optional-dependencies]\ndev = [\"pytest\"]\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n");
+    h.write("money/tests/test_fmt.py", "import pytest\nfrom acme_money import fmt\n\n\ndef test_formats():\n    assert fmt(5) == \"$5\"\n\n\ndef test_wrong():\n    assert fmt(5) == \"5\", \"no dollar\"\n\n\n@pytest.mark.skip(reason=\"later\")\ndef test_later():\n    pass\n\n\nclass TestCents:\n    def test_zero(self):\n        assert fmt(0) == \"$0\"\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let id = format!("{R}/money@{}", comp["head"].as_str().unwrap());
+    let scope = signer(&h, "signer");
+    // (a failing test fails the build; its results are recorded all the same)
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --always-succeed"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let tests = recorded_tests(&data);
+    assert_eq!(tests["success"], false, "{tests}");
+    assert!(tests["start"].as_u64().is_some(), "{tests}");
+    let files = tests["testFiles"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{tests}");
+    let f = &files[0];
+    assert_eq!(f["file"], "tests/test_fmt.py", "{tests}");
+    assert_eq!((f["pass"].as_u64(), f["failed"].as_u64(), f["pending"].as_u64()), (Some(2), Some(1), Some(1)), "{tests}");
+    let t = |name: &str| f["tests"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap_or_else(|| panic!("no {name}: {tests}"));
+    assert_eq!(t("test_formats")["status"], "passed");
+    assert!(t("test_formats")["duration"].is_number(), "{tests}");
+    assert_eq!(t("test_later")["status"], "skipped");
+    assert_eq!(t("test_zero")["ancestor"], serde_json::json!(["TestCents"]));
+    assert_eq!(t("test_wrong")["status"], "failed");
+    assert!(t("test_wrong")["error"].as_str().unwrap().contains("no dollar"), "{tests}");
+    let xml = junit_artifact(&h, &scope, &data);
+    assert!(xml.contains(&format!("<testsuite name=\"{R}/money@")) && xml.contains("name=\"test_wrong\"") && xml.contains("<failure message="), "{xml}");
+}
+
+#[test]
+fn sign_records_a_crates_test_results() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_crates();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    // (cargo's test output still shown)
+    assert!(out.contains("test tests::adds ... ok"), "{out}");
+    let v = version(&h, &scope, &id);
+    let data = builder_data(&v);
+    let tests = recorded_tests(&data);
+    assert_eq!(tests["success"], true, "{tests}");
+    let lib = tests["testFiles"].as_array().unwrap().iter().find(|f| f["file"] == "src/lib.rs").cloned().unwrap_or_else(|| panic!("{tests}"));
+    assert_eq!(lib["tests"][0], serde_json::json!({ "ancestor": ["tests"], "name": "adds", "status": "passed" }), "{tests}");
+    assert_eq!(lib["pass"], 1);
+    let xml = junit_artifact(&h, &scope, &data);
+    assert!(xml.contains("<testcase classname=\"src/lib.rs\" name=\"adds\"/>"), "{xml}");
+}
+
+#[test]
+fn sign_records_a_maven_modules_test_results() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_maven();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    let data = builder_data(&v);
+    let tests = recorded_tests(&data);
+    assert_eq!(tests["success"], true, "{tests}");
+    let files = tests["testFiles"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{tests}");
+    assert_eq!(files[0]["file"], "src/test/java/com/acme/billing/InvoiceTest.java", "{tests}");
+    assert_eq!(files[0]["tests"][0]["name"], "formats", "{tests}");
+    assert_eq!(files[0]["tests"][0]["status"], "passed", "{tests}");
+    assert_eq!(files[0]["pass"], 1);
+    junit_artifact(&h, &scope, &data);
+}
+
+/// The root project of a web framework's layout (its testpaths; example apps under it, projects of their own whose
+/// conftest imports their own package): its build runs and records only what its own pytest runs.
+#[test]
+fn sign_records_only_the_tests_the_projects_own_pytest_runs() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\"],", 1));
+    h.write("pyproject.toml", "[project]\nname = \"webby\"\nversion = \"1.0.0\"\n\n[project.optional-dependencies]\ndev = [\"pytest\"]\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.setuptools.packages.find]\nwhere = [\"src\"]\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n");
+    h.write("src/webby/__init__.py", "def hello() -> str:\n    return 'hi'\n");
+    h.write("tests/test_app.py", "from webby import hello\n\n\ndef test_hello():\n    assert hello() == 'hi'\n");
+    h.write("examples/js/pyproject.toml", "[project]\nname = \"js-example\"\nversion = \"0.1.0\"\n");
+    h.write("examples/js/js_example/__init__.py", "");
+    h.write("examples/js/tests/conftest.py", "import js_example\n");
+    h.write("examples/js/tests/test_js.py", "def test_js():\n    assert True\n");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/webby"));
+    let id = format!("{R}/webby@{}", comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")));
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let tests = recorded_tests(&builder_data(&v));
+    let files: Vec<&str> = tests["testFiles"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap()).collect();
+    assert_eq!(files, vec!["tests/test_app.py"], "{tests}");
+    assert_eq!(tests["success"], true, "{tests}");
+}
+
+/// A project requiring another Python than the machine's default: the build's venv is made with one that has it -
+/// installed, compiled and tested on it.
+#[test]
+fn sign_builds_a_python_project_on_the_python_it_requires() {
+    let Some((other, _)) = other_python() else {
+        eprintln!("skipped: only one Python on this machine");
+        return;
+    };
+    let (major, minor) = other.split_once('.').unwrap();
+    let pyproject = format!("[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\nrequires-python = \"=={other}.*,<4.0\"\n\n[project.optional-dependencies]\ndev = [\"pytest\"]\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    let test = format!("import sys\n\n\ndef test_runs_on_the_required_python():\n    assert sys.version_info[:2] == ({major}, {minor})\n");
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\"],", 1));
+    h.write("money/pyproject.toml", &pyproject);
+    h.write("money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n");
+    h.write("money/tests/test_version.py", &test);
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let id = format!("{R}/money@{}", comp["head"].as_str().unwrap());
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let tests = recorded_tests(&builder_data(&v));
+    assert_eq!(tests["success"], true, "{tests}");
+    assert_eq!(tests["testFiles"][0]["pass"], 1, "{tests}");
 }

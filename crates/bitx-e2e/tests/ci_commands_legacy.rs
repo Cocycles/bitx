@@ -1360,6 +1360,35 @@ fn new_comps_lane_deletes_the_remote_lane() {
     assert!(remote_lane_names(&h).is_empty(), "{}", remote_lanes(&h));
 }
 
+/// bit ci merge of components created on a lane whose env was set in .bitmap after the lane snap › should tag them
+/// on main with the .bitmap env, not the lane snap's (resetting them to new must keep their .bitmap config).
+#[test]
+fn new_comps_lane_keeps_the_bitmap_env_set_after_the_snap() {
+    let h = Helper::with_remote(R);
+    setup_git_remote(&h);
+    h.write(".gitignore", "node_modules/\n.bit/\n");
+    git(&h, &["add", "."]);
+    git(&h, &["commit", "-q", "-m", "initial commit"]);
+    let branch = git(&h, &["branch", "--show-current"]);
+    git(&h, &["push", "-q", "-u", "origin", &branch]);
+    h.bit("lane create new-comps-lane");
+    h.populate_in(R, 1);
+    h.bit("snap -m snap-message");
+    h.bit("export");
+    // the env set after the snap lives only in .bitmap; the lane snap still has the default env
+    h.bit("env set comp1 teambit.harmony/aspect");
+    git(&h, &["checkout", "-q", "-b", "feature/new-comps"]);
+    git(&h, &["add", "."]);
+    git(&h, &["commit", "-q", "-m", "feat: comp1 on the lane, env set"]);
+    git(&h, &["checkout", "-q", &branch]);
+    git(&h, &["merge", "-q", "feature/new-comps"]);
+    let out = h.run("ci merge --message \"merge new lane components\"");
+    assert!(out.ok, "{}", out.out);
+
+    let env = aspect_config(&h, &format!("{R}/comp1"), "teambit.envs/envs");
+    assert_eq!(env["config"]["env"], "teambit.harmony/aspect", "{env}");
+}
+
 // ---------------------------------------------------------------- cross-scope lane with a foreign new component
 
 /// bit ci merge of a cross-scope lane carrying a NEW component of another scope › should tag and export only the

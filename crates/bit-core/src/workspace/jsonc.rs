@@ -73,6 +73,118 @@ pub fn strip(src: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// `src` laid out as Prettier and oxfmt lay out a `.jsonc` file with their default options, comments and line
+/// breaks kept: a trailing comma after the last member of a multi-line object or array, `, ` and `: ` between inline
+/// values, a space between a block comment and what follows it on its line, and a block comment's `*` lines aligned
+/// under its opening `/*`. For the workspace.jsonc init writes into an existing repository, whose own format check
+/// (`prettier --check .`, `oxfmt --check .`, often in its test script) would otherwise fail on it.
+pub fn formatter_style(src: &str) -> String {
+    #[derive(PartialEq)]
+    enum Last {
+        Open,
+        Value,
+        Comma,
+        Comment,
+    }
+    let b = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() + 64);
+    let mut last = Last::Open;
+    // where in `out` the last value ended (a trailing comma goes there)
+    let mut value_end = 0;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                i = (i + 1).min(b.len());
+                out.extend_from_slice(&b[start..i]);
+                last = Last::Value;
+                value_end = out.len();
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                let start = i;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                out.extend_from_slice(&b[start..i]);
+                last = Last::Comment;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                // its `*` lines one column right of the `/` that opens it
+                let column = out.iter().rev().take_while(|&&c| c != b'\n').count();
+                let text = String::from_utf8_lossy(&b[start..i]);
+                let mut lines = text.split('\n');
+                let first = lines.next().unwrap_or_default().to_string();
+                let rest: Vec<&str> = lines.collect();
+                let aligned = if rest.iter().all(|l| l.trim_start().starts_with('*')) {
+                    rest.iter().map(|l| format!("{}{}", " ".repeat(column + 1), l.trim_start())).collect::<Vec<_>>()
+                } else {
+                    rest.iter().map(|l| l.to_string()).collect()
+                };
+                out.extend_from_slice(first.as_bytes());
+                for l in aligned {
+                    out.push(b'\n');
+                    out.extend_from_slice(l.as_bytes());
+                }
+                if b.get(i).is_some_and(|c| !c.is_ascii_whitespace()) {
+                    out.push(b' ');
+                }
+                last = Last::Comment;
+            }
+            c @ (b'}' | b']') => {
+                // a closer on its own line: a comma after the last value before it
+                let own_line = out.iter().rev().take_while(|&&c| c != b'\n').all(|c| c.is_ascii_whitespace())
+                    && out.iter().any(|&c| c == b'\n');
+                if own_line && last == Last::Value {
+                    out.insert(value_end, b',');
+                }
+                out.push(c);
+                i += 1;
+                last = Last::Value;
+                value_end = out.len();
+            }
+            c @ (b'{' | b'[') => {
+                out.push(c);
+                i += 1;
+                last = Last::Open;
+            }
+            c @ (b',' | b':') => {
+                out.push(c);
+                i += 1;
+                if b.get(i).is_some_and(|n| !n.is_ascii_whitespace()) {
+                    out.push(b' ');
+                }
+                if c == b',' {
+                    last = Last::Comma;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+                // the end of a number, true, false or null
+                if !c.is_ascii_whitespace() {
+                    last = Last::Value;
+                    value_end = out.len();
+                }
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 /// `src` with the string at `path` set to `value`: an existing value replaced, a missing key (and the objects
 /// leading to it) added after the object's last member. Everything else - comments, order, formatting -
 /// stays as written.
@@ -404,5 +516,19 @@ mod tests {
         let v = super::parse("/* a */ {\n // b\n \"x\": \"// not a comment\", \"y\": [1,2,],\n}").unwrap();
         assert_eq!(v["x"], "// not a comment");
         assert_eq!(v["y"].as_array().unwrap().len(), 2);
+    }
+
+    /// Prettier's and oxfmt's default `.jsonc` layout (their output for this input, checked with prettier 3.10 and
+    /// oxfmt 0.83): trailing commas on multi-line objects and arrays (not inline ones, not after a comment), `, `
+    /// between inline values, a space after a block comment, its `*` lines aligned; strings and comments untouched.
+    #[test]
+    fn formatter_style_lays_out_as_prettier_and_oxfmt() {
+        let src = "/**\n * top\n **/{\n  \"a\": {\n    \"x\": [\"p\",\"q\"],\n    \"s\": \"a,b:{c}]\",\n    \"n\": 1\n  },\n  /**\n  * misaligned\n  **/\n  \"envs\": [\n    // \"commented\",\n    // \"out\"\n  ],\n  \"e\": {},\n  \"t\": true\n}\n";
+        let want = "/**\n * top\n **/ {\n  \"a\": {\n    \"x\": [\"p\", \"q\"],\n    \"s\": \"a,b:{c}]\",\n    \"n\": 1,\n  },\n  /**\n   * misaligned\n   **/\n  \"envs\": [\n    // \"commented\",\n    // \"out\"\n  ],\n  \"e\": {},\n  \"t\": true,\n}\n";
+        let out = super::formatter_style(src);
+        assert_eq!(out, want);
+        // stable, and the same data
+        assert_eq!(super::formatter_style(&out), out);
+        assert_eq!(super::parse(&out).unwrap(), super::parse(src).unwrap());
     }
 }

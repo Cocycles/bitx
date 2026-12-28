@@ -294,6 +294,9 @@ pub const CORE_ENVS: &[&str] = &[
     "teambit.harmony/empty-env",
 ];
 
+/// Bit's empty env (2.2.164 on): no compiler, tester, preview nor dependency policy - bitx's env crates are on it.
+pub const EMPTY_ENV: &str = "teambit.harmony/empty-env";
+
 pub fn is_core_env(id: &str) -> bool {
     let bare = id.split('@').next().unwrap_or(id);
     CORE_ENVS.contains(&bare) || is_bitx_env(bare)

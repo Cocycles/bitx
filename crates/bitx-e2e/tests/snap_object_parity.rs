@@ -540,6 +540,12 @@ fn comp1_on_full_env(runtime: bool) -> (Value, Value, Value) {
         unlink(&nm.join("@teambit/bit"));
         let _ = fs::remove_file(nm.join(".bitx-core-aspects-pending"));
     }
+    // (my-env's Version stores its answer from the tag: not read here - the snaps ask my-env through Bit's runtime, or
+    // load it natively, which is what this compares)
+    let snap = |h: &Helper, args: &str| {
+        let r = h.run_with(&format!("snap --skip-build -m validation {args}"), &[("BITX_STORED_ENV_DATA", "off")]);
+        assert!(r.ok, "{}", r.out);
+    };
     snap(&h, "comp1");
     let first = version_of(&h, "comp1");
     edit_current_version(&h, "comp1", |v| {

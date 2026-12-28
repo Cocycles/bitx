@@ -1282,7 +1282,7 @@ fn counts(tasks: &[crate::local_build::TaskRun]) -> (usize, usize, usize) {
 pub fn by_env(tasks: &[crate::local_build::TaskRun]) -> Vec<(String, Vec<&crate::local_build::TaskRun>)> {
     let mut envs: Vec<(String, Vec<&crate::local_build::TaskRun>)> = Vec::new();
     for t in tasks {
-        let env = t.env.clone().unwrap_or_else(|| "(no env)".into());
+        let env = t.group();
         match envs.iter_mut().find(|(e, _)| *e == env) {
             Some((_, mine)) => mine.push(t),
             None => envs.push((env, vec![t])),

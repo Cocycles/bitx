@@ -277,6 +277,12 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
     if !manifest_mode && !legacy_creation && !had_bitmap {
         ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace", "componentPackageJson"], &json!(true))?;
     }
+    // a repository's own format check (`prettier --check .`, `oxfmt --check .`, often part of its test script) reads
+    // the workspace.jsonc init adds to it: laid out as those tools lay it out by default, it passes (h3's test script
+    // failed on it). A .bitmap workspace keeps legacy's layout.
+    if manifest_mode {
+        ws_jsonc = super::jsonc::formatter_style(&ws_jsonc);
+    }
     fs::write(dir.join(WORKSPACE_JSONC), ws_jsonc)?;
     if !manifest_mode {
         if !dir.join(BITMAP).exists() {

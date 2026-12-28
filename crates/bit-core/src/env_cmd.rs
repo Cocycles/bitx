@@ -87,6 +87,15 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
     if let Some(e) = bitmap.entries.iter().find(|e| e.id() == id || e.id().to_string() == bare).or_else(|| bitmap.entries.iter().find(|e| id.scope.is_empty() && e.id().name == bare)) {
         return Ok(e.id().to_string());
     }
+    // one of bitx's envs: at the version given, else this bitx's - as a new component records it (a bare id names no
+    // version its scope can be checked for)
+    if crate::env_policy::is_bitx_env(&bare) {
+        return Ok(match (version, crate::core_envs::descriptor_of(&bare)) {
+            (Some(v), _) => format!("{bare}@{v}"),
+            (None, Some(d)) => d.id_at_version(),
+            (None, None) => bail!("\"{bare}\" isn't one of bitx's envs: {}", crate::core_envs::all().iter().map(|e| crate::core_envs::descriptor(e.toolchain()).id).collect::<Vec<_>>().join(", ")),
+        });
+    }
     if crate::env_policy::is_core_env(&bare) {
         return Ok(bare);
     }
@@ -105,6 +114,9 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
     crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(&id)).map_err(|e| anyhow!("finding {bare} on its scope: {e:#}"))?;
     let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("unable to find {bare} in the workspace or on its scope"))?;
     let head = m.head().ok_or_else(|| anyhow!("{bare} has no versions on main"))?;
+    // (Bit's runtime loads the env at this version from the local scope, its files with it: a Version an older bitx
+    // left there without them gets them now)
+    let _ = crate::checkout::fetch_version(&repo, remote, &id, &head);
     Ok(format!("{bare}@{}", m.tag_of(&head).unwrap_or(head)))
 }
 

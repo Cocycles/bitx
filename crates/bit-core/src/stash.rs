@@ -112,7 +112,7 @@ pub fn save(ws: &Workspace, remote: &crate::remote::Remote, pattern: Option<&str
         }
         v["log"] = log;
         let hash = crate::hash::random_hash();
-        objects.push(RawObject::json(ObjectType::Version, hash.clone(), &v)?);
+        objects.push(RawObject::json_unchecked(ObjectType::Version, hash.clone(), &v)?);
         comps_data.push(json!({ "id": { "scope": st.id.scope, "name": st.id.name }, "hash": hash, "bitmapEntry": entry.value, "isNew": false }));
         targets.push((st.id.clone(), parent.clone(), parent));
         stashed.push(st.id.clone());
@@ -146,7 +146,7 @@ pub fn save(ws: &Workspace, remote: &crate::remote::Remote, pattern: Option<&str
             }
             v["log"] = log;
             let hash = crate::hash::random_hash();
-            objects.push(RawObject::json(ObjectType::Version, hash.clone(), &v)?);
+            objects.push(RawObject::json_unchecked(ObjectType::Version, hash.clone(), &v)?);
             comps_data.push(json!({ "id": { "scope": st.id.scope, "name": st.id.name }, "hash": hash, "bitmapEntry": entry.value, "isNew": true }));
             new_ids.push(st.id.clone());
         }
