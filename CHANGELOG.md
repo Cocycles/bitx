@@ -26,6 +26,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- Python, Java/Kotlin and Rust components show their env's badge on Bit Cloud after a plain tag and export: a
+  version records its core env as Bit records an env's descriptor (type, id, name, icon, description), refreshed on
+  every tag. Their manifest's description and keywords (pyproject `description`/`keywords`, Cargo's, a pom's
+  `<description>`, a Gradle build's `description`) become the component's description and labels, unless the
+  README's frontmatter sets them; without a README the manifest is the doc. The workspace UI's env badge falls back
+  to the core env's icon for versions tagged before.
 
 ### Changed
 
@@ -38,6 +44,66 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
+  the way out.
+- After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
+  background, instead of waiting for every env to answer first.
+- An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
+  its version's graph (reordered), which made a freshly imported crate read modified.
+- Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
+  `workspace.jsonc` (as `create` does), instead of leaving the component unbuilt and unknown to `bitx run`.
+- A Java module imported at the path it had in its own repository gets the root build files it inherits from (its
+  parent pom, with only the modules present), and joins the workspace's build.
+- The `python-service` template's server listens on `PORT` when set (what `bitx run --port` sets), else 8000.
+- A crate, a Python project or a Java module in a `.bitmap` workspace gets its core env (it had none, so its
+  version recorded no env).
+- A crate snapped in a Cargo workspace with no `Cargo.lock` (a new one, or a library repository that commits none)
+  records its dependency graph: the snap resolves the lock cargo would (offline first) and leaves the repository as
+  it was. Before, its version had none, and a workspace importing it didn't add it to its Cargo build. An imported crate whose version has no graph
+  joins the importing workspace's Cargo build too.
+- A local build's report names the env the built versions record (`cocycles.envs/java@1.0.0`; an env's own crate or a
+  crate tagged before core envs had versions: its Node env) instead of "(no env)".
+- A variant aimed at a new Python project or Java module in a bit.lock workspace gives it its env; before, the bare
+  core env was written over it and the version recorded that, with no version.
+- `bitx env set <pattern> cocycles.envs/python` records the env at this bitx's version (or the one given), not a bare
+  id.
+- A crate tagged on the Node env (before core envs had versions) no longer takes the Node env's npm dev packages
+  (`@types/jest`, `@types/node`): its next `tag`, `ci pr` and `ci merge` were blocked on "missing packages that were
+  manually set", which `install` didn't clear. A crate, a Python project or a Java module depends on what its manifest
+  says, whatever env it records.
+- `ci pr --dry-run` checks that the envs its export needs are on their scopes, and fails as the real run would when
+  one isn't (a Python, Java or Rust component before its env is released), instead of passing.
+- A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
+  with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+- `env set <component> cocycles.envs/<lang>` (and `env replace` to it) on a versioned Python project, Java module or
+  crate keeps the env configured, so the next tag records it, instead of the .bitmap write dropping it as the
+  implied env of a never-versioned component and leaving the component on the env its version recorded.
+- In a manifest-mode (bit.lock) workspace, a Python project, Java module or crate set to another env than its core env
+  (`env set` / `env replace` to Node) keeps that choice in bit.lock across its tag, so it stays on it instead of its
+  manifest implying its core env again and showing it modified. Set back to its core env (or unset), bit.lock
+  configures nothing again; a version recorded on Node with nothing configured still moves to the core env.
+- A tag that moves a component onto one of bitx's core envs - a versioned Python project or Java module recorded on
+  Node, one set back to its core env - records the env at the version this bitx ships (`cocycles.envs/python@1.0.0`),
+  as a new component does, instead of a bare id the export check can't verify; a version already pinned keeps its pin
+  (also where the model's config doesn't propagate), so a bitx upgrade never marks it modified. A core env version
+  asked for explicitly that this bitx doesn't ship (`env: cocycles.envs/python@0.9.0`) is told once, and the version it
+  runs is recorded.
+- bitx's env components (`cocycles.envs/python`, `/java`, `/rust` and the contract `cocycles.envs/env`) are on Bit's
+  empty env, which adds no packages, instead of the Node env a crate falls back to: the classic CLI, which adds the Node
+  env's `@types/jest` and `@types/node` to every component on it, read them all modified once it imported them. The
+  python, java and rust envs record the contract they build on as a component dependency at its version, with the
+  dependency policy legacy computes it from, so importing an env brings its contract and legacy sees the same graph. A
+  re-tag records the contract's current version (a snap on a lane as `0.0.0-<hash>`). Importing the env components
+  with the classic CLI needs Bit 2.2.164 or later, the first with the empty env.
+- The env components record the empty env's own extension entry beside the envs aspect naming it, as legacy records an
+  env it's set to.
+- A crate built from its version (`--build`, sign) that another crate in the same build depends on is built, tested and
+  packaged too: it was laid out only as the other's dependency, so its own steps were skipped and its version got no
+  `.crate`. Each crate's artifact is exactly its own package, not every `.crate` its name prefixes.
+- A Python wheel artifact holds the wheel only, not the `.gitignore` `uv build` writes beside it.
+- A component set to an env that isn't installed (its NonLoadedEnv issue ignored) records that env in its envs data:
+  the data kept the env it was on before (a Python project set to a custom env recorded `cocycles.envs/python`), so
+  Bit Cloud and legacy read the old env.
 - A JavaScript package in a repository adopted with `bitx init` (manifest mode) keeps its own `package.json` and
   `tsconfig.json`: they're files of its Version, exported and written back by `import` (they were left out, as Bit
   generates them for a `.bitmap` component - its scripts and its tsconfig `paths` aliases were lost). Imported into a
@@ -82,37 +148,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A test importing its own package by name (a package's type tests) is no longer a SelfReference issue once the
   package is imported into a `.bitmap` workspace with its own package.json and its `exports`; a runtime file reaching
   itself by its package name still is, and so is any other `.bitmap` component's test.
-- Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
-  the way out.
-- After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
-  background, instead of waiting for every env to answer first.
-- An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
-  its version's graph (reordered), which made a freshly imported crate read modified.
-- Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
-  `workspace.jsonc` (as `create` does), instead of leaving the component unbuilt and unknown to `bitx run`.
-- A Java module imported at the path it had in its own repository gets the root build files it inherits from (its
-  parent pom, with only the modules present), and joins the workspace's build.
-- The `python-service` template's server listens on `PORT` when set (what `bitx run --port` sets), else 8000.
-- A crate, a Python project or a Java module in a `.bitmap` workspace gets its core env (it had none, so its
-  version recorded no env).
-- A crate snapped in a Cargo workspace with no `Cargo.lock` (a new one, or a library repository that commits none)
-  records its dependency graph: the snap resolves the lock cargo would (offline first) and leaves the repository as
-  it was. Before, its version had none, and a workspace importing it didn't add it to its Cargo build. An imported crate whose version has no graph
-  joins the importing workspace's Cargo build too.
-- A local build's report names the env the built versions record (`cocycles.envs/java@1.0.0`; an env's own crate or a
-  crate tagged before core envs had versions: its Node env) instead of "(no env)".
-- A variant aimed at a new Python project or Java module in a bit.lock workspace gives it its env; before, the bare
-  core env was written over it and the version recorded that, with no version.
-- `bitx env set <pattern> cocycles.envs/python` records the env at this bitx's version (or the one given), not a bare
-  id.
-- A crate tagged on the Node env (before core envs had versions) no longer takes the Node env's npm dev packages
-  (`@types/jest`, `@types/node`): its next `tag`, `ci pr` and `ci merge` were blocked on "missing packages that were
-  manually set", which `install` didn't clear. A crate, a Python project or a Java module depends on what its manifest
-  says, whatever env it records.
-- `ci pr --dry-run` checks that the envs its export needs are on their scopes, and fails as the real run would when
-  one isn't (a Python, Java or Rust component before its env is released), instead of passing.
-- A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
-  with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
 - `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
   names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
   tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
