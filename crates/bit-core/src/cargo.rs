@@ -1011,6 +1011,35 @@ fn manifests_state(root: &Path) -> u64 {
     h.finish()
 }
 
+/// Brings the workspace's `Cargo.lock` up to its crates when it lacks one of them (a crate created or added since the
+/// last cargo command) or there's none (a repository that commits no lock): `cargo metadata` resolves the new ones
+/// and keeps what's locked, as a `cargo build` would. Best effort: without cargo, or offline, the lock stays.
+pub fn ensure_lock_covers_workspace(root: &Path) {
+    let names: Vec<String> = crate::workspace::manifest::discover(root, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.source == "cargo")
+        .filter_map(|d| crate_name(&root.join(&d.path)))
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let locked: std::collections::HashSet<String> = std::fs::read_to_string(root.join("Cargo.lock"))
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+        .and_then(|l| l.get("package")?.as_array().cloned())
+        .into_iter()
+        .flatten()
+        // (the workspace's own crates: no source)
+        .filter(|p| p.get("source").is_none())
+        .filter_map(|p| p.get("name")?.as_str().map(String::from))
+        .collect();
+    if names.iter().all(|n| locked.contains(n)) {
+        return;
+    }
+    let _ = Command::new("cargo").args(["metadata", "--format-version", "1"]).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+}
+
 /// The workspace's resolved crates from its `Cargo.lock`, by package URL: `roots` (each workspace crate's name → its
 /// purl) and `packages` (purl → `hashes` (the registry checksum), `source` (git or a registry other than crates.io),
 /// `workspace: true` for the workspace's own crates, `dependencies`: `{ id, kind?, target? }` - a workspace crate's

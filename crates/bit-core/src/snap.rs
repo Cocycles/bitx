@@ -1037,6 +1037,19 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         }
     }
 
+    // each language's lock brought up to the workspace's packages (a crate created since the last cargo command isn't
+    // in Cargo.lock): the versions are written into it and each version's graph is read from it below
+    let mut refreshed = std::collections::HashSet::new();
+    for c in order.iter().filter(|c| !c.pending_delete) {
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
+        let dir = ws.root.join(e.root_dir());
+        if let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) {
+            let lock_root = env.lock_root(&ws.root, &dir);
+            if refreshed.insert((env.toolchain(), lock_root.clone())) {
+                env.refresh_lock(&lock_root);
+            }
+        }
+    }
     // --soft: what would be tagged, recorded in .bitmap (`nextVersion`, like legacy's
     // updateNextVersionOnBitmap): the release type or exact version, the message and author; no versions
     if let Some(o) = tagging.filter(|o| o.soft) {

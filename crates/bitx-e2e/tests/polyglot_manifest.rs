@@ -895,3 +895,27 @@ fn install_makes_the_venv_with_the_python_the_project_requires() {
     assert!(!out.ok && out.out.contains("Python install failed for 1 project") && out.out.contains(">=9.0 (requires-python of backend)"), "{}", out.out);
     assert!(!out.out.contains("installed into .venv"), "{}", out.out);
 }
+
+#[test]
+fn a_crate_not_in_cargo_lock_yet_records_its_graph() {
+    let Some(env) = rust_env() else {
+        eprintln!("skipped: no Rust toolchain on this machine");
+        return;
+    };
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    // a crate created after the lock was (no cargo command since): the lock doesn't have it
+    h.write("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\" }\n");
+    h.write("crates/cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    let out = h.run_with("tag --skip-build -m first", &env);
+    assert!(out.ok, "{}", out.out);
+    let (_, g) = head_graph(&h, "my-scope/cli");
+    assert_eq!(g["root"], "pkg:cargo/cli", "{g}");
+    assert!(g["manifests"]["Cargo.toml"].as_str().is_some_and(|m| m.contains("name = \"cli\"")), "{g}");
+    assert!(h.read("Cargo.lock").contains("name = \"cli\""));
+}

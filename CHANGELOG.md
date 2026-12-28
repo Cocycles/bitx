@@ -64,6 +64,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A crate's first tag records its dependency graph (and so builds, and signs) when Cargo.lock doesn't list it yet (a
+  crate created since the last cargo command, or a repository that commits no lock): the lock gets the workspace's
+  new crates first, as a `cargo build` would add them.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
