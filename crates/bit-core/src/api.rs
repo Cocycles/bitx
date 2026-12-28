@@ -5401,26 +5401,48 @@ fn classify_interface_additions(out: &mut [ApiChange], new: &[ApiItem]) {
                 // gone and none added - they must return less
                 let members = |t: &str| split_top(&canon_type(t), '|').into_iter().map(|m| m.trim().to_string()).collect::<HashSet<String>>();
                 let (o, n) = (members(&or), members(&nr));
-                // (what they receive: each parameter the same type, or one with fewer or more union members - an
-                // implementation's parameter still relates to it; one now of an unrelated type (`{a: string}` →
-                // `{b: number}`), or a required one no longer passed, is left for TypeScript to judge)
-                // (an object type's members likewise: `{a: string}` and `{a: string; b: number}` relate)
-                let fields = |t: &str| {
+                // What they receive. A method (`run(x: X): R`) is compared both ways, as `implements` and an object
+                // literal are: each parameter the same type, or one with fewer or more union members (or object
+                // members, `?` aside: `{a: string}` and `{a?: string; b?: number}` relate), `y: X` and `...y: X[]`,
+                // a parameter added - an implementation's parameter still relates to it. A function-typed property
+                // (`run: (x: X) => R`) is compared strictly, as TypeScript does under `strictFunctionTypes`: what it
+                // now receives must fit what an implementation takes - fewer union members, more object members,
+                // a parameter no newly optional. A parameter of an unrelated type (`{a: string}` → `{b: number}`), or
+                // a required one no longer passed: left for TypeScript to judge.
+                let fields = |t: &str, plain: bool| {
                     let t = t.trim();
-                    (t.starts_with('{') && t.ends_with('}')).then(|| split_top(&t[1..t.len() - 1], ';').into_iter().flat_map(|f| split_top(&f, ',')).map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect::<HashSet<String>>())
+                    (t.starts_with('{') && t.ends_with('}')).then(|| {
+                        split_top(&t[1..t.len() - 1], ';')
+                            .into_iter()
+                            .flat_map(|f| split_top(&f, ','))
+                            .map(|f| f.trim().to_string())
+                            .filter(|f| !f.is_empty())
+                            .map(|f| if plain { f.replacen("?:", ":", 1) } else { f })
+                            .collect::<HashSet<String>>()
+                    })
                 };
+                let strict = c.kind == "property";
+                let rest_of = |rest: &Param, one: &Param| rest.rest && !one.rest && (rest.ty == format!("{}[]", one.ty) || rest.ty == format!("Array<{}>", one.ty) || rest.ty == format!("({})[]", one.ty));
                 let related = (0..op.len().max(np.len())).all(|i| match (op.get(i), np.get(i)) {
-                    (Some(a), Some(b)) => a.rest == b.rest && {
-                        let (x, y) = (members(&a.ty), members(&b.ty));
-                        x.is_subset(&y) || y.is_subset(&x) || matches!((fields(&a.ty), fields(&b.ty)), (Some(x), Some(y)) if x.is_subset(&y) || y.is_subset(&x))
-                    },
+                    (Some(a), Some(b)) if strict => {
+                        a.rest == b.rest && !(b.optional && !a.optional) && (a.ty == b.ty || {
+                            let (x, y) = (members(&a.ty), members(&b.ty));
+                            y.is_subset(&x) || matches!((fields(&a.ty, false), fields(&b.ty, false)), (Some(x), Some(y)) if x.is_subset(&y))
+                        })
+                    }
+                    (Some(a), Some(b)) => {
+                        rest_of(a, b) || rest_of(b, a) || a.rest == b.rest && {
+                            let (x, y) = (members(&a.ty), members(&b.ty));
+                            x.is_subset(&y) || y.is_subset(&x) || matches!((fields(&a.ty, true), fields(&b.ty, true)), (Some(x), Some(y)) if x.is_subset(&y) || y.is_subset(&x))
+                        }
+                    }
                     (Some(a), None) => a.optional || a.rest,
                     _ => true,
                 });
                 if o == n && op != np && related {
                     c.verdict = COMPATIBLE.into();
                     c.reason = Some(format!("what implementations of `{owner}` receive changed: they still compile"));
-                } else if o != n && o.is_subset(&n) {
+                } else if o != n && o.is_subset(&n) && related {
                     c.verdict = COMPATIBLE.into();
                     c.reason = Some(format!("what implementations of `{owner}` return still fits: the return type only got wider"));
                 } else if o != n && n.is_subset(&o) {

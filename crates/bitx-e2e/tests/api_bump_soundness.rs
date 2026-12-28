@@ -683,3 +683,59 @@ fn many_augmentations_of_a_reexporting_entry_are_judged_quickly() {
     // (well under a minute on a debug build; minutes when each augmentation walked every file again)
     assert!(took < std::time::Duration::from_secs(150), "took {took:?}: {out}");
 }
+
+/// A member of an interface consumers implement (`use(p: Plugin)`), at `member` before and after
+fn plugin_member(member: &str) -> String {
+    format!("export interface Plugin {{\n  {member}\n}}\nexport function use(p: Plugin): void {{}}\n")
+}
+
+/// Changes to what a consumer-implemented member receives, judged as `class P implements Plugin` and an object
+/// literal compile under `strict`: a method's parameters both ways, a function-typed property's strictly, a generic
+/// method's type parameter unified with the new one's (not compared alone, where the two never match)
+const IMPLEMENTED_MAJOR: &[(&str, &str, &str)] = &[
+    ("an unrelated primitive", "run(x: string): void;", "run(x: number): void;"),
+    ("an unrelated shape, the return wider", "run(x: { a: string }): string;", "run(x: { b: number }): string | number;"),
+    ("an unrelated shape", "run(ctx: { a: string }): void;", "run(ctx: { b: number }): void;"),
+    ("an unrelated parameter, the return now void", "run(x: string): string;", "run(x: number): void;"),
+    ("a generic method's callback taking less", "run<T>(x: T, cb: (v: string | number) => void): T;", "run<T>(x: T, cb: (v: string) => void): T;"),
+    ("a function-typed property's parameter widened", "run: (x: string) => void;", "run: (x: string | number) => void;"),
+    ("an optional function-typed property's parameter widened", "run?: (x: string) => void;", "run?: (x: string | number) => void;"),
+    ("a function-typed property's parameter now optional", "run: (x: string) => void;", "run: (x?: string) => void;"),
+    ("a function-typed property's unrelated shape", "run: (ctx: { a: string }) => void;", "run: (ctx: { b: number }) => void;"),
+    ("a method now a property, its parameter widened", "run(x: string): void;", "run: (x: string | number) => void;"),
+];
+const IMPLEMENTED_NOT_MAJOR: &[(&str, &str, &str)] = &[
+    ("a generic method's parameter now a rest", "run<T>(x: T, y: string): T;", "run<T>(x: T, ...y: string[]): T;"),
+    ("a generic method's object parameter, members now optional and more", "run<T>(x: T, o: { a: string }): T;", "run<T>(x: T, o: { a?: string; b?: number }): T;"),
+    ("a generic method, an optional parameter added", "run<T>(x: T): T;", "run<T>(x: T, y?: string): T;"),
+    ("a parameter now a rest", "run(x: number, y: string): number;", "run(x: number, ...y: string[]): number;"),
+    ("a method's parameter widened", "run(x: string): void;", "run(x: string | number): void;"),
+    ("a method's parameter narrowed", "run(x: string | number): void;", "run(x: string): void;"),
+    ("a method's parameter now optional", "run(x: string): void;", "run(x?: string): void;"),
+    ("a function-typed property's parameter narrowed", "run: (x: string | number) => void;", "run: (x: string) => void;"),
+    ("a function-typed property's object parameter, a member added", "run: (ctx: { a: string }) => void;", "run: (ctx: { a: string; b?: number }) => void;"),
+];
+
+#[test]
+fn what_a_consumer_implemented_member_receives_is_judged_as_implementations_compile() {
+    for (what, before, after) in IMPLEMENTED_MAJOR {
+        let Some((v, out)) = bump_with_typescript(&plugin_member(before), &plugin_member(after)) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+    let (_, out) = bump_with_typescript(&plugin_member(IMPLEMENTED_MAJOR[4].1), &plugin_member(IMPLEMENTED_MAJOR[4].2)).unwrap();
+    assert!(out.contains("parameter `cb`"), "the parameter is the reason, not the return: {out}");
+    for (what, before, after) in IMPLEMENTED_NOT_MAJOR {
+        let Some((v, out)) = bump_with_typescript(&plugin_member(before), &plugin_member(after)) else { return };
+        assert_ne!(v, "3.0.0", "{what}: {out}");
+    }
+}
+
+/// Without TypeScript, the syntax pass never settles a member whose implementations may stop compiling as a patch:
+/// an unrelated parameter beside a wider return, a function-typed property's parameter widened or made optional
+#[test]
+fn without_typescript_a_consumer_implemented_break_is_never_a_patch() {
+    for (what, before, after) in IMPLEMENTED_MAJOR {
+        let (v, out) = bump(&plugin_member(before), &plugin_member(after));
+        assert_ne!(v, "2.0.1", "{what}: {out}");
+    }
+}

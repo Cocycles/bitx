@@ -260,7 +260,9 @@ function shareIdentical(ts, opts, host, group) {
   // a workspace file and every workspace file it imports or re-exports, transitively: the old files they're the
   // counterparts of aren't shared (false: too many to follow - nothing is shared then)
   // (one set for every augmentation's walk, and one for every old file's: unsharing only adds, so a file walked once
-  // needn't be again - many augmentations of one entry each walked it all otherwise)
+  // needn't be again - many augmentations of one entry each walked it all otherwise. The cap counts what all the
+  // walks reached together, on purpose: it bounds the work of the whole pass, and hitting it only turns sharing off -
+  // never on. It's the cap the scan of the new trees above already holds their files to.)
   const walkedNew = new Set();
   const unshareNewFrom = (start) => {
     const seen = walkedNew;
@@ -440,7 +442,7 @@ function judge(ts, item, program) {
     if (!t) return false;
     let r = answered.get(t);
     if (r === undefined) {
-      const walked = walkTreeTypes(t);
+      const walked = walkTreeTypes(t, true);
       // (an answer the budget cut short isn't the type's: not kept - a later item asks again, and its cheap cases
       // still answer once the budget is spent)
       if (walked === 'exhausted') return false;
@@ -452,7 +454,21 @@ function judge(ts, item, program) {
   // true when it finds one, false when there's none, 'exhausted' when it ran out of its budget first
   // (an explicit stack, not recursion: no depth to cap)
   const itemBudget = { left: ITEM_WALK_BUDGET };
-  const walkTreeTypes = (start) => {
+  // (without its type parameters: a generic signature's are unified by assignability itself - only what it names
+  // beyond them is compared by identity)
+  const answeredNamed = new Map();
+  const namesTreeClasses = (t) => {
+    if (!t) return false;
+    let r = answeredNamed.get(t);
+    if (r === undefined) {
+      const walked = walkTreeTypes(t, false);
+      if (walked === 'exhausted') return false;
+      r = walked === true;
+      answeredNamed.set(t, r);
+    }
+    return r;
+  };
+  const walkTreeTypes = (start, typeParameters) => {
     const seen = new Set();
     const stack = [start];
     let left = WALK_BUDGET;
@@ -465,6 +481,7 @@ function judge(ts, item, program) {
       // (a type parameter declared in either tree: one of an installed package - a lib's generic, a polymorphic `this` -
       // is the same declaration for both)
       if (t.flags & ts.TypeFlags.TypeParameter) {
+        if (!typeParameters) continue;
         if (!t.symbol || (t.symbol.declarations || []).some((d) => inTrees(d.getSourceFile().fileName))) return true;
         continue;
       }
@@ -790,17 +807,34 @@ function judge(ts, item, program) {
       const [oc, nc] = [calls(o), calls(n)];
       if (oc.length && nc.length) {
         const [oRet, nRet] = [checker.getReturnTypeOfSignature(oc[0]), checker.getReturnTypeOfSignature(nc[0])];
-        if (!(nRet.flags & ts.TypeFlags.Void || checker.isTypeAssignableTo(oRet, nRet))) {
-          out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: what it returns must now be narrower (TypeScript): ${pair(text(oRet), text(nRet))}`, before: short(ot), after: short(nt) });
-        } else if (takes) {
+        // (a generic signature's return names its own type parameter - the old `T` and the new one are two
+        // declarations, never assignable alone: only the whole member's assignability, which unifies them, says)
+        const generic = [...oc, ...nc].some((sig) => (sig.typeParameters || []).length > 0);
+        // the parameters whose types read differently: what a reason names
+        const paramText = (sig, i) => (sig.parameters[i] ? canon(norm(text(checker.getTypeOfSymbolAtLocation(sig.parameters[i], sig.parameters[i].valueDeclaration || before.sf)))) : null);
+        const differing = [];
+        for (let i = 0; i < Math.max(oc[0].parameters.length, nc[0].parameters.length); i++) {
+          const [a, b] = [paramText(oc[0], i), paramText(nc[0], i)];
+          if (a !== b) differing.push({ name: (nc[0].parameters[i] || oc[0].parameters[i]).name, a, b });
+        }
+        if (takes) {
           // an implementation written to the old member is still one of the new: what it receives got wider or
-          // narrower (a method's parameters are compared both ways, as \`implements\` and an object literal are)
+          // narrower (a method's parameters are compared both ways, as \`implements\` and an object literal are; a
+          // function-typed property's strictly), what it returns still fits
           out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: `what implementations of \`${owner}\` receive changed, what they return still fits (TypeScript)`, before: short(ot), after: short(nt) });
-        } else if (namesTreeTypes(o) || namesTreeTypes(n)) {
-          out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols, type parameters): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
+        } else if (!generic && !(nRet.flags & ts.TypeFlags.Void || checker.isTypeAssignableTo(oRet, nRet))) {
+          out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: what it returns must now be narrower (TypeScript): ${pair(text(oRet), text(nRet))}`, before: short(ot), after: short(nt) });
+        } else if (namesTreeClasses(o) || namesTreeClasses(n)) {
+          out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
+        } else if (differing.length) {
+          // what it receives no longer fits an implementation of the old member: unrelated (\`{a: string}\` →
+          // \`{b: number}\`), a callback that now takes less, a parameter a function-typed property now passes
+          // wider, or fewer arguments than an implementation needs - \`class P implements X\` and an object
+          // literal stop compiling
+          const [d] = differing;
+          const what = d.a === null ? `parameter \`${d.name}\` added` : d.b === null ? `parameter \`${d.name}\` no longer passed` : `parameter \`${d.name}\`: ${pair(d.a, d.b)}`;
+          out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: an implementation of the old member no longer fits, ${what} (TypeScript)${differing.length > 1 ? ` (+${differing.length - 1} more)` : ''}`, before: short(ot), after: short(nt) });
         } else {
-          // what it receives is unrelated to what it did (\`{a: string}\` → \`{b: number}\`), or it now gets fewer
-          // arguments than an implementation needs: \`class P implements X\` and an object literal stop compiling
           out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: an implementation of the old member no longer fits (TypeScript): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
         }
       } else if (takes) {
