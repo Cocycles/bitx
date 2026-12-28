@@ -104,6 +104,11 @@ pub fn panicked(info: &std::panic::PanicHookInfo) {
     let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".into());
     let at = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "?".into());
     let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+    if in_caught() {
+        // (one its caller catches: a warning, the command goes on - not its end)
+        progress::log_file(&format!("warning: a caught panic in thread '{thread}' at {at}: {msg}"));
+        return;
+    }
     progress::log_file(&format!("panic in thread '{thread}' at {at}: {msg}\n{}", std::backtrace::Backtrace::force_capture()));
     if thread == "main" {
         // (the process ends with 101 after the hook)
@@ -113,6 +118,51 @@ pub fn panicked(info: &std::panic::PanicHookInfo) {
             line.push_str(&format!(" (peak RSS {} MB)", rss >> 20));
         }
         progress::log_file(&line);
+    }
+}
+
+std::thread_local! {
+    static CAUGHT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, a panic on this thread is one its caller catches ([`caught`]): the panic hook logs a warning line,
+/// not a crash, and the command's end isn't logged. Entered again on a thread the section starts (a reader's own
+/// stack), with [`in_caught`] read before.
+pub struct Caught(());
+
+impl Caught {
+    pub fn enter() -> Caught {
+        CAUGHT.with(|c| c.set(c.get() + 1));
+        Caught(())
+    }
+}
+
+impl Drop for Caught {
+    fn drop(&mut self) {
+        CAUGHT.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// Whether this thread is inside a [`caught`] section.
+pub fn in_caught() -> bool {
+    CAUGHT.with(|c| c.get() > 0)
+}
+
+/// `f`, its panic caught (`catch_unwind`) and logged as a warning, not as the command's crash.
+pub fn caught<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let _section = Caught::enter();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}
+
+/// A caught panic's message.
+pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "a panic".into())
+}
+
+/// A fault the e2e tests inject (`BITX_FAULT`, comma-separated names): a panic where `name` is listed.
+pub fn fault(name: &str) {
+    if std::env::var("BITX_FAULT").is_ok_and(|v| v.split(',').any(|f| f.trim() == name)) {
+        panic!("injected fault: {name}");
     }
 }
 
