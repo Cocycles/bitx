@@ -625,11 +625,14 @@ function judge(ts, item, program) {
       continue;
     }
     const [ot, nt] = [canon(norm(text(o))), canon(norm(text(n)))];
-    // (the same type, naming declarations compared by identity: the same type below whatever assignability says - not
-    // asked, as relating two copies of a large type (a schema's) takes TypeScript seconds each)
-    const sameNamed = ot === nt && (namesTreeTypes(o) || namesTreeTypes(n));
-    const fits = sameNamed || assignable(n, o); // the new type where the old one was used
-    const takes = sameNamed || assignable(o, n); // an old value where the new type is expected
+    // (a type naming declarations compared by identity: the same type, below, when it reads the same; left to review
+    // when it doesn't and it's large - not asked, as relating two copies of a large type (a schema's) takes TypeScript
+    // seconds each)
+    const named = namesTreeTypes(o) || namesTreeTypes(n);
+    const sameNamed = ot === nt && named;
+    const unasked = !sameNamed && named && Math.max(ot.length, nt.length) > 2000;
+    const fits = sameNamed || (!unasked && assignable(n, o)); // the new type where the old one was used
+    const takes = sameNamed || (!unasked && assignable(o, n)); // an old value where the new type is expected
     // an unresolved type is `any`, which fits everything: nothing can be concluded from it
     // - but the two read differently, so the type did change: left to review with both types, not dropped (an
     // inferred type with `any` in it would otherwise never be compared at all)
