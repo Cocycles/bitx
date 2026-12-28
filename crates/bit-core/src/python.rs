@@ -1505,6 +1505,8 @@ mod tests {
         assert_eq!(project_about(&poetry).description.as_deref(), Some("Poetry's"));
         let blank: toml::Value = toml::from_str("[project]\nname = \"shop\"\ndescription = \" \"\n").unwrap();
         assert_eq!(project_about(&blank), Default::default());
+    }
+
     /// requires-python's specifiers, as pip and uv match an interpreter against them
     #[test]
     fn requires_python_is_matched_like_pip() {

@@ -64,7 +64,6 @@ pub fn toml_strings(v: Option<&toml::Value>) -> Vec<String> {
     v.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect()
 }
 
-
 /// A core env's test run: whether it passed, and the results of the components it reported on (by their directory,
 /// as given), recorded in their builds for Bit's Tests tab.
 #[derive(Debug, Default)]

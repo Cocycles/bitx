@@ -374,7 +374,6 @@ pub fn build(
     if !crate::core_envs::is_env_component(&id) && crate::core_envs::for_dir(&ctx.root, &ctx.root.join(entry.root_dir())).is_some() {
         crate::lang_overview::set_preview_data(&mut v);
     }
-    let _ = (ENVS_ASPECT, id);
     Ok(Built { value: v, issues })
 }
 
