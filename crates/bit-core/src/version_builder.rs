@@ -272,15 +272,32 @@ pub fn build(
                 }
                 "teambit.docs/docs" => {
                     let set = groups.iter().find(|(k, _, _)| k == "teambit.docs/docs").map(|g| &g.2);
-                    if let Some(f) = files.iter().find(|f| set.is_some_and(|s| s.is_match(&f.relative_path))) {
+                    let mut doc: Option<(String, bool, Vec<Value>)> = files.iter().find(|f| set.is_some_and(|s| s.is_match(&f.relative_path))).map(|f| {
                         let src = std::fs::read_to_string(&f.abs).unwrap_or_default();
                         // .md/.mdx: frontmatter; .ts/.tsx/.js/.jsx: legacy's DefaultDocReader exports
                         let is_code = [".ts", ".tsx", ".js", ".jsx"].iter().any(|e| f.relative_path.ends_with(e));
                         let pairs = if is_code { docs_module_props(&src) } else { frontmatter(&src) };
                         // legacy's DocPropList.from: falsy values aren't props
                         let props: Vec<Value> = pairs.into_iter().filter(|(_, v)| !js_falsy(v)).map(|(k, v)| json!({ "name": k, "value": v })).collect();
+                        (f.relative_path.clone(), is_code, props)
+                    });
+                    // a manifest-mode package: its package.json's description and keywords are its doc's description
+                    // and labels, unless its docs file sets them - without a docs file, the doc is the package.json's
+                    let own_pj = files.iter().find(|f| f.relative_path == "package.json").filter(|_| !ctx.root.join(crate::workspace::BITMAP).is_file());
+                    if let Some(pj) = own_pj.and_then(|f| std::fs::read_to_string(&f.abs).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                        let about = package_json_about(&pj);
+                        if !about.is_empty() {
+                            let (_, _, props) = doc.get_or_insert_with(|| ("package.json".to_string(), false, Vec::new()));
+                            for (name, value) in about {
+                                if !props.iter().any(|p| p["name"] == name) {
+                                    props.push(json!({ "name": name, "value": value }));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((path, is_code, props)) = doc {
                         // a docs module exporting none of those: legacy records no doc
-                        e["data"] = if is_code && props.is_empty() { json!({}) } else { json!({ "doc": { "filePath": f.relative_path, "props": props } }) };
+                        e["data"] = if is_code && props.is_empty() { json!({}) } else { json!({ "doc": { "filePath": path, "props": props } }) };
                     }
                 }
                 _ => {}
@@ -650,6 +667,19 @@ fn docs_module_props(src: &str) -> Vec<(String, Value)> {
     }
     if let Some(v) = literal("displayName") {
         out.push(("displayName".to_string(), v));
+    }
+    out
+}
+
+/// A package.json's `description` and `keywords` as doc props (`description`, `labels`): the ones it sets, non-empty.
+fn package_json_about(pj: &Value) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    if let Some(d) = pj["description"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+        out.push(("description", Value::String(d.to_string())));
+    }
+    let keywords: Vec<Value> = pj["keywords"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::trim)).filter(|k| !k.is_empty()).map(|k| Value::String(k.to_string())).collect();
+    if !keywords.is_empty() {
+        out.push(("labels", Value::Array(keywords)));
     }
     out
 }

@@ -1568,6 +1568,15 @@ pub fn from_filesystem(
         }
         false
     };
+    // a .bitmap component whose Version recorded its own package.json with `exports` (a package from a manifest-mode
+    // repository): its tests may import it by its name, as Node resolves a package's self-reference through its exports
+    let mut own_exports: Option<bool> = None;
+    let mut self_reference_resolves = || -> bool {
+        *own_exports.get_or_insert_with(|| {
+            crate::workspace::files::recorded_root_files(&ctx.root, root_dir).contains("package.json")
+                && std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| !v["exports"].is_null())
+        })
+    };
     for f in walk {
         if manifest_mode && in_nested_package(&f.relative_path) {
             continue;
@@ -1611,7 +1620,9 @@ pub fn from_filesystem(
                 Import::MissingFile => issues.missing_files.entry(f.relative_path.clone()).or_default().push(spec.clone()),
                 Import::Untracked => issues.untracked.entry(f.relative_path.clone()).or_default().push(spec.clone()),
                 // (manifest mode: a package importing its own name - Node resolves it through its exports)
-                Import::SelfReference if manifest_mode => {}
+                // (and, in a .bitmap workspace, a test of a package that recorded its own package.json with `exports`
+                // importing it by name - its type tests do; any other component keeps legacy's issue, tests included)
+                Import::SelfReference if manifest_mode || (is_dev && self_reference_resolves()) => {}
                 Import::SelfReference => issues.self_reference = true,
                 Import::RelativeComponent(other, ver) => {
                     file_comps.push(other.clone());
@@ -2328,17 +2339,24 @@ mod ts_alias {
         paths: Vec<(String, Vec<PathBuf>)>,
     }
 
-    static CACHE: Mutex<Option<HashMap<PathBuf, Aliases>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<HashMap<(PathBuf, bool), Aliases>>> = Mutex::new(None);
 
     /// One config's options merged over what it extends (a relative `extends` only: a package's config sets no
-    /// workspace aliases); `baseUrl` and `paths` resolve against the config that sets them
-    fn read(file: &Path, depth: usize) -> Aliases {
+    /// workspace aliases); `baseUrl` and `paths` resolve against the config that sets them. `within`: an `extends`
+    /// leaving that folder isn't followed (a .bitmap component's own config: what it extends there isn't its own)
+    fn read(file: &Path, depth: usize, within: Option<&Path>) -> Aliases {
         let Some(v) = std::fs::read_to_string(file).ok().and_then(|s| crate::env_policy::parse_env_jsonc(&s)) else { return Aliases::default() };
         let dir = file.parent().unwrap_or(Path::new("."));
         let mut out = match v["extends"].as_str() {
             Some(e) if depth < 5 && e.starts_with('.') => {
                 let p = dir.join(e);
-                read(&if p.extension().is_some() { p } else { p.with_extension("json") }, depth + 1)
+                let p = if p.extension().is_some() { p } else { p.with_extension("json") };
+                // (a base that isn't there: the config is read as if it were missing too - what it'd set is unknown)
+                if !p.is_file() {
+                    return Aliases::default();
+                }
+                let inside = within.is_none_or(|w| super::normalize_path(&p).starts_with(w));
+                if inside { read(&p, depth + 1, within) } else { Aliases::default() }
             }
             _ => Aliases::default(),
         };
@@ -2356,32 +2374,36 @@ mod ts_alias {
         out
     }
 
-    fn aliases(root: &Path, comp_dir: &Path) -> Aliases {
+    fn aliases(root: &Path, comp_dir: &Path, own_only: bool) -> Aliases {
         let mut cache = CACHE.lock().unwrap();
         let cache = cache.get_or_insert_with(HashMap::new);
-        if let Some(a) = cache.get(comp_dir) {
+        let key = (comp_dir.to_path_buf(), own_only);
+        if let Some(a) = cache.get(&key) {
             return a.clone();
         }
         let mut dir = Some(comp_dir);
         let mut found = Aliases::default();
         while let Some(d) = dir {
             if let Some(f) = ["tsconfig.json", "jsconfig.json"].iter().map(|n| d.join(n)).find(|f| f.is_file()) {
-                found = read(&f, 0);
+                let within = own_only.then(|| super::normalize_path(comp_dir));
+                found = read(&f, 0, within.as_deref());
                 break;
             }
-            if d == root {
+            if d == root || own_only {
                 break;
             }
             dir = d.parent().filter(|p| p.starts_with(root));
         }
-        cache.insert(comp_dir.to_path_buf(), found.clone());
+        cache.insert(key, found.clone());
         found
     }
 
-    /// `spec` resolves to a file through the aliases
-    pub fn resolves(root: &Path, comp_dir: &Path, spec: &str) -> bool {
-        let a = aliases(root, comp_dir);
-        let exists = |p: &Path| super::relative_target_exists(p) || p.is_dir();
+    /// `spec` resolves to a file through the aliases (`own_only`: only the component's own config, at its root, and
+    /// nothing it extends from outside it). A file, not a folder of that name (`baseUrl: "."` and a local `lodash/`
+    /// folder: `lodash` is still the package)
+    pub fn resolves(root: &Path, comp_dir: &Path, spec: &str, own_only: bool) -> bool {
+        let a = aliases(root, comp_dir, own_only);
+        let exists = |p: &Path| super::file_target_exists(p);
         for (pattern, targets) in &a.paths {
             let hit = match pattern.split_once('*') {
                 Some((pre, suf)) => spec.len() >= pre.len() + suf.len() && spec.starts_with(pre) && spec.ends_with(suf),
@@ -2397,6 +2419,58 @@ mod ts_alias {
         }
         a.base_url.is_some_and(|b| exists(&b.join(spec)))
     }
+}
+
+/// `p` names a file (as is, or with a source extension): not a folder, nor a folder's index file
+fn file_target_exists(p: &Path) -> bool {
+    const EXTS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "d.ts", "css", "scss", "sass", "less", "mdx", "md", "node", "vue", "svelte", "astro"];
+    if p.is_file() {
+        return true;
+    }
+    let s = p.as_os_str().to_string_lossy();
+    EXTS.iter().any(|e| Path::new(&format!("{s}.{e}")).is_file())
+}
+
+/// `p` with its `.` and `..` segments resolved (lexically)
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A .bitmap component whose Version recorded its own tsconfig.json at its root (a manifest-mode repository's package)
+/// The `extends` of the component's own recorded tsconfig.json that leaves its folder (`../../tsconfig.base.json`):
+/// the base isn't a file of the component, so a build from the scope (Ripple, `bitx sign`) can't read it. None when
+/// the component records no tsconfig.json, or it extends nothing outside.
+pub fn tsconfig_base_outside(root: &Path, comp_dir: &Path) -> Option<String> {
+    let recorded = !root.join(crate::workspace::BITMAP).is_file() || own_tsconfig_recorded(root, comp_dir);
+    if !recorded {
+        return None;
+    }
+    let v = std::fs::read_to_string(comp_dir.join("tsconfig.json")).ok().and_then(|s| crate::env_policy::parse_env_jsonc(&s))?;
+    let all: Vec<String> = match &v["extends"] {
+        serde_json::Value::String(e) => vec![e.clone()],
+        serde_json::Value::Array(a) => a.iter().filter_map(|e| e.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    let dir = normalize_path(comp_dir);
+    all.into_iter().find(|e| e.starts_with('.') && !normalize_path(&comp_dir.join(e)).starts_with(&dir))
+}
+
+fn own_tsconfig_recorded(root: &Path, comp_dir: &Path) -> bool {
+    if !comp_dir.join("tsconfig.json").is_file() {
+        return false;
+    }
+    let Ok(rel) = comp_dir.strip_prefix(root) else { return false };
+    crate::workspace::files::recorded_root_files(root, &rel.to_string_lossy().replace('\\', "/")).contains("tsconfig.json")
 }
 
 fn relative_target_exists(p: &Path) -> bool {
@@ -2453,9 +2527,20 @@ fn classify(
     }
     // manifest mode: an import the component's tsconfig / jsconfig maps to its own files (`baseUrl: "src"` with
     // `components/nav`, `paths: { "@/*": ["./src/*"] }`) is a file of it, not a package - TypeScript and the bundlers
-    // resolve it there before node_modules. (A .bitmap workspace keeps legacy's reading: a missing package.)
-    if !ctx.root.join(crate::workspace::BITMAP).exists() && (ts_alias::resolves(&ctx.root, comp_dir, spec) || !npm_name_valid(package_name(spec.strip_prefix('~').unwrap_or(spec)))) {
-        return Import::Ignored;
+    // resolve it there before node_modules. A .bitmap workspace keeps legacy's reading (a missing package), but for a
+    // component whose Version recorded its own tsconfig.json (one from a manifest-mode repository): its own aliases
+    // only, never what it extends from outside itself. Never a workspace component's package: an alias pointing at
+    // one (`@acme/*` → `comps/*`) is still that component dependency.
+    let bare_spec = spec.strip_prefix('~').unwrap_or(spec);
+    let known = |n: &str| ctx.packages.contains_key(n) || known_packages.contains_key(n);
+    if !known(package_name(bare_spec)) {
+        let manifest_mode = !ctx.root.join(crate::workspace::BITMAP).exists();
+        if manifest_mode && (ts_alias::resolves(&ctx.root, comp_dir, spec, false) || !npm_name_valid(package_name(bare_spec))) {
+            return Import::Ignored;
+        }
+        if !manifest_mode && own_tsconfig_recorded(&ctx.root, comp_dir) && ts_alias::resolves(&ctx.root, comp_dir, spec, true) {
+            return Import::Ignored;
+        }
     }
     let spec = spec.strip_prefix('~').unwrap_or(spec);
     let name = package_name(spec).to_string();

@@ -125,6 +125,32 @@ fn a_failing_build_through_bits_runtime_records_a_failed_build() {
     assert!(failed.is_some(), "the failed task in the report: {data}");
 }
 
+/// A sign through Bit's runtime (a classic workspace, its env's pipeline run by the env runtime) records a tested
+/// component's test results as legacy's TesterTask does: the tester's aspects data `{ tests }` and the `junit`
+/// artifact (`artifacts/__bit_junit.xml`), its file an object of the scope.
+#[test]
+fn a_sign_through_bits_runtime_records_the_junit_artifact() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: number = 42;\n");
+    h.write("comp1/index.spec.ts", "import { answer } from './index';\n\nit('answers', () => {\n  expect(answer).toBe(42);\n});\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
+    let id = format!("{R}/comp1@{head}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(ok, "{out}");
+    let data = builder_data(&version(&h, &scope, &id));
+    let tests = data["aspectsData"].as_array().into_iter().flatten().find(|d| d["aspectId"] == "teambit.defender/tester").cloned();
+    assert!(tests.is_some_and(|t| t["data"]["tests"]["testFiles"].as_array().is_some_and(|f| !f.is_empty())), "no tests recorded: {data}");
+    let junit = data["artifacts"].as_array().into_iter().flatten().filter(|a| a["name"] == "junit").cloned().collect::<Vec<_>>();
+    assert_eq!(junit.len(), 1, "one junit artifact: {data}");
+    assert_eq!(junit[0]["files"][0]["relativePath"], "artifacts/__bit_junit.xml", "{data}");
+    let hash = junit[0]["files"][0]["file"].as_str().unwrap();
+    assert!(scope.join("objects").join(&hash[..2]).join(&hash[2..]).exists(), "{data}");
+}
+
 /// An aspect component registering the app type `local-app`, whose apps' build writes a local file only (nothing
 /// deployed or pushed): its main runtime registers the type with the application aspect.
 const LOCAL_APP_TYPE_MAIN: &str = r#"const fs = require('fs');

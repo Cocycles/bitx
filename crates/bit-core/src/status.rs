@@ -1152,7 +1152,7 @@ fn component_status(
             .map(|d| ctx.parse_id(d).0)
             .collect();
         // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
-        let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(&dir, "build").is_some();
+        let own_build = crate::package_script::builds_itself(&ctx.root, entry.root_dir());
         // (an env without a version is that issue, not a failed load - legacy reports ExternalEnvWithoutVersion alone)
         st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build && st.issues.env_without_version.is_none()).and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
@@ -1297,6 +1297,9 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     for (path, hash) in &hashes {
         match stored.remove(path) {
             None => changes.push(FileChange::Added(path.clone())),
+            // (a manifest-mode package's package.json differing only where bitx writes - its version, the ranges on
+            // the workspace's packages, as a release rewrites them - isn't changed: the release is the version's)
+            Some(h) if &h != hash && path == "package.json" && only_release_fields_differ(repo, ignore.root(), root_dirs, &h, on_disk.iter().find(|f| f.relative_path == *path).map(|f| f.abs.as_path()).unwrap_or(std::path::Path::new(""))) => {}
             Some(h) if &h != hash => changes.push(FileChange::Modified(path.clone())),
             Some(_) => {}
         }
@@ -1305,6 +1308,38 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     removed.sort();
     changes.extend(removed.into_iter().map(FileChange::Removed));
     Ok((on_disk, hashes, changes))
+}
+
+/// A manifest-mode package's package.json (on disk at `disk`) and the one its version records (`stored`, an object)
+/// differ only in what bitx writes on a release: its own `version`, and the ranges it declares on the workspace's
+/// packages. Not in a .bitmap workspace (Bit generates a component's package.json there).
+fn only_release_fields_differ(repo: &Repository, root: &std::path::Path, root_dirs: &[String], stored: &str, disk: &std::path::Path) -> bool {
+    if root.join(crate::workspace::BITMAP).is_file() {
+        return false;
+    }
+    let parse = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok().filter(|v| v.is_object());
+    let Some(mut ours) = std::fs::read(disk).ok().and_then(|b| parse(&b)) else { return false };
+    let Some(mut theirs) = repo.load(stored).ok().flatten().and_then(|o| parse(&o.body)) else { return false };
+    let workspace_packages: std::collections::HashSet<String> = root_dirs
+        .iter()
+        .filter_map(|d| std::fs::read(root.join(d).join("package.json")).ok().and_then(|b| parse(&b)).and_then(|v| v["name"].as_str().map(String::from)))
+        .collect();
+    for pj in [&mut ours, &mut theirs] {
+        let o = pj.as_object_mut().unwrap();
+        o.shift_remove("version");
+        for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+            if let Some(deps) = o.get_mut(section).and_then(|d| d.as_object_mut()) {
+                for (name, range) in deps.iter_mut() {
+                    if workspace_packages.contains(name) {
+                        *range = serde_json::Value::Null;
+                    }
+                }
+            }
+        }
+    }
+    // (in order: the order of `exports` / `imports` conditions is how Node and TypeScript resolve, and a reordered
+    // file is a changed one - only the release's values are blanked)
+    serde_json::to_string(&ours).ok() == serde_json::to_string(&theirs).ok()
 }
 
 /// `status --quick` (legacy's `statusMini`): the components whose files differ from their versions, and the new ones
