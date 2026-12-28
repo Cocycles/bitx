@@ -661,7 +661,7 @@ fn item(t: TypeDecl, file: &str) -> ApiItem {
                 None if m.ty.is_empty() => key.clone(),
                 None => format!("{key}: {}", m.ty),
             };
-            ApiMember { name: key, kind: m.kind.to_string(), signature, is_static: m.is_static, internal: false, from: None, release: None, doc: m.doc.clone(), reference: member_reference(m, &t.name) }
+            ApiMember { name: key, kind: m.kind.to_string(), signature, is_static: m.is_static, internal: false, from: None, release: None, doc: m.doc.clone(), value: None, reference: member_reference(m, &t.name) }
         })
         .collect();
     let doc = t.doc.clone();

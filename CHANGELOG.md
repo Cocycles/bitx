@@ -8,16 +8,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
-- Python, Java and Rust components get Bit Cloud's API Reference: `tag --build` and `sign` record their API schema
-  (`artifacts/schema.json`, legacy's ExtractSchema artifact) from the language's own API reader - functions with their
-  parameters and defaults, classes, structs and records with their members, interfaces, Protocols and traits, enums,
-  constants, type aliases, doc comments - with the language's own signatures. What the schema has no node for (a
-  Rust variant's fields, trait impls, macros, decorators, annotations) is kept in fields Bit Cloud ignores today
-  (`docs/api-reference-languages.md`). Beside it, bitx's own API model (`artifacts/api.json`, task ExtractApi), for
-  JavaScript and TypeScript builds too. Both are compact and capped (`BITX_API_SCHEMA_MAX_MB`, default 16): past it,
-  members are left out with a warning. A reader that fails or times out (`BITX_PYTHON_API_TIMEOUT`, default 60 s) is a
-  warning, never a failed build. In a build, each component's Python API read has its own time limit: one that
-  runs past it no longer skips the reads of the components after it.
+- `bitx start --next` serves a new workspace UI, built into the binary: nothing more to install. It has a home page
+  with every unit and what changed, unit pages (docs and previews that update as you edit, API, code with images,
+  dependencies, changes, history including versions only on the remote), the dependency graph, and Review: what
+  changed in each unit's public API, which units in the workspace use it and where, the type, test and lint checks
+  for the change, and what's snapped but not exported. A unit without docs gets a starter: how to import it, its
+  exports, and a button that adds a README. The UI only accepts changes from its own page on this machine.
+  `bitx start` without `--next` is unchanged.
 - bitx's core envs are components: `cocycles.envs/python`, `/java` and `/rust`, each a crate in the bitx repository
   (`crates/envs`) whose version is the env's, on a small contract crate (`bitx-env`: the descriptor an env gives - its
   tools, manifest, test, dev and docs patterns). A new component records its env at the version this bitx has
@@ -29,14 +26,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
-
-### Changed
-
-- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
-  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+- Python, Java and Rust components get Bit Cloud's API Reference: `tag --build` and `sign` record their API schema
+  (`artifacts/schema.json`, legacy's ExtractSchema artifact) from the language's own API reader - functions with their
+  parameters and defaults, classes, structs and records with their members, interfaces, Protocols and traits, enums,
+  constants, type aliases, doc comments - with the language's own signatures. What the schema has no node for (a
+  Rust variant's fields, trait impls, macros, decorators, annotations) is kept in fields Bit Cloud ignores today
+  (`docs/api-reference-languages.md`). Beside it, bitx's own API model (`artifacts/api.json`, task ExtractApi), for
+  JavaScript and TypeScript builds too. Both are compact and capped (`BITX_API_SCHEMA_MAX_MB`, default 16): past it,
+  members are left out with a warning. A reader that fails or times out (`BITX_PYTHON_API_TIMEOUT`, default 60 s) is a
+  warning, never a failed build. In a build, each component's Python API read has its own time limit: one that
+  runs past it no longer skips the reads of the components after it.
 
 ### Fixed
 
+- Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
+  the way out.
+- After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
+  background, instead of waiting for every env to answer first.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
@@ -64,6 +70,55 @@ version this file doesn't describe, and the section becomes the GitHub release's
   one isn't (a Python, Java or Rust component before its env is released), instead of passing.
 - A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
   with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+
+## [0.1.0-beta.6] - 2026-12-27
+
+Safety and security fixes since beta.5. `snap`, `tag` and `export` run Bit's full version validator, so bitx never
+writes or sends a version bit.cloud would refuse to store (one such refusal left a scope's export queue busy), and an
+env with no version is recorded at its installed version or reported, as in Bit. The bit.cloud token is saved readable
+by you alone, and Bit's runtime uses bitx's login, so one `bitx login` is enough. `run` no longer fails on an env
+saved without its files, after `lane merge main`, or in a sandbox that runs as root without CAP_CHOWN. `install` links
+every peer at the version its package variant is named after and lists every package whose install scripts didn't
+run. Apps get the right name when their file has several `name:` fields, and preparing a large export takes under a
+second.
+
+### Changed
+
+- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
+  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+- `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and
+  "+N", so you can pick the ones to allow with `--allow-scripts`. `install --verbose` still lists their versions.
+
+### Fixed
+
+- `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
+  chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
+  '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
+  chown only when the process isn't root. Every script that loads Bit's runtime (`bitx run`, `env get`, the build
+  pipeline, the env probes, the env host) now takes a chown the system refuses (EPERM, EINVAL, ENOSYS) as done, as
+  Node tools do for a non-root user; any other error is kept.
+- `bitx run` no longer fails with "failed loading file … The Source object is missing from the local scope" after
+  `env set` moved a component to an env's latest version. Commands that fetch main's heads (`env set` and `aspect set`
+  without a version, `show --remote`, `status`, `import`, `checkout`, lane commands) wrote a new head's version to the
+  local scope without its files. Bit's runtime loads the env from there and doesn't fetch files for a version it
+  already has. A new head now comes with its files, and a head whose files don't come isn't written. In a scope an
+  older bitx left like that, `run`, `build` and `env get` fetch the files Bit's runtime finds missing, and `env set`
+  and `aspect set` to a latest version fetch that version's. `bitx import <id>@<version> --objects` also repairs it.
+- The bit.cloud token is no longer readable by other users of the machine. Without the OS credential store
+  (`BITX_KEYCHAIN=1`), `bitx login` and `bitx config set user.token` keep the token in bitx's global config, which was
+  written 0644 in a 0755 directory. bitx's config, its global remotes and the signing key's file are now written
+  through a temporary file created 0600 and renamed over the old one, so a file an earlier bitx left 0644 is 0600
+  after the next write. A config directory bitx creates is 0700. The one-time import of the classic CLI's config,
+  which copies its token, is written the same way. `bitx login` creates ~/.npmrc 0600, as npm does; an existing one
+  keeps its mode unless others can read it, and then becomes 0600.
+- Bit's runtime (`bitx run`, `bitx build`, `bitx env get`, the env data probes) now gets the token `bitx login`
+  saved, as BIT_CONFIG_USER_TOKEN. It used to get a token only from the environment or `--token`, and otherwise read
+  the classic CLI's own config, which may hold an expired token or none. bit.cloud then refused its fetches, shown
+  as "the remote scope … was not found", until the user also ran `bit login`. A token from the environment still
+  wins, nothing is passed with `BITX_BIT_CLOUD=off`, and the classic CLI's config is never written. When `bitx run`
+  or `bitx build` fails that way (or with a 401 / 403), a hint suggests `bitx login --refresh-token`.
+- `bitx login --help` said the token is saved to "Bit's global config". It says where it goes: bitx's global config,
+  or the OS credential store with `BITX_KEYCHAIN=1`.
 - `bitx sign --push` no longer leaves a tagged version's build "pending" on Bit Cloud: it named each component to
   bit.cloud by its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a
   tag's. A version is named as legacy names it - as it was asked for, else its tag, a snap by its hash. When bit.cloud's
@@ -91,12 +146,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of many interdependent components no longer spends minutes before it sends anything. It loaded each
   dependency's head once for every dependent that depends on it. With 500 components, preparing the export went from
   75 s to under 1 s.
-  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Any
-  component id without a version (an aspect, a dependency) also stops the snap, before anything is written. Until now
-  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
-  export queue stayed busy for everyone.
-- `export` checks every version it's about to send and refuses one that records a component id without a version
-  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
 - When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
   Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
   `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
@@ -140,6 +189,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
     (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
   - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
     `node_modules` no longer show the component at the workspace's root as modified.
+- `sign` now records the test results of JavaScript components it builds natively, as Bit does: each tested
+  component's results go into its build data, with its JUnit report as an artifact, so the component's Tests tab on
+  Bit Cloud shows them. Failing runs are recorded too. Components without tests are unchanged.
 - `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
   named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
   helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
@@ -2471,7 +2523,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.6...HEAD
+[0.1.0-beta.6]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
