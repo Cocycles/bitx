@@ -168,9 +168,15 @@ impl Workspace {
         if self.is_manifest_mode() {
             return manifest::persist(&self.root, &self.scope_path, bitmap, self.config()?.as_ref());
         }
-        // the core envs bitmap() implied: not written (what a component configures itself is)
+        // the core envs bitmap() implied: not written (what a component configures itself is). Only a component never
+        // versioned has one implied: a versioned one configuring its core env (`bitx env set`, back from another env)
+        // configures it itself, and keeps it - else it would read its recorded env again
         let mut bitmap = bitmap.clone();
         for e in bitmap.entries.iter_mut() {
+            let new = e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id());
+            if !new {
+                continue;
+            }
             let implied = crate::core_envs::implied_env_config(&self.root, &self.root.join(e.root_dir()), true);
             let Some(v) = e.value.as_object_mut() else { continue };
             let Some(c) = v.get_mut("config").and_then(|c| c.as_object_mut()) else { continue };
