@@ -9,6 +9,7 @@ pub mod manifest;
 pub mod manifest_deps;
 pub mod manifest_version;
 pub mod stat_cache;
+pub mod tag_manifests;
 
 use std::path::{Path, PathBuf};
 use crate::program::BIT;

@@ -3675,7 +3675,7 @@ impl Cli {
             Cmd::Reset { never_exported: true, force, .. } => crate::remote_cmds::reset_never_exported(force),
             Cmd::Reset { ids, soft: true, .. } => {
                 let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                let dropped = bit_core::reset::reset_soft(&ws, &ids)?;
+                let (dropped, manifests) = bit_core::reset::reset_soft(&ws, &ids)?;
                 let st = crate::pretty::Style::detect();
                 if dropped.is_empty() {
                     println!(" {} no soft-tags to reset", st.dim("·"));
@@ -3684,6 +3684,7 @@ impl Cli {
                     for id in &dropped {
                         println!("   {} {id}", st.dim("·"));
                     }
+                    crate::remote_cmds::print_reset_files(&st, &manifests);
                 }
                 Ok(())
             }
