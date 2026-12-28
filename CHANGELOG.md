@@ -44,6 +44,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   are now read as the current versions in memory, and settling them is never a reason to write `bit.lock`: the next
   release pull request carries it settled, as before. A command that writes `bit.lock` for its own reasons (a tag,
   a recovery) writes the released versions with it. `bitx ci` runs still settle on disk and say so.
+- `bitx test` with a Vitest tester works in a pnpm workspace whose packages point `main` or `exports` at `dist/`.
+  A package's own `node_modules` links its workspace dependencies to their source folders, which Vite followed to a
+  `dist/` nothing compiled there ("Failed to resolve entry for package"). Workspace components' packages now resolve
+  to the packages bitx links and compiles at the workspace root, wherever they're imported from.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes

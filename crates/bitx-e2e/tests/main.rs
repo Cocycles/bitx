@@ -362,6 +362,8 @@ mod version_build;
 mod version_sources;
 mod version_validator;
 mod vitest_tester_failures;
+#[cfg(unix)]
+mod vitest_workspace_links;
 mod watch_legacy;
 mod workspace_config_harmony_legacy;
 mod workspace_config_legacy;
