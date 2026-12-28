@@ -186,6 +186,33 @@ pub fn python() -> Command {
     }
 }
 
+/// An interpreter on PATH of another minor version than the default `python3`'s: (its `3.14`, the default's
+/// `3.13`); None when the machine has only one.
+pub fn other_python() -> Option<(String, String)> {
+    let minor = |cmd: &mut Command| -> Option<String> {
+        let out = cmd.arg("--version").output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        let v = text.split_whitespace().nth(1)?;
+        let mut parts = v.split('.');
+        Some(format!("{}.{}", parts.next()?, parts.next()?))
+    };
+    let default = minor(&mut python())?;
+    let mut others: Vec<String> = Vec::new();
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.strip_prefix("python3.").is_some_and(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit())) {
+                if let Some(m) = minor(&mut Command::new(e.path())).filter(|m| *m != default && !others.contains(m)) {
+                    others.push(m);
+                }
+            }
+        }
+    }
+    let key = |m: &str| m.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    others.sort_by_key(|m| key(m));
+    others.pop().map(|m| (m, default))
+}
+
 /// A program printing the SHA-1 of its stdin (`<hex>  -`): `shasum`, which macOS has; `sha1sum` from Git on
 /// Windows, which has no `shasum`.
 pub fn sha1_tool() -> PathBuf {
