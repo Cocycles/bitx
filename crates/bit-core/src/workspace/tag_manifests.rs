@@ -252,7 +252,25 @@ fn undo_lines(before: &str, after: &str, now: &str, only: Option<&[&str]>) -> (S
         return (now.to_string(), Vec::new());
     }
     let changed: Vec<usize> = (0..a.len()).filter(|&j| a[j] != b[j]).collect();
-    let same = |j: usize, i: usize| norm(a[j]) == norm(n[i]) && identity(&a, j) == identity(&n, i);
+    let (ia, inow): (Vec<Place>, Vec<Place>) = ((0..a.len()).map(|k| identity(&a, k)).collect(), (0..n.len()).map(|k| identity(&n, k)).collect());
+    // how many lines of a file have a line's text in its section (and block source)
+    let counts = |lines: &[&str], ids: &[Place]| {
+        let mut c: HashMap<(String, String, String), usize> = HashMap::new();
+        for (k, l) in lines.iter().enumerate() {
+            *c.entry((norm(l).to_string(), ids[k].section.clone(), ids[k].source.clone())).or_default() += 1;
+        }
+        c
+    };
+    let (ca, cn) = (counts(&a, &ia), counts(&n, &inow));
+    let one = |c: &HashMap<(String, String, String), usize>, l: &str, p: &Place| c.get(&(norm(l).to_string(), p.section.clone(), p.source.clone())) == Some(&1);
+    // the same text in the same section (and block source), and after the same line - or, a line added just above
+    // it since, the only line like it in its section in both
+    let same = |j: usize, i: usize| {
+        norm(a[j]) == norm(n[i])
+            && ia[j].section == inow[i].section
+            && ia[j].source == inow[i].source
+            && (ia[j].prev == inow[i].prev || (one(&ca, a[j], &ia[j]) && one(&cn, n[i], &inow[i])))
+    };
     // each changed line of the tag's: the line of now it is
     let mut at: Vec<Option<usize>> = vec![None; a.len()];
     let mut taken = vec![false; n.len()];
@@ -266,7 +284,7 @@ fn undo_lines(before: &str, after: &str, now: &str, only: Option<&[&str]>) -> (S
     for &j in &unfound {
         let like: Vec<usize> = (0..n.len()).filter(|&i| !taken[i] && same(j, i)).collect();
         // (one only: two tag lines alike can't tell which is which)
-        let twins = unfound.iter().filter(|&&k| k != j && norm(a[k]) == norm(a[j]) && identity(&a, k) == identity(&a, j)).count();
+        let twins = unfound.iter().filter(|&&k| k != j && norm(a[k]) == norm(a[j]) && ia[k] == ia[j]).count();
         if like.len() == 1 && twins == 0 {
             at[j] = Some(like[0]);
             taken[like[0]] = true;
@@ -303,12 +321,31 @@ fn adapt(before: &str, after: &str, now: &str) -> String {
 }
 
 /// Where a line is: its enclosing section (the nearest open `{` / `[` or `[table]` above it, nested blocks skipped)
-/// and, for a line setting a bare `version`, the line before it (what the version is of).
-fn identity(lines: &[&str], k: usize) -> (String, String) {
+/// and, for a line setting a bare `version`, the line before it (what the version is of) and its TOML block's
+/// `source` line (Cargo.lock: a registry crate and a local one of the same name are different blocks).
+#[derive(PartialEq)]
+struct Place {
+    section: String,
+    prev: String,
+    source: String,
+}
+
+fn identity(lines: &[&str], k: usize) -> Place {
     let t = norm(lines[k]);
     let key = if t.starts_with('<') { t[1..].split(['>', ' ']).next().unwrap_or("") } else { t.split([':', '=']).next().unwrap_or("") };
     let generic = key.trim().trim_matches(|c| c == '"' || c == '\'' || c == '{').eq_ignore_ascii_case("version");
     let prev = if generic { lines[..k].iter().rev().map(|l| norm(l)).find(|l| !l.is_empty()).unwrap_or("").to_string() } else { String::new() };
+    // the block's `source = …` (a TOML block: from its `[header]` to the next one or a blank line)
+    let toml_key = |l: &str| l.split_once('=').map(|(key, _)| key.trim().to_string());
+    let mut source = String::new();
+    if generic && t.contains('=') {
+        let block = lines[..k].iter().rev().map(|l| norm(l)).take_while(|l| !l.is_empty() && !l.starts_with('[')).chain(lines[k + 1..].iter().map(|l| norm(l)).take_while(|l| !l.is_empty() && !l.starts_with('[')));
+        for l in block {
+            if toml_key(l).as_deref() == Some("source") {
+                source = l.to_string();
+            }
+        }
+    }
     let mut depth = 0usize;
     let mut section = String::new();
     for l in lines[..k].iter().rev() {
@@ -329,7 +366,7 @@ fn identity(lines: &[&str], k: usize) -> (String, String) {
             break;
         }
     }
-    (section, prev)
+    Place { section, prev, source }
 }
 
 /// For each line of `n`, the line of `a` it's matched with (a longest common subsequence; the common start and end
@@ -439,6 +476,35 @@ mod tests {
         let (t, kept) = undo_lines(before, after, now, None);
         assert_eq!(t, "{\n  \"deps\": {\n    \"c\": \"3.0.0\",\n    \"a\": \"1.4.2\"\n  }\n}\n");
         assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    #[test]
+    fn a_key_added_above_a_version_line_since_still_lets_it_go_back() {
+        let before = "{\n  \"name\": \"a\",\n  \"version\": \"1.4.2\"\n}\n";
+        let after = "{\n  \"name\": \"a\",\n  \"version\": \"1.4.3\"\n}\n";
+        let now = "{\n  \"name\": \"a\",\n  \"description\": \"the a\",\n  \"version\": \"1.4.3\"\n}\n";
+        let (t, kept) = undo_lines(before, after, now, None);
+        assert_eq!(t, "{\n  \"name\": \"a\",\n  \"description\": \"the a\",\n  \"version\": \"1.4.2\"\n}\n");
+        assert!(kept.is_empty(), "{kept:?}");
+        // a TOML dependency table, features added between its path and version
+        let before = "[dependencies.x]\npath = \"../x\"\nversion = \"0.3.1\"\n";
+        let after = "[dependencies.x]\npath = \"../x\"\nversion = \"0.3.2\"\n";
+        let now = "[dependencies.x]\npath = \"../x\"\nfeatures = [\"f\"]\nversion = \"0.3.2\"\n";
+        let (t, kept) = undo_lines(before, after, now, None);
+        assert_eq!(t, "[dependencies.x]\npath = \"../x\"\nfeatures = [\"f\"]\nversion = \"0.3.1\"\n");
+        assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    #[test]
+    fn a_crate_of_the_same_name_from_another_source_is_left_alone() {
+        let reg = "[[package]]\nname = \"x\"\nversion = \"0.3.2\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        let before = format!("[[package]]\nname = \"x\"\nversion = \"0.3.1\"\n\n{reg}");
+        let after = format!("[[package]]\nname = \"x\"\nversion = \"0.3.2\"\n\n{reg}");
+        // the local x bumped by hand since, and reordered after the registry one
+        let now = format!("{reg}\n[[package]]\nname = \"x\"\nversion = \"0.4.0\"\n");
+        let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, now);
+        assert_eq!(kept, vec!["version = \"0.3.2\"".to_string()]);
     }
 
     #[test]

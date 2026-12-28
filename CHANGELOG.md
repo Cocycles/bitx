@@ -20,12 +20,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   package's version in pyproject.toml, package.json, Cargo.toml or pom.xml, the pins other packages have on it, and
   Cargo.lock. It used to leave them at the tag's versions and say "your files are unchanged". A manifest still as
   the tag left it goes back whole. In a file edited since, only the lines the tag wrote that are still as it left
-  them go back: versions, pins and lock entries, also when they moved. A reset of some of the tagged packages
-  undoes only their versions, even on a line shared with another package. A pin or version changed since the tag,
-  or a line whose twin elsewhere leaves its place unclear (Cargo.lock), stays as it is, and reset says so. The files
-  are written in the same transaction as the reset itself. The message now names the files it put back. `reset --soft` does the same for
-  the versions `tag --soft` wrote. Once `tag --persist` makes a soft tag real, a reset of that tag puts back what
-  the soft tag wrote.
+  them go back: versions, pins and lock entries, also when they moved or a key was added next to them. A reset of
+  some of the tagged packages undoes only their versions, even on a line shared with another package. A pin or
+  version changed since the tag, or a line whose twin elsewhere leaves its place unclear (Cargo.lock, where a
+  registry crate of the same name is a different crate), stays as it is, and reset says so. The files are written in
+  the same transaction as the reset itself. The message now names the files it put back. `reset --soft` does the
+  same for the versions `tag --soft` wrote. Once `tag --persist` makes a soft tag real, a reset of that tag puts
+  back what the soft tag wrote.
 
 ## [0.1.0-beta.6] - 2026-12-27
 
