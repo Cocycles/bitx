@@ -38,6 +38,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `delete` in a bit.lock workspace: `delete --range` is recorded by the next snap or tag. Before, its pending
+  deletion was taken for a recovery and cleared, leaving nothing to snap. `delete` of a package that was tagged but
+  not exported yet is recorded too, as in a .bitmap workspace. Before, the package was dropped along with its
+  directory.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
