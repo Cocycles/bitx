@@ -11,6 +11,11 @@ pnpm = ["dep:bit-pnpm"]
 # pnpm's engine (workspace.jsonc "installer": "pnpm"): only with the `pnpm` feature - it doubles the binary
 bit-pnpm = { path = "../bit-pnpm", optional = true }
 anyhow.workspace = true
+# the core envs (cocycles.envs/*): their descriptors and versions, what component versions record
+bitx-env = { path = "../envs/env", version = "0.1.0" }
+bitx-env-python = { path = "../envs/python", version = "1.0.0" }
+bitx-env-java = { path = "../envs/java", version = "1.0.0" }
+bitx-env-rust = { path = "../envs/rust", version = "1.0.0" }
 # `bitx api` for Rust crates: their public items, parsed (no build)
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 quote = { version = "1.0.47", default-features = false }

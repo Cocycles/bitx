@@ -21,10 +21,16 @@ fn exported_unbuilt() -> (Helper, String) {
     h.write("comp1/index.ts", "export const answer: number = 42;\n");
     h.bit("add comp1");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/comp1"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/comp1@{head}"))
+}
+
+/// `bitx export`, its core envs' scope not checked (they're built into bitx; no `cocycles.envs` scope in these cases).
+fn export_without_envs(h: &Helper) {
+    let r = h.run_with("export", &[("BITX_EXPORT_BITX_ENVS", "1")]);
+    assert!(r.ok, "bit export failed:\n{}", r.out);
 }
 
 /// A fresh bare scope (Ripple's `/tmp/scope-fs`) connected to the remote.
@@ -365,7 +371,7 @@ fn an_already_built_version_is_skipped_unless_rebuild() {
     h.write("comp1/index.ts", "export const answer: number = 42;\n");
     h.bit("add comp1");
     h.bit("snap -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     let id = format!("{R}/comp1@{head}");
     let scope = signer(&h, "signer");
@@ -510,7 +516,7 @@ fn exported_unbuilt_python_files(source: &str, lock: Option<&str>, files: &[(&st
     }
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/money@{head}"))
@@ -626,7 +632,7 @@ fn exported_unbuilt_crates() -> (Helper, String) {
     h.bit("add core --main src/lib.rs");
     h.bit("add cli --main src/lib.rs");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/cli"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/cli@{head}"))
@@ -686,7 +692,7 @@ fn an_imported_python_project_joins_the_importing_uv_workspace() {
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("add billing --main src/billing/__init__.py");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     // a consumer with its own uv workspace imports billing: acme-money comes along, both join its members
     let b = h.another_workspace("consumer", "acme.consumer");
     b.write("pyproject.toml", "[tool.uv.workspace]\nmembers = []\n");
@@ -726,7 +732,7 @@ fn sign_installs_once_with_the_envs_peers_and_the_components_dependencies() {
     h.bit(&format!("env set comp1 {R}/my-env"));
     h.bit("install");
     h.bit("snap comp1 --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     let scope = signer(&h, "signer");
     let (_, out) = bitx(&h, &scope, &format!("sign {R}/comp1@{head} --partial --always-succeed --keep-workspace --log=info"));
@@ -816,7 +822,7 @@ fn on_getter_env_with(components: &[(&str, Option<&str>)]) -> (Helper, Vec<Strin
         h.bit(&format!("env set {name} ci.envs/aspect-env@0.0.1"));
     }
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let ids = components.iter().map(|(name, _)| format!("{R}/{name}@{}", cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"].as_str().unwrap())).collect();
     (h, ids, reg)
 }
@@ -866,7 +872,7 @@ fn report_dir_writes_a_report_per_component() {
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("add ledger --main src/acme_ledger/__init__.py");
     h.bit("snap --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let head = |name: &str| cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"].as_str().unwrap().to_string();
     let (money, ledger) = (format!("{R}/money@{}", head("money")), format!("{R}/ledger@{}", head("ledger")));
     let scope = signer(&h, "signer");
@@ -956,7 +962,7 @@ fn exported_unbuilt_maven() -> (Helper, String) {
     h.bit("add money");
     h.bit("add billing");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/billing"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/billing@{head}"))
@@ -994,7 +1000,7 @@ fn exported_unbuilt_gradle() -> (Helper, String) {
     h.bit("add money");
     h.bit("add billing");
     h.bit("tag --skip-build -m first");
-    h.bit("export");
+    export_without_envs(&h);
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/billing"));
     let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/billing@{head}"))

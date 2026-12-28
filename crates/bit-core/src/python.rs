@@ -1239,7 +1239,7 @@ fn failed_projects(report: &str, dirs: &[String]) -> Vec<String> {
 }
 
 /// pytest's test files (its default `python_files`)
-pub const TEST_PATTERNS: &[&str] = &["**/test_*.py", "**/*_test.py"];
+pub const TEST_PATTERNS: &[&str] = bitx_env_python::TEST_PATTERNS;
 
 /// The interpreter that runs the projects' tests, once pytest is installed there.
 pub fn pytest(root: &Path) -> Result<PathBuf> {

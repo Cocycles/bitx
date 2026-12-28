@@ -3,6 +3,7 @@
 //! CI's e2e build. Tests are named `<area>::<case>`; scripts/e2e.sh still runs and times one area at a time.
 
 mod common;
+mod core_env_flow;
 mod harmony_helpers;
 mod lane_support;
 #[path = "common/ci_sync.rs"]
