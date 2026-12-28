@@ -389,6 +389,27 @@ pub fn env_replace(current: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
+/// `bitx env update [env] [pattern]`: legacy's report - each env's new version with the components moved to it.
+pub fn env_update(env: Option<&str>, pattern: Option<&str>) -> Result<()> {
+    let st = Style::detect();
+    let r = bit_core::env_cmd::update(&workspace()?, &bit_core::remote::Remote::new(), env, pattern)?;
+    if !r.updated.is_empty() {
+        println!(" {} {}", st.green("✓"), st.bold("the following component(s) env has been updated"));
+        for (env, ids) in &r.updated {
+            println!("\n   {}", st.cyan(env));
+            for id in ids {
+                println!("     {id}");
+            }
+        }
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} install (the env's dependencies), then {BIT} snap (or {BIT} tag)")));
+    } else if !r.already_up_to_date.is_empty() {
+        println!(" {} {}", st.green("✓"), st.bold(&format!("all {} component(s) that use this env are already up to date. nothing to update", r.already_up_to_date.len())));
+    } else {
+        println!(" {} {}", st.dim("·"), st.dim(&format!("unable to find any components using env {}", env.unwrap_or("(any)"))));
+    }
+    Ok(())
+}
+
 fn env_report(st: &Style, r: &bit_core::env_cmd::EnvReport, did: &str, unchanged: &str) {
     if r.changed.is_empty() {
         println!(" {} {}", st.dim("·"), st.dim(&format!("nothing to change: {unchanged}")));
