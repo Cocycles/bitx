@@ -26,6 +26,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- A Python, Java or Rust component's Overview on Bit Cloud shows its README as docs: `tag --build` and `sign` write
+  it as the component's preview, one static page rendered at build time (GitHub-flavored Markdown, highlighted code,
+  images from the component's files inlined, a README's image sizes and alignment kept as GitHub shows them),
+  styled like a JS component's docs (Bit's font and inset, Bit Cloud's light and dark themes), with no script from
+  the README. A component without a README gets a page saying so.
 - Python, Java and Rust components get Bit Cloud's API Reference: `tag --build` and `sign` record their API schema
   (`artifacts/schema.json`, legacy's ExtractSchema artifact) from the language's own API reader - functions with their
   parameters and defaults, classes, structs and records with their members, interfaces, Protocols and traits, enums,

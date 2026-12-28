@@ -368,6 +368,13 @@ pub fn build(
         exts.retain(|e| !(e.get("extensionId").is_some_and(|x| x.is_object()) && ext_id(e).as_deref() == Some(own.as_str())));
         add_extension_dependencies(exts, &issues);
     }
+    // a Python, Java or Rust component's overview on Bit Cloud is the README page its build writes (lang_overview): the
+    // preview data that points the overview at it is the version's own, recorded with it as legacy records preview data
+    // on load - bit.cloud keeps a version's aspects as exported, a sign updates only its build
+    if !crate::core_envs::is_env_component(&id) && crate::core_envs::for_dir(&ctx.root, &ctx.root.join(entry.root_dir())).is_some() {
+        crate::lang_overview::set_preview_data(&mut v);
+    }
+    let _ = (ENVS_ASPECT, id);
     Ok(Built { value: v, issues })
 }
 
