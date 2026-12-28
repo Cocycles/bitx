@@ -51,6 +51,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx run` says the port the app is served on. When the port was taken, Vite moved to the next free one while
   the app type returned the port it asked for, and bitx printed that one ("running on http://localhost:3001" for a
   server on 3002). bitx now reads the port from the servers still listening when the app has started.
+- `bitx impact --offline` no longer says "nothing changed" when the versions bit.lock (or .bitmap) records aren't in
+  the local scope yet, as in a fresh clone: their files couldn't be compared, so every change was missed. It now
+  fails with which versions are missing and how to fetch them (`bitx impact` without `--offline`, or `bitx import`).
+  When other changes were measured, it warns which components weren't, and `--json` lists them as `baseMissing`.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes

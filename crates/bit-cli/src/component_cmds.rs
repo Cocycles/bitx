@@ -1441,6 +1441,20 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     };
     prog.finish();
     let mut r = r?;
+    // the versions the changes are measured from that the local scope doesn't have (a fresh clone, --offline): what
+    // changed in those components can't be told - never "nothing changed"
+    if !r.base_missing.is_empty() {
+        let (n, file) = (r.base_missing.len(), if ws.is_manifest_mode() { "bit.lock" } else { ".bitmap" });
+        let shown = if n > 3 { format!("{}, +{} more", r.base_missing[..3].join(", "), n - 3) } else { r.base_missing.join(", ") };
+        let fetch = if offline { bit_core::cmds!("run {BIT} impact without --offline (it fetches them), or {BIT} import first") } else { bit_core::cmds!("{BIT} import fetches them") };
+        let what = format!("the version{s} {file} records for {n} component{s} {are} in the local scope ({shown})", s = if n == 1 { "" } else { "s" }, are = if n == 1 { "isn't" } else { "aren't" });
+        if r.seeds.is_empty() {
+            anyhow::bail!("can't tell what changed: {what} - {fetch}");
+        }
+        if !json_out && !markdown {
+            println!(" {} not measured: {what} - {fetch}", st.yellow("⚠"));
+        }
+    }
     // --repo: what the changes do to each repository named (read, not installed)
     // --package: the same on a published package's tarball
     if !repos.is_empty() || !packages.is_empty() {
