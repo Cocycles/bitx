@@ -38,6 +38,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A fresh clone of a repository whose release pull request was merged keeps a clean `bit.lock`. Its soft tags
+  (`nextVersion`) were already released, and the first `bitx status` (or `list`, `impact`, `import`, `install`)
+  rewrote `bit.lock` to record that, so `git checkout <branch>` then failed on the modified file. Released soft tags
+  are now read as the current versions in memory, and settling them is never a reason to write `bit.lock`: the next
+  release pull request carries it settled, as before. A command that writes `bit.lock` for its own reasons (a tag,
+  a recovery) writes the released versions with it. `bitx ci` runs still settle on disk and say so.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
