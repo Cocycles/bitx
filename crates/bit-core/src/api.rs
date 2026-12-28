@@ -3038,6 +3038,32 @@ mod tests {
         assert_eq!(d.iter().find(|c| c.name == "Button.label").map(|c| c.verdict.as_str()), Some(REVIEW), "{d:#?}");
     }
 
+    /// a type an export names, exported too now (`interface CacheConfig` → `export interface CacheConfig`): only
+    /// added - what changed in it is still the export's change
+    #[test]
+    fn a_local_type_exported_now_isnt_removed() {
+        let root = std::env::temp_dir().join(format!("bitx-api-local-{}", uuid::Uuid::new_v4().simple()));
+        let api = |dir: &str, index: &str, cache: &str| {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.ts"), index).unwrap();
+            std::fs::write(dir.join("cache.ts"), cache).unwrap();
+            package_api("x", &dir, "index.ts")
+        };
+        let class = "export class Cache {\n  constructor(public config: CacheConfig) {}\n}\nexport type Options = CacheConfig & { name: string };\n";
+        let before = api("before", "export { Cache } from './cache';\nexport type { Options } from './cache';\n", &format!("interface CacheConfig {{\n  max?: number;\n  ttl?: number;\n}}\n{class}"));
+        assert!(before.locals.iter().any(|l| l.name == "CacheConfig"), "{:?}", before.locals);
+        let index = "export { Cache } from './cache';\nexport type { CacheConfig, Options } from './cache';\n";
+        let same = api("same", index, &format!("export interface CacheConfig {{\n  max?: number;\n  ttl?: number;\n}}\n{class}"));
+        let less = api("less", index, &format!("export interface CacheConfig {{\n  max?: number;\n}}\n{class}"));
+        std::fs::remove_dir_all(&root).ok();
+        let d = package_diff(&before, &same);
+        assert_eq!(d.iter().map(|c| (c.name.as_str(), c.change.as_str(), c.verdict.as_str())).collect::<Vec<_>>(), [("CacheConfig", "added", FEATURE)], "{d:#?}");
+        // exported and a property of it removed: breaking for the exports that include it, as when it isn't exported
+        let d = package_diff(&before, &less);
+        assert!(d.iter().any(|c| c.name == "Options.ttl" && c.change == "removed" && c.verdict == BREAKING), "{d:#?}");
+    }
+
     #[test]
     fn a_base_class_from_another_package_is_read() {
         let root = std::env::temp_dir().join(format!("bitx-api-base-{}", uuid::Uuid::new_v4().simple()));
@@ -6646,12 +6672,18 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
     if before.locals.is_empty() && now.locals.is_empty() {
         return Vec::new();
     }
+    // (one the package exports now isn't a local anymore, but still there: compared with its export)
+    let mut now_locals = now.locals.clone();
+    for l in before.locals.iter().filter(|l| !now.locals.iter().any(|n| n.name == l.name)) {
+        let exported = || now.items.iter().chain(now.entries.iter().flat_map(|e| e.items.iter())).filter(|i| i.name == l.name);
+        now_locals.extend(exported().find(|i| i.file == l.file).or_else(|| exported().next()).cloned());
+    }
     // (a declaration added changes nothing until an export names it - and then that export's text changed)
     // (compared by a name no convention reads: `_` marks an export as internal API, while a declaration that isn't
     // exported is no API of its own whatever its name - `type _Mode` narrowed narrows the export naming it)
     const LOCAL: &str = "local ";
     let unmarked = |l: &[ApiItem]| -> Vec<ApiItem> { l.iter().map(|i| ApiItem { name: format!("{LOCAL}{}", i.name), ..i.clone() }).collect() };
-    let changes: Vec<ApiChange> = diff(&unmarked(&before.locals), &unmarked(&now.locals))
+    let changes: Vec<ApiChange> = diff(&unmarked(&before.locals), &unmarked(&now_locals))
         .into_iter()
         .map(|c| ApiChange { name: c.name.strip_prefix(LOCAL).unwrap_or(&c.name).to_string(), ..c })
         .filter(|c| c.change != "added" || c.name.contains('.'))
