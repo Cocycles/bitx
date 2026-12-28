@@ -6,13 +6,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
-### Changed
-
-- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
-  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
-- `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and
-  "+N", so you can pick the ones to allow with `--allow-scripts`. `install --verbose` still lists their versions.
-
 ### Fixed
 
 - A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
@@ -42,6 +35,40 @@ version this file doesn't describe, and the section becomes the GitHub release's
   A locally edited file that the target deleted is kept in every mode (with `theirs` it used to be deleted). That part
   departs from Bit on purpose: Bit is inconsistent here, deleting the file on checkout but keeping it on lane merge.
   bitx keeps it in both, so local work isn't lost.
+
+## [0.1.0-beta.6] - 2026-12-27
+
+Safety and security fixes since beta.5. `snap`, `tag` and `export` run Bit's full version validator, so bitx never
+writes or sends a version bit.cloud would refuse to store (one such refusal left a scope's export queue busy), and an
+env with no version is recorded at its installed version or reported, as in Bit. The bit.cloud token is saved readable
+by you alone, and Bit's runtime uses bitx's login, so one `bitx login` is enough. `run` no longer fails on an env
+saved without its files, after `lane merge main`, or in a sandbox that runs as root without CAP_CHOWN. `install` links
+every peer at the version its package variant is named after and lists every package whose install scripts didn't
+run. Apps get the right name when their file has several `name:` fields, and preparing a large export takes under a
+second.
+
+### Changed
+
+- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
+  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+- `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and
+  "+N", so you can pick the ones to allow with `--allow-scripts`. `install --verbose` still lists their versions.
+
+### Fixed
+
+- `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
+  chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
+  '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
+  chown only when the process isn't root. Every script that loads Bit's runtime (`bitx run`, `env get`, the build
+  pipeline, the env probes, the env host) now takes a chown the system refuses (EPERM, EINVAL, ENOSYS) as done, as
+  Node tools do for a non-root user; any other error is kept.
+- `bitx run` no longer fails with "failed loading file … The Source object is missing from the local scope" after
+  `env set` moved a component to an env's latest version. Commands that fetch main's heads (`env set` and `aspect set`
+  without a version, `show --remote`, `status`, `import`, `checkout`, lane commands) wrote a new head's version to the
+  local scope without its files. Bit's runtime loads the env from there and doesn't fetch files for a version it
+  already has. A new head now comes with its files, and a head whose files don't come isn't written. In a scope an
+  older bitx left like that, `run`, `build` and `env get` fetch the files Bit's runtime finds missing, and `env set`
+  and `aspect set` to a latest version fetch that version's. `bitx import <id>@<version> --objects` also repairs it.
 - The bit.cloud token is no longer readable by other users of the machine. Without the OS credential store
   (`BITX_KEYCHAIN=1`), `bitx login` and `bitx config set user.token` keep the token in bitx's global config, which was
   written 0644 in a 0755 directory. bitx's config, its global remotes and the signing key's file are now written
@@ -84,12 +111,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of many interdependent components no longer spends minutes before it sends anything. It loaded each
   dependency's head once for every dependent that depends on it. With 500 components, preparing the export went from
   75 s to under 1 s.
-  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Any
-  component id without a version (an aspect, a dependency) also stops the snap, before anything is written. Until now
-  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
-  export queue stayed busy for everyone.
-- `export` checks every version it's about to send and refuses one that records a component id without a version
-  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
 - When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
   Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
   `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
@@ -133,6 +154,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
     (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
   - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
     `node_modules` no longer show the component at the workspace's root as modified.
+- `sign` now records the test results of JavaScript components it builds natively, as Bit does: each tested
+  component's results go into its build data, with its JUnit report as an artifact, so the component's Tests tab on
+  Bit Cloud shows them. Failing runs are recorded too. Components without tests are unchanged.
 - `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
   named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
   helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
@@ -2464,7 +2488,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.6...HEAD
+[0.1.0-beta.6]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
