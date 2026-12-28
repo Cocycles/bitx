@@ -59,6 +59,7 @@ pub mod compile;
 pub mod env_aspects;
 pub mod env_host;
 pub mod generator;
+pub mod generator_cache;
 pub mod globals;
 pub mod importer_check;
 pub mod cargo;

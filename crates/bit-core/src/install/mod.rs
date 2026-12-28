@@ -84,6 +84,9 @@ pub struct InstallReport {
     /// can't be installed (`bitx import` fetches it)
     pub components_without_version: Vec<String>,
     pub failures: Vec<String>,
+    /// who asks for each failed or unresolved package (`name@version` → the packages depending on it, the workspace
+    /// components declaring it, the stored dependency graphs recording it)
+    pub requested_by: BTreeMap<String, Vec<String>>,
     /// packages the registry couldn't resolve (not published, a component package of a scope with no registry):
     /// reported; the rest is installed
     pub unresolved: Vec<String>,
@@ -207,6 +210,28 @@ fn failure_id(f: &str) -> &str {
     f.split(": ").next().unwrap_or(f)
 }
 
+/// Who asks for package `id` (`name@version`): the planned packages depending on it, the workspace components
+/// declaring its package, the stored dependency graphs recording it. What `install --verbose` names for a package that
+/// couldn't be fetched.
+fn requesters(id: &str, edges: &BTreeMap<String, BTreeSet<String>>, graphs: &[(ComponentId, Value)], components: &[crate::status::ComponentStatus]) -> Vec<String> {
+    let Some((name, _)) = parse_node_id(id) else { return Vec::new() };
+    let mut packages: BTreeSet<String> = BTreeSet::new();
+    for (k, deps) in edges {
+        if deps.iter().any(|d| peers::split_node_id(d).0 == id) {
+            let base = peers::split_node_id(k).0;
+            if base != id {
+                packages.insert(base.to_string());
+            }
+        }
+    }
+    let components = components.iter().filter(|st| st.issues.ordered.packages.iter().any(|p| p.name == name) || st.issues.ordered.components.iter().any(|d| d.package_name == name)).map(|st| format!("component {}", st.id));
+    let graphs = graphs
+        .iter()
+        .filter(|(_, g)| g["packages"].as_object().is_some_and(|p| p.keys().any(|k| k == id || k.starts_with(&format!("{id}(")))))
+        .map(|(cid, _)| format!("{cid}'s stored dependency graph"));
+    components.chain(graphs).chain(packages).collect()
+}
+
 /// Drops the given `name@version`s from the plan: their nodes and the edges to them (a root vote for one links
 /// nothing: the root links take planned nodes only).
 fn prune_unfetchable(gone: &HashSet<(String, String)>, nodes: &mut BTreeSet<String>, edges: &mut BTreeMap<String, BTreeSet<String>>, versions: &mut BTreeMap<(String, String), String>) {
@@ -233,6 +258,16 @@ pub fn parse_node_id(id: &str) -> Option<(String, String)> {
 /// workspace component as pnpm links or injects it. Never a version to ask a registry for.
 pub fn is_local_version(version: &str) -> bool {
     ["file:", "link:", "workspace:"].iter().any(|p| version.starts_with(p))
+}
+
+/// A component version as its package's version (legacy's snapToSemver): a snap's hash is `0.0.0-<hash>`, a tag (or
+/// anything else) stays as it is. What a registry is asked for - it never has a raw hash.
+pub fn package_version(version: &str) -> std::borrow::Cow<'_, str> {
+    if crate::hash::is_hash(version) {
+        std::borrow::Cow::Owned(format!("0.0.0-{version}"))
+    } else {
+        std::borrow::Cow::Borrowed(version)
+    }
 }
 
 /// Whether a node id (`name@version(peers)`) is a [local version](is_local_version)'s.
@@ -2835,9 +2870,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         .filter(|d| parse_node_id(d).is_some_and(|(name, _)| !aspect_rule.is_aspect(&name)) || app_nodes.contains(*d))
         .cloned()
         .collect();
-    nodes.retain(|n| {
-        parse_node_id(n).is_some_and(|(name, ver)| (!ws_packages.contains_key(&name) || published_ws.contains(n) || app_nodes.contains(n)) && !foreign.contains(&format!("{name}@{ver}")))
-    });
+    // (a workspace component's node that is its link: never laid out from the store, never looked up in a registry -
+    // whatever version form it has, a snap's raw hash included)
+    let workspace_link = |n: &str| parse_node_id(peers::split_node_id(n).0).is_some_and(|(name, _)| ws_packages.contains_key(&name)) && !published_ws.contains(n) && !app_nodes.contains(n);
+    nodes.retain(|n| !workspace_link(n) && parse_node_id(n).is_some_and(|(name, ver)| !foreign.contains(&format!("{name}@{ver}"))));
     report.skipped_other_platforms = foreign.len();
     // every package laid out with its own dependencies (pnpm's invariant): a node the plan left without one its recorded
     // entry lists - a peer variant whose edges went to another version, a node only a later step named - gets it, at the
@@ -3148,7 +3184,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         for (id, deps) in new_nodes {
             nodes.insert(id.clone());
-            nodes.extend(deps.iter().cloned());
+            // (a dependency on a workspace component stays its link: the variant's edge to it is kept, its node isn't
+            // planned - a registry package's variant depending on a workspace aspect snapped on a lane, `name@<hash>`,
+            // was looked up in the registry and failed the install)
+            nodes.extend(deps.iter().filter(|d| !workspace_link(d)).cloned());
             edges.insert(id, deps);
         }
     }
@@ -3602,6 +3641,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // every failure a stored graph's entry to resolve again (see `install_passes`): nothing changes in this pass,
         // the next one resolves them from the registry. (Not in that pass itself: what it resolved is the registry's)
         let to_reresolve = regs.reresolve();
+        // (who asks for each package that couldn't be fetched: before a prune drops its edges)
+        for f in meta_failures.iter().chain(download_failed.iter()) {
+            let id = failure_id(f);
+            let by = requesters(id, &edges, &graphs, &status_report.components);
+            if !by.is_empty() {
+                crate::progress::log(&format!("install: {id} couldn't be fetched, requested by {}", by.join(", ")));
+                report.requested_by.insert(id.to_string(), by);
+            }
+        }
         if fetch_failed && reresolve.is_empty() && meta_failures.is_empty() && download_failed.iter().all(|f| to_reresolve.contains_key(failure_id(f))) {
             let failed: HashSet<&str> = download_failed.iter().map(|f| failure_id(f)).collect();
             report.reresolve = to_reresolve.into_iter().filter(|(k, _)| failed.contains(k.as_str())).collect();
@@ -8791,6 +8839,29 @@ mod tests {
         assert_eq!(drop_local_entries(&mut g), 0);
         assert!(is_local_version("file:ws/a") && is_local_version("link:../a") && is_local_version("workspace:*"));
         assert!(!is_local_version("1.0.0") && !is_local_version("0.0.0-6e507bfb"));
+    }
+
+    #[test]
+    fn package_version_of_a_snap_is_0_0_0_hash() {
+        let snap = "98b9b78fe0020ccca786b43f66e65c66645c320a";
+        assert_eq!(package_version(snap), format!("0.0.0-{snap}"));
+        // already a package version, a tag, a range: as they are
+        assert_eq!(package_version(&format!("0.0.0-{snap}")), format!("0.0.0-{snap}"));
+        assert_eq!(package_version("0.0.349"), "0.0.349");
+        assert_eq!(package_version("^1.2.0"), "^1.2.0");
+        assert_eq!(package_version("98b9b78f"), "98b9b78f");
+    }
+
+    #[test]
+    fn requesters_names_dependents_and_graphs() {
+        let id = "@acme/ws.a@0.0.0-98b9b78fe0020ccca786b43f66e65c66645c320a";
+        let edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([
+            ("@acme/lib@1.0.0(react@18.3.1)".to_string(), BTreeSet::from([id.to_string(), "react@18.3.1".to_string()])),
+            ("@acme/other@2.0.0".to_string(), BTreeSet::from(["react@18.3.1".to_string()])),
+        ]);
+        let cid = ComponentId { scope: "acme.ws".into(), name: "b".into() };
+        let graphs = vec![(cid, json!({ "packages": { id: {} } }))];
+        assert_eq!(requesters(id, &edges, &graphs, &[]), vec!["acme.ws/b's stored dependency graph".to_string(), "@acme/lib@1.0.0".to_string()]);
     }
 
     /// Two copies of one version (vitest-tester recorded with two peer contexts), as many root votes each: the root links

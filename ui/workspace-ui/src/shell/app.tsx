@@ -20,6 +20,7 @@ const SIDE_KEY = MINIMAL ? 'bitx.sidebar.minimal' : 'bitx.sidebar';
 const SIDE_W = MINIMAL ? 'bitx.sidebar.minimal.width' : 'bitx.sidebar.width';
 const SIDE_DEFAULT = 250;
 const SIDE_MINIMAL = 220;
+const TAB_TITLES: Record<string, string> = { preview: 'Preview', compositions: 'Preview', api: 'API', code: 'Code', dependencies: 'Dependencies', changes: 'Changes', history: 'History' };
 const clampSide = (w: number) => Math.min(520, Math.max(180, Math.round(w)));
 
 export function App() {
@@ -89,6 +90,23 @@ function Shell() {
   const toExport = list.filter((u) => u.status.staged > 0 && !u.status.change && !u.status.new).length;
   const unit = route ? list.find((u) => u.id === route.id) : undefined;
   const section = path === '/graph' ? 'Graph' : path.startsWith('/review') ? 'Review' : unit ? unit.scope : '';
+  // the tab's title: the page first, so a row of tabs tells them apart, then the workspace and bitx -
+  // "button · API · my-workspace · bitx", "Review (3) · my-workspace · bitx", "my-workspace · bitx" on its home
+  const wsName = ws.data?.name;
+  const tab = route?.tab.split('/')[0];
+  const page = route
+    ? [route.id.split('/').pop(), tab && tab !== 'overview' ? TAB_TITLES[tab] ?? tab : ''].filter(Boolean).join(' · ')
+    : path === '/graph'
+      ? 'Graph'
+      : path.startsWith('/review')
+        ? `Review${changed ? ` (${changed})` : ''}`
+        : path.startsWith('/units')
+          ? 'Units'
+          : '';
+  const title = [page, wsName, 'bitx'].filter(Boolean).join(' · ');
+  useEffect(() => {
+    document.title = title;
+  }, [title]);
   return (
     <div className={`app${side ? ' with-side' : ''}${MINIMAL ? ' minimal' : ''}`} style={{ '--side-w': `${sideW}px` } as CSSProperties}>
       {/* minimal mode keeps the navigation (workspace, graph, review), not the logo or the account */}
