@@ -13,7 +13,10 @@ use anyhow::Result;
 
 use super::files::file_hash;
 
-const HEADER: &str = "nbit-stat-cache v2";
+/// The cache's format and hashing version: entries hold file hashes, so bump it whenever how a file is hashed changes
+/// (`file_hash` / `normalize_eol` / `is_binary`) - a cache an older bitx wrote is then dropped, not served. v3: binary
+/// detection exactly as isbinaryfile 4.0.6, and legacy's lossy UTF-8 decoding.
+pub const HEADER: &str = "nbit-stat-cache v3";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Entry {
