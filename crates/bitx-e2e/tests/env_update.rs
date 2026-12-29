@@ -200,6 +200,41 @@ fn update_of_a_bitx_core_env_moves_to_the_version_given_else_this_bitxs() {
     assert_eq!(h.read(".bitmap"), before);
 }
 
+/// Every core env, in a .bitmap and in a bit.lock workspace: named at another version and then alone, the component's
+/// workspace file ends as it began (the version this bitx ships loads for the other one, and still it moves back).
+#[test]
+fn update_back_to_this_bitxs_core_env_leaves_the_workspace_file_as_it_was() {
+    let has = |tool: &str| std::process::Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    let mut langs = Vec::new();
+    if has_python() {
+        langs.push(("python-lib", "money", "python"));
+    }
+    if has("cargo") {
+        langs.push(("rust-lib", "ledger", "rust"));
+    }
+    if has("mvn") && has("java") {
+        langs.push(("java-lib", "invoices", "java"));
+    }
+    for (template, name, lang) in langs {
+        for manifest_mode in [false, true] {
+            let h = Helper::new();
+            let file = if manifest_mode {
+                h.remove(".bitmap");
+                "bit.lock"
+            } else {
+                ".bitmap"
+            };
+            h.bit(&format!("create {template} {name}"));
+            let before = h.read(file);
+            h.bit(&format!("env update cocycles.envs/{lang}@0.9.0"));
+            assert!(h.read(file).contains(&format!("cocycles.envs/{lang}@0.9.0")), "{lang} manifest mode {manifest_mode}");
+            let out = h.bit(&format!("env update cocycles.envs/{lang}"));
+            assert!(out.contains("env has been updated"), "{lang} manifest mode {manifest_mode}: {out}");
+            assert_eq!(h.read(file), before, "{lang} manifest mode {manifest_mode}");
+        }
+    }
+}
+
 /// Without an env, bitx's core envs are skipped as Bit's are: they move only when named.
 #[test]
 fn update_without_an_env_skips_the_bitx_core_envs() {

@@ -57,6 +57,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
+  this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
+  to date and kept the other version: that version loads as this bitx's, so it looked current.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.

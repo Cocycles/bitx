@@ -374,8 +374,10 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
         // the env's keys in the component's own config to replace: a workspace env's versioned ones (stale), any of
         // a remote env's (an unversioned one included - it's never left behind)
         let replaced: Vec<&String> = own_keys.iter().filter(|k| bare_id(k) == bare && (to.is_some() || k.as_str() != bare)).collect();
+        // (the loaded version alone doesn't tell: one of bitx's envs configured at a version this bitx doesn't ship
+        // loads at the shipped one - the component's own config still names the other, and moves)
         let up_to_date = match to {
-            Some(v) => current_version.as_deref() == Some(v.as_str()) && !replaced.iter().any(|k| k.as_str() == bare),
+            Some(v) => current_version.as_deref() == Some(v.as_str()) && replaced.iter().all(|k| **k == new_key),
             None => replaced.is_empty(),
         };
         if up_to_date {
