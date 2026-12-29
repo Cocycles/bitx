@@ -396,6 +396,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
     (`Handler<T> { (x: T): void }`) narrowed is no major. Their own members, such as `sort`, are never compared.
     Before, a provider taking a long tuple of classes could get a false major from them. A returned tuple's rest
     element removed is a major.
+  - **No tsconfig above a component:** TypeScript's checks use a current lib instead of its default ES5 one, where
+    `Map`, `Set` and `Iterable` don't resolve. Before, a dependent handing out a `Map` of a dependency's type that
+    lost a field was left to review ("with `any` in it") and got a patch.
   - **Large components:** when the type walk runs out of budget, a type that may hold a type parameter, a class or a
     conditional type is left to review. Before, it could get a false major.
 

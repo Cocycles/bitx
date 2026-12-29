@@ -423,6 +423,10 @@ function options(ts, project) {
     // took longer than the judgement)
     if (!read.error) opts = ts.parseJsonConfigFileContent(read.config, { ...ts.sys, readDirectory: () => [] }, path.dirname(project)).options;
   }
+  // (no lib and no target - no tsconfig above the component, as a workspace whose envs hold theirs: not TypeScript's
+  // default ES5 lib, where `Map`, `Set` and `Iterable` don't resolve - an unresolved type is `any`, which nothing can
+  // be concluded from. Only the lib: a target would change the default module resolution too.)
+  if (!opts.lib && opts.target === undefined) opts = { ...opts, lib: ['lib.esnext.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'] };
   // what the judgement needs, whatever the project says: function types compared strictly (a parameter's type
   // is contravariant), null and undefined as types, and no emit
   return { ...opts, strictFunctionTypes: true, strictNullChecks: opts.strictNullChecks !== false, noEmit: true, skipLibCheck: true, allowJs: true, declaration: false, composite: false, incremental: false, tsBuildInfoFile: undefined };

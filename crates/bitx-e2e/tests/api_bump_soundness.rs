@@ -1242,3 +1242,40 @@ fn an_installed_generics_type_arguments_are_compared_by_its_variance() {
     let Some((v, out)) = bump_with_typescript(&tuple("[string, ...number[]]"), &tuple("[string]")) else { return };
     assert_eq!(v, "3.0.0", "a returned tuple's rest removed: {out}");
 }
+
+/// A dependent handing out or taking a library generic of a dependency's type - `Map<string, Evt>`, `Set<Evt>`,
+/// `ReadonlyMap`, `Iterable`, `Record`, `Promise` - when that type lost a field (code reading `.id` off what it gets
+/// breaks) or gained a required one (what callers pass no longer fits): a major, compared through the generic's type
+/// arguments - not left to review for an `any` in the generic's own members (`forEach(…, thisArg?: any)`).
+#[test]
+fn a_dependency_type_inside_a_library_generic_is_compared() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let generics = ["Map<string, Evt>", "Set<Evt>", "ReadonlyMap<string, Evt>", "Iterable<Evt>", "Record<string, Evt>", "Promise<Evt>"];
+    let mut cases: Vec<(String, &str, String)> = Vec::new();
+    for g in generics {
+        cases.push((format!("export function get(): {g} {{ return null as any; }}\n"), "export interface Evt { name: string }\n", format!("returned {g}, a field removed")));
+        cases.push((format!("export function put(m: {g}): void {{}}\n"), "export interface Evt { id: string; name: string; at: number }\n", format!("taken {g}, a field required")));
+    }
+    for (store, after, what) in &cases {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("ui/logger/index.ts", "export interface Evt { id: string; name: string }\n");
+        h.write("ui/store/index.ts", &format!("import type {{ Evt }} from '@my-scope/logger';\n{store}"));
+        h.bit("add ui/logger");
+        h.bit("add ui/store");
+        h.bit("link");
+        h.bit("tag --ver 2.0.0 -m first --skip-build");
+        h.write("ui/logger/index.ts", after);
+        let out = h.bit("tag -m changed --skip-build");
+        let b = h.bitmap();
+        if what.contains("removed") {
+            assert_eq!(b["logger"]["version"].as_str(), Some("3.0.0"), "{what}: {out}");
+        }
+        assert_eq!(b["store"]["version"].as_str(), Some("3.0.0"), "{what}: {out}");
+        assert!(!out.contains("with `any` in it"), "{what}: {out}");
+    }
+}
