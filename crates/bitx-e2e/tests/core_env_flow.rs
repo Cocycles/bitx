@@ -295,8 +295,9 @@ fn a_newer_core_env_than_this_bitxs_is_a_status_warning() {
     }
     let h = Helper::new();
     h.bit("create python-lib money");
-    h.bit("env set my-scope/money cocycles.envs/python@99.0.0");
-    h.bit("tag --skip-build -m first");
+    // (tagged by a bitx whose Python env is 99.0.0: this bitx records only the version it ships)
+    let r = h.run_with("tag --skip-build -m first", &[("BITX_TEST_CORE_ENV_VERSION", "99.0.0")]);
+    assert!(r.ok, "{}", r.out);
     assert_eq!(recorded_env(&h, "my-scope/money"), "cocycles.envs/python@99.0.0");
     let v = h.json("status");
     assert!(v.to_string().contains("NewerCoreEnv"), "{v}");

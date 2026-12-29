@@ -380,6 +380,8 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
         // (the loaded version alone doesn't tell: one of bitx's envs configured at a version this bitx doesn't ship
         // loads at the shipped one - the component's own config still names the other, and moves)
         let up_to_date = match to {
+            // (and its own config names it at that version: a bitx core env configured at another version resolves to
+            // the one this bitx runs - crate::fs_version - while its config still names the other)
             Some(v) => current_version.as_deref() == Some(v.as_str()) && replaced.iter().all(|k| **k == new_key),
             None => replaced.is_empty(),
         };
