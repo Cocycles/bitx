@@ -60,11 +60,7 @@ pub fn select(ws: &Workspace, pattern: Option<&str>, changed: bool) -> Result<Ve
     // (the workspace-root component isn't a package to lint, type-check or read an API of; a package root is)
     let all: Vec<ComponentId> = bitmap.entries.iter().filter(|e| (e.root_dir() != "." || e.is_package_root()) && e.is_available_on_current_lane()).map(|e| e.id()).collect();
     if let Some(p) = pattern {
-        let patterns: Vec<&str> = p.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        let found: Vec<ComponentId> = all
-            .into_iter()
-            .filter(|id| patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p))
-            .collect();
+        let found = crate::deprecation::filter_ids(ws, &bitmap.entries, &all, p)?;
         if found.is_empty() {
             anyhow::bail!("no workspace component matches \"{p}\"");
         }

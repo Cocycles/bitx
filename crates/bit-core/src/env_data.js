@@ -14,6 +14,8 @@ const WANTED = ['teambit.envs/envs', 'teambit.component/dev-files', 'teambit.sem
 
 async function main() {
   const [bitDir, nodeModules, env, mainFile, scopeObjects] = process.argv.slice(2);
+  // (deps_cache_guard.js is appended: a sandbox running as root that may not chown keeps writing Bit's objects)
+  tolerateChownRefusal();
   const startDir = process.cwd();
   const envBare = env.split('@').slice(0, env.startsWith('@') ? 2 : 1).join('@');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bitx-env-'));
@@ -61,6 +63,8 @@ async function main() {
 
     // (deps_cache_guard.js is appended: Bit's dependencies cache as this runtime would write it)
     guardDependenciesCache(bitDir);
+    // (an old aspect env's `babelCompiler.createTask()`: it loads, so its data is its own, not NonLoadedEnv)
+    shimBabelCreateTask();
     refuseScopeCapsulesOffline(bitDir);
     const { loadBit } = require(path.join(bitDir, 'dist', 'load-bit.js'));
     const harmony = await loadBit(dir);

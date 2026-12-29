@@ -100,8 +100,15 @@ pub struct Registries {
     /// instead: a lockfile's record of where it is is rewritten (see `Registries::tarball_moved`)
     moved: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `name@version` → the URL recorded on another host that couldn't serve its tarball, the registry's standing in
-    /// (see `Downloader::fetch_into_store`): only the recorded integrity is accepted from the registry
-    stood_in: std::sync::Mutex<HashMap<String, String>>,
+    /// (see `Downloader::fetch_into_store`), and how that host failed: only the recorded integrity is accepted from the
+    /// registry
+    stood_in: std::sync::Mutex<HashMap<String, (String, String)>>,
+    /// `name@version`s this install takes from another machine's stored dependency graph, not from the workspace's own
+    /// lock (see [`Registries::mark_seeded`])
+    seeded: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// seeded `name@version`s whose recorded tarball couldn't be fetched and that the registry serves other bytes for:
+    /// resolved again by the install (`name@version` → why), never installed against the recorded pin
+    reresolve: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// `name@version` → the tarball pin bit.lock (or a dependency graph) recorded that this install replaced with the
     /// registry's, and why: reported, so a dropped pin is reviewed in bit.lock's diff, never silent
     pins_dropped: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -212,6 +219,8 @@ impl Registries {
             tarballs: Default::default(),
             moved: Default::default(),
             stood_in: Default::default(),
+            seeded: Default::default(),
+            reresolve: Default::default(),
             pins_dropped: Default::default(),
             fetched: current_install_fetches(),
             packuments: current_install_packuments(),
@@ -247,6 +256,11 @@ impl Registries {
         let mut s: Vec<String> = self.scoped.keys().cloned().collect();
         s.sort();
         s
+    }
+
+    /// The packages this install downloaded into the store so far (`name@version` → bytes): every pass and step of it.
+    pub fn downloaded(&self) -> HashMap<String, usize> {
+        self.fetched.downloaded()
     }
 
     /// The packuments this install fetched ([`Packuments`]).
@@ -405,6 +419,7 @@ impl Registries {
     /// `{registry}/{name}/-/{unscoped-name}-{version}.tgz`
     pub fn tarball_url(&self, name: &str, version: &str) -> String {
         let unscoped = name.rsplit('/').next().unwrap_or(name);
+        let version = super::package_version(version);
         format!("{}/{name}/-/{unscoped}-{version}.tgz", self.registry_for(name))
     }
 
@@ -434,6 +449,19 @@ impl Registries {
     /// The tarball pins this install replaced with the registry's (`name@version: <pin> (<why>)`), sorted.
     pub fn pins_dropped(&self) -> Vec<String> {
         self.pins_dropped.lock().unwrap().iter().map(|(k, v)| format!("{k}: {v}")).collect()
+    }
+
+    /// The `name@version`s this install takes from another machine's stored dependency graph alone (nothing of the
+    /// workspace's own - bit.lock, pnpm-lock.yaml - records them): one whose recorded tarball can't be fetched and that
+    /// the registry serves other bytes for is resolved again (see [`Registries::reresolve`]), where one from the
+    /// workspace's own lock fails.
+    pub fn mark_seeded(&self, keys: impl IntoIterator<Item = String>) {
+        self.seeded.lock().unwrap().extend(keys);
+    }
+
+    /// The seeded `name@version`s to resolve again from the registry, each with why.
+    pub fn reresolve(&self) -> std::collections::BTreeMap<String, String> {
+        self.reresolve.lock().unwrap().clone()
     }
 
     /// `name@version`'s integrity came from the registry (none was recorded with its pin): a tarball pinned on another
@@ -633,6 +661,12 @@ impl FetchedTarballs {
             }
         };
         self.0.lock().unwrap().insert(key, Fetched { accept_published, result });
+    }
+
+    /// The packages this install downloaded into the store - its planning's fetches (to read a manifest, an aspect's
+    /// files) as well as the fetch step's: `name@version` → bytes.
+    fn downloaded(&self) -> HashMap<String, usize> {
+        self.0.lock().unwrap().iter().filter_map(|(k, f)| Some((k.split(' ').next()?.to_string(), f.result.as_ref().ok().map(|(n, _)| *n)?))).collect()
     }
 }
 
@@ -1337,9 +1371,16 @@ impl Downloader {
                 // (the registry standing in for a tarball recorded on another host: only the recorded integrity will do
                 // - other bytes under the name and version are another package, a private one's public namesake as
                 // like as not, never accepted in its place)
-                let pinned = regs.stood_in.lock().unwrap().get(&format!("{name}@{version}")).cloned();
-                if let Some(pinned) = pinned {
+                let key = format!("{name}@{version}");
+                let pinned = regs.stood_in.lock().unwrap().get(&key).cloned();
+                if let Some((pinned, why)) = pinned {
                     let host = super::npm_config::host_of(&pinned).unwrap_or_default();
+                    // (an entry another machine's stored graph recorded - nothing of this workspace's vouches for it: not
+                    // installed against its pin either, but resolved again from the registry, as a fresh install
+                    // resolves it - see `install::install_passes`. The workspace's own lock stays strict)
+                    if regs.seeded.lock().unwrap().contains(&key) {
+                        regs.reresolve.lock().unwrap().insert(key, format!("{why}, and {registry} serves another tarball under its name and version"));
+                    }
                     return Err(anyhow!(
                         "{e:#}: the recorded tarball's host ({host}) didn't serve it, and {registry} serves another tarball under its name and version ({published}) - not installed in its place"
                     ));
@@ -1352,10 +1393,7 @@ impl Downloader {
                     ));
                 }
                 if !accept_published {
-                    return Err(anyhow!(
-                        "{e:#}: the recorded integrity matches no tarball the registry serves; the registry publishes {published}. \
-                         {BIT} install --accept-registry-integrity accepts it and records it in bit.lock"
-                    ));
+                    return Err(anyhow!("{}", integrity_mismatch_message(&format!("{e:#}"), &published)));
                 }
                 let n = self
                     .fetch_from(regs, store, &registry, &regs.tarball_for(name, version).0, &published)
@@ -1375,7 +1413,7 @@ impl Downloader {
     fn stand_in(&self, regs: &Registries, store: &Store, registry: &str, name: &str, version: &str, integrity: &str, pinned: &str, why: &str, e: anyhow::Error, below_http: bool) -> Result<usize> {
         let key = format!("{name}@{version}");
         // (only the recorded integrity is accepted from the registry from now on: see the integrity branch)
-        regs.stood_in.lock().unwrap().entry(key.clone()).or_insert_with(|| pinned.to_string());
+        regs.stood_in.lock().unwrap().entry(key.clone()).or_insert_with(|| (pinned.to_string(), why.to_string()));
         let alt = self
             .dist_tarball(regs, registry, name, version)
             .filter(|u| u != pinned)
@@ -1642,6 +1680,10 @@ impl Downloader {
 
     /// The registry's `dist.integrity` for `name@version` (for graph entries recorded without one).
     pub fn dist_integrity(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
+        // a workspace directory (`file:<dir>`, `link:<dir>`) isn't a version any registry has
+        if super::is_local_version(version) {
+            bail!("{name}@{version} is a local directory, not a published version: it's linked from the workspace, never fetched from a registry");
+        }
         if let Some(i) = regs.scope_packages().integrity(name, version)? {
             return Ok(i);
         }
@@ -1661,11 +1703,15 @@ impl Downloader {
     fn dist_integrity_uncached(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.packument_with_version(regs, &registry, &url, version, Duration::from_secs(120)).with_context(|| format!("fetching metadata of {name}"))?;
-        let dist = &v["versions"][version]["dist"];
+        // (a component's snap is asked for as its package version, `0.0.0-<hash>`; its tarball remembered for the
+        // version as the plan has it)
+        let asked = super::package_version(version);
+        let v = self.packument_with_version(regs, &registry, &url, &asked, Duration::from_secs(120)).with_context(|| format!("fetching metadata of {name}"))?;
+        let dist = &v["versions"][asked.as_ref()]["dist"];
         if let Some(t) = dist["tarball"].as_str() {
             regs.remember_tarball(name, version, t);
         }
+        let version = asked.as_ref();
         dist["integrity"]
             .as_str()
             .map(String::from)
@@ -1685,6 +1731,36 @@ impl Default for Downloader {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Where an install failure's message turns to the detail behind it (URLs, digests): `bitx install --verbose` prints
+/// it, the summary prints what's before it ([`failure_brief`]).
+pub const FAILURE_DETAIL: &str = " · detail: ";
+
+/// An install failure's message without its detail (see [`FAILURE_DETAIL`]).
+pub fn failure_brief(failure: &str) -> &str {
+    failure.split(FAILURE_DETAIL).next().unwrap_or(failure)
+}
+
+/// A recorded integrity no tarball the registry serves matches, said plainly: the locked tarball gone (404/410) with
+/// the registry's copy verifying against its `published` integrity, or else the registry serving another tarball - and
+/// the flag that accepts it. `failed`: the fetch's failure (URLs and digest prefixes), kept as the detail.
+fn integrity_mismatch_message(failed: &str, published: &str) -> String {
+    let (algo, hex) = integrity_digest(published).unwrap_or(("sha512", String::new()));
+    let prefix = &hex[..12.min(hex.len())];
+    // (`verify` says the digest of the bytes it got: the registry's copy is its published tarball when they agree)
+    let registry_copy_verifies = !prefix.is_empty() && failed.contains(&format!("got {prefix}…"));
+    // (the locked tarball's own answer is the first of the attempts: a 404 from another registry asked after it - the
+    // workspace's default one - says nothing about the locked tarball, which may have been served and not verified)
+    let locked = failed.split("; ").next().unwrap_or(failed);
+    let what = match (http_status(locked), registry_copy_verifies) {
+        (Some(s @ (404 | 410)), true) => format!("the locked tarball is gone ({s}); the registry's copy verifies against its published integrity"),
+        (_, true) => "the locked tarball isn't the registry's; the registry's copy verifies against its published integrity".to_string(),
+        _ => "the locked integrity matches no tarball the registry serves".to_string(),
+    };
+    format!(
+        "integrity check failed: {what}; run `{BIT} install --accept-registry-integrity` to use the registry's (recorded in bit.lock){FAILURE_DETAIL}{failed}; the registry publishes {algo} {prefix}…"
+    )
 }
 
 pub(crate) fn verify(bytes: &[u8], integrity: &str) -> Result<()> {
@@ -2137,6 +2213,35 @@ mod retry_tests {
         assert_eq!(packument_of_tarball("https://r/npm", "https://other/npm/left-pad/-/left-pad-1.3.0.tgz"), None);
     }
 
+    /// A recorded integrity no tarball matches: said plainly (the locked tarball gone, the registry's copy verifying
+    /// against its published integrity), with the flag; the URLs and digests after the detail marker only. Still an
+    /// integrity failure, never "not found".
+    #[test]
+    fn an_integrity_mismatch_is_said_plainly_with_the_detail_after_it() {
+        use base64::Engine;
+        let digest: Vec<u8> = (0u8..64).collect();
+        let published = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(&digest));
+        let prefix: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        let gone = format!("https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found; https://cdn/x.tgz: integrity check failed (expected sha512 aaaaaaaaaaaa…, got {prefix}…, 10 bytes)");
+        let m = integrity_mismatch_message(&gone, &published);
+        let brief = failure_brief(&m);
+        assert_eq!(
+            brief,
+            format!("integrity check failed: the locked tarball is gone (404); the registry's copy verifies against its published integrity; run `{BIT} install --accept-registry-integrity` to use the registry's (recorded in bit.lock)")
+        );
+        assert!(!brief.contains("https://") && !brief.contains(&prefix), "{brief}");
+        assert!(m.contains("https://cdn/x.tgz") && m.contains(&format!("the registry publishes sha512 {prefix}…")), "{m}");
+        assert!(!not_found(&anyhow!("{m}")));
+        // the locked tarball served (and not verified), then another registry's 404: not "gone"
+        let served = format!("integrity check failed (expected sha512 aaaaaaaaaaaa…, got {prefix}…, 10 bytes) (from http://r/npm); http://d/npm: http://d/npm/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found");
+        assert!(failure_brief(&integrity_mismatch_message(&served, &published)).starts_with("integrity check failed: the locked tarball isn't the registry's; "));
+        // another tarball, not the registry's published one either: no claim about the registry's copy
+        let other = "https://r/x/-/x-1.0.0.tgz: integrity check failed (expected sha512 aaaaaaaaaaaa…, got bbbbbbbbbbbb…, 10 bytes)";
+        assert!(failure_brief(&integrity_mismatch_message(other, &published)).starts_with("integrity check failed: the locked integrity matches no tarball the registry serves; run "));
+        // a failure without detail is its own brief
+        assert_eq!(failure_brief("x@1.0.0: https://r/x responded with HTTP 404 Not Found"), "x@1.0.0: https://r/x responded with HTTP 404 Not Found");
+    }
+
     /// Left out as not found: the registry's 404 for the request, or what a [`Decided`] failure settled - decided by the
     /// status of the request that counts, not by a "404" anywhere in the text.
     #[test]
@@ -2307,6 +2412,8 @@ mod retry_tests {
             tarballs: Default::default(),
             moved: Default::default(),
             stood_in: Default::default(),
+            seeded: Default::default(),
+            reresolve: Default::default(),
             pins_dropped: Default::default(),
             fetched: Default::default(),
             packuments: Default::default(),

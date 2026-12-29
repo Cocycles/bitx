@@ -208,6 +208,15 @@ function networkHint(err, cmd) {
   return null;
 }
 
+/** What to do about an error that reads as bit.cloud refusing a request - "the remote scope … was not found" is how
+ * its denial shows, or a 401 / 403 (bitx passes its saved login on as BIT_CONFIG_USER_TOKEN: an expired one is
+ * refused); null: an error of another kind. The same test as remote.rs' `runtime_auth_hint`. */
+function authHint(err, cmd) {
+  const text = String((err && (err.stack || err.message)) || err);
+  if (!/remote scope .* was not found|unauthori[sz]ed|forbidden|(^|[^a-z0-9])40[13]([^a-z0-9]|$)/i.test(text)) return null;
+  return `bit.cloud may have refused access (an expired or missing login): try ${cmd} login --refresh-token`;
+}
+
 /** A failed aspect load makes Bit recompile the aspect and its env's whole graph with its own compiler,
  * overwriting bitx's output: bitx compiled the workspace already. */
 function skipCompileCascade(bitDir) {

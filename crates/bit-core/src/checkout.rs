@@ -124,6 +124,12 @@ pub struct Checked {
     pub merged: Vec<String>,
     /// files with conflicts, resolved by the strategy (`manual`: written with conflict markers)
     pub conflicts: Vec<String>,
+    /// the conflicts that are binary files (legacy's binaryConflict): no markers - left as they are, unless `theirs`
+    pub binary_conflicts: Vec<String>,
+    /// files deleted on one side and changed on the other (legacy's deletedConflictFiles, not conflicts): the changed
+    /// file is kept - the workspace's, or restored from the target (keeping a locally edited file the target deleted
+    /// departs from legacy's checkout on purpose: see `plan_files`)
+    pub deleted_conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -160,6 +166,10 @@ pub(crate) struct Plan {
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) merged: Vec<String>,
     pub(crate) conflicts: Vec<String>,
+    /// the conflicts that are binary files (in `conflicts` too)
+    pub(crate) binary_conflicts: Vec<String>,
+    /// files deleted on one side and changed on the other, the changed one kept (not in `conflicts`)
+    pub(crate) deleted_conflicts: Vec<String>,
     /// not in the workspace yet (new on the remote lane)
     pub(crate) new_entry: bool,
     /// files still holding conflict markers from an earlier merge (nothing is planned for the component)
@@ -179,6 +189,8 @@ impl Plan {
             writes: BTreeMap::new(),
             merged: Vec::new(),
             conflicts: Vec::new(),
+            binary_conflicts: Vec::new(),
+            deleted_conflicts: Vec::new(),
             new_entry: false,
             unresolved: Vec::new(),
         }
@@ -661,10 +673,11 @@ pub(crate) fn prefetch_versions(repo: &Repository, remote: &Remote, wanted: &[(C
     if !missing.is_empty() {
         fetch_all(group(missing))?;
     }
+    // (and their dependency graphs: the workspace moves to these versions - see has_workspace_version)
     let mut files: Vec<(String, String)> = Vec::new();
     for (id, h) in wanted {
         if let Some(v) = Version::load(repo, h)? {
-            files.extend(v.files().into_iter().filter(|f| !repo.has(&f.hash)).map(|f| (id.scope.clone(), f.hash)));
+            files.extend(v.files().into_iter().map(|f| f.hash).chain(v.graph_refs()).filter(|h| !repo.has(h)).map(|h| (id.scope.clone(), h)));
         }
     }
     if !files.is_empty() {
@@ -739,10 +752,11 @@ pub(crate) fn plan_component(
     report: &mut CheckoutReport,
 ) -> Result<Option<Plan>> {
     let id = entry.id();
-    if !id.scope.is_empty() && !has_version_and_files(repo, to_hash) {
-        // an older version than the local scope has, or only its Version object (as `log` keeps one): fetch it and
-        // its files
-        if let Err(e) = fetch_version(repo, remote, &id, to_hash) {
+    if !id.scope.is_empty() && !has_workspace_version(repo, to_hash) {
+        // an older version than the local scope has, or only its Version object (as `log` and a merge's head fetch
+        // keep one): fetch it, its files and its dependency graph - the workspace's version without its graph made
+        // Bit's runtime (`run`) import it again from its scope, failing without a token
+        if let Err(e) = fetch_workspace_version(repo, remote, &id, to_hash) {
             report.fetch_error = Some(format!("{e:#}"));
         }
     }
@@ -865,6 +879,8 @@ pub(crate) fn plan_new_components(
             writes,
             merged: Vec::new(),
             conflicts: Vec::new(),
+            binary_conflicts: Vec::new(),
+            deleted_conflicts: Vec::new(),
             new_entry: true,
             unresolved: Vec::new(),
         });
@@ -1001,6 +1017,8 @@ pub(crate) fn write_plans(ws: &Workspace, plans: &[Plan], bitmap: &mut crate::wo
             removed: p.writes.values().filter(|c| c.is_none()).count(),
             merged: p.merged.clone(),
             conflicts: p.conflicts.clone(),
+            binary_conflicts: p.binary_conflicts.clone(),
+            deleted_conflicts: p.deleted_conflicts.clone(),
         });
     }
     Ok(())
@@ -1196,16 +1214,41 @@ pub fn ensure_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash
     fetch_version(repo, remote, id, hash)
 }
 
+/// [`has_version_and_files`], and the objects of its dependency graph ([`Version::graph_refs`]): what a version the
+/// workspace is at needs locally. Without its graph, Bit's runtime (`run`, which loads the app at the workspace's
+/// version) takes the version for an incomplete one and imports it from its scope - failing where its runtime has
+/// no token for that scope.
+pub fn has_workspace_version(repo: &Repository, hash: &str) -> bool {
+    match Version::load(repo, hash) {
+        Ok(Some(v)) => v.files().iter().all(|f| repo.has(&f.hash)) && v.graph_refs().iter().all(|h| repo.has(h)),
+        _ => false,
+    }
+}
+
 /// Fetch one Version object of `id` (unless the local scope has it) and the files it references that the local
 /// scope lacks, from the component's scope.
 pub(crate) fn fetch_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str) -> Result<()> {
+    fetch_version_objects(repo, remote, id, hash, false)
+}
+
+/// [`fetch_version`], with its dependency graph's objects: a version the workspace moves to
+/// ([`has_workspace_version`]).
+pub(crate) fn fetch_workspace_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str) -> Result<()> {
+    fetch_version_objects(repo, remote, id, hash, true)
+}
+
+fn fetch_version_objects(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str, with_graph: bool) -> Result<()> {
     if !repo.has(hash) {
         crate::import::fetch_objects_into(repo, remote, &id.scope, None, &[hash.to_string()])?;
     }
     let ver = Version::load(repo, hash)?.ok_or_else(|| anyhow!("{} didn't return {id}@{hash}", id.scope))?;
-    let files: Vec<String> = ver.files().into_iter().map(|f| f.hash).filter(|h| !repo.has(h)).collect();
-    if !files.is_empty() {
-        crate::import::fetch_objects_into(repo, remote, &id.scope, None, &files)?;
+    let mut refs: Vec<String> = ver.files().into_iter().map(|f| f.hash).collect();
+    if with_graph {
+        refs.extend(ver.graph_refs());
+    }
+    refs.retain(|h| !repo.has(h));
+    if !refs.is_empty() {
+        crate::import::fetch_objects_into(repo, remote, &id.scope, None, &refs)?;
     }
     Ok(())
 }
@@ -1280,6 +1323,8 @@ fn plan_files(
         writes: BTreeMap::new(),
         merged: Vec::new(),
         conflicts: Vec::new(),
+        binary_conflicts: Vec::new(),
+        deleted_conflicts: Vec::new(),
         new_entry: false,
         unresolved: Vec::new(),
     };
@@ -1326,24 +1371,34 @@ fn plan_files(
             };
             continue;
         }
-        // changed on both sides
-        let ours = match disk.get(p) {
+        // changed on both sides. Legacy merges the workspace's file with LF line endings (eol.lf, as it's versioned),
+        // so a CRLF working copy merges cleanly; a file kept as it is keeps its own bytes
+        let ours_raw = match disk.get(p) {
             Some((_, abs)) => Some(fs::read(abs)?),
             None => None,
         };
+        let ours = ours_raw.clone().map(crate::workspace::files::normalize_eol);
         let theirs = match t {
             Some(t) => Some(load(t)?),
             None => None,
         };
+        let base_content = match (&ours, &theirs, b) {
+            (Some(_), Some(_), Some(b)) => load(b)?,
+            _ => Vec::new(),
+        };
         let resolved: Option<Vec<u8>> = match (&ours, &theirs) {
-            // binary on either side: no line merge - the workspace's file is left as is (legacy's binaryConflict, not
-            // a conflict: nothing stops the checkout and no markers are written into it)
-            (Some(o), Some(t)) if crate::workspace::files::is_binary(o) || crate::workspace::files::is_binary(t) => Some(o.clone()),
+            // binary by git merge-file's rule (a NUL in the first 8000 bytes of base, ours or theirs), which legacy
+            // reports as a binaryConflict: a conflict - no line merge, no markers; the workspace's file is left as is
+            // (manual, ours), or the target's is taken (theirs). Without a strategy the checkout stops.
+            (Some(o), Some(t)) if crate::merge::binary_for_merge(&base_content, o, t) => {
+                plan.conflicts.push(p.clone());
+                plan.binary_conflicts.push(p.clone());
+                match opts.strategy {
+                    Strategy::Theirs => Some(t.clone()),
+                    _ => ours_raw.clone(),
+                }
+            }
             (Some(o), Some(t)) => {
-                let base_content = match b {
-                    Some(b) => load(b)?,
-                    None => Vec::new(),
-                };
                 match crate::merge::merge_text(&base_content, o, t, &labels.0, &labels.1) {
                     Ok(m) => {
                         plan.merged.push(p.clone());
@@ -1352,26 +1407,32 @@ fn plan_files(
                     Err(conflicted) => {
                         plan.conflicts.push(p.clone());
                         match opts.strategy {
-                            Strategy::Ours => Some(o.clone()),
+                            Strategy::Ours => ours_raw.clone(),
                             Strategy::Theirs => Some(t.clone()),
                             _ => Some(conflicted),
                         }
                     }
                 }
             }
-            // deleted on one side, changed on the other
+            // deleted on one side, changed on the other: not a conflict (legacy's deletedConflictFiles, which don't set
+            // hasConflicts) - the changed file is kept, whatever the strategy: the workspace's, or the target's restored.
+            // A deliberate departure from legacy's checkout, not parity: legacy is inconsistent here - its checkout
+            // DELETES a locally edited file the target deleted (applyVersion runs removeFilesIfNeeded before
+            // applyModifiedVersion), while its lane merge keeps it. bitx keeps it in both, so local work is never lost.
             _ => {
-                plan.conflicts.push(p.clone());
-                match opts.strategy {
-                    Strategy::Ours => ours.clone(),
-                    Strategy::Theirs => theirs.clone(),
-                    _ => ours.clone().or(theirs.clone()),
-                }
+                plan.deleted_conflicts.push(p.clone());
+                ours_raw.clone().or(theirs.clone())
             }
         };
-        if resolved != ours {
+        if resolved != ours_raw {
             plan.writes.insert(p.clone(), resolved);
         }
+    }
+    // `ours` with conflicts keeps every file of the component on disk as it is, the clean merges and the target's
+    // own changes too (legacy applyVersion: "keep ours" writes nothing)
+    if opts.strategy == Strategy::Ours && !plan.conflicts.is_empty() && dir_exists {
+        plan.writes.clear();
+        plan.merged.clear();
     }
     // `theirs` with conflicts takes the whole target version, not only the conflicting files (legacy applyVersion)
     if opts.strategy == Strategy::Theirs && !plan.conflicts.is_empty() {
@@ -1383,6 +1444,25 @@ fn plan_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// git merge-file's binary rule (buffer_is_binary): a NUL in the first 8000 bytes of any of the three.
+    #[test]
+    fn binary_for_merge_is_gits_rule() {
+        use crate::merge::binary_for_merge;
+        let text = b"a\r\nb\n".to_vec();
+        assert!(!binary_for_merge(&text, &text, &text));
+        let nul_at = |i: usize| {
+            let mut b = vec![b'a'; 9000];
+            b[i] = 0;
+            b
+        };
+        assert!(binary_for_merge(&nul_at(7999), &text, &text));
+        assert!(binary_for_merge(&text, &nul_at(0), &text));
+        assert!(binary_for_merge(&text, &text, &nul_at(10)));
+        assert!(!binary_for_merge(&nul_at(8000), &text, &text));
+        // a PDF without a NUL that early is text to git (isbinaryfile's `%PDF-` check is for line endings only)
+        assert!(!binary_for_merge(b"%PDF-1.6\r\n", &text, &text));
+    }
 
     #[test]
     fn parses_targets() {

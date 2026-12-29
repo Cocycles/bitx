@@ -187,11 +187,93 @@ function linkMissingDependencies(harmony, components, job, bitDir) {
 }
 
 /**
- * an env bitx resolves for a component that Bit's runtime couldn't load leaves the component on Bit's default env
- * (teambit.harmony/node): its tasks then fail by the thousand for the wrong reason (a React component compiled as
- * Node). Said once per env, before the pipeline runs, with what to do about it.
+ * Why Bit's runtime couldn't load an aspect (an env among them), by id with and without its version: the first line
+ * of the error its aspect loader swallowed (it loads a component's env best-effort and leaves the component on its
+ * default env). Recorded from before Bit loads (`recordAspectLoadFailures`).
  */
-function warnUnloadedEnvs(envs, components, expected) {
+const aspectLoadFailures = new Map();
+
+/**
+ * Records the errors Bit's aspect loader swallows (`aspectLoadFailures`): a require of the aspect that threw, after
+ * its own retry (a workspace aspect is compiled and required again), and a load of a list of aspects that threw.
+ * The loader's class is patched before Bit loads: a workspace's envs can load as early as the workspace does.
+ */
+function recordAspectLoadFailures(fromBit) {
+  let AspectLoaderMain;
+  try {
+    ({ AspectLoaderMain } = fromBit('@teambit/aspect-loader/dist/aspect-loader.main.runtime.js'));
+  } catch {
+    return;
+  }
+  if (!AspectLoaderMain || !AspectLoaderMain.prototype) return;
+  const firstLine = (e) => String((e && e.message) || e || '').split('\n')[0].trim();
+  // (an aspect's own require error is its reason; a list's load error, which may be another aspect's of the list,
+  // only when nothing of its own was recorded)
+  const own = new Set();
+  const record = (id, reason, isOwn) => {
+    if (!id || !reason) return;
+    for (const key of [String(id), String(id).split('@')[0]]) {
+      if (own.has(key) || (!isOwn && aspectLoadFailures.has(key))) continue;
+      aspectLoadFailures.set(key, reason);
+      if (isOwn) own.add(key);
+    }
+  };
+  const handle = AspectLoaderMain.prototype.handleExtensionLoadingError;
+  if (typeof handle === 'function') {
+    AspectLoaderMain.prototype.handleExtensionLoadingError = function (error, idStr, ...rest) {
+      record(idStr, firstLine(error), true);
+      return handle.call(this, error, idStr, ...rest);
+    };
+  }
+  // a workspace aspect's load that threw before any require: the workspace builds the aspect's graph first, importing
+  // the objects of the components it depends on (a component package an env imports) - one Bit's runtime can't
+  // fetch fails the load, and the workspace swallows it (an env loaded as a component's, or as itself)
+  try {
+    const { WorkspaceAspectsLoader } = fromBit('@teambit/workspace/dist/workspace-aspects-loader.js');
+    const load = WorkspaceAspectsLoader && WorkspaceAspectsLoader.prototype.loadAspects;
+    if (typeof load === 'function') {
+      WorkspaceAspectsLoader.prototype.loadAspects = async function (ids, ...rest) {
+        try {
+          return await load.call(this, ids, ...rest);
+        } catch (e) {
+          const list = (Array.isArray(ids) ? ids : []).map(String);
+          for (const id of list) record(id, firstLine(e), list.length === 1);
+          throw e;
+        }
+      };
+    }
+  } catch {}
+  const byManifests = AspectLoaderMain.prototype.loadExtensionsByManifests;
+  if (typeof byManifests === 'function') {
+    AspectLoaderMain.prototype.loadExtensionsByManifests = async function (manifests, ...rest) {
+      // (it catches what harmony's load throws and logs it: the logger's error call carries the error)
+      const logger = this.logger;
+      const error = logger && logger.error;
+      if (typeof error !== 'function') return byManifests.call(this, manifests, ...rest);
+      logger.error = function (msg, e, ...more) {
+        if (e instanceof Error) {
+          const ids = (manifests || []).map((m) => m && m.id).filter(Boolean);
+          const reason = firstLine(e) && (ids.length > 1 ? `loading it with ${ids.length - 1} other aspect${ids.length > 2 ? 's' : ''} failed: ${firstLine(e)}` : firstLine(e));
+          for (const id of ids) record(id, reason, false);
+        }
+        return error.call(this, msg, e, ...more);
+      };
+      try {
+        return await byManifests.call(this, manifests, ...rest);
+      } finally {
+        logger.error = error;
+      }
+    };
+  }
+}
+
+/**
+ * The envs bitx resolves for the build's components that Bit's runtime didn't load: Bit leaves such a component on
+ * its default env (teambit.harmony/node), and building it so runs another env's pipeline on it - a React component
+ * compiled and type-checked as Node, its tasks failing by the hundred for the wrong reason, or passing with the wrong
+ * output. Each env with its components and the reason Bit gave, when it gave one.
+ */
+function unloadedEnvs(envs, components, expected) {
   const DEFAULT_ENV = 'teambit.harmony/node';
   const noVersion = (id) => String(id).split('@')[0];
   const unloaded = new Map();
@@ -203,18 +285,41 @@ function warnUnloadedEnvs(envs, components, expected) {
       got = noVersion(envs.getEnv(c).id);
     } catch {}
     if (got && got !== DEFAULT_ENV) continue;
-    const env = noVersion(want);
-    if (!unloaded.has(env)) unloaded.set(env, []);
-    unloaded.get(env).push(bare(c.id));
+    if (!unloaded.has(want)) unloaded.set(want, []);
+    unloaded.get(want).push(bare(c.id));
   }
-  for (const [env, ids] of unloaded) {
+  return [...unloaded].map(([env, ids]) => ({ env, ids, reason: aspectLoadFailures.get(env) || aspectLoadFailures.get(noVersion(env)) }));
+}
+
+/**
+ * The error a build stops with when an env didn't load (`unloadedEnvs`): before any task runs, naming each env, the
+ * components it would have built and why Bit couldn't load it. `BITX_BUILD_ENV_FALLBACK=1` builds them with
+ * teambit.harmony/node instead, as legacy's build does after its warning (`unloadedEnvsWarning`).
+ */
+function unloadedEnvsError(unloaded) {
+  const cmd = process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx';
+  const error = new Error(
+    `${unloadedEnvsLines(unloaded).join('\n')}\n` +
+      `Not built: those components would build with teambit.harmony/node's pipeline instead of their env's. ` +
+      `If the env's package is missing or out of date in node_modules, run \`${cmd} install\` and build again ` +
+      `(BITX_BUILD_ENV_FALLBACK=1 builds them with teambit.harmony/node anyway, as the legacy CLI does).`
+  );
+  // (the message is the whole story: no stack)
+  error.stack = error.message;
+  return error;
+}
+
+/** Each unloaded env (`unloadedEnvs`) in a line: the env, some of its components, and why. */
+function unloadedEnvsLines(unloaded) {
+  return unloaded.map(({ env, ids, reason }) => {
     const some = ids.slice(0, 3).join(', ') + (ids.length > 3 ? `, and ${ids.length - 3} more` : '');
-    const one = ids.length === 1;
-    process.stderr.write(
-      `⚠ Bit couldn't load the env ${env}, so ${ids.length} component${one ? '' : 's'} (${some}) build${one ? 's' : ''} with ${DEFAULT_ENV} instead and ${one ? 'its' : 'their'} tasks will likely fail for it.\n` +
-        `  The env's package is probably missing or out of date in node_modules: run \`${process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx'} install\`, then build again.\n`
-    );
-  }
+    return `Bit couldn't load the env ${env} of ${ids.length} component${ids.length === 1 ? '' : 's'} (${some}): ${reason || "it didn't register an env when it loaded"}`;
+  });
+}
+
+/** With `BITX_BUILD_ENV_FALLBACK=1`: the unloaded envs said, the build going on with teambit.harmony/node for them. */
+function unloadedEnvsWarning(unloaded) {
+  for (const line of unloadedEnvsLines(unloaded)) process.stderr.write(`⚠ ${line}\n  (BITX_BUILD_ENV_FALLBACK=1: its components build with teambit.harmony/node)\n`);
 }
 
 /**
@@ -929,6 +1034,40 @@ async function reachedCompileOnly(workspace, depResolver, from, candidates) {
 }
 
 /**
+ * The components' own aspects (their extensions: an app type's aspect, a scanner's) loaded, as legacy's sign loads
+ * them before it builds. Bit's loader logs an aspect it can't load and goes on (throwOnError or not), so each one is
+ * checked loaded after: one that isn't throws, naming it - a build without it would skip what it adds (an app's build)
+ * and still pass. Core aspects and the component's env aren't checked (an env that didn't load is warnUnloadedEnvs').
+ */
+async function loadComponentsAspects(harmony, workspace, envs, components) {
+  for (const c of components) {
+    const extensions = c.state._consumer.extensions;
+    try {
+      await workspace.loadComponentsExtensions(extensions, c.id, { throwOnError: true });
+    } catch (e) {
+      throw new Error(`couldn't load the aspects of ${c.id.toString()}: ${errorText(e)}`);
+    }
+    let env;
+    try {
+      env = String(envs.getEnvId(c)).split('@')[0];
+    } catch {}
+    const missing = [];
+    for (const ext of extensions) {
+      if (!ext.extensionId) continue;
+      const id = (await workspace.resolveComponentId(ext.extensionId)).toString();
+      if (id.split('@')[0] === env) continue;
+      const loadedExt = harmony.extensions.get(id) || harmony.extensions.get(id.split('@')[0]);
+      if (!loadedExt || !loadedExt.loaded) missing.push(id);
+    }
+    if (missing.length) {
+      throw new Error(
+        `couldn't load the aspects of ${c.id.toString()}: ${missing.join(', ')} (Bit's runtime logged why: see its debug log). A build without them would skip what they add to it - an app type's build_application among them`
+      );
+    }
+  }
+}
+
+/**
  * The compile-only components, each with its own env loaded (`expected`: bare id → `<env>@<version>`, as bitx resolves
  * it). One the build reached as an aspect first (an env component a build component imports) was loaded without its
  * env's aspect - Bit's default env in its place, which can't compile it: that env is loaded, and the component again.
@@ -1475,30 +1614,8 @@ function installCopy(file) {
   return !localPackageDirs.get(dir);
 }
 
-/**
- * The file Babel loads for a plugin or preset named `name` (`type`: `plugin` or `preset`) in options whose dirname
- * is `from` (the dir Bit runs in, for the options a compiler passes it), resolved as Babel does: a path as it is,
- * `module:x` as `x`, else its standardized name only (`@babel/x` → `@babel/plugin-x`, `@scope/x` →
- * `@scope/babel-plugin-x`, `@scope` → `@scope/babel-plugin`, `x` → `babel-plugin-x`). Undefined when it doesn't
- * resolve.
- */
-function resolveBabelName(name, type, from) {
-  let id = name;
-  if (path.isAbsolute(name) || /^\.\.?([\\/]|$)/.test(name)) id = path.resolve(from, name);
-  else if (name.startsWith('module:')) id = name.slice('module:'.length);
-  else {
-    const m = name.match(/^(@[^/]+)(?:\/(.+))?$/);
-    if (m && m[1] === '@babel' && m[2]) id = m[2].startsWith(`${type}-`) ? name : `@babel/${type}-${m[2]}`;
-    else if (m && m[2]) id = m[2].startsWith(`babel-${type}`) ? name : `${m[1]}/babel-${type}-${m[2]}`;
-    else if (m) id = `${m[1]}/babel-${type}`;
-    else id = name.startsWith(`babel-${type}-`) ? name : `babel-${type}-${name}`;
-  }
-  try {
-    return fs.realpathSync(require.resolve(id, { paths: [from] }));
-  } catch {
-    return undefined;
-  }
-}
+// (resolveBabelName, the file Babel loads for a plugin or preset name: in deps_cache_guard.js, appended - the env host
+// resolves an old env's names with it too)
 
 /**
  * Why Babel options (`options`, their dirname `from`) can make a compile's output depend on code its key doesn't
@@ -1875,6 +1992,30 @@ async function toolConfigInputs(tool, envDir) {
     return { uncacheable: (e && e.message) || String(e) };
   }
   return { files };
+}
+
+/**
+ * A compile task's Babel compilers (it, or a MultiCompiler's) with the plugin and preset names Babel can't find from
+ * the dir it runs in resolved from their env's package (`withEnvBabelNames`; `context`: the env's build context, whose
+ * env runtime has the env's dir), as an old aspect env's options object needs. Done before the task cache keys the
+ * compiler: its key (the options, `compilerKind`) and `babelNamesUncacheable` see the files Babel loads.
+ */
+function resolveEnvBabelNames(compiler, context) {
+  let envDir;
+  try {
+    envDir = context.envRuntime.envAspectDefinition.aspectPath;
+  } catch {}
+  const walk = (c, depth) => {
+    if (!c || typeof c !== 'object' || depth > 4) return;
+    const kind = c.constructor && c.constructor.name;
+    if (kind === 'MultiCompiler') (Array.isArray(c.compilers) ? c.compilers : []).forEach((child) => walk(child, depth + 1));
+    else if (kind === 'BabelCompiler' && c.transformOptions && typeof c.transformOptions === 'object') {
+      try {
+        c.transformOptions = withEnvBabelNames(c.transformOptions, envDir);
+      } catch {}
+    }
+  };
+  walk(compiler, 0);
 }
 
 /**
@@ -2341,6 +2482,9 @@ function oneResult(parts, order) {
 }
 
 async function run(job) {
+  // (deps_cache_guard.js is appended: a sandbox running as root that may not chown keeps writing Bit's objects and
+  // capsules - before Bit's loader below loads fs-extra)
+  tolerateChownRefusal();
   process.chdir(job.workspaceDir);
   // (test reuse is opt-in: `job.testCache`)
   testCacheOn = !!job.testCache;
@@ -2387,6 +2531,12 @@ async function run(job) {
   } catch {}
   // (deps_cache_guard.js is appended: Bit's dependencies cache as this runtime would write it)
   guardDependenciesCache(bitDir);
+  // (a local Version's missing files: fetched as Bit loads it, not a failed load)
+  fetchMissingSources(bitDir);
+  // (old aspect envs' `babelCompiler.createTask()`: they load, and build with their own compiler task)
+  shimBabelCreateTask();
+  // (why an env didn't load, when one doesn't: said before the pipeline runs - see unloadedEnvs)
+  recordAspectLoadFailures(fromBit);
   const { loadBit } = require(path.join(bitDir, 'dist', 'load-bit.js'));
   const harmony = await loadBit(job.workspaceDir);
   const workspace = harmony.get('teambit.workspace/workspace');
@@ -2401,6 +2551,12 @@ async function run(job) {
 
   const ids = await workspace.resolveMultipleComponentIds(job.ids);
   const loaded = await workspace.getMany(ids);
+  // (a sign: the components' own aspects, as legacy's sign loads them before it builds - the workspace's getMany
+  // doesn't, and a sign's workspace configures none: an app type one of them registers would be unknown, and
+  // build_application would build nothing. One that can't be loaded fails the build: Bit's loader only logs a
+  // failure (throwOnError or not), so each is checked loaded after. The env isn't checked here: an env that didn't
+  // load is reported as always, warnUnloadedEnvs)
+  if (job.loadComponentsAspects) await loadComponentsAspects(harmony, workspace, envs, loaded);
   // dependencies first: the envs (their first-seen order) and each env's capsules follow it - a TypeScript compile
   // without project references (an env whose capsules have a cycle) builds them in this order
   const depResolver = harmony.get('teambit.dependencies/dependency-resolver');
@@ -2437,7 +2593,9 @@ async function run(job) {
     for (const [id, ds] of keyDeps) keyGraph[id] = [...new Set([...ds, ...(keyThrough.get(id) || [])])];
     taskCache = { graph: keyGraph, Network, bitDir };
   }
-  warnUnloadedEnvs(envs, [...components, ...compileOnly], job.envs);
+  const unloaded = unloadedEnvs(envs, [...components, ...compileOnly], job.envs);
+  if (unloaded.length && process.env.BITX_BUILD_ENV_FALLBACK === '1') unloadedEnvsWarning(unloaded);
+  else if (unloaded.length) throw unloadedEnvsError(unloaded);
   linkMissingDependencies(harmony, components, job, bitDir);
   if (compileOnly.length) linkMissingDependencies(harmony, compileOnly, { ...job, capsules: job.compileOnly }, bitDir);
   // the isolator's capsules are bitx's: the network of the components asked for, from what bitx prepared (its graph
@@ -2477,6 +2635,8 @@ async function run(job) {
       })),
     });
     this.tasksQueue.forEach(({ task, env }, i) => {
+      // (before anything keys or runs it)
+      if (task.aspectId === COMPILER) resolveEnvBabelNames(task.compilerInstance, envOf(env));
       const native = answer.native && answer.native[i];
       planned.set(task, !!native);
       if (!native) return copyNonSupportedFiles(task);

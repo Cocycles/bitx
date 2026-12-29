@@ -108,6 +108,8 @@ fn a_tag_writes_pyproject_versions_and_the_pins_on_them_follow() {
     // a function added: a feature, read from the API (Python's own parser)
     let out = h.bit("tag -m parse");
     assert!(out.contains("1.2.1 → 1.3.0") && out.contains("`parse` function added"), "{out}");
+    // (Python projects only: Ripple doesn't build them - what does, said instead)
+    assert!(out.contains("Ripple doesn't build Python, Java or Rust components") && !out.contains("Ripple builds them"), "{out}");
     let money = h.read("py/money/pyproject.toml");
     assert!(money.contains("version = \"1.3.0\" # the release"), "{money}");
     let billing = h.read("py/billing/pyproject.toml");
@@ -116,6 +118,65 @@ fn a_tag_writes_pyproject_versions_and_the_pins_on_them_follow() {
     h.write("py/money/src/acme_money/__init__.py", "def parse(s: str) -> int:\n    return int(s)\n");
     let out = h.bit("tag -m drop-fmt");
     assert!(out.contains("1.3.0 → 2.0.0"), "{out}");
+}
+
+#[test]
+fn a_pep440_pre_release_version_is_tagged_from_not_from_scratch() {
+    let h = mixed_workspace();
+    // a release candidate, as Python writes it: read as 1.3.0-rc.1, not as a version that isn't one
+    h.write("py/money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.3.0rc1\" # the release\n");
+    git(&h, &["commit", "-qam", "rc"]);
+    let v = h.status();
+    assert_eq!(unit(&v["units"], "my-scope/acme-money")["version"], "1.3.0-rc.1", "{v}");
+    // its first tag: the release it's a candidate for, written back
+    let out = h.bit("tag -m first");
+    assert!(out.contains("1.3.0") && !out.contains("0.0.1"), "{out}");
+    let money = h.read("py/money/pyproject.toml");
+    assert!(money.contains("version = \"1.3.0\" # the release"), "{money}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_python_api_read_past_its_time_limit_is_not_compared_as_an_empty_one() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has_python() {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = mixed_workspace();
+    // the workspace's interpreter hangs reading the edited API (`-I -B <reader> <dir> <entry>`), reads the one before
+    // as it is, and runs anything else
+    h.write(".venv/bin/python", "#!/bin/sh\ncase \"$*\" in *api-python.py*) grep -q 'def parse' \"$4/$5\" && exec sleep 30;; esac\nexec python3 \"$@\"\n");
+    std::fs::set_permissions(h.path(".venv/bin/python"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.write("py/money/src/acme_money/__init__.py", "def parse(s: str) -> int:\n    return int(s)\n");
+    let out = h.run_with("api --diff --syntax --base HEAD", &[("BITX_PYTHON_API_TIMEOUT", "1")]).out;
+    // said, and nothing read as removed (an empty API compared would remove `fmt`)
+    assert!(out.contains("my-scope/acme-money") && out.contains("its API wasn't read: reading it took over 1s"), "{out}");
+    assert!(!out.contains("removed") && !out.contains("breaking"), "{out}");
+    // impact (what ci pr reports) likewise
+    let out = h.run_with("impact --base HEAD --offline", &[("BITX_PYTHON_API_TIMEOUT", "1")]).out;
+    assert!(out.contains("API not compared - its API wasn't read: reading it took over 1s"), "{out}");
+    assert!(!out.contains("removed") && !out.contains("breaking"), "{out}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_first_tag_whose_api_read_timed_out_is_not_compared_with_its_release() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has_python() {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = mixed_workspace();
+    // the release its manifest version names, marked by a git tag
+    git(&h, &["tag", "acme-money@1.2.0"]);
+    h.write(".venv/bin/python", "#!/bin/sh\ncase \"$*\" in *api-python.py*) grep -q 'def parse' \"$4/$5\" && exec sleep 30;; esac\nexec python3 \"$@\"\n");
+    std::fs::set_permissions(h.path(".venv/bin/python"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.write("py/money/src/acme_money/__init__.py", "def parse(s: str) -> int:\n    return int(s)\n");
+    let out = h.run_with("tag my-scope/acme-money -m first", &[("BITX_PYTHON_API_TIMEOUT", "1")]).out;
+    // not "no API change": said, and `fmt` not read as removed (a major)
+    assert!(out.contains("comparing with its release failed") && out.contains("its API wasn't read: reading it took over 1s"), "{out}");
+    assert!(out.contains("1.2.0 → 1.2.1") && !out.contains("2.0.0"), "{out}");
 }
 
 #[test]
@@ -509,6 +570,21 @@ fn gradle_projects_follow_the_settings_and_test_only_cycles_are_allowed() {
     assert!(!v["componentsWithIssues"].to_string().contains("CircularDependencies"), "{v}");
 }
 
+/// A module taking its parent's version: a tag can't write its own, so status shows the version it was tagged at,
+/// not the parent's.
+#[test]
+fn a_module_taking_its_parents_version_shows_its_tag() {
+    let h = maven_workspace();
+    h.bit("tag --skip-build --ignore-issues \"*\" -m first");
+    let lock = h.read("bit.lock");
+    let lock: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+    let tagged = lock["components"]["services/billing"]["version"].as_str().unwrap_or_default().to_string();
+    assert_ne!(tagged, "1.0.0", "billing was tagged");
+    let v = h.status();
+    assert_eq!(unit(&v["units"], "my-scope/billing")["version"].as_str(), Some(tagged.as_str()), "{v}");
+    assert!(h.read("pom.xml").contains("<version>1.0.0</version>"), "the parent keeps its version");
+}
+
 #[test]
 fn a_java_class_resolves_to_its_own_module_when_a_package_is_split() {
     let h = maven_workspace();
@@ -596,14 +672,17 @@ fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
     let dr = |v: &Value| v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").map(|e| e["data"].clone()).unwrap_or(Value::Null);
     assert_eq!(dr(&b)["packageName"], "billing", "{b}");
     assert_eq!(dr(&b)["package"], serde_json::json!({ "ecosystem": "pypi", "name": "billing" }), "{b}");
-    // a crate keeps what crates recorded before, its package recorded too
+    // a new crate: the rust env, at its version - never a package to install (no npm name for the env) - its package
+    // recorded too
     let (c, _) = head_graph(&h, "my-scope/core");
-    assert!(!c.to_string().contains("cocycles.envs/"), "{c}");
+    let ext = c["extensions"].as_array().unwrap().iter().find(|e| e["extensionId"]["scope"] == "cocycles.envs").unwrap_or_else(|| panic!("{c}"));
+    assert_eq!(ext["extensionId"]["name"], "rust", "{c}");
+    assert!(!c.to_string().contains("@cocycles/envs") && !c.to_string().contains("teambit.harmony/node") && !c.to_string().contains("@types/jest"), "{c}");
     assert_eq!(dr(&c)["package"]["name"], "core", "{c}");
     assert_eq!(dr(&c)["package"]["ecosystem"], "cargo", "{c}");
-    // not exported: that scope isn't on bit.cloud yet
+    // not exported while their env isn't on its scope
     let out = h.fails("export");
-    assert!(out.contains("can't be exported yet") && out.contains("my-scope/acme-money (cocycles.envs/python)"), "{out}");
+    assert!(out.contains("their env isn't on its scope") && out.contains("my-scope/acme-money (cocycles.envs/python@"), "{out}");
 }
 
 #[test]
@@ -646,4 +725,188 @@ fn a_crate_records_the_registries_its_manifest_publishes_to() {
     assert_eq!(dr(&m), serde_json::json!({ "ecosystem": "cargo", "name": "acme-money", "registries": [{ "name": "acme", "url": "sparse+https://crates.acme.example/index/" }] }), "{m}");
     let (t, _) = head_graph(&h, "my-scope/tool");
     assert_eq!(dr(&t)["publish"], false, "{t}");
+}
+
+fn has_pytest() -> bool {
+    common::python().args(["-c", "import pytest"]).output().is_ok_and(|o| o.status.success())
+}
+
+/// A single-project repository: the Python project is the workspace's root. Its files are its own (not bitx's
+/// workspace.jsonc and bit.lock), and compile byte-compiles it like any other project.
+#[test]
+fn a_root_python_project_compiles_and_bitxs_own_files_dont_modify_it() {
+    if !has_python() {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    h.write("pyproject.toml", "[project]\nname = \"acme-cli\"\nversion = \"1.0.0\"\n");
+    h.write("src/acme_cli/__init__.py", "def main() -> int:\n    return 0\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    // (workspace.jsonc changed, bit.lock written: bitx's files, not the project's)
+    enable_languages(&h);
+    let v = h.status();
+    let changed = Command::new("git").args(["status", "--porcelain"]).current_dir(&h.ws).output().unwrap();
+    assert_eq!(unit(&v["units"], "my-scope/acme-cli")["modified"], false, "{v}\n{}", String::from_utf8_lossy(&changed.stdout));
+    let out = h.run("compile");
+    assert!(out.ok && out.out.contains("python -m compileall") && out.out.contains("compiled 1"), "{}", out.out);
+    h.write("src/acme_cli/__init__.py", "def main() -> int\n    return 0\n");
+    let out = h.run("compile");
+    assert!(!out.ok && out.out.contains("my-scope/acme-cli"), "{}", out.out);
+}
+
+/// Each project's tests run from its own folder, as its own `pytest` runs them (what its code reads relative to it),
+/// and a file in a folder named like a test file (`tests/test_apps/app.py`) isn't a test file.
+#[test]
+fn pytest_runs_each_project_from_its_own_folder() {
+    if !has_python() || !has_pytest() {
+        eprintln!("skipped: no Python with pytest on this machine");
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"languages\": [\"python\", \"java\"],", "\"languages\": [\"python\", \"java\"],\n    \"components\": [\"services/*\"],", 1));
+    h.write("pyproject.toml", "[project]\nname = \"acme-lib\"\nversion = \"1.0.0\"\n");
+    h.write("src/acme_lib/__init__.py", "X = 1\n");
+    h.write("tests/test_lib.py", "def test_lib():\n    assert True\n");
+    // an app a test loads, in a folder named like a test file: pytest would fail to collect it
+    h.write("tests/test_apps/app.py", "raise ImportError('not a test')\n");
+    h.write("services/api/pyproject.toml", "[project]\nname = \"api\"\nversion = \"0.1.0\"\n");
+    h.write("services/api/api/__init__.py", "");
+    h.write("services/api/settings.txt", "ok\n");
+    h.write("services/api/tests/test_api.py", "def test_reads_its_settings():\n    assert open('settings.txt').read() == 'ok\\n'\n");
+    // a project whose test files collect no test (fixtures only): nothing failed
+    h.write("services/tools/pyproject.toml", "[project]\nname = \"tools\"\nversion = \"0.1.0\"\n");
+    h.write("services/tools/tools/__init__.py", "");
+    h.write("services/tools/tests/test_fixtures.py", "import pytest\n\n\n@pytest.fixture\ndef token():\n    return 'x'\n");
+    // pytest from the machine's Python (no install here)
+    let out = h.run("test -u");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("3 Python projects") && out.out.contains("3 test files"), "{}", out.out);
+}
+
+/// A Maven build's root component (its root pom, shared by its modules) has nothing of its own to build: no env
+/// pipeline, and no Bit runtime, for it.
+#[test]
+fn a_java_builds_root_component_builds_nothing() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    h.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>shop</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>money</module>\n  </modules>\n</project>\n");
+    h.write("money/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent>\n  <artifactId>money</artifactId>\n</project>\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {}\n");
+    let out = h.run("build my-scope/shop");
+    assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
+    assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
+}
+
+/// A Gradle build's root that is only its settings (no root build file): the workspace-root component, which builds
+/// nothing of its own.
+#[test]
+fn a_gradle_settings_only_root_builds_nothing() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    h.write("settings.gradle.kts", "rootProject.name = \"shop\"\ninclude(\"money\")\n");
+    h.write("money/build.gradle.kts", "plugins { `java-library` }\nversion = \"1.0.0\"\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {}\n");
+    let v = h.status();
+    assert!(v["units"].as_array().unwrap().iter().any(|u| u["id"] == "my-scope/money"), "{v}");
+    let out = h.run("build my-scope/shop");
+    assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
+    assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
+}
+
+/// A web framework's layout: the root project's pytest configuration names its tests (`testpaths`); example apps
+/// under it are projects of their own (not components: `examples` isn't searched), each with a conftest importing its
+/// own package. `bitx test` runs what the project's own `pytest` runs - its testpaths, never an example's tests.
+#[test]
+fn bitx_test_runs_what_the_projects_own_pytest_runs() {
+    if !has_python() {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    h.write("pyproject.toml", "[project]\nname = \"webby\"\nversion = \"1.0.0\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n");
+    h.write("src/webby/__init__.py", "def hello() -> str:\n    return 'hi'\n");
+    h.write("tests/conftest.py", "import pytest\n");
+    h.write("tests/test_app.py", "def test_app():\n    assert True\n");
+    h.write("examples/js/pyproject.toml", "[project]\nname = \"js-example\"\nversion = \"0.1.0\"\n");
+    h.write("examples/js/js_example/__init__.py", "");
+    h.write("examples/js/tests/conftest.py", "import js_example\n");
+    h.write("examples/js/tests/test_js.py", "def test_js():\n    assert True\n");
+    h.write("docs/test_snippets.py", "def test_doc():\n    assert False\n");
+    // pytest in the workspace's venv, as `bitx install` makes it
+    let venv = common::python().args(["-m", "venv", ".venv"]).current_dir(&h.ws).output().unwrap();
+    assert!(venv.status.success(), "{}", String::from_utf8_lossy(&venv.stderr));
+    let pip = if cfg!(windows) { h.ws.join(".venv/Scripts/python.exe") } else { h.ws.join(".venv/bin/python") };
+    let installed = Command::new(&pip).args(["-m", "pip", "install", "-q", "--disable-pip-version-check", "pytest"]).current_dir(&h.ws).output().unwrap();
+    if !installed.status.success() {
+        eprintln!("skipped: pytest couldn't be installed (offline?): {}", String::from_utf8_lossy(&installed.stderr));
+        return;
+    }
+    let out = h.run("test -u");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("1 test file") && !out.out.contains("js_example") && !out.out.contains("test_snippets"), "{}", out.out);
+    // the nested project's tests, said not to run with it
+    assert!(out.out.contains("the tests in examples/js aren't run with it"), "{}", out.out);
+    // a file given by path runs, outside testpaths or not (as pytest runs it)
+    let out = h.run("test docs/test_snippets.py");
+    assert!(!out.ok && out.out.contains("test_snippets") && !out.out.contains("not a recognized test file"), "{}", out.out);
+}
+
+/// A project requiring another Python than the machine's default (`requires-python`): its venv is made with one
+/// that has it, found on PATH; none has it: the install says it failed, and what the project requires.
+#[test]
+fn install_makes_the_venv_with_the_python_the_project_requires() {
+    let Some((other, default)) = common::other_python() else {
+        eprintln!("skipped: only one Python on this machine");
+        return;
+    };
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    h.write("backend/pyproject.toml", &format!("[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \"=={other}.*,<4.0\"\n"));
+    h.write("backend/src/backend/__init__.py", "VERSION = 1\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    enable_languages(&h);
+    let out = h.run("install");
+    assert!(out.ok && out.out.contains("Python 1 project installed into .venv"), "{}", out.out);
+    let cfg = h.read(".venv/pyvenv.cfg");
+    let version = cfg.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| matches!(k.trim(), "version" | "version_info")).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    assert!(version.starts_with(&format!("{other}.")), "the venv is {version}, not {other} (default {default})\n{cfg}");
+    // nothing on PATH has it (and no uv to fetch one): failed, and why
+    if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join("uv").is_file()) {
+        return;
+    }
+    h.write("backend/pyproject.toml", "[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \">=9.0\"\n");
+    let out = h.run("install");
+    assert!(!out.ok && out.out.contains("Python install failed for 1 project") && out.out.contains(">=9.0 (requires-python of backend)"), "{}", out.out);
+    assert!(!out.out.contains("installed into .venv"), "{}", out.out);
 }

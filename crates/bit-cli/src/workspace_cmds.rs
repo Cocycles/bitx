@@ -136,8 +136,10 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     let elapsed = if units.is_some() { started.elapsed() } else { elapsed };
     if !as_json && !classic {
         let st = crate::pretty::Style::detect();
+        // (.env files git tracks in components: never recorded, said so)
+        let env_note = crate::remote_cmds::left_out_env_note(&ws, &st).map(|n| format!(" {n}\n")).unwrap_or_default();
         if let Some(view) = &units {
-            print!("{}", crate::units_view::render(&report, view, &name, elapsed, &opts, &st));
+            print!("{}{env_note}", crate::units_view::render(&report, view, &name, elapsed, &opts, &st));
             return exit_for_issues(fail);
         }
         let unchecked = crate::pretty::Unchecked { ids: &pending, refresh: refresh.as_ref(), judging: false };
@@ -147,7 +149,7 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             print!("{}", redraw(&before, &text, &report, &judging, &st));
             return exit_for_issues(fail);
         }
-        print!("{text}");
+        print!("{text}{env_note}");
         return exit_for_issues(fail);
     }
     let c = &report.components;
@@ -1067,7 +1069,7 @@ pub fn move_component(from: &str, to: &str) -> Result<()> {
 }
 
 /// `bitx start [pattern]`: the workspace UI.
-pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool) -> Result<()> {
+pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool, next: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = crate::pretty::Style::detect();
     // the preview servers the last start warmed load their envs while this compiles and loads the workspace
@@ -1083,7 +1085,8 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool)
     let prog = crate::progress_view::Progress::start(bit_core::cmds!("{BIT} start"));
     let mut compile_errors = Vec::new();
     if !skip_compilation && !previewed.is_empty() {
-        bit_core::progress::phase(format!("compiling {} components", previewed.len()), 0);
+        // (most are up to date: the compile cache recompiles only what changed since the last compile)
+        bit_core::progress::phase(format!("checking {} components for changes to compile", previewed.len()), 0);
         compile_errors = bit_core::compile::compile(&ws, &only, false)?.errors;
     }
     let mut prog = Some(prog);
@@ -1095,7 +1098,7 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool)
             eprintln!(" {} {id} failed to compile: {}", st.red("✗"), err.lines().next().unwrap_or(err));
         }
     };
-    bit_core::ui::start(ws, port, ready, |url| {
+    bit_core::ui::start(ws, port, next, ready, |url| {
         if !no_browser {
             crate::account_cmds::open_browser(url);
         }

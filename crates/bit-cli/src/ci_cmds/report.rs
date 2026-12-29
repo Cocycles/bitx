@@ -654,7 +654,7 @@ pub(super) fn check_release(st: &Style, r: Result<()>, sum: &mut Summary, opts: 
         return r;
     }
     let settled: Vec<String> = super::SETTLED.lock().map(|s| s.clone()).unwrap_or_default();
-    let rerun_scope = (sum.exported.is_empty() && opts.wait && is_rerun() && !settled.is_empty()).then(|| ws().ok().and_then(|w| w.default_scope().ok().flatten()).map(|s| s.to_string())).flatten();
+    let rerun_scope = (sum.exported.is_empty() && opts.wait && is_rerun() && !settled.is_empty()).then(|| ws().ok().and_then(|w| w.work_scope().ok().flatten()).map(|s| s.scope().to_string())).flatten();
     if sum.exported.is_empty() && rerun_scope.is_none() {
         return r;
     }
@@ -983,6 +983,39 @@ impl FailOn {
             FailOn::Never => false,
         }
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            FailOn::Breaking => "breaking",
+            FailOn::Review => "review",
+            FailOn::Never => "never",
+        }
+    }
+
+    /// What fails the policy in an impact report, counted (`2 breaking`, `1 not-checked`): breaking API changes and
+    /// consumers that break; under `review` also the changes and consumers to review and the consumers nothing was
+    /// type-checked in or that couldn't be read (as the check run's conclusion). An API that couldn't be worked out
+    /// fails any policy, as the check run does: no verdict isn't a pass. Empty: it passes.
+    pub fn impact_failures(self, i: &bit_core::impact::Impact) -> Vec<String> {
+        if self == FailOn::Never {
+            return Vec::new();
+        }
+        let changes = || i.api_changes.values().flatten();
+        let consumers = |v: &[&str]| i.consumers.iter().filter(|c| v.contains(&c.verdict())).count();
+        let mut counts = vec![(changes().filter(|c| c.verdict == bit_core::api::BREAKING).count() + consumers(&["breaks"]), "breaking")];
+        if self == FailOn::Review {
+            counts.push((changes().filter(|c| c.verdict == bit_core::api::REVIEW).count() + consumers(&["review"]), "review"));
+            counts.push((consumers(&[bit_core::consumers::NOT_CHECKED, "unknown"]), "not-checked"));
+        }
+        counts.push((usize::from(imd::api_error(i).is_some()), "API not checked"));
+        counts.into_iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect()
+    }
+
+    /// The line a failed policy ends the report with: `failing: 2 breaking (--fail-on breaking)`. None: it passes.
+    pub fn impact_failing_line(self, i: &bit_core::impact::Impact) -> Option<String> {
+        let f = self.impact_failures(i);
+        (!f.is_empty()).then(|| format!("failing: {} (--fail-on {})", f.join(", "), self.name()))
+    }
 }
 
 /// `breaking`, `review` or `never`.
@@ -995,10 +1028,12 @@ pub fn parse_fail_on(s: &str) -> std::result::Result<FailOn, String> {
     }
 }
 
-/// The worst API change the run measured. A deletion the merge records is one to review (its consumers lose it), at
-/// most: the check is neutral, as before deletions were reported - only `--fail-on review` fails on it.
+/// The worst API change the run measured, or consumer verdict (`--impact-repo`: one that breaks is breaking; one to
+/// review, not checked or unknown is to review, as `impact --fail-on`). A deletion the merge records is one to
+/// review (its consumers lose it), at most: the check is neutral, as before deletions were reported - only
+/// `--fail-on review` fails on it.
 fn api_level(sum: &Summary) -> Level {
-    let level = sum.impact.as_ref().map(imd::level).unwrap_or(Level::None);
+    let level = sum.impact.as_ref().map(imd::worst).unwrap_or(Level::None);
     if sum.merge_preview.as_ref().is_some_and(|p| !p.deleted.is_empty()) && level < Level::Review {
         return Level::Review;
     }
@@ -2151,6 +2186,31 @@ mod tests {
         assert!(parse_fail_on("sometimes").is_err());
     }
 
+    /// An --impact-repo consumer nothing was type-checked in (or that couldn't be read) fails the check under
+    /// `--fail-on review`, as `impact --fail-on review` exits 1 on it; one that breaks fails it under `breaking`.
+    #[test]
+    fn the_check_reads_the_consumers_as_impact_fail_on_does() {
+        use bit_core::consumers::{ConsumerReport, ConsumerTypes, Use};
+        let ok = with_job(job("SUCCESS", "SUCCESS"), None);
+        let with_consumer = |c: ConsumerReport| {
+            let mut s = with_api(vec![]);
+            s.impact.as_mut().unwrap().consumers = vec![c];
+            s
+        };
+        let unchecked = ConsumerReport { target: "../app".into(), kind: "repo".into(), files_using: 1, files_safe: 1, packages: 1, typescript: Some(ConsumerTypes { ran: false, ..Default::default() }), ..Default::default() };
+        assert_eq!(unchecked.verdict(), bit_core::consumers::NOT_CHECKED);
+        let unknown = ConsumerReport { target: "../gone".into(), kind: "repo".into(), error: Some("isn't a directory".into()), ..Default::default() };
+        let breaks = ConsumerReport { target: "../app".into(), kind: "repo".into(), uses: vec![Use { file: "src/pay.ts".into(), line: 1, package: "@acme/shop.cart".into(), export: "total".into(), verdict: "breaks".into(), note: "`total` was removed".into(), confidence: bit_core::consumers::TYPE_CHECKED.into() }], ..Default::default() };
+        for (c, breaking, review) in [(unchecked, "neutral", "failure"), (unknown, "neutral", "failure"), (breaks, "failure", "failure")] {
+            let mut s = with_consumer(c.clone());
+            assert_eq!(conclusion(&s, &ok, None), Some(breaking), "{c:?}");
+            assert_eq!(FailOn::Breaking.impact_failures(s.impact.as_ref().unwrap()).is_empty(), breaking != "failure", "{c:?}");
+            s.fail_on = FailOn::Review;
+            assert_eq!(conclusion(&s, &ok, None), Some(review), "{c:?}");
+            assert!(!FailOn::Review.impact_failures(s.impact.as_ref().unwrap()).is_empty(), "{c:?}");
+        }
+    }
+
     #[test]
     fn finished_comments_show_each_units_result_and_fold_an_excerpt() {
         let md = markdown(&summary(), &with_job(job("SUCCESS", "SUCCESS"), None), None);
@@ -2167,7 +2227,7 @@ mod tests {
     fn a_build_in_the_job_is_the_report_without_a_ripple_wait() {
         use bit_core::local_build::{BuildReport, TaskRun};
         let id = bit_core::models::ComponentId::new("acme.shop", "cart");
-        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: None, start: 0, end: 1200, components: vec![(id.clone(), errors)], skipped: None, native: false };
+        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: None, start: 0, end: 1200, components: vec![(id.clone(), errors)], skipped: None, native: false, warnings: Vec::new() };
         let mut s = summary();
         let report = BuildReport { built: vec![(id.clone(), "@acme/shop.cart@0.0.0-a1b2c3d4".into())], tasks: vec![task("teambit.compilation/compiler", "TSCompiler", vec![]), task("teambit.pkg/pkg", "PackComponents", vec![])], ms: 2400, ..Default::default() };
         s.local_build = Some(LocalBuild { report, loose: false, tests: true });
@@ -2209,7 +2269,7 @@ mod tests {
     fn a_build_over_several_envs_counts_each_component_once_and_labels_the_rows() {
         use bit_core::local_build::{BuildReport, TaskRun};
         let id = |n: &str| bit_core::models::ComponentId::new("acme.shop", n);
-        let task = |name: &str, env: &str, ids: &[&str]| TaskRun { aspect: "teambit.compilation/compiler".into(), name: name.into(), description: String::new(), env: Some(env.into()), start: 0, end: 1000, components: ids.iter().map(|n| (id(n), vec![])).collect(), skipped: None, native: false };
+        let task = |name: &str, env: &str, ids: &[&str]| TaskRun { aspect: "teambit.compilation/compiler".into(), name: name.into(), description: String::new(), env: Some(env.into()), start: 0, end: 1000, components: ids.iter().map(|n| (id(n), vec![])).collect(), skipped: None, native: false, warnings: Vec::new() };
         let built: Vec<_> = ["cart", "tag", "card", "price", "util"].iter().map(|n| (id(n), format!("@acme/shop.{n}@1.0.0"))).collect();
         let report = BuildReport {
             built,
