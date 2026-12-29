@@ -345,6 +345,13 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                     api.items.len() + api.entries.iter().map(|x| x.items.len()).sum::<usize>()
                 });
                 let version = crate::workspace::manifest_version::read(&ws.root, e.root_dir());
+                // (a tag later than its manifest's: one the tag couldn't write - a Maven module taking its parent's
+                // version, a crate taking its workspace's - shows the version it was tagged at)
+                let tagged = crate::semver::Semver::parse(e.version());
+                let version = match (&version, tagged) {
+                    (Some(v), Some(t)) if crate::semver::Semver::parse(v).is_some_and(|m| t > m) => Some(e.version().to_string()),
+                    _ => version,
+                };
                 let custom_package = custom.get(&id).cloned();
                 // (deleted: the version it had, as bit.lock recorded it)
                 let deleted = e.is_soft_removed();

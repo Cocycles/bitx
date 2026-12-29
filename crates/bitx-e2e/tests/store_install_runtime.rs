@@ -126,7 +126,7 @@ fn installs_everything_outside_a_workspace_then_does_nothing() {
     h.bit("env set comp1 teambit.harmony/empty-env");
     let r = h.run_with("install", &[("BITX_RUNTIME", ""), ("BITX_BIT_CLOUD", "off")]);
     assert!(r.ok, "{}", r.out);
-    assert!(!r.out.contains("getting Bit's runtime") && !r.out.contains("installing Bit's runtime"), "{}", r.out);
+    assert!(!r.out.contains("setting up Bit's runtime"), "{}", r.out);
 }
 
 /// Through a company registry (npm's configuration names one), the default preview and the core templates come from

@@ -298,6 +298,8 @@ fn the_build_root_has_the_components_external_component_packages() {
     }
     let out = h.run("snap --build -m first");
     assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
+    // (the versions are kept once their build passes: announced as pending, before it runs)
+    assert!(out.out.contains("kept once the build passes"), "{}", out.out);
 }
 
 /// A workspace env importing `@ci/envs.base` (a component package) and comp1 importing `@ci/ui.button`, both

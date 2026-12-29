@@ -168,6 +168,7 @@ mod install_graph_only_links;
 mod install_head_refresh;
 mod install_idempotent;
 mod install_lane_snap_workspace_aspect;
+mod install_own_context_dangling_target;
 mod install_legacy;
 mod install_missing_dependencies_legacy;
 mod install_npm_config;
@@ -366,6 +367,8 @@ mod version_build;
 mod version_sources;
 mod version_validator;
 mod vitest_tester_failures;
+#[cfg(unix)]
+mod vitest_workspace_links;
 mod watch_legacy;
 mod workspace_config_harmony_legacy;
 mod workspace_config_legacy;

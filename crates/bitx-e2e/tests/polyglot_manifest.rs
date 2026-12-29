@@ -570,6 +570,21 @@ fn gradle_projects_follow_the_settings_and_test_only_cycles_are_allowed() {
     assert!(!v["componentsWithIssues"].to_string().contains("CircularDependencies"), "{v}");
 }
 
+/// A module taking its parent's version: a tag can't write its own, so status shows the version it was tagged at,
+/// not the parent's.
+#[test]
+fn a_module_taking_its_parents_version_shows_its_tag() {
+    let h = maven_workspace();
+    h.bit("tag --skip-build --ignore-issues \"*\" -m first");
+    let lock = h.read("bit.lock");
+    let lock: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+    let tagged = lock["components"]["services/billing"]["version"].as_str().unwrap_or_default().to_string();
+    assert_ne!(tagged, "1.0.0", "billing was tagged");
+    let v = h.status();
+    assert_eq!(unit(&v["units"], "my-scope/billing")["version"].as_str(), Some(tagged.as_str()), "{v}");
+    assert!(h.read("pom.xml").contains("<version>1.0.0</version>"), "the parent keeps its version");
+}
+
 #[test]
 fn a_java_class_resolves_to_its_own_module_when_a_package_is_split() {
     let h = maven_workspace();
