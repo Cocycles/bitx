@@ -229,15 +229,23 @@ fn modules_under_parent_components(ws: &Workspace, results: &mut [Imported], gra
         if tracked_before.contains(&id) || explicit(&id) {
             continue;
         }
-        // (never a folder holding other components, nor one another component - but its parent - or a file takes)
-        if bitmap.entries.iter().any(|e| e.root_dir().starts_with(&format!("{old}/"))) {
+        // (never a folder holding other components, nor one another component - but its parent - or a file takes:
+        // said, its parent pom then the copy its graph recorded)
+        let not_placed = |why: String| format!("{id} stays at {old}, not under its parent pom's component ({parent}): {why} - its parent pom is a copy from its graph, a build at the components' versions may not resolve it");
+        if let Some(e) = bitmap.entries.iter().find(|e| e.root_dir().starts_with(&format!("{old}/"))) {
+            notes.push(not_placed(format!("{} is inside its folder", e.id())));
             continue;
         }
-        let clash = bitmap.entries.iter().filter(|e| e.root_dir() != old && e.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR).any(|e| {
+        let clash = bitmap.entries.iter().filter(|e| e.root_dir() != old && e.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR).find(|e| {
             let r = crate::core_envs::normalize(e.root_dir());
             r == expected || r.starts_with(&format!("{expected}/")) || (r != parent && expected.starts_with(&format!("{r}/")) && r.starts_with(&format!("{parent}/")))
         });
-        if clash || fs::symlink_metadata(ws.root.join(&expected)).is_ok() {
+        if let Some(e) = clash {
+            notes.push(not_placed(format!("{expected} is {}'s", e.id())));
+            continue;
+        }
+        if fs::symlink_metadata(ws.root.join(&expected)).is_ok() {
+            notes.push(not_placed(format!("{expected} is taken")));
             continue;
         }
         if let Some(d) = ws.root.join(&expected).parent() {

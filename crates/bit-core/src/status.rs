@@ -1301,8 +1301,9 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
         };
         hashes.insert(f.relative_path.clone(), h);
     }
+    // (not its build members' files, which a version an older bitx tagged recorded too: never written here)
     let mut stored: HashMap<String, String> =
-        version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
+        crate::workspace::files::without_members_files(repo, version.files()).into_iter().map(|f| (f.relative_path, f.hash)).collect();
     // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
     if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
         anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running {BIT} import --all-history to fix the corrupted objects", repo.object_path(h).display());

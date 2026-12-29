@@ -22,9 +22,22 @@ pub fn read(root: &Path, dir: &str) -> Option<String> {
     let d = root.join(dir);
     if let Ok(src) = fs::read_to_string(d.join("package.json")) {
         let pj: Value = serde_json::from_str(src.trim_start_matches('\u{feff}')).ok()?;
-        return pj["version"].as_str().filter(|v| !v.is_empty()).map(String::from);
+        let own = pj["version"].as_str().filter(|v| !v.is_empty()).map(String::from);
+        // (a Java build's root with a package.json of no version - the workspace's, not a package's: its build's)
+        if own.is_none() && java_build_root(root, dir) {
+            return crate::core_envs::of(crate::toolchain::Toolchain::Java).read_version(root, &d);
+        }
+        return own;
     }
     toolchain_of(root, dir).and_then(|t| crate::core_envs::of(t).read_version(root, &d))
+}
+
+/// A Java build at `dir` (a pom, or the workspace root of a Gradle build) beside a package.json that has no version:
+/// the package.json is the workspace's (bitx's own, a JS tool's), the component's version its build's.
+fn java_build_root(root: &Path, dir: &str) -> bool {
+    let d = root.join(dir);
+    let no_version = fs::read_to_string(d.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).is_some_and(|pj| pj["version"].as_str().is_none_or(|v| v.is_empty()));
+    no_version && (d.join(crate::java::POM).is_file() || (crate::core_envs::normalize(dir) == "." && crate::java::root_tool(&d) == Some(crate::java::BuildTool::Gradle)))
 }
 
 /// The core env toolchain of the package at `dir`: its own, or - a Maven aggregator (a parent pom between the root and
@@ -124,7 +137,10 @@ pub fn write_over(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)]
     for (id, version) in tagged {
         let (Some(dir), Some(v)) = (dirs.get(id), Semver::parse(version)) else { continue };
         let pj_path = root.join(dir).join("package.json");
-        if let Some(src) = edits.load(&pj_path) {
+        if java_build_root(root, dir) {
+            // (its version is its build's: the package.json stays without one)
+            by_env.entry(crate::toolchain::Toolchain::Java).or_default().push((id.clone(), dir.clone(), v, version.clone()));
+        } else if let Some(src) = edits.load(&pj_path) {
             let Ok(pj) = serde_json::from_str::<Value>(src.trim_start_matches('\u{feff}')) else { continue };
             if let Some(name) = pj["name"].as_str() {
                 npm_names.insert(name.to_string(), v.clone());
@@ -904,6 +920,25 @@ mod tests {
             std::fs::write(f, s).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn a_java_roots_version_is_its_builds_beside_a_package_json_without_one() {
+        let pom = "<project><groupId>g</groupId><artifactId>p</artifactId><version>2.19.0</version><packaging>pom</packaging></project>";
+        let d = maven_case(&[("pom.xml", pom), ("package.json", "{\"name\": \"ws\"}")]);
+        assert_eq!(super::read(&d, ".").as_deref(), Some("2.19.0"));
+        // a package.json with a version: the package's
+        std::fs::write(d.join("package.json"), "{\"name\": \"ws\", \"version\": \"1.0.0\"}").unwrap();
+        assert_eq!(super::read(&d, ".").as_deref(), Some("1.0.0"));
+        std::fs::remove_dir_all(&d).ok();
+        // a JS root without a version and no Java build: none
+        let d = maven_case(&[("package.json", "{\"name\": \"ws\"}")]);
+        assert_eq!(super::read(&d, "."), None);
+        std::fs::remove_dir_all(&d).ok();
+        // a Gradle root: its build's version
+        let d = maven_case(&[("settings.gradle.kts", "include(\":a\")\n"), ("gradle.properties", "VERSION_NAME=1.16.0\n"), ("package.json", "{}")]);
+        assert_eq!(super::read(&d, ".").as_deref(), Some("1.16.0"));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

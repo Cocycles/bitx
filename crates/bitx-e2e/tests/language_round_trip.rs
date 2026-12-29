@@ -159,6 +159,14 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
 /// jackson-modules-java8's layout: modules whose version is their parent pom's, depending on one another at
 /// `${project.version}`.
 fn maven_build() -> Helper {
+    let h = maven_repo();
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    h
+}
+
+/// [`maven_build`]'s repository, not tagged.
+fn maven_repo() -> Helper {
     let p = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>";
     let parent = "<parent><groupId>com.acme.java8</groupId><artifactId>acme-modules-java8</artifactId><version>2.19.0</version></parent>";
     let h = repository(&[
@@ -170,8 +178,6 @@ fn maven_build() -> Helper {
         ("datatypes/src/test/java/com/acme/dt/TypesTest.java", "package com.acme.dt;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass TypesTest {\n  @Test\n  void names() { assertEquals(\"n:x\", Types.of(\"x\")); }\n}\n"),
         (".gitignore", "target\n"),
     ]);
-    h.bit("tag -m first --skip-build");
-    export(&h);
     h
 }
 
@@ -611,4 +617,46 @@ fn an_imported_gradle_root_and_its_projects_build_together() {
     assert!(r.ok, "bitx build failed:\n{}\n{out}", r.out);
     run_ok(&b.ws, "gradle", &["-q", "--no-daemon", "test"]);
     assert!(b.path(&format!("{R}/moshi-adapters/build/test-results/test")).is_dir(), "the project's tests ran");
+}
+
+/// A Maven parent whose version an older bitx tagged with its modules' files in it (its first tag read its files
+/// before bit.lock listed the modules), imported with a module: those files aren't written - they're the modules' -
+/// so the modules go under the parent component's folder as ever, status is clean, and bitx and Maven build them.
+#[test]
+fn a_maven_parent_exported_with_its_modules_files_imports_its_modules_in_place() {
+    if !has("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = maven_repo();
+    // (that version's shape: a module hidden from discovery - a pom that doesn't parse is no module - while the parent
+    // is tagged, its files then the module's too)
+    let modules = ["datatypes"];
+    let poms: Vec<String> = modules.iter().map(|m| h.read(&format!("{m}/pom.xml"))).collect();
+    for (m, pom) in modules.iter().zip(&poms) {
+        h.write(&format!("{m}/pom.xml"), &format!("not xml\n{pom}"));
+    }
+    h.bit("tag -m first --skip-build");
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let comp = parse(h.bit(&format!("cat-component {R}/acme-modules-java8")));
+    let v = parse(h.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+    let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+    assert!(files.contains(&"datatypes/pom.xml") && files.contains(&"datatypes/src/main/java/com/acme/dt/Types.java"), "the parent's version holds its modules' files: {files:?}");
+    // the module back, at the parent's version, tagged without it
+    let version = h.read("pom.xml").split("<version>").nth(1).and_then(|v| v.split("</version>").next()).unwrap().to_string();
+    for (m, pom) in modules.iter().zip(&poms) {
+        h.write(&format!("{m}/pom.xml"), &pom.replace("<version>2.19.0</version></parent>", &format!("<version>{version}</version></parent>")));
+    }
+    let out = h.bit(&format!("tag {R}/acme-datatypes --skip-auto-tag -m module --skip-build"));
+    assert!(out.contains("acme-datatypes") && !out.contains("acme-modules-java8 "), "{out}");
+    export(&h);
+    let (b, out) = import_fresh(&h, &["acme-modules-java8", "acme-datatypes"]);
+    let parent = format!("{R}/acme-modules-java8");
+    assert_eq!(b.read(&format!("{parent}/datatypes/pom.xml")), h.read("datatypes/pom.xml"), "the module under its parent, not the parent's copy of it:\n{out}");
+    assert_eq!(b.read(&format!("{parent}/parameter-names/pom.xml")), h.read("parameter-names/pom.xml"), "{out}");
+    assert!(!b.path(&format!("{R}/acme-datatypes")).exists() && !b.path(&format!("{R}/pom.xml")).exists(), "{out}");
+    assert_clean(&b, &out);
+    let r = b.run("build --unmodified");
+    assert!(r.ok, "bitx build failed:\n{}\n{out}", r.out);
+    run_ok(&b.ws, "mvn", &["-q", "-B", "test"]);
 }
