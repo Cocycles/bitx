@@ -268,6 +268,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   A locally edited file that the target deleted is kept in every mode (with `theirs` it used to be deleted). That part
   departs from Bit on purpose: Bit is inconsistent here, deleting the file on checkout but keeping it on lane merge.
   bitx keeps it in both, so local work isn't lost.
+- `install` no longer plans a package bare from a component's own peer context. When a component has its own
+  version of a peer, the registry packages that peer on it are planned as variants, and those variants' dependencies
+  were added to the plan wholesale. A dependency the plan had left out was planned with none of its own dependencies,
+  for example another platform's binary or an id with no planned node. Now an edge target the plan left out is taken
+  from its planned copy (the same package and version), another platform's binary and a workspace component's link
+  stay out, and anything else, along with every variant made there, goes through the same healing as other nodes, so
+  each one gets the dependencies its bit.lock entry, stored graphs or manifest declare. When the plan has no version
+  of a dependency the manifest declares, healing now plans the exact version the manifest pins if that version is
+  recorded; before, the dependency was left out. This targets the "N packages planned without a dependency they
+  declare" warning.
 - A fresh clone of a repository whose release pull request was merged keeps a clean `bit.lock`. Its soft tags
   (`nextVersion`) were already released, and the first `bitx status` (or `list`, `impact`, `import`, `install`)
   rewrote `bit.lock` to record that, so `git checkout <branch>` then failed on the modified file. Released soft tags

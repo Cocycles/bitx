@@ -2895,11 +2895,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // (one copy per workspace) and Bit's core aspects (Bit's runtime's)
     let override_removed: HashSet<String> = overrides.iter().filter(|o| matches!(o.target, overrides::Target::Remove)).map(|o| o.dep.name.clone()).collect();
     let plan_decides = |name: &str| override_removed.contains(name) || aspect_rule.is_aspect(name) || crate::deps::core_aspects::is_core_aspect_package(name);
-    {
-        let graph_deps = recorded_graph_deps(&graphs);
+    let graph_deps = recorded_graph_deps(&graphs);
+    // (`start`: the nodes to heal, and what healing them plans in turn - every node here; the nodes the own peer
+    // contexts plan below, again)
+    let heal = |nodes: &mut BTreeSet<String>, edges: &mut BTreeMap<String, BTreeSet<String>>, start: Vec<String>| {
         let mut by_base: HashMap<String, Vec<String>> = HashMap::new();
         let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-        for n in &nodes {
+        for n in nodes.iter() {
             let base = peers::split_node_id(n).0;
             by_base.entry(base.to_string()).or_default().push(n.clone());
             if let Some((name, _)) = parse_node_id(base) {
@@ -2919,7 +2921,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             richest(&fits.into_iter().filter(|id| version_of(id).as_ref() == Some(&best)).collect::<Vec<_>>(), edges)
         };
         let skipped = |name: &str, peers_of: Option<&HashSet<String>>| peers_of.is_some_and(|p| p.contains(name)) || ws_packages.contains_key(name) || matches!(name, "@teambit/legacy" | "@teambit/harmony");
-        let mut queue: Vec<String> = nodes.iter().cloned().collect();
+        let mut queue: Vec<String> = start;
         let mut visited: HashSet<String> = HashSet::new();
         let mut healed = 0usize;
         while let Some(n) = queue.pop() {
@@ -2968,13 +2970,23 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 linked.insert(link.clone());
                 add.push(target);
             }
-            // ...and what its manifest declares that nothing recorded: the version the plan has that its range allows
+            // ...and what its manifest declares that nothing recorded: the version the plan has that its range allows,
+            // else the exact version it pins when that one is recorded (resolved, with an integrity) - a node of its own,
+            // its dependencies healed in turn
             if let Some(m) = &manifest {
                 for (name, spec) in undeclared_links(m, &linked) {
                     if skipped(&name, peers_of) || plan_decides(&name) {
                         continue;
                     }
-                    if let Some(target) = in_range(&name, &spec, &by_name, &edges) {
+                    let pinned = format!("{name}@{}", spec.trim());
+                    let target = in_range(&name, &spec, &by_name, &edges).or_else(|| (integrity.contains_key(&pinned) && !foreign.contains(&pinned) && pinned != n).then(|| pinned.clone()));
+                    if let Some(target) = target {
+                        if !nodes.contains(&target) {
+                            nodes.insert(target.clone());
+                            by_base.entry(target.clone()).or_default().push(target.clone());
+                            by_name.entry(name.clone()).or_default().push(target.clone());
+                            queue.push(target.clone());
+                        }
                         linked.insert(name);
                         add.push(target);
                     }
@@ -2991,7 +3003,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         if healed > 20 {
             crate::progress::log(&format!("install: {healed} packages were planned without some of their dependencies: linked"));
         }
-    }
+    };
+    let start: Vec<String> = nodes.iter().cloned().collect();
+    heal(&mut nodes, &mut edges, start);
 
     // pnpm's per-project peers for a component's own versions: a component with its own version of a peer (react 18
     // beside the root's 19) gets the packages in its folder that peer on it - its own next 14, its own react-dom 18, the
@@ -3016,6 +3030,28 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 }
             }
         }
+        // an edge target the plan left out - an id only a stored dependency graph names (a variant whose planned copy has
+        // other peers), not another platform's binary nor a workspace component's link: in a component's context its
+        // planned copy (the same package and version, the most peers in common) stands in for it, so its variant is
+        // made from a node with all its dependencies. One with no planned copy stays as it is (never walked)
+        let planned_copy: HashMap<String, String> = {
+            let mut by_base: HashMap<&str, Vec<&String>> = HashMap::new();
+            for n in &nodes {
+                by_base.entry(peers::split_node_id(n).0).or_default().push(n);
+            }
+            edges
+                .values()
+                .flatten()
+                .filter(|d| !nodes.contains(*d) && !workspace_link(d) && !foreign.contains(peers::split_node_id(d).0))
+                .filter_map(|d| {
+                    let (base, groups) = peers::split_node_id(d);
+                    let shared = |k: &str| peers::split_node_id(k).1.iter().filter(|g| groups.contains(g)).count();
+                    let deps_of = |k: &str| edges.get(k).map_or(0, |e| e.len());
+                    let best = by_base.get(base)?.iter().max_by(|a, b| shared(a).cmp(&shared(b)).then(deps_of(a).cmp(&deps_of(b))).then(b.len().cmp(&a.len())).then(b.cmp(a)))?;
+                    Some((d.clone(), (*best).clone()))
+                })
+                .collect()
+        };
         let mut new_nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for c in &comps {
             let Some(st) = status_report.components.iter().find(|st| st.id == c.id) else { continue };
@@ -3083,9 +3119,18 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 edges: &BTreeMap<String, BTreeSet<String>>,
                 recorded_peers: &HashMap<String, HashSet<String>>,
                 nodes: &BTreeSet<String>,
+                planned: &HashMap<String, String>,
                 memo: &mut HashMap<String, String>,
                 new_nodes: &mut BTreeMap<String, BTreeSet<String>>,
             ) -> String {
+                // (an edge target the plan left out: its planned copy's variant, else itself - never a variant made from
+                // edges no planned node has)
+                if !nodes.contains(n) {
+                    return match planned.get(n) {
+                        Some(p) => in_context(p, own, own_versions, edges, recorded_peers, nodes, planned, memo, new_nodes),
+                        None => n.to_string(),
+                    };
+                }
                 let base = peers::split_node_id(n).0;
                 let peers_of = recorded_peers.get(base);
                 let deps = edges.get(n).cloned().unwrap_or_default();
@@ -3100,7 +3145,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                         return n.to_string();
                     }
                     let narrowed_versions: BTreeMap<String, String> = own_versions.iter().filter(|(k, _)| narrowed.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
-                    return in_context(n, &narrowed, &narrowed_versions, edges, recorded_peers, nodes, memo, new_nodes);
+                    return in_context(n, &narrowed, &narrowed_versions, edges, recorded_peers, nodes, planned, memo, new_nodes);
                 }
                 // (keyed by the node and the component versions in play: `<node>\0<names>`)
                 let key = format!("{n}\0{}", own.keys().cloned().collect::<Vec<_>>().join(","));
@@ -3113,8 +3158,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 for d in &deps {
                     let name = parse_node_id(d).map(|(n, _)| n).unwrap_or_default();
                     let target = match own.get(&name) {
-                        Some(o) if peers_of.is_some_and(|p| p.contains(&name)) => in_context(o, own, own_versions, edges, recorded_peers, nodes, memo, new_nodes),
-                        _ => in_context(d, own, own_versions, edges, recorded_peers, nodes, memo, new_nodes),
+                        Some(o) if peers_of.is_some_and(|p| p.contains(&name)) => in_context(o, own, own_versions, edges, recorded_peers, nodes, planned, memo, new_nodes),
+                        _ => in_context(d, own, own_versions, edges, recorded_peers, nodes, planned, memo, new_nodes),
                     };
                     out.insert(target);
                 }
@@ -3158,7 +3203,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             for (name, r) in walked {
                 let root = root_node(name);
                 for (_, n) in by_name.get(name).into_iter().flatten().filter(|(v, _)| r.satisfies(v)) {
-                    let v = in_context(n, &own, &own_versions, &edges, &recorded_peers, &nodes, &mut memo, &mut ctx_new_nodes);
+                    let v = in_context(n, &own, &own_versions, &edges, &recorded_peers, &nodes, &planned_copy, &mut memo, &mut ctx_new_nodes);
                     if v != *n && !hoisted_layout {
                         own_ctx.insert((c.root_dir.to_string(), node_dir(n)), v.clone());
                         // the root's version, linked from the root: its variant goes in the component's folder
@@ -3189,14 +3234,22 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 new_nodes.extend(ctx_new_nodes);
             }
         }
+        // a variant's dependencies are planned nodes or variants made here. One that is neither keeps its edge but is
+        // never added bare: a workspace component's link (a registry package's variant depending on a workspace aspect
+        // snapped on a lane, `name@<hash>`, was looked up in the registry and failed the install), another platform's
+        // binary (skipped, as for every other node), or a package with no planned copy - planned below with its own
+        // dependencies
+        let mut to_heal: Vec<String> = new_nodes.keys().cloned().collect();
+        for deps in new_nodes.values() {
+            to_heal.extend(deps.iter().filter(|d| !nodes.contains(*d) && !new_nodes.contains_key(*d) && !workspace_link(d) && !foreign.contains(peers::split_node_id(d).0)).cloned());
+        }
         for (id, deps) in new_nodes {
-            nodes.insert(id.clone());
-            // (a dependency on a workspace component stays its link: the variant's edge to it is kept, its node isn't
-            // planned - a registry package's variant depending on a workspace aspect snapped on a lane, `name@<hash>`,
-            // was looked up in the registry and failed the install)
-            nodes.extend(deps.iter().filter(|d| !workspace_link(d)).cloned());
             edges.insert(id, deps);
         }
+        nodes.extend(to_heal.iter().cloned());
+        // (every package planned here with each dependency it declares: what its bit.lock entry, the stored graphs or
+        // its manifest name, as for the nodes above - a variant whose source node lacked one included)
+        heal(&mut nodes, &mut edges, to_heal);
     }
 
     // the plan's invariant: every package is laid out with each dependency its manifest declares (not optional, not a
