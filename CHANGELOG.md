@@ -57,13 +57,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
+  `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
+  request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,
+  in the importing file's directory or the component's root; one that names no local file is still a package (#239).
 - A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
   of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
   stalls until the timeout with its output cut short: its output is always read and kept in full.
-- Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
-  the way out.
-- After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
-  background, instead of waiting for every env to answer first.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.

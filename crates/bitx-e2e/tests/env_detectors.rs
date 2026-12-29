@@ -75,6 +75,22 @@ fn vue_and_svelte_templates_are_not_scanned_for_imports() {
     assert!(!missing.contains("vue-template-text") && !missing.contains("svelte-template-text"), "{missing}");
 }
 
+/// #239: a Sass file's bare `@use 'extends.scss'` / `@import 'theme'` of a file next to it (or a partial
+/// `_theme.scss`) is relative, as legacy's sass-lookup resolves it - not a missing package. One that names no local
+/// file is still a package.
+#[test]
+fn a_bare_sass_use_of_a_local_file_is_not_a_package() {
+    let h = Helper::new();
+    h.write("demo/index.ts", "import './demo.scss';\nexport const demo = 1;\n");
+    h.write("demo/demo.scss", "@use 'extends.scss';\n@import 'theme';\n@use 'sass:math';\n@import 'not-a-local-file/x';\n.a { color: red; }\n");
+    h.write("demo/extends.scss", "%p { margin: 0; }\n");
+    h.write("demo/_theme.scss", "$c: red;\n");
+    h.bit("add demo");
+    let missing = issue_text(&h, "my-scope/demo", "MissingPackagesDependenciesOnFs");
+    assert!(!missing.contains("extends.scss") && !missing.contains("theme") && !missing.contains("sass"), "{missing}");
+    assert!(missing.contains("not-a-local-file"), "{missing}");
+}
+
 #[test]
 fn an_mdx_export_inside_a_jsx_template_literal_is_not_a_dependency() {
     let h = Helper::new();
