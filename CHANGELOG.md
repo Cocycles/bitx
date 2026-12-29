@@ -57,6 +57,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Two bitx commands writing one workspace's scope at once (parallel agents snapping different components) no longer
+  lose each other's updates. A command read `.bitmap`, `index.json`, `staged-snaps` and the Component and Lane objects
+  early and wrote them back whole, so the one committing last dropped the other's snap from `.bitmap` and
+  `staged-snaps`. A commit now takes the scope's write lock (`.bitx-write.lock`, released by the system if its
+  process dies) and merges what another command wrote meanwhile: versions, index entries, a lane's components and
+  staged snaps from both are kept. Two commands moving the same component's head apart are refused ("another bitx
+  command moved its head ..."), with nothing written. A commit waits up to 5 minutes for the lock
+  (`BITX_SCOPE_LOCK_TIMEOUT`, in seconds), then fails naming the holder's pid. `BITX_NO_SCOPE_MERGE=1` turns the
+  merge off.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.

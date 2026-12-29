@@ -133,6 +133,8 @@ impl BitMap {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        // (what a commit's merge starts from: crate::scope_write)
+        crate::scope_write::note(path, src.as_bytes());
         Self::parse(&src).with_context(|| format!("parsing {}", path.display()))
     }
 

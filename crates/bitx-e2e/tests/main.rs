@@ -316,6 +316,7 @@ mod run_behind_proxy;
 mod run_package_script;
 mod same_name_different_scopes_legacy;
 mod scope_cmd_legacy;
+mod scope_concurrent_writers;
 mod scope_create;
 mod scope_serve;
 mod scope_trust_legacy;

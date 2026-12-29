@@ -30,6 +30,8 @@ impl Repository {
         }
         let repo = Self { path };
         repo.recover()?;
+        // (what a commit's merge starts from: crate::scope_write)
+        crate::scope_write::snapshot(&repo.path);
         Ok(repo)
     }
 
@@ -60,6 +62,7 @@ impl Repository {
     pub fn load(&self, hash: &str) -> Result<Option<RawObject>> {
         let Some(compressed) = self.read_compressed(hash)? else { return Ok(None) };
         let obj = RawObject::decompress(&compressed).with_context(|| format!("object {hash}"))?;
+        crate::scope_write::note_object(&self.object_path(hash), obj.kind, &compressed);
         Ok(Some(obj))
     }
 
@@ -302,7 +305,51 @@ impl Transaction {
             use rayon::prelude::*;
             self.objects.par_iter().try_for_each(|o| repo.write(o))?;
         }
-        // 2. stage every pointer (files + replaced objects) next to its target
+        // (the same object or file replaced twice in one transaction: the last one wins - staging both under one
+        // temp name would leave the second rename without its file)
+        let mut staged = std::collections::HashSet::new();
+        let mut objects: Vec<(PathBuf, &RawObject, Vec<u8>)> = Vec::new();
+        for o in self.replace.iter().rev() {
+            let target = repo.object_path(&o.hash);
+            if staged.insert(target.clone()) {
+                objects.push((target, o, o.compress()?));
+            }
+        }
+        let mut files: Vec<(PathBuf, &[u8])> = Vec::new();
+        for (path, bytes) in self.files.iter().rev() {
+            if staged.insert(path.clone()) {
+                files.push((path.clone(), bytes));
+            }
+        }
+        // 2. under the scope's write lock, each pointer this process read earlier merged with what another process
+        // wrote there since (crate::scope_write), then staged next to its target
+        crate::scope_write::test_barrier();
+        let _writing = crate::scope_write::lock(&repo.path)?;
+        let mut pointers: Vec<(PathBuf, std::borrow::Cow<[u8]>)> = Vec::new();
+        // (what this process wrote, the base of its next commit)
+        let mut written: Vec<usize> = Vec::new();
+        for (target, o, mine) in objects {
+            let merged = crate::scope_write::reconcile(&target, &mine, false, |base, _, theirs| merge_object(repo, o, base, theirs, &mine))?;
+            written.push(pointers.len());
+            pointers.push((target, merged.map_or(std::borrow::Cow::Owned(mine), std::borrow::Cow::Owned)));
+        }
+        for (path, mine) in files {
+            let merged = match crate::scope_write::file_kind(&repo.path, &path) {
+                Some(kind) => {
+                    written.push(pointers.len());
+                    let what = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    // (`.bitmap`'s base is recorded when it's read; the scope's files' when the scope is opened)
+                    let snapshotted = kind != crate::scope_write::FileKind::Bitmap;
+                    crate::scope_write::reconcile(&path, mine, snapshotted, |b, m, t| match kind {
+                        crate::scope_write::FileKind::Json => crate::scope_write::merge_json_file(b, m, t, &what),
+                        crate::scope_write::FileKind::Bitmap => crate::scope_write::merge_bitmap(b, m, t),
+                        crate::scope_write::FileKind::Lines => Ok(crate::scope_write::merge_lines(b, m, t)),
+                    })?
+                }
+                None => None,
+            };
+            pointers.push((path, merged.map_or(std::borrow::Cow::Borrowed(mine), std::borrow::Cow::Owned)));
+        }
         let tag = format!("{}.{}", std::process::id(), uuid::Uuid::new_v4().simple());
         let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut stage = |target: PathBuf, bytes: &[u8]| -> Result<()> {
@@ -317,19 +364,8 @@ impl Transaction {
             renames.push((tmp, target));
             Ok(())
         };
-        // (the same object or file replaced twice in one transaction: the last one wins - staging both under one
-        // temp name would leave the second rename without its file)
-        let mut staged = std::collections::HashSet::new();
-        for o in self.replace.iter().rev() {
-            let target = repo.object_path(&o.hash);
-            if staged.insert(target.clone()) {
-                stage(target, &o.compress()?)?;
-            }
-        }
-        for (path, bytes) in self.files.iter().rev() {
-            if staged.insert(path.clone()) {
-                stage(path.clone(), bytes)?;
-            }
+        for (target, bytes) in &pointers {
+            stage(target.clone(), bytes)?;
         }
         // 3. the commit point: the journal lists the swaps; then apply and drop it
         let journal = repo.path.join(JOURNAL);
@@ -351,10 +387,47 @@ impl Transaction {
         }
         for p in &removes {
             let _ = fs::remove_file(p);
+            crate::scope_write::set(p, None);
         }
         fs::remove_file(&journal)?;
+        for i in written {
+            crate::scope_write::set(&pointers[i].0, Some(&pointers[i].1));
+        }
         Ok(())
     }
+}
+
+/// A replaced object (`o`, compressed `mine`) merged with what another process wrote at its path since this process
+/// read it (`base`): see crate::scope_write. Heads that both moved: the descendant (walking the Versions' parents).
+fn merge_object(repo: &Repository, o: &RawObject, base: &[u8], theirs: &[u8], mine: &[u8]) -> Result<Vec<u8>> {
+    let parse = |c: &[u8]| RawObject::decompress(c).ok().and_then(|r| r.json_value().ok());
+    let (Some(b), Some(t), Ok(m)) = (parse(base), parse(theirs), o.json_value()) else { return Ok(mine.to_vec()) };
+    let what = match o.kind {
+        ObjectType::Component | ObjectType::Lane => {
+            let (scope, name) = (m["scope"].as_str().unwrap_or_default(), m["name"].as_str().unwrap_or_default());
+            format!("{} {}", if o.kind == ObjectType::Lane { "lane" } else { "component" }, if scope.is_empty() { name.to_string() } else { format!("{scope}/{name}") })
+        }
+        k => format!("{} {}", k.as_str(), o.hash),
+    };
+    let is_ancestor = |a: &str, b: &str| -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = vec![b.to_string()];
+        while let Some(h) = queue.pop() {
+            if h == a {
+                return true;
+            }
+            if !seen.insert(h.clone()) || seen.len() > 100_000 {
+                continue;
+            }
+            if let Ok(Some((ObjectType::Version, v))) = repo.load_json(&h) {
+                queue.extend(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
+            }
+        }
+        false
+    };
+    let merged = crate::scope_write::merge(Some(&b), &m, &t, &crate::scope_write::Ctx::new(&what, &is_ancestor))?;
+    let merged = if o.kind == ObjectType::Component { crate::snap::component_order(merged) } else { merged };
+    RawObject::json_unchecked(o.kind, o.hash.clone(), &merged)?.compress()
 }
 
 impl Repository {
