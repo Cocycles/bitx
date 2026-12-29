@@ -135,6 +135,17 @@ fn manifest_root_nested(root: &Path) -> Option<Vec<String>> {
     Some(manifest_components_dirs(root, &lock))
 }
 
+/// A manifest-mode package at "." (not a Java build's root) bit.lock doesn't track yet - its first tag writes bit.lock
+/// after its files are read: as bit.lock will mark it a package root, it never owns the workspace's own files.
+fn untracked_package_root(root: &Path) -> bool {
+    if root.join(".bitmap").is_file() || crate::workspace::manifest::read_lock(root).unwrap_or_default().contains_key(WORKSPACE_ROOT_DIR) {
+        return false;
+    }
+    let ws_config = std::fs::read_to_string(root.join("workspace.jsonc")).ok().and_then(|s| crate::workspace::jsonc::parse(&s).ok());
+    let discovered = crate::workspace::manifest::discover(root, ws_config.as_ref()).unwrap_or_default();
+    discovered.iter().any(|d| d.path == WORKSPACE_ROOT_DIR && d.source != crate::workspace::manifest::JAVA_ROOT)
+}
+
 fn manifest_components_dirs(root: &Path, lock: &std::collections::BTreeMap<String, serde_json::Value>) -> Vec<String> {
     let ws_config = std::fs::read_to_string(root.join("workspace.jsonc")).ok().and_then(|s| crate::workspace::jsonc::parse(&s).ok());
     let discovered = crate::workspace::manifest::discover(root, ws_config.as_ref()).unwrap_or_default();
@@ -143,10 +154,12 @@ fn manifest_components_dirs(root: &Path, lock: &std::collections::BTreeMap<Strin
     dirs.into_iter().filter(|d| !d.is_empty() && d.as_str() != WORKSPACE_ROOT_DIR).collect()
 }
 
-/// A version's files without those of the build members its own root manifests declare: a Maven pom's `<modules>`,
-/// Gradle settings' projects, a Cargo `[workspace]`'s member crates - each a component of its own. A root's version
-/// tagged before bitx left its members out (its first tag, before bit.lock listed them) recorded their files too;
-/// written on import they'd take the folders the members go in, and status would read them as the root's.
+/// A version's files without those of the build members its own root manifests declare that are components of their
+/// own, as discovery makes them: a Maven module (a pom that isn't an aggregator - an intermediate `pom` one, no
+/// component, stays its root's, its own modules looked at in turn), a project the Gradle settings include, a Cargo
+/// `[workspace]` member crate (but those it excludes). A root's version tagged before bitx left its members out (its
+/// first tag, before bit.lock listed them) recorded their files too; written on import they'd take the folders the
+/// members go in, and status would read them as the root's.
 pub fn without_members_files(repo: &crate::repo::Repository, files: Vec<crate::models::VersionFile>) -> Vec<crate::models::VersionFile> {
     let dirs = declared_member_dirs(&files, &|p| files.iter().find(|f| f.relative_path == p).and_then(|f| repo.load(&f.hash).ok().flatten()).map(|o| String::from_utf8_lossy(&o.body).to_string()));
     if dirs.is_empty() {
@@ -155,17 +168,29 @@ pub fn without_members_files(repo: &crate::repo::Repository, files: Vec<crate::m
     files.into_iter().filter(|f| !dirs.iter().any(|d| f.relative_path.starts_with(&format!("{d}/")))).collect()
 }
 
-/// The member folders a version's root manifests declare ([`without_members_files`]), each one the version has files
-/// in (a member crate: its Cargo.toml). `content`: a file of the version by its path.
+/// The component folders a version's root manifests declare ([`without_members_files`]), each one the version has
+/// files in. `content`: a file of the version by its path.
 fn declared_member_dirs(files: &[crate::models::VersionFile], content: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
     let has_under = |d: &str| paths.iter().any(|p| p.starts_with(&format!("{d}/")));
     let clean = |d: &str| crate::java::contained_path(d.trim_end_matches('/')).filter(|d| d != ".");
     let mut dirs: Vec<String> = Vec::new();
-    if let Some(pom) = content(crate::java::POM).as_deref().and_then(crate::java::parse_pom) {
-        for m in pom.modules {
-            let m = if m.ends_with(".xml") { m.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default() } else { m };
-            dirs.extend(clean(&m));
+    // Maven: the modules, through intermediate aggregators (theirs relative to them), as java::declared_modules
+    let pom_at = |d: &str| if d.is_empty() { crate::java::POM.to_string() } else { format!("{d}/{}", crate::java::POM) };
+    let mut todo: Vec<(String, String)> = content(crate::java::POM).as_deref().and_then(crate::java::parse_pom).map(|p| p.modules.into_iter().map(|m| (String::new(), m)).collect()).unwrap_or_default();
+    let mut seen: Vec<String> = Vec::new();
+    while let Some((base, m)) = todo.pop() {
+        let m = if m.ends_with(".xml") { m.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default() } else { m };
+        let joined = if base.is_empty() { m } else { format!("{base}/{m}") };
+        let Some(dir) = clean(&joined) else { continue };
+        if seen.contains(&dir) || seen.len() > 4096 {
+            continue;
+        }
+        seen.push(dir.clone());
+        match content(&pom_at(&dir)).as_deref().and_then(crate::java::parse_pom) {
+            Some(p) if p.packaging == "pom" => todo.extend(p.modules.into_iter().map(|c| (dir.clone(), c))),
+            Some(_) => dirs.push(dir),
+            None => {}
         }
     }
     for settings in ["settings.gradle.kts", "settings.gradle"] {
@@ -174,11 +199,13 @@ fn declared_member_dirs(files: &[crate::models::VersionFile], content: &dyn Fn(&
         }
     }
     if let Some(manifest) = content("Cargo.toml").and_then(|s| toml::from_str::<toml::Table>(&s).ok()) {
-        let members: Vec<String> = manifest.get("workspace").and_then(|w| w.get("members")).and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        let list = |k: &str| -> Vec<String> { manifest.get("workspace").and_then(|w| w.get(k)).and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().and_then(clean)).collect()).unwrap_or_default() };
+        let (members, exclude) = (list("members"), list("exclude"));
         let crate_dirs: Vec<&str> = paths.iter().filter_map(|p| p.strip_suffix("/Cargo.toml")).collect();
-        for m in members {
-            let Some(m) = clean(&m) else { continue };
-            dirs.extend(crate_dirs.iter().filter(|d| glob_segments(&m, d)).map(|d| d.to_string()));
+        for d in crate_dirs {
+            if members.iter().any(|m| glob_segments(m, d)) && !exclude.iter().any(|x| glob_segments(x, d) || d.starts_with(&format!("{x}/"))) {
+                dirs.push(d.to_string());
+            }
         }
     }
     let mut dirs: Vec<String> = dirs.into_iter().filter(|d| has_under(d)).collect();
@@ -208,6 +235,7 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     // tag - not a file of the root)
     let manifest_root = if is_root && package_root.is_none() { manifest_root_nested(&ws.root) } else { None };
     let bitmap_mode = ws.root.join(".bitmap").is_file();
+    let new_package_root = manifest_root.is_some() && untracked_package_root(&ws.root);
     let root_nested: Vec<String>;
     let nested_dirs: &[String] = if let Some(others) = package_root.as_ref().or(manifest_root.as_ref()) {
         others
@@ -278,7 +306,7 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
         if package_root.is_some() && WORKSPACE_OWN_FILES.contains(&ws_rel.as_str()) {
             continue;
         }
-        if manifest_root.is_some() && matches!(ws_rel.as_str(), "bit.lock" | ".mcp.json") {
+        if manifest_root.is_some() && (matches!(ws_rel.as_str(), "bit.lock" | ".mcp.json") || (new_package_root && WORKSPACE_OWN_FILES.contains(&ws_rel.as_str()))) {
             continue;
         }
         // (a manifest-mode Java build's root component, on its first tag too: bitx's own workspace files -
@@ -558,14 +586,19 @@ mod tests {
         let files = vec![f("pom.xml"), f("a/pom.xml"), f("a/src/A.java"), f("b/x.txt"), f("settings.gradle"), f("p/q/build.gradle"), f("Cargo.toml"), f("crates/m/Cargo.toml"), f("crates/m/src/lib.rs"), f("crates/n/README.md"), f("src/main.rs")];
         let content = |p: &str| -> Option<String> {
             match p {
-                "pom.xml" => Some("<project><artifactId>r</artifactId><modules><module>a</module><module>gone</module></modules></project>".into()),
+                "pom.xml" => Some("<project><artifactId>r</artifactId><modules><module>a</module><module>gone</module><module>services</module></modules></project>".into()),
+                "a/pom.xml" => Some("<project><artifactId>a</artifactId></project>".into()),
+                "services/pom.xml" => Some("<project><artifactId>services</artifactId><packaging>pom</packaging><modules><module>billing</module></modules></project>".into()),
+                "services/billing/pom.xml" => Some("<project><artifactId>billing</artifactId></project>".into()),
                 "settings.gradle" => Some("include ':p:q'\n".into()),
-                "Cargo.toml" => Some("[workspace]\nmembers = [\"crates/*\"]\n".into()),
+                "Cargo.toml" => Some("[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/legacy\"]\n".into()),
                 _ => None,
             }
         };
-        // (each with files in the version; a member crate: its Cargo.toml)
-        assert_eq!(super::declared_member_dirs(&files, &content), ["a", "crates/m", "p/q"]);
+        // (each with files in the version; a member crate: its Cargo.toml; an intermediate aggregator pom stays the
+        // root's, its module isn't; an excluded crate stays the root's)
+        let files: Vec<_> = files.into_iter().chain([f("services/pom.xml"), f("services/billing/pom.xml"), f("services/billing/B.java"), f("crates/legacy/Cargo.toml"), f("crates/legacy/src/lib.rs")]).collect();
+        assert_eq!(super::declared_member_dirs(&files, &content), ["a", "crates/m", "p/q", "services/billing"]);
         assert!(super::glob_segments("libs/net-*", "libs/net-http") && !super::glob_segments("libs/*", "libs/a/b"));
     }
 

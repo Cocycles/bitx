@@ -61,15 +61,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
   they were under it in their repository, so their `../pom.xml` is the parent component's own pom. They were placed
   beside it with a copy of the parent from their graphs, which a build at the components' versions didn't rewrite:
   Maven failed on a non-resolvable parent POM at the parent component's version. A module imported without its parent
-  brings it along the same way. A module that can't go there (its folder taken) stays beside it, and the import says
-  why.
+  brings it along the same way, and one under an intermediate aggregator that isn't a component goes under the
+  nearest component up its parent chain, the aggregator's pom laid out with that component. A module that can't go
+  there (its folder taken) stays beside it, and the import says why.
 - The first tag of a manifest-mode workspace's root component (a Maven parent pom, a Gradle root project) records
   only its own files. It recorded its modules' and projects' files too, before bit.lock listed them. A version tagged
   so by an earlier bitx imports without them (they're the modules' own), and status doesn't read them as the root's:
-  the files under a root version's declared modules, Gradle projects and Cargo member crates.
+  the files under a root version's declared modules that are components (an intermediate aggregator pom stays the
+  root's), Gradle projects and Cargo member crates (not those its workspace excludes).
+- A root crate's (or any manifest-mode package at the workspace root's) first tag no longer records workspace.jsonc,
+  which its later tags and status leave out: status read it as modified right after that tag.
 - A Java build's root component beside a package.json without a version (the workspace's) is versioned from its pom
   or Gradle build, and tags write it there, as its modules. It started from 0.0.1, a version apart from the one its
-  repository releases. A package.json with a version, and JS roots, are unchanged.
+  repository releases. A package.json with a version, and JS roots, are unchanged. A Maven parent tagged with the
+  modules taking their version from it gets one version with them, the highest of theirs, so the pom is written: a
+  root tagged on its own line before (0.0.x) rejoins its modules, said once, instead of never converging.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.

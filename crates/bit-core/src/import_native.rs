@@ -125,7 +125,7 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     let mut gradle_files: Vec<(String, String)> = Vec::new();
     // Maven modules whose parent pom is a component here too: under its folder, as they were under it in their
     // repository (their parent resolves to that component's pom, never to a copy of it from their graphs)
-    let under_parent = if opts.as_in_repository { Vec::new() } else { modules_under_parent_components(ws, results, &graphs, tracked_before, opts, &mut notes)? };
+    let under_parent = if opts.as_in_repository { Vec::new() } else { modules_under_parent_components(ws, repo, results, &graphs, tracked_before, opts, &mut notes)? };
     for (r, graph) in results.iter().zip(&graphs) {
         let Some((_, g)) = graph else { continue };
         let Some((files, _)) = crate::java::graph_layout(g) else { continue };
@@ -204,7 +204,7 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
 /// ([`crate::java::place_under_parent_component`]) - its pom as exported, its `../pom.xml` the parent component's own.
 /// Not one the workspace had already or the import was told where to write, nor into a folder another component or
 /// file holds. The modules so placed (those already there too).
-fn modules_under_parent_components(ws: &Workspace, results: &mut [Imported], graphs: &[Option<(Version, serde_json::Value)>], tracked_before: &BTreeSet<ComponentId>, opts: &ImportOptions, notes: &mut Vec<String>) -> Result<Vec<ComponentId>> {
+fn modules_under_parent_components(ws: &Workspace, repo: &Repository, results: &mut [Imported], graphs: &[Option<(Version, serde_json::Value)>], tracked_before: &BTreeSet<ComponentId>, opts: &ImportOptions, notes: &mut Vec<String>) -> Result<Vec<ComponentId>> {
     let explicit = |id: &ComponentId| opts.path.is_some() || opts.path_per_id.contains_key(&ComponentId::new(&id.scope, &id.name).to_string());
     let mut placed: Vec<ComponentId> = Vec::new();
     for i in 0..results.len() {
@@ -245,8 +245,13 @@ fn modules_under_parent_components(ws: &Workspace, results: &mut [Imported], gra
             continue;
         }
         if fs::symlink_metadata(ws.root.join(&expected)).is_ok() {
-            notes.push(not_placed(format!("{expected} is taken")));
-            continue;
+            // (taken by the copy of the module the parent's version recorded - an older bitx tagged its modules'
+            // files with it - which this import just wrote: the module's own goes there instead)
+            if !parents_copy_of(ws, repo, &bitmap, &parent, &expected, tracked_before) {
+                notes.push(not_placed(format!("{expected} is taken")));
+                continue;
+            }
+            fs::remove_dir_all(ws.root.join(&expected))?;
         }
         if let Some(d) = ws.root.join(&expected).parent() {
             fs::create_dir_all(d)?;
@@ -267,6 +272,28 @@ fn modules_under_parent_components(ws: &Workspace, results: &mut [Imported], gra
         placed.push(id);
     }
     Ok(placed)
+}
+
+/// Whether `target` (a folder inside the component at `parent`) holds only files of that component's version, the
+/// component new here (this import wrote them): a module's copy its parent's version recorded.
+fn parents_copy_of(ws: &Workspace, repo: &Repository, bitmap: &crate::workspace::BitMap, parent: &str, target: &str, tracked_before: &BTreeSet<ComponentId>) -> bool {
+    let Some(e) = bitmap.entries.iter().find(|e| crate::core_envs::normalize(e.root_dir()) == parent) else { return false };
+    if tracked_before.contains(&e.id()) {
+        return false;
+    }
+    let Some(model) = ModelComponent::load(repo, &e.id()).ok().flatten() else { return false };
+    let Some(v) = model.resolve(e.version()).and_then(|h| Version::load(repo, &h).ok().flatten()) else { return false };
+    let recorded: BTreeSet<String> = v.files().into_iter().map(|f| f.relative_path).collect();
+    let Some(under) = target.strip_prefix(&format!("{parent}/")) else { return false };
+    let mut found = false;
+    for f in ignore::WalkBuilder::new(ws.root.join(target)).hidden(false).git_ignore(false).build().flatten().filter(|f| f.file_type().is_some_and(|t| t.is_file())) {
+        let Ok(rel) = f.path().strip_prefix(ws.root.join(target)) else { return false };
+        if !recorded.contains(&format!("{under}/{}", rel.to_string_lossy().replace('\\', "/"))) {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 /// The imported crates (`results` that are Cargo packages) made to build here with their own Cargo.toml as exported

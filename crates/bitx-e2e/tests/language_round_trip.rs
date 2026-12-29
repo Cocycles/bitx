@@ -572,6 +572,13 @@ fn an_imported_maven_parent_and_its_modules_build_together() {
         return;
     }
     let h = maven_build();
+    // (versioned in lockstep from the pom's 2.19.0, the parent too - the root's package.json has no version)
+    let lock = h.read("bit.lock");
+    let lock: serde_json::Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+    for dir in [".", "datatypes", "parameter-names"] {
+        assert_eq!(lock["components"][dir]["version"], "2.19.1", "{lock}");
+    }
+    assert!(h.read("pom.xml").contains("<version>2.19.1</version>"), "{}", h.read("pom.xml"));
     // (the parent's version: its own files, never its modules' - they're components of their own)
     let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
     let comp = parse(h.bit(&format!("cat-component {R}/acme-modules-java8")));
@@ -659,4 +666,108 @@ fn a_maven_parent_exported_with_its_modules_files_imports_its_modules_in_place()
     let r = b.run("build --unmodified");
     assert!(r.ok, "bitx build failed:\n{}\n{out}", r.out);
     run_ok(&b.ws, "mvn", &["-q", "-B", "test"]);
+}
+
+fn lock_versions(h: &Helper) -> serde_json::Value {
+    let lock = h.read("bit.lock");
+    serde_json::from_str::<serde_json::Value>(&lock[lock.find('{').unwrap()..]).unwrap()["components"].clone()
+}
+
+fn version_files(h: &Helper, id: &str) -> Vec<String> {
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let comp = parse(h.bit(&format!("cat-component {R}/{id}")));
+    let v = parse(h.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+    v["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str().map(String::from)).collect()
+}
+
+/// A Maven build with an intermediate aggregator that isn't a component (`services`, a `pom` between the root and its
+/// module `billing`): the root's version has its pom (it's the root's), never billing's files; status is clean after
+/// the tag; and imported fresh with billing, the intermediate pom comes with the root and billing goes under the root
+/// at its path there - its parent chain resolving to the root component's poms - so bitx and Maven build and test it.
+#[test]
+fn a_module_under_an_intermediate_aggregator_imports_under_the_root() {
+    if !has("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let p = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>";
+    let h = repository(&[
+        ("pom.xml", &format!("{p}\n  <groupId>com.acme</groupId>\n  <artifactId>shop</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>\n  <modules>\n    <module>services</module>\n  </modules>\n  <dependencyManagement><dependencies><dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.10.2</version></dependency></dependencies></dependencyManagement>\n  <build><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin></plugins></build>\n</project>\n")),
+        ("services/pom.xml", &format!("{p}\n  <parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent>\n  <artifactId>services</artifactId>\n  <packaging>pom</packaging>\n  <modules>\n    <module>billing</module>\n  </modules>\n</project>\n")),
+        ("services/billing/pom.xml", &format!("{p}\n  <parent><groupId>com.acme</groupId><artifactId>services</artifactId><version>1.0.0</version></parent>\n  <artifactId>billing</artifactId>\n  <dependencies>\n    <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>\n  </dependencies>\n</project>\n")),
+        ("services/billing/src/main/java/com/acme/billing/Billing.java", "package com.acme.billing;\n\npublic final class Billing {\n  public static int total(int a, int b) { return a + b; }\n}\n"),
+        ("services/billing/src/test/java/com/acme/billing/BillingTest.java", "package com.acme.billing;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass BillingTest {\n  @Test\n  void totals() { assertEquals(3, Billing.total(1, 2)); }\n}\n"),
+        (".gitignore", "target\n"),
+    ]);
+    h.bit("tag -m first --skip-build");
+    let status = h.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified"), "clean after the tag:\n{status}");
+    let files = version_files(&h, "shop");
+    assert!(files.contains(&"services/pom.xml".to_string()) && !files.iter().any(|f| f.starts_with("services/billing/")), "{files:?}");
+    export(&h);
+    let (b, out) = import_fresh(&h, &["shop", "billing"]);
+    let root = format!("{R}/shop");
+    assert_eq!(b.read(&format!("{root}/services/pom.xml")), h.read("services/pom.xml"), "the intermediate pom with the root:\n{out}");
+    assert_eq!(b.read(&format!("{root}/services/billing/pom.xml")), h.read("services/billing/pom.xml"), "the module under the root, at its path there:\n{out}");
+    assert_clean(&b, &out);
+    let r = b.run("build --unmodified");
+    assert!(r.ok, "bitx build failed:\n{}\n{out}", r.out);
+    run_ok(&b.ws, "mvn", &["-q", "-B", "test"]);
+    assert!(b.path(&format!("{root}/services/billing/target/surefire-reports")).is_dir(), "the module's tests ran");
+}
+
+/// A root crate whose workspace excludes a crate under its members' glob (`members = ["crates/*"]`, `exclude =
+/// ["crates/legacy"]`): the excluded crate is no component - its files are the root's, in its version, written with
+/// it on import, and status is clean on both sides.
+#[test]
+fn a_crate_its_workspace_excludes_stays_the_roots() {
+    let h = repository(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/legacy\"]\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("crates/util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("crates/util/src/lib.rs", "pub fn one() -> u32 { 1 }\n"),
+        ("crates/legacy/Cargo.toml", "[package]\nname = \"legacy\"\nversion = \"0.0.1\"\nedition = \"2021\"\n"),
+        ("crates/legacy/src/lib.rs", "pub fn old() -> u32 { 0 }\n"),
+        (".gitignore", "target\n"),
+    ]);
+    // a Rust repository has no package.json at its root (the case's `init --bitmap` wrote one)
+    h.remove("package.json");
+    git(&h, &["commit", "-qam", "no package.json"]);
+    h.bit("tag -m first --skip-build");
+    let status = h.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified"), "clean after the tag:\n{status}");
+    let files = version_files(&h, "app");
+    assert!(files.contains(&"crates/legacy/Cargo.toml".to_string()) && files.contains(&"crates/legacy/src/lib.rs".to_string()) && !files.iter().any(|f| f.starts_with("crates/util/")), "{files:?}");
+    export(&h);
+    let (b, out) = import_fresh(&h, &["app"]);
+    assert_eq!(b.read(&format!("{R}/app/crates/legacy/src/lib.rs")), h.read("crates/legacy/src/lib.rs"), "the excluded crate with the root:\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("removed"), "{status}\n{out}");
+}
+
+/// A Java root tagged before bitx read its version from its pom (0.0.1, its modules from the pom's 2.19.0 - the pom
+/// never written: they were never one version): the next tag of all three moves them to one version, the highest of
+/// theirs, writes it to the pom and the modules' <parent>, and says once that the root's versions so far were on
+/// another line; the tag after continues in lockstep.
+#[test]
+fn a_java_root_tagged_on_its_own_line_rejoins_its_modules() {
+    let h = maven_repo();
+    h.bit(&format!("tag {R}/acme-modules-java8@0.0.1 {R}/acme-datatypes {R}/acme-module-parameter-names -m first --skip-build"));
+    let v = lock_versions(&h);
+    assert_eq!((v["."]["version"].as_str(), v["datatypes"]["version"].as_str()), (Some("0.0.1"), Some("2.19.1")), "{v}");
+    assert!(h.read("pom.xml").contains("<version>2.19.0</version>"), "{}", h.read("pom.xml"));
+    let out = h.bit("tag -m second --skip-build --unmodified");
+    let v = lock_versions(&h);
+    for dir in [".", "datatypes", "parameter-names"] {
+        assert_eq!(v[dir]["version"], "2.19.2", "{v}\n{out}");
+    }
+    assert!(out.contains("aren't its build's") && out.contains("0.0.1"), "said:\n{out}");
+    assert!(h.read("pom.xml").contains("<version>2.19.2</version>") && h.read("datatypes/pom.xml").contains("<version>2.19.2</version></parent>"), "{out}");
+    let out = h.bit("tag -m third --skip-build --unmodified");
+    let v = lock_versions(&h);
+    for dir in [".", "datatypes", "parameter-names"] {
+        assert_eq!(v[dir]["version"], "2.19.3", "{v}\n{out}");
+    }
+    assert!(!out.contains("aren't its build's"), "said once:\n{out}");
+    assert!(h.read("pom.xml").contains("<version>2.19.3</version>") && h.read("parameter-names/pom.xml").contains("<version>2.19.3</version></parent>"), "{out}");
 }

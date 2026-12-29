@@ -1209,6 +1209,39 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         let name = tag.clone().unwrap_or_else(|| hash.clone());
         preps.push(Prep { s, entry, hash, model, parent, name, tag });
     }
+    // manifest mode: a Maven parent and the modules taking their version from it, tagged together, get one version -
+    // the highest of theirs (a lockstep build: the parent pom's version and theirs written together); not one given
+    // a version (`id@1.2.3`, --ver, --versions-file, a soft tag's)
+    let mut version_notes: Vec<String> = Vec::new();
+    if tagging.is_some_and(|o| !o.persist && o.versions.is_none() && o.exact.is_none()) && ws.is_manifest_mode() {
+        let pinned = |id: &ComponentId| explicit.contains(id) && only.iter().any(|x| crate::models::matches_pattern(id, x) && x.rsplit_once('@').is_some_and(|(i, _)| !i.is_empty()));
+        let tagged: Vec<ComponentId> = preps.iter().filter(|p| p.tag.is_some()).map(|p| p.s.id.clone()).collect();
+        for group in crate::workspace::manifest_version::maven_lockstep_groups(&ws.root, &bitmap, &tagged) {
+            if group.iter().any(pinned) {
+                continue;
+            }
+            let versions: Vec<Semver> = group.iter().filter_map(|id| preps.iter().find(|p| p.s.id == *id)?.tag.as_deref().and_then(Semver::parse)).collect();
+            let Some(top) = versions.iter().max().cloned().filter(|_| versions.len() == group.len()) else { continue };
+            let top_s = top.to_string();
+            // (never a version one of them has already)
+            if group.iter().any(|id| preps.iter().find(|p| p.s.id == *id).and_then(|p| p.model.as_ref()).is_some_and(|m| m.tags().iter().any(|(t, _)| *t == top_s))) {
+                continue;
+            }
+            for p in preps.iter_mut().filter(|p| group.contains(&p.s.id)) {
+                p.tag = Some(top_s.clone());
+                p.name = top_s.clone();
+            }
+        }
+        // a Java build's root whose versions so far are on another line than its build's (tagged before bitx read its
+        // pom's): said once, with the version it gets now
+        for p in preps.iter().filter(|p| crate::core_envs::normalize(p.entry.root_dir()) == "." && crate::java::is_aggregator_root(&ws.root)) {
+            let (Some(tag), Some(base), Some((prev, _))) = (p.tag.as_deref(), bases.get(&p.s.id), p.model.as_ref().and_then(|m| m.latest_tag())) else { continue };
+            let Some(prev_v) = Semver::parse(&prev) else { continue };
+            if (prev_v.major, prev_v.minor) != (base.major, base.minor) {
+                version_notes.push(format!("{}: its versions so far ({prev}) aren't its build's ({base}, {}) - tagged {tag}, from its build's version", p.s.id, crate::java::root_build_file(&ws.root)));
+            }
+        }
+    }
     for p in &preps {
         if let Some(c) = ctx.components.get_mut(&p.s.id) {
             c.0 = p.name.clone();
@@ -1235,7 +1268,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let mut manifest_before: HashMap<ComponentId, Option<String>> = HashMap::new();
     // (and what a reset can still undo, before these versions: the records of exported ones go)
     let mut staged_before: Option<std::collections::HashSet<String>> = None;
-    let manifest_edits = if tagging.is_some() && ws.is_manifest_mode() {
+    let mut manifest_edits = if tagging.is_some() && ws.is_manifest_mode() {
         staged_before = crate::workspace::tag_manifests::staged_versions(&repo, &bitmap);
         let tagged: Vec<(ComponentId, String)> = preps.iter().filter_map(|p| Some((p.s.id.clone(), p.tag.clone()?))).collect();
         for p in preps.iter().filter(|p| p.tag.is_some()) {
@@ -1245,6 +1278,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     } else {
         Default::default()
     };
+    manifest_edits.notes.extend(version_notes);
     let rel_key = |p: &std::path::Path| -> std::path::PathBuf { p.strip_prefix(&ws.root).unwrap_or(p).components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect() };
     let edited: HashMap<std::path::PathBuf, &String> = manifest_edits.files.iter().map(|(p, c)| (rel_key(p), c)).collect();
 

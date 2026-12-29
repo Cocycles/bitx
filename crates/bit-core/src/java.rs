@@ -3063,37 +3063,50 @@ pub fn bring_parent(root: &Path, dir: &str, original: &str, files: &[(String, St
     Ok(written)
 }
 
-/// Where an imported Maven module goes when its parent pom is a component of this workspace too (`components`: the
-/// workspace's component folders): under that component's folder, where it was under its parent in its own
-/// repository (jackson's `datatypes`, its parent the root pom: `<parent's folder here>/datatypes`) - so its
-/// `<relativePath>` (Maven's default `../pom.xml`) reaches the parent component's own pom, the one this workspace
-/// edits, tags and builds at its component's version, and not a copy of it from the module's graph (`files`, by their
-/// paths in the module's repository, where it was at `original`). None: no parent in the recorded build, none of the
-/// components is that parent (by its groupId and artifactId), or the module wasn't under its parent's folder.
-/// (the parent component's folder, the module's)
+/// Where an imported Maven module goes when a pom it inherits from is a component of this workspace too
+/// (`components`: the workspace's component folders) - its parent, else the nearest one up its parent chain (an
+/// intermediate aggregator that isn't a component in between, its pom then that component's, laid out with it):
+/// under that component's folder, where it was under it in its own repository (jackson's `datatypes`, its parent the
+/// root pom: `<parent's folder here>/datatypes`) - so its `<relativePath>` (Maven's default `../pom.xml`) reaches the
+/// poms the workspace edits, tags and builds at its components' versions, and not copies of them from the module's
+/// graph (`files`, by their paths in the module's repository, where it was at `original`). None: no such component (by
+/// groupId and artifactId), a parent the recorded build doesn't have, or the module wasn't under its folder.
+/// (the component's folder, the module's)
 pub fn place_under_parent_component(root: &Path, dir: &str, original: &str, files: &[(String, String)], components: &[String]) -> Option<(String, String)> {
-    let src = std::fs::read_to_string(root.join(dir).join(POM)).ok()?;
-    let rp = parent_relative_path(&src)?;
-    let mut key = normalize(&format!("{original}/{rp}"));
-    if !key.ends_with(POM) {
-        key = normalize(&format!("{key}/{POM}"));
-    }
-    let (_, parent_src) = files.iter().find(|(k, _)| *k == key)?;
     let coords = |p: &Pom| Some((p.group_id.clone().or_else(|| p.parent_group_id.clone())?, p.artifact_id.clone()?));
-    let parent = coords(&parse_pom(parent_src)?)?;
-    let own = parse_pom(&src)?;
-    if (own.parent_group_id.clone()?, own.parent_artifact_id.clone()?) != parent {
-        return None;
-    }
     let dir_n = normalize(dir);
-    let here = components.iter().map(|c| normalize(c)).find(|c| !c.is_empty() && *c != dir_n && read_pom(&root.join(c)).as_ref().and_then(coords).as_ref() == Some(&parent))?;
-    // (the module's folder from its parent's, in its repository: only one under it)
-    let parent_original = key.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
     let original = normalize(original);
-    let under = if parent_original.is_empty() { Some(original.as_str()) } else { original.strip_prefix(&format!("{parent_original}/")) }?;
-    let under = contained_path(under).filter(|u| u != ".")?;
-    let placed = contained_path(&format!("{here}/{under}"))?;
-    Some((here, placed))
+    let mut src = std::fs::read_to_string(root.join(dir).join(POM)).ok()?;
+    let mut at = original.clone();
+    for _ in 0..16 {
+        let rp = parent_relative_path(&src)?;
+        let mut key = normalize(&format!("{at}/{rp}"));
+        if !key.ends_with(POM) {
+            key = normalize(&format!("{key}/{POM}"));
+        }
+        let (_, parent_src) = files.iter().find(|(k, _)| *k == key)?;
+        let parent = coords(&parse_pom(parent_src)?)?;
+        let own = parse_pom(&src)?;
+        if (own.parent_group_id.clone()?, own.parent_artifact_id.clone()?) != parent {
+            return None;
+        }
+        let parent_original = key.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+        let here = components.iter().map(|c| normalize(c)).find(|c| !c.is_empty() && *c != dir_n && read_pom(&root.join(c)).as_ref().and_then(coords).as_ref() == Some(&parent));
+        if let Some(here) = here {
+            // (the module's folder from that pom's, in its repository: only one under it)
+            let under = if parent_original.is_empty() { Some(original.as_str()) } else { original.strip_prefix(&format!("{parent_original}/")) }?;
+            let under = contained_path(under).filter(|u| u != ".")?;
+            let placed = contained_path(&format!("{here}/{under}"))?;
+            return Some((here, placed));
+        }
+        // (that parent isn't a component: its own parent in turn)
+        if parent_original == at {
+            return None;
+        }
+        src = parent_src.clone();
+        at = parent_original;
+    }
+    None
 }
 
 /// A pom whose `<parent>` has `<relativePath>` set to `relative`.
@@ -3688,6 +3701,14 @@ include 'groovy',
         assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &files, &components), Some(("r/parent".into(), "r/parent/libs/dt".into())));
         // the parent not a component here: as before (its pom from the graph)
         assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &files, &components[..1]), None);
+        // through an intermediate aggregator that isn't a component: under the nearest component up the chain
+        let services = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent><artifactId>services</artifactId><packaging>pom</packaging><modules><module>billing</module></modules></project>";
+        let billing = "<project><parent><groupId>g</groupId><artifactId>services</artifactId><version>1</version></parent><artifactId>billing</artifactId></project>";
+        std::fs::create_dir_all(d.join("r/billing")).unwrap();
+        std::fs::write(d.join("r/billing/pom.xml"), billing).unwrap();
+        let chain = vec![("pom.xml".to_string(), parent.to_string()), ("services/pom.xml".to_string(), services.to_string())];
+        let with_billing = vec!["r/parent".to_string(), "r/billing".to_string()];
+        assert_eq!(place_under_parent_component(&d, "r/billing", "services/billing", &chain, &with_billing), Some(("r/parent".into(), "r/parent/services/billing".into())));
         // a parent of other coordinates: not it
         let other = vec![("pom.xml".to_string(), parent.replace("<artifactId>p</artifactId>", "<artifactId>q</artifactId>"))];
         assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &other, &components), None);

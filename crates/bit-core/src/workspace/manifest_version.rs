@@ -32,12 +32,34 @@ pub fn read(root: &Path, dir: &str) -> Option<String> {
     toolchain_of(root, dir).and_then(|t| crate::core_envs::of(t).read_version(root, &d))
 }
 
-/// A Java build at `dir` (a pom, or the workspace root of a Gradle build) beside a package.json that has no version:
-/// the package.json is the workspace's (bitx's own, a JS tool's), the component's version its build's.
+/// The workspace root as a Java build's root component (an aggregator pom, Gradle settings including projects: its
+/// main file the root build file, as discovery makes it) beside a package.json that has no version: the package.json
+/// is the workspace's (bitx's own, a JS tool's), the component's version its build's.
 fn java_build_root(root: &Path, dir: &str) -> bool {
-    let d = root.join(dir);
-    let no_version = fs::read_to_string(d.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).is_some_and(|pj| pj["version"].as_str().is_none_or(|v| v.is_empty()));
-    no_version && (d.join(crate::java::POM).is_file() || (crate::core_envs::normalize(dir) == "." && crate::java::root_tool(&d) == Some(crate::java::BuildTool::Gradle)))
+    if crate::core_envs::normalize(dir) != "." || !crate::java::is_aggregator_root(root) {
+        return false;
+    }
+    fs::read_to_string(root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).is_some_and(|pj| pj["version"].as_str().is_none_or(|v| v.is_empty()))
+}
+
+/// The Maven lockstep groups among `tagged`: each component whose pom has its own version, with the components
+/// taking their version from it (no `<version>` of their own, their `<parent>` it at that version) - when every one
+/// of those is tagged too. Parent first.
+pub fn maven_lockstep_groups(root: &Path, bitmap: &BitMap, tagged: &[ComponentId]) -> Vec<Vec<ComponentId>> {
+    let poms: Vec<(ComponentId, crate::java::Pom)> = bitmap.entries.iter().filter_map(|e| Some((e.id(), crate::java::read_pom(&root.join(e.root_dir()))?))).collect();
+    let mut out = Vec::new();
+    for (id, pom) in poms.iter().filter(|(id, _)| tagged.contains(id)) {
+        let (Some(group), Some(artifact), Some(own)) = (pom.group_id.as_deref(), pom.artifact_id.as_deref(), pom.version.as_ref().filter(|v| !v.value.contains("${"))) else { continue };
+        let children: Vec<&ComponentId> = poms
+            .iter()
+            .filter(|(c, p)| c != id && p.version.is_none() && p.parent_group_id.as_deref() == Some(group) && p.parent_artifact_id.as_deref() == Some(artifact) && p.parent_version.as_deref() == Some(own.value.as_str()))
+            .map(|(c, _)| c)
+            .collect();
+        if !children.is_empty() && children.iter().all(|c| tagged.contains(c)) {
+            out.push(std::iter::once(id.clone()).chain(children.into_iter().cloned()).collect());
+        }
+    }
+    out
 }
 
 /// The core env toolchain of the package at `dir`: its own, or - a Maven aggregator (a parent pom between the root and
@@ -924,9 +946,12 @@ mod tests {
 
     #[test]
     fn a_java_roots_version_is_its_builds_beside_a_package_json_without_one() {
-        let pom = "<project><groupId>g</groupId><artifactId>p</artifactId><version>2.19.0</version><packaging>pom</packaging></project>";
-        let d = maven_case(&[("pom.xml", pom), ("package.json", "{\"name\": \"ws\"}")]);
+        let pom = "<project><groupId>g</groupId><artifactId>p</artifactId><version>2.19.0</version><packaging>pom</packaging><modules><module>m</module></modules></project>";
+        let d = maven_case(&[("pom.xml", pom), ("package.json", "{\"name\": \"ws\"}"), ("m/pom.xml", "<project><artifactId>m</artifactId></project>"), ("m/package.json", "{\"name\": \"m\"}")]);
         assert_eq!(super::read(&d, ".").as_deref(), Some("2.19.0"));
+        // (a pom beside a versionless package.json below the root: not the build's root - the package.json's, none)
+        std::fs::write(d.join("m/pom.xml"), "<project><artifactId>m</artifactId><version>3.0.0</version></project>").unwrap();
+        assert_eq!(super::read(&d, "m"), None);
         // a package.json with a version: the package's
         std::fs::write(d.join("package.json"), "{\"name\": \"ws\", \"version\": \"1.0.0\"}").unwrap();
         assert_eq!(super::read(&d, ".").as_deref(), Some("1.0.0"));

@@ -1308,6 +1308,24 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
         anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running {BIT} import --all-history to fix the corrupted objects", repo.object_path(h).display());
     }
+    // what its version has under a folder another component holds inside its own - a module placed under its parent's
+    // folder, over the copy of it an older parent version recorded - is that component's: never read there as the
+    // parent's (its files never are). (Manifest mode's workspace-root component: every other component's folder.)
+    {
+        let manifest_mode = !ignore.root().join(crate::workspace::BITMAP).is_file();
+        let inner: Vec<String> = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
+            if manifest_mode {
+                root_dirs.iter().filter(|d| !d.is_empty() && d.as_str() != crate::workspace::files::WORKSPACE_ROOT_DIR).map(|d| format!("{d}/")).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            nested.iter().filter_map(|d| d.strip_prefix(&prefix).map(|r| format!("{r}/"))).collect()
+        };
+        if !inner.is_empty() {
+            stored.retain(|p, _| !inner.iter().any(|d| p.starts_with(d.as_str())));
+        }
+    }
     // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
     // (a nested map makes a broken nested workspace), so its absence isn't a change
     if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
