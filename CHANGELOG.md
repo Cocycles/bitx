@@ -137,7 +137,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   position, renamed or not, so a change that breaks callers is a major (it was a review). The `protected` members of
   such a class are ignored when consumers can't subclass it, like its statics. An enum member removed from such an
   enum that consumers only ever read (it's returned) is a feature. If an export takes it, or the enum is exported,
-  the removal stays a major.
+  the removal stays a major. A class whose constructor an export hands out (`new () => Ctx`, `abstract new`, a
+  type's `new (): Ctx`) can be subclassed, so its protected members count. A numeric enum, one named through
+  `typeof`, or one a parameter's default value uses is never treated as read-only. An untyped parameter whose default
+  is a name or property path (`u = Unit.A`) is now shown as `u?: typeof Unit.A`, so changes to the declaration it
+  names are compared.
 
 ## [0.1.0-beta.6] - 2026-12-27
 

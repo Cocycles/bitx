@@ -2113,11 +2113,32 @@ fn strip_function(f: &mut Function) {
 
 /// `x: T = value` is `x?: T` to a caller, and so is `{ a }: T = {}` (`{ a }?: T`). A default inside a
 /// destructuring pattern (`{ a = 1 }: T`) stays: the parameter itself is still required.
+/// (An untyped one set from a name or a property path - `u = Unit.A`, `size = DEFAULTS.size` - takes the type of that
+/// value: written `u?: typeof Unit.A`, so what it names is reached and compared like a written type.)
 fn strip_default(pat: &mut Pat) {
+    fn entity(e: &Expr) -> Option<TsEntityName> {
+        match e {
+            Expr::Ident(i) if &*i.sym != "undefined" => Some(TsEntityName::Ident(i.clone())),
+            Expr::Member(m) => match &m.prop {
+                MemberProp::Ident(p) => Some(TsEntityName::TsQualifiedName(Box::new(TsQualifiedName { span: m.span, left: entity(&m.obj)?, right: p.clone() }))),
+                _ => None,
+            },
+            Expr::Paren(p) => entity(&p.expr),
+            _ => None,
+        }
+    }
     if let Pat::Assign(a) = pat {
         let mut left = (*a.left).clone();
         match &mut left {
-            Pat::Ident(b) => b.id.optional = true,
+            Pat::Ident(b) => {
+                b.id.optional = true;
+                if b.type_ann.is_none() {
+                    if let Some(name) = entity(&a.right) {
+                        let span = a.span;
+                        b.type_ann = Some(Box::new(TsTypeAnn { span, type_ann: Box::new(TsType::TsTypeQuery(TsTypeQuery { span, expr_name: TsTypeQueryExpr::TsEntityName(name), type_args: None })) }));
+                    }
+                }
+            }
             Pat::Object(o) => o.optional = true,
             Pat::Array(a) => a.optional = true,
             _ => {}
@@ -3229,8 +3250,24 @@ mod tests {
         assert_eq!(changes(&[("index.ts", returned), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", returned), ("unit.ts", &unit(""))]), vec![("g".to_string(), FEATURE.to_string())]);
         let taken = "import { Unit } from './unit';\nexport function g(u: Unit): Unit { return u; }\n";
         assert_eq!(changes(&[("index.ts", taken), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", taken), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
+        let factory = "import { Ctx } from './ctx';\nexport function factory(): abstract new () => Ctx { return Ctx; }\n";
+        let d = changes(&[("index.ts", factory), ("ctx.ts", &ctx("protected run(): void {}"))], &[("index.ts", factory), ("ctx.ts", &ctx(""))]);
+        assert!(d.iter().any(|(n, v)| n == "factory" && v == BREAKING), "{d:?}");
+        let numeric = "import { Unit } from './unit';\nexport function g(): Unit { return Unit.A; }\n";
+        assert_eq!(changes(&[("index.ts", numeric), ("unit.ts", "export enum Unit { A, B }\n")], &[("index.ts", numeric), ("unit.ts", "export enum Unit { A }\n")]), vec![("g".to_string(), BREAKING.to_string())]);
+        let defaulted = "import { Unit } from './unit';\nexport function g(u = Unit.A): void {}\n";
+        assert_eq!(changes(&[("index.ts", defaulted), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", defaulted), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
         let callback = "import { Unit } from './unit';\nexport function g(): (u: Unit) => void { return () => {}; }\n";
         assert_eq!(changes(&[("index.ts", callback), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", callback), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
+    }
+
+    /// an untyped parameter set from a name or a property path takes that value's type: `typeof` it
+    #[test]
+    fn a_parameter_defaulted_from_a_path_names_it() {
+        let a = api(&[("index.ts", "enum Unit { A }\nexport function g(u = Unit.A, n = 1, v = undefined, k = make()): void {}\nfunction make() { return 1; }\n")]);
+        let g = a.iter().find(|i| i.name == "g").unwrap();
+        assert!(g.signature.contains("u?: typeof Unit.A"), "{}", g.signature);
+        assert!(g.signature.contains("n?") && !g.signature.contains("typeof undefined") && !g.signature.contains("typeof make"), "{}", g.signature);
     }
 
     /// an export moved into a sibling package the package now re-exports (`export * from '@scope/core'`) is still
@@ -6706,7 +6743,10 @@ pub fn sealed_local_classes(before: &PackageApi, now: &PackageApi) -> HashSet<St
             }
             let own = i.name == *l && i.kind == "class";
             let heritage = !own && (head.contains(" extends ") || head.contains(" implements "));
-            let constructor = text.contains(&format!("typeof {l}"));
+            // (`typeof Ctx`, or a construct signature in the same declaration - `new () => Ctx`, `abstract new () => Ctx`,
+            // `{ new (): Ctx }`: consumers can extend what it gives them)
+            let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            let constructor = text.contains(&format!("typeof {l}")) || squeezed.contains("new(") || squeezed.contains("new<");
             let set_from = i.kind == "variable" && !head.contains(':');
             !(heritage || constructor || set_from)
         });
@@ -6714,12 +6754,22 @@ pub fn sealed_local_classes(before: &PackageApi, now: &PackageApi) -> HashSet<St
     out
 }
 
-/// Whether a local enum is only ever read by consumers, in both versions: every declaration naming it, in every entry
-/// point, is an exported function returning it (no parameter, type parameter or function or object type naming it)
-/// or a constant of its type - no local type, interface or class passes it on.
+/// Whether a local enum is only ever read by consumers, in both versions: a string enum (every member set to a string
+/// literal - a numeric one's values are numbers consumers write and compare against: `g() === 1`), and every
+/// declaration naming it, in every entry point, is an exported function returning it (no parameter - its type or its
+/// default -, type parameter or function or object type naming it) or a constant of its type - no local type,
+/// interface or class passes it on, and nothing names it as `typeof` (`keyof typeof Unit` takes its keys).
 fn enum_only_read(local: &str, before: &PackageApi, now: &PackageApi) -> bool {
     let plain = |t: &str| !t.contains("=>") && !t.contains('{') && !t.contains('(');
     let named = |t: &str| t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == local);
+    let string_valued = |m: &ApiMember| m.signature.split_once('=').is_some_and(|(_, v)| {
+        let v = v.trim();
+        (v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"')) || (v.starts_with('`') && v.ends_with('`') && !v.contains("${"))
+    });
+    let enums: Vec<&ApiItem> = all_declarations(before, now).filter(|i| i.name == local && i.kind == "enum").collect();
+    if enums.is_empty() || enums.iter().any(|e| e.members.is_empty() || !e.members.iter().all(string_valued)) {
+        return false;
+    }
     let mut seen = false;
     for i in all_declarations(before, now) {
         if i.name == local && i.kind == "enum" {
@@ -6728,11 +6778,15 @@ fn enum_only_read(local: &str, before: &PackageApi, now: &PackageApi) -> bool {
         if !item_words(i).contains(local) {
             continue;
         }
+        let text = std::iter::once(i.signature.as_str()).chain(i.members.iter().map(|m| m.signature.as_str())).collect::<Vec<_>>().join("\n");
+        if text.contains(&format!("typeof {local}")) {
+            return false;
+        }
         let ok = match i.kind.as_str() {
             "function" => {
                 let sigs: Vec<&str> = std::iter::once(i.signature.as_str()).chain(i.members.iter().filter(|m| m.kind == "overload").map(|m| m.signature.as_str())).collect();
                 sigs.iter().all(|s| match callable(s) {
-                    Some((generics, params, ret)) => !named(&generics) && params.iter().all(|p| !named(&p.ty)) && plain(&ret),
+                    Some((generics, params, ret)) => !named(&generics) && params.iter().all(|p| !named(&p.ty) && !named(&p.name)) && plain(&ret),
                     None => false,
                 })
             }

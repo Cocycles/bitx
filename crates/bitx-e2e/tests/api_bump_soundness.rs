@@ -883,3 +883,58 @@ fn an_enum_member_removed_from_an_enum_only_returned_is_a_feature() {
         assert_eq!(v, *want, "{what}: {out}");
     }
 }
+
+/// A class consumers can't import, its constructor handed out - as a construct signature (`new () => Ctx`, abstract or
+/// not, or a type's `new (): Ctx`), `typeof Ctx`, a value set from it: consumers can extend what they get
+/// (`class X extends factory() { f() { return this.p(); } }`), so its `protected` members are API - a major.
+#[test]
+fn a_protected_member_of_a_class_whose_constructor_is_handed_out_is_api() {
+    let ctx0 = "export class Ctx { private k = 1; protected p(): string { return ''; } }\n";
+    let ctx1 = "export class Ctx { private k = 1; protected p(): number { return 1; } }\n";
+    let cases: &[(&str, &str)] = &[
+        ("a construct signature returned", "import { Ctx } from './ctx';\nexport function factory(): new () => Ctx { return Ctx; }\n"),
+        ("an abstract construct signature returned", "import { Ctx } from './ctx';\nexport function factory(): abstract new () => Ctx { return Ctx; }\n"),
+        ("a type literal's construct signature", "import { Ctx } from './ctx';\nexport function factory(): { new (): Ctx } { return Ctx; }\n"),
+        ("an interface's construct signature", "import { Ctx } from './ctx';\nexport interface Maker { new (): Ctx }\nexport function factory(): Maker { return Ctx; }\n"),
+        ("typeof in an object", "import { Ctx } from './ctx';\nexport function f(): { k: typeof Ctx } { return { k: Ctx }; }\n"),
+        ("an inferred object holding it", "import { Ctx } from './ctx';\nexport const o = { impl: Ctx };\n"),
+        ("a static set from it", "import { Ctx } from './ctx';\nexport class Holder { static Impl = Ctx; }\n"),
+        ("an inferred return of it", "import { Ctx } from './ctx';\nexport function f() { return Ctx; }\n"),
+        ("the default export", "import { Ctx } from './ctx';\nexport default Ctx;\nexport function make(): Ctx { return new Ctx(); }\n"),
+        ("an array of its constructor", "import { Ctx } from './ctx';\nexport function f(): Array<typeof Ctx> { return [Ctx]; }\n"),
+    ];
+    for (what, index) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", ctx0), ("index.ts", index)], &[("ctx.ts", ctx1)]) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+}
+
+/// An enum consumers can't import losing a member: a feature only where they can only ever read a string enum's
+/// values (returned, in a `Promise`, a constant's type). A numeric enum's values are numbers they write and compare
+/// (`g(1)`, `g() === 1`), and its keys (`keyof typeof Unit`), a default parameter, a constraint, an overload's
+/// parameter, a class's property or accessor, an interface's property or a template literal type take it in: a major.
+#[test]
+fn an_enum_member_removed_is_a_feature_only_where_consumers_only_read_it() {
+    let s2 = "export enum Unit { A = 'a', B = 'b' }\n";
+    let s1 = "export enum Unit { A = 'a' }\n";
+    let n2 = "export enum Unit { A, B }\n";
+    let n1 = "export enum Unit { A }\n";
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        ("keyof typeof a parameter", s2, s1, "import { Unit } from './ctx';\nexport function g(k: keyof typeof Unit): void {}\n", "3.0.0"),
+        ("a numeric enum's default parameter", n2, n1, "import { Unit } from './ctx';\nexport function g(u = Unit.A): void {}\n", "3.0.0"),
+        ("a numeric enum's constraint", n2, n1, "import { Unit } from './ctx';\nexport function g<T extends Unit>(u: T): void {}\n", "3.0.0"),
+        ("a numeric enum returned", n2, n1, "import { Unit } from './ctx';\nexport function g(): Unit { return Unit.A; }\n", "3.0.0"),
+        ("a string enum's default parameter", s2, s1, "import { Unit } from './ctx';\nexport function g(u = Unit.A): void {}\n", "3.0.0"),
+        ("an overload taking it", s2, s1, "import { Unit } from './ctx';\nexport function g(): Unit;\nexport function g(u: Unit): Unit;\nexport function g(u?: Unit): Unit { return Unit.A; }\n", "3.0.0"),
+        ("a class's property", s2, s1, "import { Unit } from './ctx';\nexport class C { u: Unit = Unit.A; }\n", "3.0.0"),
+        ("a class's accessors", s2, s1, "import { Unit } from './ctx';\nexport class C { get u(): Unit { return Unit.A; } set u(v: Unit) {} }\n", "3.0.0"),
+        ("an interface's property", s2, s1, "import { Unit } from './ctx';\nexport interface I { u: Unit }\n", "3.0.0"),
+        ("a template literal type", s2, s1, "import { Unit } from './ctx';\nexport function g(): `${Unit}` { return 'a'; }\n", "3.0.0"),
+        ("a Promise of it returned", s2, s1, "import { Unit } from './ctx';\nexport async function g(): Promise<Unit> { return Unit.A; }\n", "2.1.0"),
+        ("a constant of its type", s2, s1, "import { Unit } from './ctx';\nexport const u: Unit = Unit.A;\n", "2.1.0"),
+    ];
+    for (what, before, after, index, want) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", before), ("index.ts", index)], &[("ctx.ts", after)]) else { return };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
