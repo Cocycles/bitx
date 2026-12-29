@@ -233,7 +233,8 @@ fn imported_gradle_projects_keep_their_build_and_version() {
         eprintln!("skipped the build: no gradle on this machine");
         return;
     }
-    run_ok(&b.ws, "gradle", &["-q", "test"]);
+    // (no daemon: on Windows one inherits this run's output pipes, and the run's output never ends)
+    run_ok(&b.ws, "gradle", &["-q", "--no-daemon", "test"]);
     assert!(b.path(&format!("{R}/moshi-adapters/build/test-results/test")).is_dir(), "the project's tests ran");
 }
 
