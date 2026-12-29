@@ -42,6 +42,7 @@ fn aspect_label(aspect: &str) -> String {
 fn step_name(t: &TaskRun) -> String {
     match (t.aspect.as_str(), t.name.as_str()) {
         ("teambit.compilation/compiler", _) => "compile".into(),
+        ("teambit.semantics/schema", "ExtractApi") => "api".into(),
         ("teambit.semantics/schema", _) => "schema".into(),
         ("teambit.pkg/pkg", _) => "pack".into(),
         ("teambit.defender/tester", _) => "test".into(),
@@ -59,7 +60,7 @@ fn skipped_step(task: &str) -> String {
     }
     let (aspect, rest) = task.split_once(':').unwrap_or((task, ""));
     let name = rest.split_whitespace().next().unwrap_or(rest);
-    let t = TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: None, start: 0, end: 0, components: Vec::new(), skipped: None, native: true };
+    let t = TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: None, start: 0, end: 0, components: Vec::new(), skipped: None, native: true, warnings: Vec::new() };
     step_name(&t)
 }
 
@@ -195,12 +196,23 @@ pub fn legacy_lines(r: &SignReport) -> String {
     for (id, env) in &r.envs {
         by_env.entry(env.clone()).or_default().push(id);
     }
-    let total = r.tasks.len();
+    // (legacy's tasks: bitx's own ExtractApi - never failing, its problems warnings - isn't one Ripple knows; its
+    // warnings are said on lines of their own)
+    let own = |t: &TaskRun| t.aspect == "teambit.semantics/schema" && t.name == bit_core::api_schema::API_ARTIFACT.1;
+    let tasks: Vec<&TaskRun> = r.tasks.iter().filter(|t| !own(t)).collect();
+    for t in r.tasks.iter().filter(|t| own(t)) {
+        for (id, warnings) in &t.warnings {
+            for w in warnings {
+                println!("⚠ [{}: {}] {id}: {w}", aspect_label(&t.aspect), t.name);
+            }
+        }
+    }
+    let total = tasks.len();
     for (env, comps) in &by_env {
         println!("  building {} components of env {env}. original seeders of this env: {}, graph of this env: {}, graph total (include other envs): {}", comps.len(), comps.len(), comps.len(), r.envs.len());
     }
     let mut failed_tasks: Vec<&TaskRun> = Vec::new();
-    for (i, t) in r.tasks.iter().enumerate() {
+    for (i, t) in tasks.iter().copied().enumerate() {
         let label = format!("({}/{total}) [{}: {}]", i + 1, aspect_label(&t.aspect), t.name);
         println!("- {label} {}", t.description);
         let ms = t.end.saturating_sub(t.start);
@@ -253,7 +265,7 @@ pub fn report_json(r: &SignReport, total_ms: u128, exit_code: i32) -> Value {
             "description": t.description,
             "startTime": t.start,
             "endTime": t.end,
-            "components": t.components.iter().map(|(id, errors)| json!({ "id": id.to_string(), "status": if errors.is_empty() { "succeed" } else { "failed" }, "errors": error_lines(errors) })).collect::<Vec<_>>(),
+            "components": t.components.iter().map(|(id, errors)| json!({ "id": id.to_string(), "status": if errors.is_empty() { "succeed" } else { "failed" }, "errors": error_lines(errors), "warnings": t.warnings_of(id) })).collect::<Vec<_>>(),
         })
     };
     json!({
@@ -389,7 +401,7 @@ pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result
                     tasks.push(json!({
                         "id": t.id(), "name": t.name, "aspect": t.aspect, "status": status,
                         "startTime": t.start, "endTime": t.end, "durationMs": t.ms(),
-                        "errors": lines, "warnings": [],
+                        "errors": lines, "warnings": t.warnings_of(id),
                         // a task that ran for several components in one process: the lines here are the ones the
                         // pipeline attributes to this component; its whole output is the run's shared log
                         "sharedRun": shared,
