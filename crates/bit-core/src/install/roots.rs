@@ -96,20 +96,7 @@ impl Layout<'_> {
 
     /// The component and every workspace component it reaches through its dependencies.
     fn closure(&self, c: &WsComponent) -> BTreeSet<String> {
-        let ws = self.ws_packages();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut stack = vec![c];
-        while let Some(c) = stack.pop() {
-            if !seen.insert(c.package_name.clone()) {
-                continue;
-            }
-            for d in self.status_of(c).into_iter().flat_map(|st| st.issues.ordered.components.iter()) {
-                if let Some(dep) = ws.get(d.package_name.as_str()) {
-                    stack.push(dep);
-                }
-            }
-        }
-        seen
+        closure_of(self.comps, self.status, c)
     }
 
     /// The plan node a root declaring `name` at `spec` gets: the workspace root's version when the range allows it,
@@ -360,6 +347,95 @@ pub(super) fn link_env_roots(l: &Layout, base: &Path, env_peers: &HashMap<(Strin
     Ok(made)
 }
 
+/// `c` and every workspace component it reaches through its dependencies (package names).
+fn closure_of(comps: &[WsComponent], status: &StatusReport, c: &WsComponent) -> BTreeSet<String> {
+    let ws: HashMap<&str, &WsComponent> = comps.iter().map(|c| (c.package_name.as_str(), c)).collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut stack = vec![c];
+    while let Some(c) = stack.pop() {
+        if !seen.insert(c.package_name.clone()) {
+            continue;
+        }
+        for d in status.components.iter().filter(|st| st.id == c.id).flat_map(|st| st.issues.ordered.components.iter()) {
+            if let Some(dep) = ws.get(d.package_name.as_str()) {
+                stack.push(dep);
+            }
+        }
+    }
+    seen
+}
+
+/// The workspace envs' injected dependencies: each workspace env's package (a component another one uses as its env,
+/// or one on `teambit.envs/env`) → the workspace components it reaches through its dependencies. Legacy's install
+/// injects workspace components into their dependents (pnpm `injectWorkspacePackages`), and Bit loads an env from such
+/// a copy: what the env resolves of another workspace component - `require.resolve('@org/scope.lint-config/eslintrc.js')`
+/// in its ESLint config - is a real file in a package of its own, not a link to the component's source, whose nearest
+/// package.json is the workspace's (`"type": "module"` makes a CommonJS config fail to load there, #243).
+fn env_injections_wanted(comps: &[WsComponent], status: &StatusReport) -> BTreeMap<String, BTreeSet<String>> {
+    let status_of = |c: &WsComponent| status.components.iter().find(|st| st.id == c.id);
+    let mut envs: HashSet<String> = HashSet::new();
+    for c in comps {
+        let Some((env, _)) = configured_env(c, status_of(c)) else { continue };
+        if env == "teambit.envs/env" {
+            envs.insert(c.package_name.clone());
+        } else if !crate::env_policy::is_core_env(&env) {
+            envs.insert(component_package_name(&ComponentId::parse_scoped(&env).0));
+        }
+    }
+    comps
+        .iter()
+        .filter(|c| envs.contains(&c.package_name))
+        .map(|c| (c.package_name.clone(), closure_of(comps, status, c).into_iter().filter(|p| *p != c.package_name).collect::<BTreeSet<_>>()))
+        .filter(|(_, deps)| !deps.is_empty())
+        .collect()
+}
+
+/// Whether every workspace env has its injected dependencies (`inject_env_dependencies`): an install with nothing
+/// else to do still writes missing ones.
+pub(super) fn env_injections_intact(nm: &Path, comps: &[WsComponent], status: &StatusReport) -> bool {
+    env_injections_wanted(comps, status).iter().all(|(env, deps)| deps.iter().all(|d| is_real_dir(&nm.join(env).join("node_modules").join(d))))
+}
+
+/// Each workspace env's injected copies of the workspace components it depends on (see `env_injections_wanted`), in its
+/// linked package's own `node_modules` (`node_modules/<env>/node_modules/<dependency>`), where Node finds them first
+/// from the env's files: the dependency's linked package mirrored with real files - its sources and dist hard-linked,
+/// its package.json copied (see `inject`). A copy an earlier install made that's no longer wanted goes; a link there
+/// (not a copy) is left alone. Returns how many copies there are.
+pub(super) fn inject_env_dependencies(l: &Layout) -> Result<usize> {
+    let wanted = env_injections_wanted(l.comps, l.status);
+    let by_pkg = l.ws_packages();
+    let ws_canon = crate::platform::canonicalize(&l.ws.root)?;
+    let nm_canon = crate::platform::canonicalize(l.nm)?;
+    let mut made = 0;
+    for c in l.comps {
+        let own_nm = l.nm.join(&c.package_name).join("node_modules");
+        let deps = wanted.get(&c.package_name);
+        for pkg in by_pkg.keys() {
+            let dest = own_nm.join(pkg);
+            if deps.is_some_and(|d| d.contains(*pkg)) || !is_real_dir(&dest) {
+                continue;
+            }
+            remove(&dest)?;
+        }
+        for pkg in deps.into_iter().flatten() {
+            let Some(d) = by_pkg.get(pkg.as_str()) else { continue };
+            let dest = own_nm.join(pkg);
+            if fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+                continue;
+            }
+            remove(&dest)?;
+            inject(&l.nm.join(pkg), &dest, &ws_canon, &nm_canon.join(pkg), &l.peers_of(d))?;
+            made += 1;
+        }
+    }
+    Ok(made)
+}
+
+/// A real directory (an injected copy), not a link to one.
+fn is_real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
 /// Removes the roots (a default install: roots are opt-in), keeping bitx's preview entries.
 pub(super) fn remove_all(base: &Path) -> Result<()> {
     for e in fs::read_dir(base).into_iter().flatten().flatten() {
@@ -409,22 +485,24 @@ pub(super) fn hint(l: &Layout) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// After a compile: each injected copy of a compiled component gets the new dist (removed and mirrored again, never
-/// written into - its files may be hard links).
+/// After a compile: each injected copy of a compiled component - in the roots, and in a workspace env's linked package -
+/// gets the new dist (removed and mirrored again, never written into - its files may be hard links).
 pub fn refresh_dists(ws: &Workspace, package_names: &[String]) -> Result<()> {
     let base = roots_dir(ws);
-    if !base.is_dir() || package_names.is_empty() {
+    let nm = ws.root.join("node_modules");
+    // the roots, and the workspace envs' linked packages holding injected copies (`inject_env_dependencies`)
+    let mut holders: Vec<PathBuf> = fs::read_dir(&base).into_iter().flatten().flatten().filter(|e| e.file_name() != PREVIEW_DIR).map(|e| e.path()).collect();
+    if let Ok(bitmap) = ws.bitmap() {
+        holders.extend(bitmap.entries.iter().map(|e| nm.join(component_package_name(&e.id()))).filter(|p| p.join("node_modules").is_dir()));
+    }
+    if holders.is_empty() || package_names.is_empty() {
         return Ok(());
     }
-    let nm = ws.root.join("node_modules");
     let ws_canon = crate::platform::canonicalize(&ws.root)?;
     let nm_canon = crate::platform::canonicalize(&nm)?;
-    for e in fs::read_dir(&base)?.flatten() {
-        if e.file_name() == PREVIEW_DIR {
-            continue;
-        }
+    for holder in holders {
         for pkg in package_names {
-            let inj = e.path().join("node_modules").join(pkg);
+            let inj = holder.join("node_modules").join(pkg);
             if !fs::symlink_metadata(&inj).is_ok_and(|m| m.is_dir()) {
                 continue;
             }

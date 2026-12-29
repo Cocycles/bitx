@@ -37,6 +37,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- An env whose config requires a file from another workspace component (an ESLint config extending
+  `require.resolve('@org/scope.lint-config/eslintrc.js')`) no longer fails to load it as an ES module ("module is
+  not defined in ES module scope") in a workspace with `"type": "module"`, which `init` writes. As legacy Bit's
+  install injects workspace components into their dependents, `install` now gives each workspace env a real copy of
+  the workspace components it depends on, in its linked package's `node_modules`, with the component's own
+  package.json. Before, the env resolved a link to the component's source, whose nearest package.json is the
+  workspace's. `compile` keeps these copies' dist current (#243).
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,

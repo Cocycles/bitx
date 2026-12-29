@@ -728,8 +728,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // packages a running app kept (see PRUNE_PENDING) go once it stopped: that needs the full pass
     let prune_due = nm_dir.join(PRUNE_PENDING).exists() && !apps_running(&nm_dir);
     // envs loaded from their roots: a missing env root (a switch brought another env version) is laid out even when
-    // nothing else changed
-    let env_roots_missing = !legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps, &status_report);
+    // nothing else changed - and so is a workspace env's missing injected dependency (a new one, or an earlier bitx's
+    // install, which made none)
+    let env_roots_missing = (!legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps, &status_report))
+        || !roots::env_injections_intact(&nm_dir, &comps, &status_report);
     // packages the install that recorded this state couldn't resolve: still up to date while the registry still says
     // it doesn't have them (asked again, once each - one published since is installed by planning again)
     let recorded_unresolved: Vec<String> = state["unresolved"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
@@ -4322,6 +4324,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             hoisted: hoisted::enabled(ws.config()?.as_ref()),
         };
         let roots_dir = roots::roots_dir(ws);
+        // the workspace envs load from their linked packages: each gets injected copies of the workspace components it
+        // depends on, as legacy's install injects them (whatever the roots)
+        roots::inject_env_dependencies(&layout)?;
         if legacy_roots {
             report.env_roots = roots::link(&layout, &roots_dir)?;
         } else if roots::env_roots_configured(ws.config()?.as_ref()) {
