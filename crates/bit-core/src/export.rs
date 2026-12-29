@@ -843,8 +843,24 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             Target::File(dir) => {
                 throw_for_missing_in_scope_dir(dir, &repo, scope, comps, &seen)?;
                 let required: BTreeSet<String> = comps.iter().flat_map(|p| p.versions.iter()).filter(|v| !remote_has.contains(*v)).filter_map(|v| repo.load(v).ok().flatten()).filter_map(|o| o.json_value().ok()).flat_map(|v| required_refs(&v)).collect();
-                if let Some((_, r)) = missing.iter().find(|(_, r)| required.contains(r)) {
-                    bail!("object {r} a version being exported references is missing locally: nothing was exported");
+                // what a version references but isn't local (it came in by itself, as history does): the target
+                // already having it is enough, else it comes from the component's own scope and goes along (as
+                // verify_against_scopes does for a scope server)
+                let target_repo = Repository::open(dir).ok();
+                let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (s, r) in missing.iter().filter(|(_, r)| required.contains(r) && !target_repo.as_ref().is_some_and(|t| t.has(r))) {
+                    by_scope.entry(s.clone()).or_default().push(r.clone());
+                }
+                for (s, hashes) in &by_scope {
+                    let Ok(got) = remote.fetch_direct(s, hashes, json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true })) else { continue };
+                    crate::remote::check_integrity(&got).context("an object the versions to export reference: nothing was exported")?;
+                    for f in got {
+                        repo.write_compressed(&f.hash, &f.compressed)?;
+                        push(&mut objects, &mut seen, f.hash, f.object.kind, f.compressed);
+                    }
+                }
+                if let Some(r) = by_scope.values().flatten().find(|r| !seen.contains(*r)) {
+                    bail!("object {r} a version being exported references is neither local nor on its component's scope: nothing was exported");
                 }
             }
             _ => verify_against_scopes(remote, &repo, scope, comps, &remote_has, missing, &mut objects, &mut seen)?,
