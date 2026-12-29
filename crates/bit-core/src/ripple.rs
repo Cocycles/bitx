@@ -767,7 +767,16 @@ impl Client {
     /// built in the job, from its CI graph.
     pub fn component_build_summary(&self, job: &RippleJob, component_id: &str) -> Result<Option<ComponentBuildSummary>> {
         let versioned = versioned_component_id(job, component_id);
-        let data = self.gql(GET_COMPONENT_BUILD_SUMMARY, json!({ "jobId": job.id, "componentId": versioned }))?;
+        // (a component whose build never recorded its tasks - one that failed before them, in a failed job: Ripple's
+        // resolver fails on the summary it doesn't have, "Cannot read properties of undefined (reading 'length')") -
+        // no summary, not an error)
+        let data = match self.gql(GET_COMPONENT_BUILD_SUMMARY, json!({ "jobId": job.id, "componentId": versioned })) {
+            Err(e) if missing_summary_error(&format!("{e:#}")) => {
+                crate::progress::log(&format!("ripple: no build summary of {versioned} in job {}: {e:#}", job.id()));
+                return Ok(None);
+            }
+            r => r?,
+        };
         let raw = &data["getComponentBuildSummary"];
         if !raw.is_object() {
             return Ok(None);
@@ -1085,6 +1094,11 @@ pub fn strip_component_version(id: &str) -> &str {
 }
 
 /// The id with the version built in `job` when it has none (from the job's CI graph), else as given
+/// Ripple's resolver failing on a build summary that isn't there (its JavaScript reading a field of `undefined`)
+fn missing_summary_error(message: &str) -> bool {
+    message.contains("Cannot read properties of undefined") || message.contains("Cannot read property") || message.contains("of null (reading")
+}
+
 fn versioned_component_id(job: &RippleJob, component_id: &str) -> String {
     if strip_component_version(component_id) != component_id {
         return component_id.to_string();
@@ -1730,6 +1744,15 @@ mod tests {
     #[test]
     fn build_summary_takes_the_version_from_the_job() {
         assert_eq!(requested_component("org.scope/comp"), "org.scope/comp@abc123");
+    }
+
+    /// a failed component without a recorded summary: Ripple's resolver fails reading it - no summary, not an error
+    #[test]
+    fn a_summary_ripple_fails_to_read_is_none() {
+        let m = mock(vec![], json!({ "errors": [{ "message": "Cannot read properties of undefined (reading 'length')" }], "data": null }));
+        assert!(client(&m, Some("t")).component_build_summary(&summary_job(), "org.scope/comp").unwrap().is_none());
+        let m = mock(vec![], json!({ "errors": [{ "message": "not authorized" }], "data": null }));
+        assert!(client(&m, Some("t")).component_build_summary(&summary_job(), "org.scope/comp").is_err());
     }
 
     #[test]
