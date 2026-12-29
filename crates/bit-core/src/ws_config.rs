@@ -657,7 +657,9 @@ mod tests {
 
 const TS_PROJECTS_FILE: &str = "bitx-ts-projects.json";
 /// bump when what ts_projects adds to the env's config changes (types, paths…)
-const TS_PROJECTS_VERSION: &str = "11";
+const TS_PROJECTS_VERSION: &str = "12";
+/// The core envs whose tsconfig legacy's install writes over their components when workspace config writing is on.
+const CORE_ENVS_WRITING_TSCONFIG: [&str; 3] = ["teambit.envs/env", "teambit.harmony/aspect", "teambit.react/react"];
 
 /// Each component dir → the tsconfig of its env's TypeScript project (the env writer's real file, in the configs
 /// dir). Written automatically and cached by the workspace's envs fingerprint, so a check doesn't load envs
@@ -669,7 +671,8 @@ pub fn ts_projects(ws: &Workspace) -> Result<(BTreeMap<String, PathBuf>, Vec<(St
     // what bitx adds to the env's config is part of it too, and so is the installed Bit: core envs' tsconfigs
     // point into its package (an upgrade leaves the old typings' paths dangling)
     let bit = ws.root.join("node_modules").join(crate::install::BIT_RUNTIME).canonical().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    let fingerprint = format!("{fingerprint}:{TS_PROJECTS_VERSION}:{bit}");
+    // (and whether workspace config writing is on: core envs' components get their env's tsconfig then)
+    let fingerprint = format!("{fingerprint}:{TS_PROJECTS_VERSION}:{bit}:{}", enabled(ws));
     let state_path = ws.root.join("node_modules").join(".cache").join(TS_PROJECTS_FILE);
     if let Some(state) = crate::repo::read_json_opt(&state_path).ok().flatten() {
         if state["fingerprint"] == fingerprint.as_str() {
@@ -687,7 +690,22 @@ pub fn ts_projects(ws: &Workspace) -> Result<(BTreeMap<String, PathBuf>, Vec<(St
     // core envs: no project. Legacy's check-types reads no env's tsconfig (only a tsconfig.json on disk), and no core
     // env writes one unless workspace config writing is on: their files are checked in tsserver's inferred project
     // (check_types.js's defaults), not with the core env's compile options (the aspect env's `strict`,
-    // `esModuleInterop`)
+    // `esModuleInterop`). With writing on, legacy's install writes the core env's tsconfig over its components
+    // (at the root or in their directory, extending the env's options), which bitx's writers don't yet: their files
+    // are checked with those options, as legacy's tsserver then does (#245)
+    if enabled(ws) {
+        for (env_id, (_, _, paths)) in &by_env {
+            let bare = env_id.split('@').next().unwrap_or(env_id);
+            if !CORE_ENVS_WRITING_TSCONFIG.contains(&bare) {
+                continue;
+            }
+            let Some(t) = core_env_tsconfig(ws, &configs_root, bare, &all_types)? else { continue };
+            envs_failed.retain(|(e, _)| e != env_id);
+            for p in paths {
+                projects.insert(p.clone(), t.clone());
+            }
+        }
+    }
     // aspect-based envs (an older env: an aspect whose provider registers an env built on React's, no *.bit-env.js -
     // no config writers to ask): checked with the React env's tsconfig, as legacy checks them (their `useTypescript`
     // dev config isn't what legacy's check-types reads). Without one they were checked with TypeScript's defaults

@@ -37,6 +37,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `compile` of a component on an env that extends another env without a `compiler()` of its own uses the parent's
+  compiler with the parent's tsconfig, as legacy Bit does. Before, the env's own `config/tsconfig.json` (often there
+  only for its build task) was used instead. For example, `"target": "es6"` lowered `async` and `?.`. The env's own
+  tsconfig is used only when the env overrides the property the parent's compiler reads (`tsconfigPath`) (#246).
+- `check-types` no longer reports TS1259 ("can only be default-imported using the 'esModuleInterop' flag") on the
+  files of a component on a core env (`teambit.envs/env`, `teambit.harmony/aspect`, `teambit.react/react`) that the
+  root tsconfig.json doesn't include. With workspace config writing on (`init`'s default), legacy's install writes the
+  core env's tsconfig over those components, and its check-types uses those options. bitx's check now does the same.
+  With writing off, these files are still checked with TypeScript's defaults (#245).
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,

@@ -55,7 +55,12 @@ export const out = cjsOnly('x');
 /// tsserver's inferred project (no `strict`, no `esModuleInterop`), not with the env's tsconfig (the aspect env's
 /// `strict: true`, both envs' `esModuleInterop: true`). So a default import of an `export =` module is TS1259, and
 /// neither the implicit any's (TS7005, TS7006, TS7031) nor `undefined` into a `string` (TS2322) is an error - before
-/// and after `bitx install` links Bit's packages (and with them the core envs' tsconfigs) into node_modules.
+/// `install`, and after it with workspace config writing off.
+///
+/// With writing on (`init`'s default), legacy's install writes each core env's tsconfig over its components (the
+/// react env's at the root, the env env's - the aspect env's options - in `env-comp/tsconfig.json`), and its tsserver
+/// checks them with those (#245): no TS1259 (`esModuleInterop`), and the aspect env's `strict` reports TS2322 (its
+/// `noImplicitAny: false` keeps the implicit any's quiet).
 #[test]
 fn core_env_components_are_checked_with_legacys_options() {
     let h = Helper::new();
@@ -67,11 +72,15 @@ fn core_env_components_are_checked_with_legacys_options() {
     h.bit("add react-comp env-comp");
     h.bit("env set react-comp teambit.react/react");
     h.bit("env set env-comp teambit.envs/env");
-    let legacy = vec![("env-comp/env-comp.ts".to_string(), 1, 8, 1259), ("react-comp/react-comp.ts".to_string(), 1, 8, 1259)];
-    assert_eq!(diagnostics(&h), legacy, "nothing installed");
+    let inferred = vec![("env-comp/env-comp.ts".to_string(), 1, 8, 1259), ("react-comp/react-comp.ts".to_string(), 1, 8, 1259)];
+    assert_eq!(diagnostics(&h), inferred, "nothing installed");
     h.bit("install");
     assert!(h.path("node_modules/@teambit/bit").exists());
-    assert_eq!(diagnostics(&h), legacy, "after bitx install");
+    assert_eq!(diagnostics(&h), vec![("env-comp/env-comp.ts".to_string(), 13, 14, 2322)], "after bitx install, writing on");
+    let jsonc = h.read("workspace.jsonc");
+    assert!(jsonc.contains("\"enableWorkspaceConfigWrite\": true"), "{jsonc}");
+    h.write("workspace.jsonc", &jsonc.replace("\"enableWorkspaceConfigWrite\": true", "\"enableWorkspaceConfigWrite\": false"));
+    assert_eq!(diagnostics(&h), inferred, "after bitx install, writing off");
 }
 
 /// A root tsconfig.json (strict, esModuleInterop) whose `include` lists one component's directory: that component's
@@ -105,6 +114,25 @@ fn a_root_tsconfig_checks_only_the_files_it_includes() {
     let found = diagnostics(&h);
     let outside: Vec<u64> = found.iter().filter(|d| d.0 == "outside/outside.ts").map(|d| d.3).collect();
     assert!(outside.contains(&7006) && !outside.contains(&1259), "{found:?}");
+}
+
+/// #245: an env component (on `teambit.envs/env`) default-importing a `module.exports` file, and a component on that
+/// env, which the root tsconfig.json includes - the env's files aren't. Legacy's install also writes the env env's
+/// tsconfig over the env component (writing on), so its tsserver reports no TS1259 there.
+#[test]
+fn an_env_component_outside_the_root_include_is_checked_with_its_core_env_s_options() {
+    let h = Helper::new();
+    h.write("my-env/my-env.bit-env.ts", "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n");
+    h.write("my-env/config/eslintrc.js", "module.exports = { rules: {} };\n");
+    h.write("my-env/index.ts", "import eslintConfig from './config/eslintrc';\nexport { MyEnv } from './my-env.bit-env';\nexport { eslintConfig };\n");
+    h.write("widget/index.ts", "export const widget = (x: number) => x + 1;\n");
+    h.bit("add my-env widget");
+    h.bit("env set my-env teambit.envs/env");
+    h.bit("env set widget my-scope/my-env");
+    h.bit("install");
+    root_including(&h, "widget");
+    let found = diagnostics(&h);
+    assert!(!codes_in(&found, "my-env").contains(&1259), "{found:?}");
 }
 
 /// `check-types --json` of `ids` as (file, line, column, code).
