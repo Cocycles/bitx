@@ -6,6 +6,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
+  previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
+  link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,
+  ones a finished process left, and those an older bitx wrote.
+
 ## [0.1.0-beta.7] - 2026-12-28
 
 A new workspace UI, and core envs as versioned components. `bitx start --next` serves bitx's own UI from the binary:
