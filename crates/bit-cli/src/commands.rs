@@ -528,7 +528,7 @@ enum Cmd {
     /// Components' dependencies: set, remove, unset, reset, eject, set-peer, unset-peer, usage
     #[command(subcommand)]
     Deps(DepsCmd),
-    /// Components' envs: set, unset, replace, list (alone: the envs components use)
+    /// Components' envs: set, unset, replace, update, list (alone: the envs components use)
     #[command(visible_alias = "envs", args_conflicts_with_subcommands = true)]
     Env {
         #[command(subcommand)]
@@ -2453,6 +2453,11 @@ enum EnvCmd {
     Unset { pattern: String },
     /// Move every component from one env to another
     Replace { current: String, new: String },
+    /// Set the env's latest version on every component that uses it
+    Update {
+        /// the env's id, e.g. teambit.rspack/envs/mdx-env
+        env: String,
+    },
     /// The envs workspace components use
     List {
         #[arg(short, long)]
@@ -2466,7 +2471,7 @@ enum EnvCmd {
         #[arg(long)]
         services: Option<String>,
     },
-    /// Any other env command (update, …): not in bitx yet
+    /// Any other env command: not in bitx yet
     #[command(external_subcommand)]
     Other(Vec<OsString>),
 }
@@ -3442,6 +3447,7 @@ impl Cli {
                 EnvCmd::Set { pattern, env } => crate::component_cmds::env_set(&pattern, &env),
                 EnvCmd::Unset { pattern } => crate::component_cmds::env_unset(&pattern),
                 EnvCmd::Replace { current, new } => crate::component_cmds::env_replace(&current, &new),
+                EnvCmd::Update { env } => crate::component_cmds::env_update(&env),
                 EnvCmd::List { json } => crate::component_cmds::envs(json),
                 EnvCmd::Get { component_name, services } => crate::script_view::env_get(&component_name, services.as_deref()),
                 EnvCmd::Other(args) => bail!("bitx doesn't have \"env {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),

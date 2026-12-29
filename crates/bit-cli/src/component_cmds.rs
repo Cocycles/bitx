@@ -389,6 +389,13 @@ pub fn env_replace(current: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn env_update(env: &str) -> Result<()> {
+    let st = Style::detect();
+    let r = bit_core::env_cmd::update(&workspace()?, &bit_core::remote::Remote::new(), env)?;
+    env_report(&st, &r, &format!("now on {}", r.env), "already on the latest");
+    Ok(())
+}
+
 fn env_report(st: &Style, r: &bit_core::env_cmd::EnvReport, did: &str, unchanged: &str) {
     if r.changed.is_empty() {
         println!(" {} {}", st.dim("·"), st.dim(&format!("nothing to change: {unchanged}")));
@@ -434,7 +441,7 @@ pub fn envs(json_out: bool) -> Result<()> {
         let bar = "█".repeat((ids.len() * 24).div_ceil(most));
         println!("   {shown}{}  {} {}", " ".repeat(width.saturating_sub(shown.chars().count())), st.cyan(&bar), ids.len());
     }
-    println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} env set <pattern> <env> · {BIT} env replace <current> <new>")));
+    println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} env set <pattern> <env> · {BIT} env replace <current> <new> · {BIT} env update <env>")));
     Ok(())
 }
 

@@ -69,18 +69,37 @@ fn pin_env_version(ws: &Workspace, env_cfg: &str) -> Result<bool> {
     }
 }
 
-/// How an env is written in a component's config: core and workspace envs without a version; others
-/// with the version given, the one workspace.jsonc configures, or the remote's head.
-fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> Result<String> {
+/// An env's id as typed (a dotless scope parses as part of the name: the first segment is the scope when it's no
+/// workspace component's name), and the version if one was given.
+fn parse_env_id(ws: &Workspace, env: &str) -> Result<(ComponentId, Option<String>)> {
     let (mut id, version) = ComponentId::parse(env);
     let bitmap = ws.bitmap()?;
-    // a dotless scope (`remote-scope/node-env`, a scope directory remote) parses as part of the name: the first
-    // segment is the scope when it's no workspace component's name
     if id.scope.is_empty() && !bitmap.entries.iter().any(|e| e.id().name == id.name) {
         if let Some((scope, name)) = id.name.split_once('/') {
             id = ComponentId::new(scope, name);
         }
     }
+    Ok((id, version))
+}
+
+/// The version main's head is at on the env's scope (its tag, else the snap), fetched fresh from the remote.
+fn remote_head_version(ws: &Workspace, remote: &crate::remote::Remote, id: &ComponentId) -> Result<String> {
+    let bare = id.to_string();
+    let repo = Repository::open(&ws.scope_path)?;
+    crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(id)).map_err(|e| anyhow!("finding {bare} on its scope: {e:#}"))?;
+    let m = ModelComponent::load(&repo, id)?.ok_or_else(|| anyhow!("unable to find {bare} in the workspace or on its scope"))?;
+    let head = m.head().ok_or_else(|| anyhow!("{bare} has no versions on main"))?;
+    // (Bit's runtime loads the env at this version from the local scope, its files with it: a Version an older bitx
+    // left there without them gets them now)
+    let _ = crate::checkout::fetch_version(&repo, remote, id, &head);
+    Ok(m.tag_of(&head).unwrap_or(head))
+}
+
+/// How an env is written in a component's config: core and workspace envs without a version; others
+/// with the version given, the one workspace.jsonc configures, or the remote's head.
+fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> Result<String> {
+    let (id, version) = parse_env_id(ws, env)?;
+    let bitmap = ws.bitmap()?;
     let bare = id.to_string();
     // a workspace env, by its id (a dotless scope parses as part of the name: matched by the full id)
     // (or by its name alone, as legacy resolves a workspace component)
@@ -110,14 +129,7 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
             return Ok(key.clone());
         }
     }
-    let repo = Repository::open(&ws.scope_path)?;
-    crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(&id)).map_err(|e| anyhow!("finding {bare} on its scope: {e:#}"))?;
-    let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("unable to find {bare} in the workspace or on its scope"))?;
-    let head = m.head().ok_or_else(|| anyhow!("{bare} has no versions on main"))?;
-    // (Bit's runtime loads the env at this version from the local scope, its files with it: a Version an older bitx
-    // left there without them gets them now)
-    let _ = crate::checkout::fetch_version(&repo, remote, &id, &head);
-    Ok(format!("{bare}@{}", m.tag_of(&head).unwrap_or(head)))
+    Ok(format!("{bare}@{}", remote_head_version(ws, remote, &id)?))
 }
 
 /// Removes the env keys (`teambit.envs/envs` and the env, with or without a version) from an entry's
@@ -253,18 +265,16 @@ pub fn unset(ws: &Workspace, pattern: &str) -> Result<EnvReport> {
     Ok(report)
 }
 
-/// `replace <current> <new>`: every component on the current env moves to the new one.
-pub fn replace(ws: &Workspace, remote: &crate::remote::Remote, current: &str, new: &str) -> Result<EnvReport> {
-    let current = current.split('@').next().unwrap_or(current).to_string();
-    // every version of the env (components on different versions of it group apart)
-    let using: Vec<String> =
-        list(ws)?.into_iter().filter(|(env, _)| env.split('@').next() == Some(current.as_str())).flat_map(|(_, ids)| ids.into_iter().map(|i| i.to_string())).collect();
-    if using.is_empty() {
-        bail!("no workspace component uses {current}");
-    }
+/// Every workspace component on any version of `bare` (an env's id without a version).
+fn users_of(ws: &Workspace, bare: &str) -> Result<Vec<String>> {
+    Ok(list(ws)?.into_iter().filter(|(env, _)| env.split('@').next() == Some(bare)).flat_map(|(_, ids)| ids.into_iter().map(|i| i.to_string())).collect())
+}
+
+/// `set` for each of `ids`, the reports merged.
+fn set_all(ws: &Workspace, remote: &crate::remote::Remote, ids: Vec<String>, env: &str) -> Result<EnvReport> {
     let mut total = EnvReport { env: String::new(), changed: vec![], unchanged: vec![], written: vec![] };
-    for id in using {
-        let r = set(ws, remote, &id, new)?;
+    for id in ids {
+        let r = set(ws, remote, &id, env)?;
         total.env = r.env;
         total.changed.extend(r.changed);
         total.unchanged.extend(r.unchanged);
@@ -275,6 +285,39 @@ pub fn replace(ws: &Workspace, remote: &crate::remote::Remote, current: &str, ne
         }
     }
     Ok(total)
+}
+
+/// `replace <current> <new>`: every component on the current env moves to the new one.
+pub fn replace(ws: &Workspace, remote: &crate::remote::Remote, current: &str, new: &str) -> Result<EnvReport> {
+    let current = current.split('@').next().unwrap_or(current).to_string();
+    // every version of the env (components on different versions of it group apart)
+    let using = users_of(ws, &current)?;
+    if using.is_empty() {
+        bail!("no workspace component uses {current}");
+    }
+    set_all(ws, remote, using, new)
+}
+
+/// `update <env>`: the env's latest version (main's head on its scope, whatever workspace.jsonc pins) is set on
+/// every workspace component that uses the env, whichever version each is on.
+pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> Result<EnvReport> {
+    let (id, _) = parse_env_id(ws, env)?;
+    let bare = id.to_string();
+    if ws.bitmap()?.entries.iter().any(|e| e.id() == id) {
+        bail!("{bare} is a workspace component: it has no other version to update to");
+    }
+    if crate::env_policy::is_core_env(&bare) {
+        bail!("{bare} is a core env: it's not versioned in the workspace, so there's nothing to update");
+    }
+    if id.scope.is_empty() {
+        bail!("\"{env}\" isn't a workspace component or a core env: use the env's full id (scope/name)");
+    }
+    let using = users_of(ws, &bare)?;
+    if using.is_empty() {
+        bail!("no workspace component uses {bare}");
+    }
+    let latest = format!("{bare}@{}", remote_head_version(ws, remote, &id)?);
+    set_all(ws, remote, using, &latest)
 }
 
 /// The envs workspace components use (with the version they resolve to), and the components on each.
