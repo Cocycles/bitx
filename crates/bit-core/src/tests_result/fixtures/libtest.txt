@@ -1,0 +1,61 @@
+   Compiling ledger v0.1.0 (/work/ledger)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.86s
+     Running unittests src/lib.rs (target/debug/deps/ledger-0123456789abcdef)
+
+running 4 tests
+test tests::later ... ignored
+test tests::adds ... ok
+test tests::deep::nested ... ok
+test tests::fails ... FAILED
+
+failures:
+
+---- tests::fails stdout ----
+some output
+
+thread 'tests::fails' (1) panicked at src/lib.rs:11:43:
+assertion `left == right` failed: math
+  left: 3
+ right: 4
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::fails
+
+test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+     Running tests/api.rs (target/debug/deps/api-0123456789abcdef)
+
+running 3 tests
+test integ ... ok
+test integ_fail ... FAILED
+test panics - should panic ... ok
+
+failures:
+
+---- integ_fail stdout ----
+
+thread 'integ_fail' (1) panicked at tests/api.rs:4:19:
+boom
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    integ_fail
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test api`
+   Doc-tests ledger
+
+running 1 test
+test src/lib.rs - add (line 1) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+all doctests ran in 2.33s; merged doctests compilation took 1.45s
+error: 2 targets failed:
+    `--lib`
+    `--test api`

@@ -155,8 +155,9 @@ published to the `teambit.bitx` scope, for docs and as the bases custom envs ext
 **Releasing a core env** (in place: `crates/envs/{python,java,rust}` on the `bitx-env` contract crate,
 `cocycles.envs/env`). The bitx repo tags the env crate at its crate version (`bitx tag cocycles.envs/python --ver
 1.0.0`) and exports it to `cocycles.envs`; the binary built from that commit records the same version. An env
-component isn't its own env - the env crates keep the env any crate had before core envs - and its package is its
-Bit name (`@cocycles/envs.python`), never its crate's: the crates are `publish = false`. `bitx export` of components
+component isn't its own env - the env crates are on Bit's empty env (`teambit.harmony/empty-env`, which adds no
+packages; a core env of the classic CLI from 2.2.164, so importing them needs classic Bit 2.2.164 or later) - the
+python, java and rust envs depend on the contract at its version, and an env's package is its Bit name (`@cocycles/envs.python`), never its crate's: the crates are `publish = false`. `bitx export` of components
 on a core env checks that the very version they record is on the env's scope (or goes in the same export). A new
 component records the env at the binary's version and keeps it once versioned; a version recorded with a newer env
 than the bitx building it is reported. The env is never a package dependency. Language components need bitx: the

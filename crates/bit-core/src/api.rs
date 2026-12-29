@@ -67,6 +67,10 @@ pub struct ApiItem {
     /// an exported object literal's value at a glance, for reading (never compared)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// what the API reference shows beyond what's compared (its declaration as written, its parameters): the core
+    /// envs' readers fill it in, never part of a verdict
+    #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
+    pub reference: ApiReference,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -91,9 +95,59 @@ pub struct ApiMember {
     pub release: Option<String>,
     /// its doc comment's text, as an item's (never compared)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doc: Option<String>,    /// an exported object literal's value at a glance (`{ name: 'x', fields: [6] }`), for reading (never compared)
+    pub doc: Option<String>,
+    /// an exported object literal's value at a glance (`{ name: 'x', fields: [6] }`), for reading (never compared)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// what the API reference shows beyond what's compared (`ApiItem::reference`)
+    #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
+    pub reference: ApiReference,
+}
+
+/// An item's or member's API reference: what Bit Cloud's API tab shows (the schema artifact, `api_schema`), read
+/// with the rest by the language's own reader - nothing here is compared or decides a verdict.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiReference {
+    /// the declaration as the language writes it (`def fmt(amount: int, *, sep: str = '.') -> str`, `public static
+    /// String fmt(int amount)`) where `signature` is bitx's comparison form; none: `signature` is already it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
+    /// the line it's declared on in `file` (1-based)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// a function's, method's or constructor's parameters as declared
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ApiParam>,
+    /// a function's return type, a field's or variable's type, as written (none: not written)
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub ty: Option<String>,
+    /// its decorators or annotations as written (`@dataclass`, `@Override`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorators: Vec<String>,
+}
+
+impl ApiReference {
+    pub fn is_empty(&self) -> bool {
+        *self == ApiReference::default()
+    }
+}
+
+/// One declared parameter (`ApiReference::params`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiParam {
+    pub name: String,
+    /// its type as written (none: not written)
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub ty: Option<String>,
+    /// its default value as written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// callers may leave it out (a default, a keyword-only one with a default)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    /// `*args`, `**kwargs`, `T... rest`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -201,7 +255,12 @@ pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::syn
     }
     // (on a stack of its own: reading follows the module graph recursively)
     let (id, dir, main_file, packages) = (id.to_string(), dir.to_path_buf(), main_file.to_string(), packages.clone());
-    let read = move || typescript_package_api(&id, &dir, &main_file, &packages);
+    // (a caller catching its panics catches them on this stack too: `diag::caught`)
+    let caught = crate::diag::in_caught();
+    let read = move || {
+        let _section = caught.then(crate::diag::Caught::enter);
+        typescript_package_api(&id, &dir, &main_file, &packages)
+    };
     match std::thread::Builder::new().name("api".into()).stack_size(EXTRACT_STACK).spawn(read.clone()) {
         Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
         Err(_) => read(),
@@ -3291,6 +3350,18 @@ mod tests {
         assert_eq!(changes(&[("index.ts", defaulted), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", defaulted), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
         let callback = "import { Unit } from './unit';\nexport function g(): (u: Unit) => void { return () => {}; }\n";
         assert_eq!(changes(&[("index.ts", callback), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", callback), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
+    }
+
+    /// a constant's type as a parameter defaulted to it takes it
+    #[test]
+    fn a_default_constants_type() {
+        assert_eq!(default_value_type("const D = 10").as_deref(), Some("number"));
+        assert_eq!(default_value_type("export const D = -1.5").as_deref(), Some("number"));
+        assert_eq!(default_value_type("const S = 'x'").as_deref(), Some("string"));
+        assert_eq!(default_value_type("let B = true").as_deref(), Some("boolean"));
+        assert_eq!(default_value_type("const T: number | string").as_deref(), Some("number | string"));
+        assert_eq!(default_value_type("const O = object"), None);
+        assert_eq!(default_value_type("const N = 10n").as_deref(), Some("bigint"));
     }
 
     /// an untyped parameter set from a name or a property path takes that value's type: what it names is one of the
@@ -6691,6 +6762,9 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
     };
     let local_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), words(l))).collect();
+    // (the words of its types alone: no default value's references)
+    let typed_words = |i: &ApiItem| -> HashSet<String> { words(&ApiItem { refs: Vec::new(), ..i.clone() }) };
+    let local_typed_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), typed_words(l))).collect();
     let sealed = sealed_local_classes(before, now);
     let local_member = |local: &str, member: &str| now.locals.iter().chain(before.locals.iter()).filter(|l| l.name == local).flat_map(|l| l.members.iter()).filter(|m| m.name == member).collect::<Vec<_>>();
     let mut out: Vec<ApiChange> = Vec::new();
@@ -6709,6 +6783,17 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
                 }
             }
         }
+        // (and those it reaches without its parameters' default values: one reached only through a default is that
+        // parameter's type - `f(x = D)` takes what `D` is)
+        let mut reached_typed: HashSet<String> = HashSet::new();
+        let mut stack: Vec<HashSet<String>> = vec![typed_words(n)];
+        while let Some(ws) = stack.pop() {
+            for (l, lw) in &local_typed_words {
+                if ws.contains(*l) && reached_typed.insert(l.to_string()) {
+                    stack.push(lw.clone());
+                }
+            }
+        }
         for c in &changes {
             let (local, member) = match c.name.split_once('.') {
                 Some((l, m)) => (l, Some(m)),
@@ -6716,6 +6801,19 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
             };
             if !reached.contains(local) {
                 continue;
+            }
+            // a constant reached only as a parameter's default value (`f(x = D)`), its type - declared, or its literal's
+            // widened as a parameter's is (`10` → `number`) - the same or wider: the parameter takes what it took, and
+            // a new default value is no API change
+            if member.is_none() && !reached_typed.contains(local) && c.change == "changed" {
+                let is_variable = now.locals.iter().chain(before.locals.iter()).any(|l| l.name == local && l.kind == "variable");
+                if is_variable {
+                    if let (Some(o), Some(w)) = (c.before.as_deref().and_then(default_value_type), c.after.as_deref().and_then(default_value_type)) {
+                        if o == w || widens(&o, &w) {
+                            continue;
+                        }
+                    }
+                }
             }
             // (a member of a type alias or interface it builds on is one of its own; a class's or an enum's isn't - the
             // export changed as a whole, judged through it)
@@ -6752,6 +6850,33 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
         }
     }
     out
+}
+
+/// The type a parameter defaulted to a constant takes from it: the constant's declared type (`const T: number`), or
+/// its literal's, widened as a parameter's is (`const D = 10`: `number`). None when neither can be read.
+fn default_value_type(sig: &str) -> Option<String> {
+    let s = one_line(sig);
+    let s = ["export ", "declare "].iter().fold(s.as_str(), |acc, p| acc.strip_prefix(p).unwrap_or(acc));
+    let rest = ["const ", "let ", "var "].iter().find_map(|k| s.strip_prefix(k))?;
+    let name_len = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').map(char::len_utf8).sum::<usize>();
+    let after = rest[name_len..].trim_start();
+    if let Some(t) = after.strip_prefix(':') {
+        let t = t.split(" = ").next().unwrap_or(t).trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    let v = after.strip_prefix('=')?.trim();
+    let quoted = |q: char| v.len() >= 2 && v.starts_with(q) && v.ends_with(q);
+    if quoted('\'') || quoted('"') || (quoted('`') && !v.contains("${")) {
+        Some("string".into())
+    } else if v == "true" || v == "false" {
+        Some("boolean".into())
+    } else if v.ends_with('n') && v[..v.len() - 1].chars().all(|c| c.is_ascii_digit() || c == '_') && v.len() > 1 {
+        Some("bigint".into())
+    } else if v.trim_start_matches('-').parse::<f64>().is_ok() || v.starts_with("0x") || v.starts_with("0b") || v.starts_with("0o") {
+        Some("number".into())
+    } else {
+        None
+    }
 }
 
 /// Every declaration of a package's API in both versions: each entry point's exports and the locals they reach.
@@ -7899,7 +8024,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v20";
+const API_CACHE_VERSION: &str = "v21";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {

@@ -1003,3 +1003,28 @@ fn a_string_enum_constrained_or_wrapped_is_not_only_read() {
         assert_eq!(v, *want, "{what}: {out}");
     }
 }
+
+/// A constant the package doesn't export, behind a parameter's default (`f(x = D)`): its value changed with its type
+/// kept (`10` → `12`: `number` either way, as a parameter takes it), or its type widened (`number` → `number |
+/// string`): the parameter takes what it took - a patch, with TypeScript or without. Narrowed, a major.
+#[test]
+fn a_constant_behind_a_default_changed_keeping_or_widening_its_type_is_a_patch() {
+    let index = "import { D } from './ctx';\nexport function f(x = D): void {}\n";
+    let method = "import { D } from './ctx';\nexport class C { m(x = D): void {} }\n";
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        ("a number's value", index, "export const D = 10;\n", "export const D = 12;\n", "2.0.1"),
+        ("a method's default", method, "export const D = 10;\n", "export const D = 12;\n", "2.0.1"),
+        ("a string's value", index, "export const D = 'a';\n", "export const D = 'b';\n", "2.0.1"),
+        ("a declared number's value", index, "export const D: number = 1;\n", "export const D: number = 2;\n", "2.0.1"),
+        ("its declared type widened", index, "export const D: number = 1;\n", "export const D: number | string = 1;\n", "2.0.1"),
+    ];
+    for (what, index, before, after, want) in cases {
+        let (v, out) = bump_files(&[("ctx.ts", before), ("index.ts", index)], &[("ctx.ts", after)]);
+        assert_eq!(v, *want, "{what}, without TypeScript: {out}");
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", before), ("index.ts", index)], &[("ctx.ts", after)]) else { continue };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+    // (its declared type narrowed: callers passing what's gone break)
+    let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", "export const D: number | string = 1;\n"), ("index.ts", index)], &[("ctx.ts", "export const D: number = 1;\n")]) else { return };
+    assert_eq!(v, "3.0.0", "narrowed: {out}");
+}

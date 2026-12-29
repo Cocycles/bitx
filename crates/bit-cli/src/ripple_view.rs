@@ -236,6 +236,15 @@ fn component_detail(st: &Style, client: &Client, lines: &mut Vec<String>, job: &
     lines.push(String::new());
     let Some(summary) = client.component_build_summary(job, component)? else {
         lines.push(st.yellow(&format!("No build summary found for component \"{component}\" in this job.")));
+        // (its container's state, and where its log is: a component that failed before its tasks ran has none)
+        let bare = component.split('@').next().unwrap_or(component);
+        if let Some(node) = ripple::ci_graph_nodes(job).into_iter().find(|n| n.component_ids.iter().any(|c| c == bare || c == component)) {
+            lines.push(format!("  {}  {}", st.cyan("Container:"), node.container_name));
+            lines.push(format!("  {}     {}", st.cyan("Status:"), color_phase(st, Some(&node.phase))));
+            if ripple::is_failed_phase(Some(&node.phase)) {
+                lines.push(gray(st, &format!("  {} ripple errors {} shows its build log", bit_core::program::BIT, job.id())));
+            }
+        }
         return Ok(());
     };
     lines.push(st.bold(&format!("Build Tasks for {}", summary.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(component))));
