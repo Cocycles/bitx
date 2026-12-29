@@ -919,12 +919,12 @@ impl Previews {
             }
             let local = self.write_local_modules(&modules)?;
             let src = link_file(prefix, &registry, &local, &modules, &comps, &files);
-            let path = dir.join(format!("{prefix}-{}.js", self.stamp));
+            // named for this process: another `start` in the workspace has its own, which its dev server builds from
+            let path = dir.join(format!("{prefix}-{}-{}.js", self.stamp, std::process::id()));
             write_if_changed(&path, &src)?;
-            // earlier runs' link files
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.starts_with(&format!("{prefix}-")) && n.ends_with(".js") && e.path() != path {
+                if e.path() != path && stale_link_file(&n, prefix, std::process::id(), crate::install::process_alive) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -983,6 +983,24 @@ impl Previews {
         let path = dir.join(format!("preview.entry.{}.js", &crate::hash::sha1_hex(src.as_bytes())[..16]));
         write_if_changed(&path, &src)?;
         Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Whether `name` is a `<prefix>-…` link file no running `start` builds from: this process's from before (another
+/// stamp), one a process that has ended wrote (`<prefix>-<stamp>-<pid>.js`), or one from before link files carried
+/// their pid (`<prefix>-<stamp>.js`). Another running `start`'s stays - deleting it broke that start's previews.
+fn stale_link_file(name: &str, prefix: &str, me: u32, alive: impl Fn(u32) -> bool) -> bool {
+    let Some(rest) = name.strip_prefix(prefix).and_then(|r| r.strip_prefix('-')).and_then(|r| r.strip_suffix(".js")) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match rest.split_once('-') {
+        Some((stamp, pid)) if digits(stamp) && digits(pid) => match pid.parse::<u32>() {
+            Ok(pid) => pid == me || !alive(pid),
+            Err(_) => true,
+        },
+        None if digits(rest) => true,
+        _ => false,
     }
 }
 
@@ -1393,6 +1411,20 @@ async function __bitImport(componentId, load) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn another_running_starts_link_files_stay() {
+        let alive = |pid: u32| pid == 200;
+        // this process's from an earlier plan, an ended process's, a pid-less one from an older bitx: stale
+        assert!(stale_link_file("compositions-1798407753296-100.js", "compositions", 100, alive));
+        assert!(stale_link_file("compositions-1798407753296-300.js", "compositions", 100, alive));
+        assert!(stale_link_file("overview-1798407753296.js", "overview", 100, alive));
+        // another running start's, another prefix's, anything else: kept
+        assert!(!stale_link_file("compositions-1798407753296-200.js", "compositions", 100, alive));
+        assert!(!stale_link_file("overview-1798407753296-300.js", "compositions", 100, alive));
+        assert!(!stale_link_file("compositions-x.js", "compositions", 100, alive));
+        assert!(!stale_link_file("bitx-preview-modules.js", "compositions", 100, alive));
+    }
+
     use super::*;
 
     /// A preview whose env's compiler wrote a compiled module is imported from dist; one copied as it is (a no-op

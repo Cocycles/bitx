@@ -327,23 +327,22 @@ fn java(ws: &Workspace, comps: &[(ComponentId, String)], out: &mut NativeLint) {
                 .collect();
             cmd.args(tasks).arg("--continue");
         }
-        let o = match cmd.output() {
-            Ok(o) => o,
+        let (ran_ok, text) = match crate::java::run(&mut cmd, "the build tool", crate::java::Echo::Quiet) {
+            Ok(r) => r,
             Err(e) => {
-                out.skipped.push((id.clone(), format!("the build tool didn't start: {e}")));
+                out.skipped.push((id.clone(), format!("the build tool didn't run: {e:#}")));
                 continue;
             }
         };
-        let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         // checkstyle's `[ERROR] File.java:[3,1] …` / `[WARN] File.java:[3,1] …`; ktlint's and detekt's `File.kt:3:1: …`
         let errors = text.lines().filter(|l| l.contains("[ERROR]") && finding_at(l)).count();
         let warnings = text.lines().filter(|l| (l.contains("[WARN") && finding_at(l)) || (!l.contains('[') && finding_at(l))).count();
-        let errors = if !o.status.success() && errors == 0 && warnings == 0 { 1 } else { errors };
+        let errors = if !ran_ok && errors == 0 && warnings == 0 { 1 } else { errors };
         let findings: Vec<&str> = text.lines().filter(|l| l.contains(".java") || l.contains(".kt")).take(200).collect();
         // (the build tool failed before linting - a pom it can't read, a plugin it can't fetch: its last lines say why)
         let output = if !findings.is_empty() {
             findings.join("\n") + "\n"
-        } else if !o.status.success() {
+        } else if !ran_ok {
             let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains("[Help ") && !l.contains("re-run Maven") && !l.contains("-e switch")).collect();
             lines[lines.len().saturating_sub(12)..].join("\n") + "\n"
         } else {
