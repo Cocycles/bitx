@@ -136,6 +136,7 @@ pub mod pack;
 pub mod pep440;
 pub mod local_build;
 pub mod build_pipeline;
+pub mod build_output;
 pub mod task_cache;
 pub mod build_store;
 pub mod scope_server;
