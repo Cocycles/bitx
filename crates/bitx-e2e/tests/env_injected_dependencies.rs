@@ -46,7 +46,8 @@ fn a_workspace_env_resolves_a_real_copy_of_its_workspace_dependency() {
     let meta = std::fs::symlink_metadata(copy.join("eslintrc.js")).unwrap();
     assert!(!meta.file_type().is_symlink(), "a real file, not a link to the source");
     assert!(copy.join("package.json").is_file() && copy.join("dist").is_dir());
-    let loaded = load_from_env(&h);
+    // (Windows: Node prints the path with backslashes)
+    let loaded = load_from_env(&h).replace('\\', "/");
     assert!(loaded.starts_with("ok ") && loaded.contains("my-env/node_modules/"), "{loaded}");
 
     // a compile gives the copy the new dist
