@@ -63,7 +63,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   runtime can't be installed), the new versions are now reset, as for a failed build. Before, they were kept and the
   next export sent them.
 - When Maven's dependency prefetch (`dependency:go-offline`) doesn't complete, bitx prints one note naming what Maven
-  couldn't resolve, not Maven's raw `[ERROR]` lines. Maven's full output goes to bitx's log.
+  couldn't resolve, not Maven's raw `[ERROR]` lines. The rest of Maven's output still shows as it downloads, and
+  all of it goes to bitx's log.
 - Gradle modules take the version their root build file sets in `allprojects { }` or `subprojects { }` (moshi's
   `version = "1.15.2"`). Before, they were versioned from 0.0.1 with "no version in the manifest". A tag notes that it
   doesn't rewrite that shared version, as it does for the root gradle.properties version.
