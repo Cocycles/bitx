@@ -57,6 +57,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
+  `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
+  request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,
+  in the importing file's directory or the component's root; one that names no local file is still a package (#239).
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.
