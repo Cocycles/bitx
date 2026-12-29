@@ -707,6 +707,149 @@ pub(crate) fn npm_subpath_entries(dir: &Path, pj: &Value) -> Vec<(String, String
     out
 }
 
+/// The most subpaths one package's wildcard patterns are expanded to: the rest aren't listed.
+pub(crate) const WILDCARD_SUBPATHS_MAX: usize = 2000;
+
+/// A package's wildcard subpaths expanded to the source files they serve, as consumers import them: `"./*":
+/// "./dist/esm/*"` serves `src/types.ts` as `./types.js` and `src/server/index.ts` as `./server/index.js`
+/// (`@modelcontextprotocol/sdk/types.js`). `typesVersions` patterns (`{"*": {"*": ["./dist/esm/*"]}}`) are read the
+/// same way, for consumers resolving without `exports`. A pattern into build output is mapped back to the source that
+/// builds it (`dist/esm/x.js` ← `src/x.ts`); a pattern into source is matched as is. Tests, mocks and fixtures aren't
+/// served (a build leaves them out). Subpaths `exports` excludes (`"./internal/*": null`) or names explicitly aren't
+/// listed. At most `WILDCARD_SUBPATHS_MAX`, sorted by subpath.
+pub(crate) fn npm_wildcard_entries(dir: &Path, pj: &Value) -> Vec<(String, String)> {
+    let one_star = |s: &str| s.matches('*').count() == 1;
+    let mut patterns: Vec<(String, Vec<String>)> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+    let mut explicit: HashSet<String> = HashSet::new();
+    if let Value::Object(map) = &pj["exports"] {
+        for (key, node) in map.iter().filter(|(k, _)| k.starts_with("./")) {
+            if !one_star(key) {
+                explicit.insert(key.clone());
+            } else if node.is_null() {
+                excluded.push(key.clone());
+            } else {
+                let (mut primary, mut env) = (Vec::new(), Vec::new());
+                collect_conditions(node, false, &mut primary, &mut env);
+                let targets: Vec<String> = primary.into_iter().chain(env).map(|t| t.trim_start_matches("./").to_string()).filter(|t| one_star(t)).collect();
+                if !targets.is_empty() {
+                    patterns.push((key.clone(), targets));
+                }
+            }
+        }
+    }
+    if let Value::Object(ranges) = &pj["typesVersions"] {
+        for paths in ranges.values() {
+            let Value::Object(paths) = paths else { continue };
+            for (pattern, targets) in paths.iter().filter(|(p, _)| one_star(p)) {
+                let targets: Vec<String> = json_list(targets).into_iter().map(|t| t.trim_start_matches("./").to_string()).filter(|t| one_star(t)).collect();
+                if !targets.is_empty() {
+                    patterns.push((format!("./{}", pattern.trim_start_matches("./")), targets));
+                }
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+    let files = served_source_files(dir);
+    // the source root a build mirrors: `src/` (or `source/`), else the package's own directory
+    let root = ["src/", "source/"].into_iter().find(|r| dir.join(r).is_dir()).unwrap_or("");
+    let is_decl = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
+    let fits = |pattern: &str, s: &str| pattern.split_once('*').is_some_and(|(pre, suf)| s.len() >= pre.len() + suf.len() && s.starts_with(pre) && s.ends_with(suf));
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (key, targets) in &patterns {
+        for t in targets {
+            let (pre, suf) = t.split_once('*').unwrap_or((t.as_str(), ""));
+            let mut parts: Vec<&str> = pre.split('/').collect();
+            // (into a build folder, unless it names TypeScript source there: `./lib/*.ts`)
+            let names_source = [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| suf.ends_with(x)) && !is_decl(suf);
+            let built = parts.len() > 1 && BUILD_DIRS.contains(&parts[0]) && !names_source;
+            if built {
+                parts.remove(0);
+                if parts.len() > 1 && BUILD_SUBDIRS.contains(&parts[0]) {
+                    parts.remove(0);
+                }
+            }
+            let pre = if built { parts.join("/") } else { pre.to_string() };
+            for f in &files {
+                // what the target names for the file: its build output and the declaration beside it - or the file
+                let names: Vec<String> = if built {
+                    let Some(rel) = f.strip_prefix(root) else { continue };
+                    let (stem, ext) = if is_decl(rel) {
+                        let stem = rel.trim_end_matches(".d.ts").trim_end_matches(".d.mts").trim_end_matches(".d.cts");
+                        (stem, if rel.ends_with(".d.mts") { "mjs" } else if rel.ends_with(".d.cts") { "cjs" } else { "js" })
+                    } else {
+                        match rel.rsplit_once('.') {
+                            Some((stem, "mts" | "mjs")) => (stem, "mjs"),
+                            Some((stem, "cts" | "cjs")) => (stem, "cjs"),
+                            Some((stem, _)) => (stem, "js"),
+                            None => continue,
+                        }
+                    };
+                    let decl = match ext {
+                        "mjs" => "d.mts",
+                        "cjs" => "d.cts",
+                        _ => "d.ts",
+                    };
+                    vec![format!("{stem}.{ext}"), format!("{stem}.{decl}")]
+                } else {
+                    vec![f.clone()]
+                };
+                let Some(star) = names.iter().find(|n| n.len() > pre.len() + suf.len() && n.starts_with(&pre) && n.ends_with(suf)).map(|n| &n[pre.len()..n.len() - suf.len()]) else { continue };
+                let sub = key.replacen('*', star, 1);
+                if explicit.contains(&sub) || excluded.iter().any(|x| fits(x, &sub)) {
+                    continue;
+                }
+                // (a source file outranks a declaration serving the same subpath)
+                match out.get(&sub) {
+                    Some(have) if !(is_decl(have) && !is_decl(f)) => {}
+                    _ => {
+                        out.insert(sub, f.clone());
+                    }
+                }
+            }
+        }
+    }
+    if out.len() > WILDCARD_SUBPATHS_MAX {
+        crate::progress::log(&format!("{}: its wildcard exports serve {} files: the first {WILDCARD_SUBPATHS_MAX} are read", dir.display(), out.len()));
+    }
+    out.into_iter().take(WILDCARD_SUBPATHS_MAX).collect()
+}
+
+/// A package's code files a build serves, relative and `/`-separated: not its dependencies, build output, hidden
+/// folders, tests, mocks, fixtures or stories (bounded: a huge tree's rest isn't read).
+fn served_source_files(dir: &Path) -> Vec<String> {
+    const MAX: usize = 50_000;
+    let skipped_dir = |name: &str, top: bool| {
+        name.starts_with('.') || name == "node_modules" || (name.starts_with("__") && name.ends_with("__")) || (top && (matches!(name, "test" | "tests" | "e2e" | "fixtures") || (BUILD_DIRS.contains(&name) && name != "lib")))
+    };
+    let skipped_file = |name: &str| [".test.", ".spec.", ".stories.", ".bench.", ".e2e."].iter().any(|m| name.contains(m));
+    let is_code = |name: &str| name.rsplit_once('.').is_some_and(|(_, e)| SOURCE_EXTS.contains(&e)) || name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts");
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
+    while let Some((at, rel)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&at) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(ft) = e.file_type() else { continue };
+            let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            if ft.is_dir() {
+                if !skipped_dir(&name, rel.is_empty()) {
+                    stack.push((e.path(), path));
+                }
+            } else if ft.is_file() && is_code(&name) && !skipped_file(&name) {
+                out.push(path);
+                if out.len() >= MAX {
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// conditions naming one runtime's build rather than what a default consumer (and a type checker) gets
 const ENV_CONDITIONS: &[&str] = &["node", "worker", "workerd", "deno", "bun", "react-server", "edge-light", "edge-routine", "react-native", "electron", "netlify", "server", "ssr"];
 
@@ -2136,5 +2279,36 @@ mod tests {
         let core = again.entries.iter().find(|e| e.root_dir() == "crates/core").unwrap();
         assert_eq!((core.id().to_string(), core.version()), ("teambit.bitx/bitx/core".to_string(), "abc"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// a wildcard subpath serves each source file its build output is: `"./*": "./dist/esm/*"` serves `src/types.ts`
+    /// as `./types.js` (the @modelcontextprotocol/sdk layout), a `*.js` pattern names it without the extension, a
+    /// pattern into source matches the files themselves, `typesVersions` serves the same - and an explicit subpath, a
+    /// `null` exclusion, tests and fixtures aren't listed
+    #[test]
+    fn wildcard_subpaths_are_expanded_to_the_source_files_they_serve() {
+        let case = |files: &[&str], pj: Value| {
+            let dir = std::env::temp_dir().join(format!("bitx-wildcard-{}", uuid::Uuid::new_v4().simple()));
+            for f in files {
+                let p = dir.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "export const x = 1;\n").unwrap();
+            }
+            let got = npm_wildcard_entries(&dir, &pj);
+            fs::remove_dir_all(&dir).ok();
+            got
+        };
+        let pair = |s: &str, f: &str| (s.to_string(), f.to_string());
+        let mcp = ["src/types.ts", "src/server/index.ts", "src/shared/auth.ts", "src/server/index.test.ts", "src/__fixtures__/x.ts", "src/internal/secret.ts", "src/types.d.ts", "test/a.ts", "dist/esm/types.js"];
+        let exports = json!({ ".": { "import": "./dist/esm/index.js" }, "./server": { "import": "./dist/esm/server/index.js" }, "./*": { "import": "./dist/esm/*", "require": "./dist/cjs/*" }, "./internal/*": null });
+        assert_eq!(
+            case(&mcp, json!({ "exports": exports })),
+            vec![pair("./server/index.js", "src/server/index.ts"), pair("./shared/auth.js", "src/shared/auth.ts"), pair("./types.js", "src/types.ts")],
+            "a source file outranks its declaration; tests, fixtures, build output and what's excluded aren't served"
+        );
+        assert_eq!(case(&mcp[..3], json!({ "typesVersions": { "*": { "*": ["./dist/esm/*"] } } })), vec![pair("./server/index.js", "src/server/index.ts"), pair("./shared/auth.js", "src/shared/auth.ts"), pair("./types.js", "src/types.ts")]);
+        assert_eq!(case(&["src/locale/en.ts", "src/locale/fr.mts"], json!({ "exports": { "./locale/*": "./dist/locale/*.js" } })), vec![pair("./locale/en", "src/locale/en.ts")]);
+        assert_eq!(case(&["lib/a.ts", "lib/b/c.tsx"], json!({ "exports": { "./*": "./lib/*.ts", "./b/c": "./lib/b/c.tsx" } })), vec![pair("./a", "lib/a.ts")], "a pattern into source; an explicit subpath isn't listed again");
+        assert!(case(&["src/index.ts"], json!({ "exports": { ".": "./dist/index.js", "./sub": "./dist/sub.js" } })).is_empty(), "no wildcard: nothing");
     }
 }

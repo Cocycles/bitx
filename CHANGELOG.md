@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-beta.7] - 2026-12-28
+
+A new workspace UI, and core envs as versioned components. `bitx start --next` serves bitx's own UI from the binary:
+unit pages with live docs and previews, the dependency graph, and Review, which shows what a change does to each
+unit's public API, where the workspace uses it, and its type, test and lint checks. `bitx start` is unchanged. Python,
+Java and Rust components record their core env at a version (`cocycles.envs/python@1.0.0`) and keep it across bitx
+upgrades, and `export` checks that env is on its scope.
+
 ### Added
 
 - `bitx start --next` serves a new workspace UI, built into the binary: nothing more to install. It has a home page
@@ -27,8 +35,49 @@ version this file doesn't describe, and the section becomes the GitHub release's
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
 
+### Changed
+
+- Repeat `bitx templates` runs read a cached list instead of starting Node to load the envs' templates each time
+  (about 2 s a run on slower machines). The list is kept in the workspace's `node_modules/.cache/bitx` (outside a
+  workspace, in `~/.bitx/cache/templates`) and is made again when bitx, Bit's runtime, the generator envs (their
+  installed versions; a workspace env's built files and the workspace components it imports), the workspace's
+  `teambit.generator/generator` config or the install changes. Only a successful, non-empty list is kept.
+  `BITX_NO_TEMPLATES_CACHE=1` (or `BITX_NO_CACHE=1`) skips the cache. `create` and `new` are unchanged.
+
 ### Fixed
 
+- `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
+  whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
+  so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
+  one block between `# bitx (managed)` and `# end bitx` with only what bitx itself writes at the workspace root:
+  `/.bit/`, `/.bitx-capsules/` and `/.bitx-preview/`. It writes the same block with or without the interactive setup,
+  rewrites only the lines inside it (running init again changes nothing), and replaces the old block where it finds
+  it exactly as it was written. Lines outside the block are never touched, and a path git tracks is never added.
+  Init prints each pattern it adds or removes. A manifest-mode workspace only gets the old block replaced, and
+  outside a Git repository nothing is written. `bitx ws-config write` adds the exact paths of the files it writes
+  (not those under `node_modules`), and `ws-config clean` removes them again.
+- `impact --repo` no longer reports a real break as safe in four cases:
+  - An import of a subpath through a wildcard export (`@modelcontextprotocol/sdk/server/index.js`, `/types.js`, from
+    `"./*": "./dist/esm/*"` or `typesVersions`) is resolved to the library's source, so TypeScript checks it. Before,
+    it read "safe", "0 files reaching the changes" and "its imports find another copy".
+  - The API diff includes the modules a wildcard export serves (`./types.js:isJSONRPCError`, export removed:
+    breaking). A file an explicit subpath also serves (`./server/index.js` for `./server`) is listed once.
+  - A repository that imports what changed, where nothing was found but TypeScript checked none of it (TypeScript
+    didn't run, or couldn't reach the changed code), is "not checked", never "safe", in the terminal and markdown.
+    The JSON's consumers get a `verdict` field: `breaks`, `review`, `safe`, `not-checked` or `unknown`. No existing
+    field changed. Files where syntax found nothing aren't said to use the package "safely" unless TypeScript
+    checked them.
+  - The repository's own TypeScript is found in pnpm's store (`node_modules/.pnpm/typescript@x/…`) and in the
+    directories above it. When none is found, the message names the repository, not a path in the library's
+    repository. The TypeScript worker's heap scales with the repository's files and the machine's memory (8 GB at
+    least, as before). `BITX_IMPACT_TS_HEAP_MB` sets it. Running out of memory says at what heap and how to raise it.
+- `install` links a workspace aspect for a registry package that depends on it inside a component's own peer context
+  (the component has its own version of a peer that package peers on). Before, with nothing locked, the install asked
+  the registry for the aspect at its workspace version (a lane snap's raw hash, or `0.0.0` for a new component) and
+  failed: "1 package couldn't be fetched … isn't published". This failed `lane import` and every `install` after it.
+  A snap hash asked of a registry is now always its package version, `0.0.0-<hash>`, and a package that can't be
+  fetched names what asked for it: the depending packages, components and stored dependency graphs (all of them with
+  `--verbose`).
 - Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
   the way out.
 - After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
@@ -60,6 +109,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   one isn't (a Python, Java or Rust component before its env is released), instead of passing.
 - A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
   with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+- `impact` and `api --diff` no longer call a type that reads the same in both versions breaking ("`SpanOptions |
+  undefined` no longer accepted (now `SpanOptions | undefined`)", "`T` no longer accepted (now `T`)"). TypeScript
+  compares unique symbols by identity, so a type holding a member keyed by one anywhere inside it (Effect's
+  `[NodeInspectSymbol]`) never fit its other version's copy, changed or not. Each unique symbol is now one key in
+  both versions, a type that reads the same is compared by its shape when TypeScript still can't relate the two
+  copies, and a signature's own type parameter is matched by its position and name.
+- A const typed by several call signatures (Effect's `dual` APIs: data-last and data-first) is compared as a set of
+  overloads, by syntax and by TypeScript: reordered, with an overload added, or with an optional parameter split into
+  overloads, it's a feature, not "required parameter `self` inserted". It's breaking only when an old signature's
+  calls match no new one. Before, only the first signature of each version was compared.
+- `impact --repo` reports only the type errors the change introduces. A consumer's error that the old version gives
+  too is no longer a "breaks": at the same place, with the same code and message elsewhere in the file, or in the
+  same statement under another code (TypeScript names one failure TS2322, TS2375 or TS2719 by how it elaborates).
 
 ## [0.1.0-beta.6] - 2026-12-27
 
