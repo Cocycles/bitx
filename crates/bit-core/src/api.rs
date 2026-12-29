@@ -2257,11 +2257,28 @@ fn class_refs(c: &Class) -> Vec<String> {
     out
 }
 
+/// (An untyped one set to a literal `as const` - `x = 'a' as const` - takes the literal's type: written `x?: 'a'`.)
 fn strip_default(pat: &mut Pat) {
     if let Pat::Assign(a) = pat {
         let mut left = (*a.left).clone();
         match &mut left {
-            Pat::Ident(b) => b.id.optional = true,
+            Pat::Ident(b) => {
+                b.id.optional = true;
+                if b.type_ann.is_none() {
+                    if let Expr::TsConstAssertion(c) = &*a.right {
+                        let lit = match &*c.expr {
+                            Expr::Lit(Lit::Str(s)) => Some(TsLit::Str(s.clone())),
+                            Expr::Lit(Lit::Num(n)) => Some(TsLit::Number(n.clone())),
+                            Expr::Lit(Lit::Bool(v)) => Some(TsLit::Bool(*v)),
+                            _ => None,
+                        };
+                        if let Some(lit) = lit {
+                            let span = a.span;
+                            b.type_ann = Some(Box::new(TsTypeAnn { span, type_ann: Box::new(TsType::TsLitType(TsLitType { span, lit })) }));
+                        }
+                    }
+                }
+            }
             Pat::Object(o) => o.optional = true,
             Pat::Array(a) => a.optional = true,
             _ => {}
@@ -3454,6 +3471,24 @@ mod tests {
         assert_eq!(changes(&[("index.ts", defaulted), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", defaulted), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
         let callback = "import { Unit } from './unit';\nexport function g(): (u: Unit) => void { return () => {}; }\n";
         assert_eq!(changes(&[("index.ts", callback), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", callback), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
+    }
+
+    /// `readonly` added breaks code writing to what it gets: a class's instances, a type the package hands out (also
+    /// inside another it hands out); an options type only handed in loses nothing, and removing `readonly` nothing
+    #[test]
+    fn readonly_added_or_removed() {
+        let a = api(&[("index.ts", "export interface Opts { a: number }\nexport interface Inner { b: number }\nexport interface Result { inner: Inner }\nexport function run(o: Opts): Result { return null as any; }\nexport class C { a = 1; }\n")]);
+        let pkg = PackageApi { items: a, ..Default::default() };
+        let received = received_types(&pkg);
+        assert!(received.contains("Result") && received.contains("Inner") && received.contains("C") && !received.contains("Opts"), "{received:?}");
+        assert_eq!(readonly_verdict("Opts", "interface", Some("a: number"), Some("readonly a: number"), &received).map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(readonly_verdict("Inner", "interface", Some("b: number"), Some("readonly b: number"), &received).map(|v| v.0), Some(BREAKING));
+        assert_eq!(readonly_verdict("C", "class", Some("readonly a"), Some("a"), &received).map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(readonly_verdict("C", "class", Some("a: number"), Some("readonly a: string"), &received), None);
+        let f = api(&[("index.ts", "export function f(x = 'a' as const) { return x; }\nexport function g(x = 1): number { return x; }\n")]);
+        let get = |n: &str| f.iter().find(|i| i.name == n).unwrap();
+        assert!(get("f").signature.contains("x?: 'a'") || get("f").signature.contains("x?: \"a\""), "{}", get("f").signature);
+        assert!(!result_written(get("f")) && result_written(get("g")));
     }
 
     /// a constant's type as a parameter defaulted to it takes it
@@ -6854,6 +6889,17 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     for b in before.entries.iter().filter(|b| !served(&now.entries, &b.subpath)) {
         out.push(mark(entry(&b.subpath, "removed"), &b.subpath));
     }
+    // `readonly` added to an export's member, or removed (syntax's verdict: TypeScript's assignability ignores it)
+    let received = received_types(now);
+    for c in out.iter_mut().filter(|c| c.change == "changed" && c.kind != "entry") {
+        let name = c.name.rsplit_once(':').map(|(_, n)| n).unwrap_or(&c.name).to_string();
+        let Some((owner, _)) = name.split_once('.') else { continue };
+        let kind = all_declarations(before, now).find(|i| i.name == owner).map(|i| i.kind.clone()).unwrap_or_default();
+        if let Some((v, r)) = readonly_verdict(owner, &kind, c.before.as_deref(), c.after.as_deref(), &received) {
+            c.verdict = v.into();
+            c.reason = Some(r);
+        }
+    }
     // a private package (never published): its API has no consumers outside the repository - its changes are
     // reported, not breaking
     if now.private {
@@ -6910,6 +6956,7 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
     let typed_words = |i: &ApiItem| -> HashSet<String> { words(&ApiItem { refs: Vec::new(), ..i.clone() }) };
     let local_typed_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), typed_words(l))).collect();
     let sealed = sealed_local_classes(before, now);
+    let received = received_types(now);
     let local_member = |local: &str, member: &str| now.locals.iter().chain(before.locals.iter()).filter(|l| l.name == local).flat_map(|l| l.members.iter()).filter(|m| m.name == member).collect::<Vec<_>>();
     let mut out: Vec<ApiChange> = Vec::new();
     for n in new {
@@ -6949,7 +6996,8 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
             // a constant reached only as a parameter's default value (`f(x = D)`), its type - declared, or its literal's
             // widened as a parameter's is (`10` → `number`) - the same or wider: the parameter takes what it took, and
             // a new default value is no API change
-            if member.is_none() && !reached_typed.contains(local) && c.change == "changed" {
+            // (not when the export's result is left to inference: `f(x = D) { return x; }` returns what `D` is)
+            if member.is_none() && !reached_typed.contains(local) && c.change == "changed" && result_written(n) {
                 let is_variable = now.locals.iter().chain(before.locals.iter()).any(|l| l.name == local && l.kind == "variable");
                 if is_variable {
                     if let (Some(o), Some(w)) = (c.before.as_deref().and_then(default_value_type), c.after.as_deref().and_then(default_value_type)) {
@@ -6979,6 +7027,14 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
                 verdict = FEATURE.into();
                 why = format!("{why}: only ever read, by code that can't name it - fewer values to handle");
             }
+            // `readonly` added to or removed from a member (TypeScript's assignability ignores it): code writing it - to
+            // an object consumers get - stops compiling
+            if member.is_some() && c.change == "changed" {
+                if let Some((v, r)) = readonly_verdict(local, local_kind, c.before.as_deref(), c.after.as_deref(), &received) {
+                    verdict = v.into();
+                    why = r;
+                }
+            }
             let reason = Some(format!("{why} (in `{local}`, which `{}` includes and isn't exported)", n.name));
             let change = match member {
                 Some(m) if shape => ApiChange { name: format!("{prefix}{}.{m}", n.name), reason, verdict, ..c.clone() },
@@ -6994,6 +7050,100 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
         }
     }
     out
+}
+
+/// The types consumers get objects of from the package - and so can write to: what its functions, methods, getters
+/// and API objects' methods return, its classes (instances consumers make), its constants' and class properties' types
+/// and a callback's parameters - closed over the members of each (`Result { opts: Options }` hands out `Options`).
+/// Generous on purpose: a type named anywhere in such a position counts.
+fn received_types(api: &PackageApi) -> HashSet<String> {
+    let all: Vec<&ApiItem> = api.items.iter().chain(api.entries.iter().flat_map(|e| e.items.iter())).chain(api.locals.iter()).collect();
+    let idents = |t: &str| -> Vec<String> { t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect() };
+    // what a signature hands out: its result, and what a function-typed part of it passes to a callback
+    let handed = |sig: &str| -> Vec<String> {
+        match callable(sig) {
+            Some((_, params, ret)) => {
+                let mut out = idents(&ret);
+                for p in params.iter().filter(|p| p.ty.contains("=>")) {
+                    out.extend(idents(&p.ty));
+                }
+                out
+            }
+            None => sig.split_once(':').map(|(_, t)| idents(t)).unwrap_or_default(),
+        }
+    };
+    let mut out: HashSet<String> = HashSet::new();
+    for i in &all {
+        match i.kind.as_str() {
+            "function" => {
+                out.extend(handed(&i.signature));
+                for m in i.members.iter().filter(|m| m.kind == "overload") {
+                    out.extend(handed(&m.signature));
+                }
+            }
+            "variable" => out.extend(handed(&i.signature)),
+            "class" => {
+                out.insert(i.name.clone());
+            }
+            _ => {}
+        }
+    }
+    // closed over what the members of each type handed out hand out
+    loop {
+        let n = out.len();
+        for i in &all {
+            if !out.contains(&i.name) {
+                continue;
+            }
+            for m in i.members.iter().filter(|m| m.kind != "constructor") {
+                let more = match m.kind.as_str() {
+                    "method" | "getter" | "overload" => handed(&m.signature),
+                    _ => m.signature.split_once(':').map(|(_, t)| idents(t)).unwrap_or_else(|| idents(&m.signature)),
+                };
+                out.extend(more);
+            }
+            out.extend(idents(i.signature.split_once('=').map(|(_, t)| t).unwrap_or("")));
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
+}
+
+/// A member's change that is only `readonly` added or removed (`a: T` → `readonly a: T`, an index signature's too):
+/// added, code writing it - to a class's instances, or an object of a type consumers get (`received_types`) - stops
+/// compiling: breaking; a type only consumers make and hand in (an options object) loses nothing. Removed: nothing.
+fn readonly_verdict(owner: &str, owner_kind: &str, before: Option<&str>, after: Option<&str>, received: &HashSet<String>) -> Option<(&'static str, String)> {
+    let strip = |s: &str| -> (bool, String) {
+        let s = one_line(s);
+        match s.strip_prefix("readonly ") {
+            Some(r) => (true, r.to_string()),
+            None => (false, s),
+        }
+    };
+    let ((ro_old, old), (ro_new, new)) = (strip(before?), strip(after?));
+    if old != new || ro_old == ro_new {
+        return None;
+    }
+    if ro_old {
+        return Some((COMPATIBLE, "no longer readonly: code may now set it".into()));
+    }
+    if owner_kind == "class" || received.contains(owner) {
+        Some((BREAKING, format!("now readonly: code setting it on a `{owner}` it gets no longer compiles")))
+    } else {
+        Some((COMPATIBLE, format!("now readonly: consumers only make `{owner}` and hand it in - nothing they write sets it afterwards")))
+    }
+}
+
+/// Whether an export's result is written out - every function signature's return type, every method's and getter's
+/// of a class - not left to inference.
+fn result_written(i: &ApiItem) -> bool {
+    let written = |sig: &str| callable(sig).is_some_and(|(_, _, ret)| !ret.is_empty());
+    match i.kind.as_str() {
+        "function" => written(&i.signature) && i.members.iter().filter(|m| m.kind == "overload").all(|m| written(&m.signature)),
+        "class" => i.members.iter().filter(|m| matches!(m.kind.as_str(), "method" | "getter")).all(|m| written(&m.signature)),
+        _ => true,
+    }
 }
 
 /// The type a parameter defaulted to a constant takes from it: the constant's declared type (`const T: number`), or

@@ -1028,3 +1028,98 @@ fn a_constant_behind_a_default_changed_keeping_or_widening_its_type_is_a_patch()
     let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", "export const D: number | string = 1;\n"), ("index.ts", index)], &[("ctx.ts", "export const D: number = 1;\n")]) else { return };
     assert_eq!(v, "3.0.0", "narrowed: {out}");
 }
+
+/// An index signature's value type changed (`[k: string]: number` → `boolean`, widened, narrowed - an interface's, a
+/// type literal's): compared through the type's index infos as a member is - read, and set in a shape consumers make
+/// too - a major, not "a member TypeScript doesn't see". A class's: read - a major where the values no longer fit.
+/// Without TypeScript: to review, never a patch.
+#[test]
+fn an_index_signatures_value_type_changed_is_compared() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("an interface's, to an unrelated type", "export interface D { [k: string]: number }\n", "export interface D { [k: string]: boolean }\n", "3.0.0"),
+        ("an interface's, widened", "export interface D { [k: string]: number }\n", "export interface D { [k: string]: number | string }\n", "3.0.0"),
+        ("an interface's, narrowed", "export interface D { [k: string]: number | string }\n", "export interface D { [k: string]: number }\n", "3.0.0"),
+        ("a type literal's", "export type D = { [k: string]: number };\n", "export type D = { [k: string]: boolean };\n", "3.0.0"),
+        ("a class's, to an unrelated type", "export class C { [k: string]: number; }\n", "export class C { [k: string]: boolean; }\n", "3.0.0"),
+        ("a class's, widened", "export class C { [k: string]: number; }\n", "export class C { [k: string]: number | string; }\n", "3.0.0"),
+        ("an interface's key type", "export interface D { [k: string]: number }\n", "export interface D { [k: number]: number }\n", "3.0.0"),
+    ];
+    for (what, before, after, want) in cases {
+        let (v, out) = bump(before, after);
+        assert_ne!(v, "2.0.1", "{what}, without TypeScript: {out}");
+        let Some((v, out)) = bump_with_typescript(before, after) else { continue };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
+
+/// `readonly` added to a property (a class's, an interface's or a type literal's, an index signature): code setting it
+/// on an object it gets from the package stops compiling - a major; on a type consumers only make and hand in (an
+/// options object), nothing they write sets it afterwards - a patch, as `readonly` removed is. With TypeScript (its
+/// assignability ignores `readonly`) and without.
+#[test]
+fn readonly_added_where_consumers_write_is_a_major() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("a class's property", "export class C { a: number = 1; }\n", "export class C { readonly a: number = 1; }\n", "3.0.0"),
+        ("a returned interface's property", "export interface D { a: number }\nexport function get(): D { return { a: 1 }; }\n", "export interface D { readonly a: number }\nexport function get(): D { return { a: 1 }; }\n", "3.0.0"),
+        ("a returned type literal's property", "export type D = { a: number };\nexport function get(): D { return { a: 1 }; }\n", "export type D = { readonly a: number };\nexport function get(): D { return { a: 1 }; }\n", "3.0.0"),
+        ("a returned interface's index signature", "export interface D { [k: string]: number }\nexport function get(): D { return {}; }\n", "export interface D { readonly [k: string]: number }\nexport function get(): D { return {}; }\n", "3.0.0"),
+        ("an options object inside a returned result", "export interface Opts { a: number }\nexport interface Result { opts: Opts }\nexport function run(o: Opts): Result { return { opts: o }; }\n", "export interface Opts { readonly a: number }\nexport interface Result { opts: Opts }\nexport function run(o: Opts): Result { return { opts: o }; }\n", "3.0.0"),
+        ("an options object only handed in", "export interface Opts { a: number }\nexport function run(o: Opts): void {}\n", "export interface Opts { readonly a: number }\nexport function run(o: Opts): void {}\n", "2.0.1"),
+        ("a class's property no longer readonly", "export class C { readonly a: number = 1; }\n", "export class C { a: number = 1; }\n", "2.0.1"),
+    ];
+    for (what, before, after, want) in cases {
+        let (v, out) = bump(before, after);
+        assert_eq!(v, *want, "{what}, without TypeScript: {out}");
+        let Some((v, out)) = bump_with_typescript(before, after) else { continue };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
+
+/// A constant behind a default whose type widened, the export's result left to inference (`f(x = D) { return x; }`):
+/// its result widened with it - a major with TypeScript, to review without (not "only a default changed"). An
+/// `as const` literal default changed (`'a'` → `'b'`): the parameter's type is the literal - a major.
+#[test]
+fn a_default_reaching_an_inferred_result_or_a_const_literal_is_compared() {
+    let ctx0 = "export const D: number = 1;\n";
+    let ctx1 = "export const D: number | string = 1;\n";
+    let index = "import { D } from './ctx';\nexport function f(x = D) { return x; }\n";
+    let (v, out) = bump_files(&[("ctx.ts", ctx0), ("index.ts", index)], &[("ctx.ts", ctx1)]);
+    assert_ne!(v, "2.0.1", "an inferred result, without TypeScript: {out}");
+    if let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", ctx0), ("index.ts", index)], &[("ctx.ts", ctx1)]) {
+        assert_eq!(v, "3.0.0", "an inferred result: {out}");
+    }
+    let lit = |v: &str| format!("export function f(x = '{v}' as const): void {{}}\n");
+    let (v, out) = bump(&lit("a"), &lit("b"));
+    assert_ne!(v, "2.0.1", "an `as const` default, without TypeScript: {out}");
+    if let Some((v, out)) = bump_with_typescript(&lit("a"), &lit("b")) {
+        assert_eq!(v, "3.0.0", "an `as const` default: {out}");
+    }
+}
+
+/// An auto-tagged dependent whose static `provider([logger]: [LoggerMain])` (a Harmony aspect's) takes a dependency's class
+/// with private members, its result inferred: the dependency's class lost a method and changed another's return.
+/// Callers pass the instance they get from the dependency, at the version they have too - no object literal is one -
+/// so the dependent isn't broken: the dependency's own change is the major, not "`0.getHistory` removed: code
+/// that sets it no longer compiles" on the dependent.
+#[test]
+fn a_dependency_class_in_a_providers_tuple_parameter_is_not_a_break_of_the_dependent() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let h = Helper::new();
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+    h.write("ui/logger/index.ts", "export class LoggerMain {\n  private secret = 1;\n  getHistory(): string { return ''; }\n  registerOption(option: string[]): LoggerMain { return this; }\n}\n");
+    h.write("ui/store/index.ts", "import type { LoggerMain } from '@my-scope/logger';\nexport class StoreMain {\n  constructor(private logger: LoggerMain) {}\n  static async provider([logger]: [LoggerMain]) {\n    return new StoreMain(logger);\n  }\n}\n");
+    h.bit("add ui/logger");
+    h.bit("add ui/store");
+    h.bit("link");
+    h.bit("tag --ver 2.0.0 -m first --skip-build");
+    h.write("ui/logger/index.ts", "export class LoggerMain {\n  private secret = 1;\n  registerOption(option: string[]): this { return this; }\n}\n");
+    let out = h.bit("tag -m changed --skip-build");
+    let b = h.bitmap();
+    assert_eq!(b["logger"]["version"].as_str(), Some("3.0.0"), "{out}");
+    assert_ne!(b["store"]["version"].as_str(), Some("3.0.0"), "{out}");
+    assert!(!out.contains("code that sets it"), "{out}");
+}

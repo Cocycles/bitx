@@ -377,6 +377,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
   are compared. Its signature still reads `u?`, so switching the default to another value is no API change. A string
   enum used as a generic constraint, or wrapped in a returned type other than an array or `Promise` of it
   (`Record<Unit, number>`), also isn't read-only.
+- API verdicts compare index signatures, `readonly` and dependency classes more soundly:
+  - **Index signatures:** a changed value type (`[k: string]: number` → `boolean`, widened or narrowed) is compared
+    through the type's index signatures, so it's a major. Before, it was a patch: "not a member TypeScript sees".
+  - **`readonly` added:** adding `readonly` to a property or index signature is a major when consumers can write to
+    it, meaning a class's instances or an object of a type the package hands out. On a type consumers only make and
+    pass in, it's a patch, as `readonly` removed is.
+  - **Defaults:** a constant behind a default no longer counts as "only a default" when the function's return type
+    is inferred. An `as const` literal default is now compared as the literal type.
+  - **Dependency classes:** a dependent that takes a dependency's class with private members, such as a Harmony
+    `provider([logger]: [LoggerMain])`, is no longer made a major by that class losing a method. Callers pass the
+    instance they already have.
 
 ## [0.1.0-beta.7] - 2026-12-28
 
