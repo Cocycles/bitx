@@ -1427,7 +1427,27 @@ fn visible_len(s: &str) -> usize {
     n
 }
 
-pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: bool, markdown: bool, base: Option<&str>, repos: &[String], packages: &[String]) -> Result<()> {
+/// `bitx impact`: the report, then `--fail-on`'s verdict - a policy that fails ends the report with what fails it
+/// (on stderr after `--json` or `--markdown`: their stdout stays the document) and exits 1.
+#[allow(clippy::too_many_arguments)]
+pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: bool, markdown: bool, base: Option<&str>, repos: &[String], packages: &[String], fail_on: crate::ci_cmds::FailOn) -> Result<()> {
+    let r = impact_report(pattern, offline, details, json_out, markdown, base, repos, packages)?;
+    if let Some(line) = fail_on.impact_failing_line(&r) {
+        if json_out || markdown {
+            eprintln!("{line}");
+        } else {
+            println!(" {} {line}", Style::detect().red("✖"));
+        }
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        bit_core::diag::exit(1);
+    }
+    Ok(())
+}
+
+/// The report `bitx impact` prints, and what it measured.
+#[allow(clippy::too_many_arguments)]
+fn impact_report(pattern: Option<&str>, offline: bool, details: bool, json_out: bool, markdown: bool, base: Option<&str>, repos: &[String], packages: &[String]) -> Result<bit_core::impact::Impact> {
     let st = Style::detect();
     // a repository that isn't a Bit workspace but has packages: measured as `bitx init` would see it, with nothing
     // written to the repository (its scope is a temporary one, removed after)
@@ -1462,6 +1482,20 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     };
     prog.finish();
     let mut r = r?;
+    // the versions the changes are measured from that the local scope doesn't have (a fresh clone, --offline): what
+    // changed in those components can't be told - never "nothing changed"
+    if !r.base_missing.is_empty() {
+        let (n, file) = (r.base_missing.len(), if ws.is_manifest_mode() { "bit.lock" } else { ".bitmap" });
+        let shown = if n > 3 { format!("{}, +{} more", r.base_missing[..3].join(", "), n - 3) } else { r.base_missing.join(", ") };
+        let fetch = if offline { bit_core::cmds!("run {BIT} impact without --offline (it fetches them), or {BIT} import first") } else { bit_core::cmds!("{BIT} import fetches them") };
+        let what = format!("the version{s} {file} records for {n} component{s} {are} in the local scope ({shown})", s = if n == 1 { "" } else { "s" }, are = if n == 1 { "isn't" } else { "aren't" });
+        if r.seeds.is_empty() {
+            anyhow::bail!("can't tell what changed: {what} - {fetch}");
+        }
+        if !json_out && !markdown {
+            println!(" {} not measured: {what} - {fetch}", st.yellow("⚠"));
+        }
+    }
     // --repo: what the changes do to each repository named (read, not installed)
     // --package: the same on a published package's tarball
     if !repos.is_empty() || !packages.is_empty() {
@@ -1471,7 +1505,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&r)?);
-        return Ok(());
+        return Ok(r);
     }
     if markdown {
         let links = crate::impact_markdown::cloud_links(&ws);
@@ -1479,7 +1513,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         let next = crate::impact_markdown::tag_previews(&ws, &r);
         let o = crate::impact_markdown::Options { component_url: Some(&links), top, rows: if details { usize::MAX } else { 10 }, next: Some(&next), ..Default::default() };
         print!("{}", crate::impact_markdown::document(&r, &o));
-        return Ok(());
+        return Ok(r);
     }
     // the API couldn't be worked out: said before anything that reads as "no API change"
     if let Some(why) = crate::impact_markdown::api_error(&r) {
@@ -1492,7 +1526,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         } else {
             println!(" {} {}", st.dim("·"), st.dim(bit_core::cmds!("nothing changed (name components: {BIT} impact <pattern>)")));
         }
-        return Ok(());
+        return Ok(r);
     }
     let term = terminal_size::terminal_size().map(|(w, _)| w.0 as usize).unwrap_or(100).clamp(60, 160);
     let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
@@ -1857,7 +1891,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         println!("\n {} {}", st.yellow("!"), st.dim(&format!("bit.cloud wasn't reached ({e}): workspace dependents only")));
     }
     println!();
-    Ok(())
+    Ok(r)
 }
 
 /// `bitx api --diff`: each component's API changes since its current version.

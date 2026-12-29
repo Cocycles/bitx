@@ -60,11 +60,7 @@ pub fn select(ws: &Workspace, pattern: Option<&str>, changed: bool) -> Result<Ve
     // (the workspace-root component isn't a package to lint, type-check or read an API of; a package root is)
     let all: Vec<ComponentId> = bitmap.entries.iter().filter(|e| (e.root_dir() != "." || e.is_package_root()) && e.is_available_on_current_lane()).map(|e| e.id()).collect();
     if let Some(p) = pattern {
-        let patterns: Vec<&str> = p.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        let found: Vec<ComponentId> = all
-            .into_iter()
-            .filter(|id| patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p))
-            .collect();
+        let found = crate::deprecation::filter_ids(ws, &bitmap.entries, &all, p)?;
         if found.is_empty() {
             anyhow::bail!("no workspace component matches \"{p}\"");
         }
@@ -91,6 +87,10 @@ const BATCH: usize = 40;
 const MIN_BATCH: usize = 8;
 /// An env host whose heap grew past this (bytes) is replaced by a fresh one before the next job
 const HOST_HEAP_LIMIT: u64 = 3 << 30;
+/// An env host moving on to another env is replaced by a fresh one when its heap is past this (bytes): the env it's
+/// done with keeps its linter and TypeScript programs in it otherwise. A lighter host goes on (a fresh Node process
+/// loading the linter again costs more than a heap this size)
+const ENV_DONE_HEAP_LIMIT: u64 = 1 << 30;
 /// Env hosts linting/formatting side by side by default, at most: each linter can hold a TypeScript program of a few GB
 const MAX_HOSTS: usize = 8;
 
@@ -122,6 +122,30 @@ enum Answer {
     Failed(Vec<ComponentId>, String),
 }
 
+/// What a host's thread tells the main thread, as it happens: a job's answer (the job's index), a job done (and how
+/// long it took)
+enum Event {
+    Answer(usize, Answer),
+    Done(usize, std::time::Duration),
+}
+
+/// The jobs no host has taken yet, in the order they start ([`job_order`])
+struct Queue {
+    rest: Vec<usize>,
+}
+
+impl Queue {
+    /// The next job for a host that last ran a job of `env`: the next one of the same env while there's one (its
+    /// linter is loaded in that host), else the next one
+    fn next(&mut self, jobs: &[Job], env: Option<usize>) -> Option<usize> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let at = env.and_then(|e| self.rest.iter().position(|&j| jobs[j].env == e)).unwrap_or(0);
+        Some(self.rest.remove(at))
+    }
+}
+
 /// How many env hosts run the jobs: `BITX_LINT_JOBS`, else half the cores up to [`MAX_HOSTS`] and one per
 /// [`HOST_HEAP_LIMIT`] of the machine's memory (the jobs decide how many of them start)
 fn host_limit() -> usize {
@@ -135,6 +159,32 @@ fn host_limit() -> usize {
 /// in 3 batches of 40 kept 3 hosts busy while the rest waited), between [`MIN_BATCH`] and [`BATCH`]
 fn batch_size(n: usize, hosts: usize) -> usize {
     n.div_ceil(hosts.max(1)).clamp(MIN_BATCH, BATCH)
+}
+
+/// An env's components (`files`: each one's file count) in `count` batches of at most `max`, balanced by files: the
+/// biggest component first, each into the batch with the fewest files that has room. Contiguous chunks kept
+/// neighbouring components together: one large component's neighbours made its batch take 2 to 3 times as long as
+/// the others while their hosts sat idle. Each batch keeps its components in their original order; the batches are in
+/// the order of their first component, none empty.
+fn balanced_batches(files: &[usize], count: usize, max: usize) -> Vec<Vec<usize>> {
+    let max = max.max(files.len().div_ceil(count.max(1)));
+    let mut batches: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new()); count.min(files.len())];
+    let mut by_size: Vec<usize> = (0..files.len()).collect();
+    by_size.sort_by(|&a, &b| files[b].cmp(&files[a]).then(a.cmp(&b)));
+    for i in by_size {
+        let (total, batch) = batches.iter_mut().filter(|(_, b)| b.len() < max).min_by_key(|(t, b)| (*t, b.len())).expect("the batches hold every component");
+        *total += files[i];
+        batch.push(i);
+    }
+    let mut batches: Vec<Vec<usize>> = batches
+        .into_iter()
+        .map(|(_, mut b)| {
+            b.sort_unstable();
+            b
+        })
+        .collect();
+    batches.sort_by_key(|b| b[0]);
+    batches
 }
 
 /// The machine's memory in bytes (None: unknown, as on Windows)
@@ -151,37 +201,84 @@ fn physical_memory() -> Option<u64> {
     }
 }
 
-/// The jobs in up to `hosts` env hosts side by side, each host taking the next job off a shared queue (the biggest
-/// first); every job's answers in its slot, so where a job ran never changes the report. A host is a Node process of
-/// its own: one job failing, or bringing its host down, leaves the others' answers as they are.
-fn run_jobs(plans: &[EnvPlan], jobs: &[Job], tool: &Tool, hosts: usize) -> Vec<Vec<Answer>> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// The order the jobs start in: the costliest envs first - an env's files times the ms per file it took the last
+/// time (`costs`, `<env>@<version>` → ms; an env not timed yet: the timed envs' median, or all envs by their files
+/// when none is) - and an env's biggest batches first. A small env started last waits for no one, a big one started
+/// last keeps the run going after the other hosts are done.
+fn job_order(plans: &[EnvPlan], jobs: &[Job], costs: &HashMap<String, f64>) -> Vec<usize> {
+    let rate = |p: &EnvPlan| costs.get(&format!("{}@{}", p.env_id, p.ver)).copied().filter(|r| r.is_finite() && *r > 0.0);
+    let mut known: Vec<f64> = plans.iter().filter(|p| !p.jobs.is_empty()).filter_map(rate).collect();
+    known.sort_by(f64::total_cmp);
+    let fallback = known.get(known.len() / 2).copied().unwrap_or(1.0);
+    let cost: Vec<f64> = plans.iter().map(|p| p.jobs.clone().map(|j| jobs[j].files).sum::<usize>() as f64 * rate(p).unwrap_or(fallback)).collect();
     let mut order: Vec<usize> = (0..jobs.len()).collect();
-    order.sort_by_key(|&j| std::cmp::Reverse(jobs[j].files));
+    order.sort_by(|&a, &b| {
+        let (ea, eb) = (jobs[a].env, jobs[b].env);
+        cost[eb].total_cmp(&cost[ea]).then(ea.cmp(&eb)).then(jobs[b].files.cmp(&jobs[a].files))
+    });
+    order
+}
+
+/// The jobs in up to `hosts` env hosts side by side, each host taking the next job off a shared queue (`order`, a
+/// host staying on its env's jobs while there are some); every job's answers in its slot, so where a job ran never
+/// changes the report, each handed to `on_answer` as it comes (the lint cache keeps it then, not after the run).
+/// A host is a Node process of its own: one job failing, or bringing its host down, leaves the others' answers as
+/// they are. Also: how long each job took.
+fn run_jobs(plans: &[EnvPlan], jobs: &[Job], order: Vec<usize>, tool: &Tool, hosts: usize, mut on_answer: impl FnMut(usize, &Answer)) -> (Vec<Vec<Answer>>, Vec<std::time::Duration>) {
     let hosts = hosts.min(jobs.len()).max(1);
     if !jobs.is_empty() {
         crate::progress::log(&format!("defender: {} batches of {} envs in {hosts} env hosts", jobs.len(), plans.iter().filter(|p| !p.jobs.is_empty()).count()));
     }
-    let next = AtomicUsize::new(0);
-    let done: std::sync::Mutex<Vec<Vec<Answer>>> = std::sync::Mutex::new((0..jobs.len()).map(|_| Vec::new()).collect());
+    let queue = std::sync::Mutex::new(Queue { rest: order });
+    let mut answers: Vec<Vec<Answer>> = (0..jobs.len()).map(|_| Vec::new()).collect();
+    let mut took = vec![std::time::Duration::ZERO; jobs.len()];
+    let (tx, rx) = std::sync::mpsc::channel::<Event>();
     std::thread::scope(|sc| {
         for _ in 0..hosts {
-            sc.spawn(|| {
+            let (tx, queue) = (tx.clone(), &queue);
+            sc.spawn(move || {
                 let host = EnvHost::new();
-                while let Some(&j) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let answers = run_job(&host, &plans[jobs[j].env].base, tool, &jobs[j]);
-                    done.lock().unwrap()[j] = answers;
+                let (mut env, mut heap) = (None, 0);
+                loop {
+                    let Some(j) = queue.lock().unwrap().next(jobs, env) else {
+                        break;
+                    };
+                    // a host moving on to another env: no job of its last env is left to start, so a host that
+                    // env left heavy ends with that env's linter in it - the next env's job starts a fresh one
+                    if let Some(done) = env.filter(|&e| e != jobs[j].env && heap > ENV_DONE_HEAP_LIMIT) {
+                        crate::progress::log(&format!("defender: an env host done with {} ends ({} MB heap)", plans[done].env_id, heap >> 20));
+                        host.restart();
+                    }
+                    env = Some(jobs[j].env);
+                    let started = std::time::Instant::now();
+                    heap = run_job(&host, &plans[jobs[j].env].base, tool, &jobs[j], &mut |a| {
+                        let _ = tx.send(Event::Answer(j, a));
+                    });
+                    let _ = tx.send(Event::Done(j, started.elapsed()));
                 }
             });
         }
+        drop(tx);
+        for event in rx {
+            match event {
+                Event::Answer(j, a) => {
+                    on_answer(j, &a);
+                    answers[j].push(a);
+                }
+                Event::Done(j, d) => {
+                    crate::progress::log(&format!("defender: batch {j} of {} ({} components, {} files) took {} ms", plans[jobs[j].env].env_id, jobs[j].ids.len(), jobs[j].files, d.as_millis()));
+                    took[j] = d;
+                }
+            }
+        }
     });
-    done.into_inner().unwrap()
+    (answers, took)
 }
 
-/// One job in `host`: its answers in order - a batch that brings the host down (out of memory) is retried in halves,
-/// down to single components
-fn run_job(host: &EnvHost, base: &Value, tool: &Tool, job: &Job) -> Vec<Answer> {
-    let mut answers = Vec::new();
+/// One job in `host`, its answers handed to `answer` in order - a batch that brings the host down (out of memory) is
+/// retried in halves, down to single components. The host's heap after it, in bytes (0: the host was replaced)
+fn run_job(host: &EnvHost, base: &Value, tool: &Tool, job: &Job, answer: &mut dyn FnMut(Answer)) -> u64 {
+    let mut heap = 0;
     let mut queue = vec![0..job.ids.len()];
     while let Some(range) = queue.pop() {
         let mut request = base.clone();
@@ -203,12 +300,15 @@ fn run_job(host: &EnvHost, base: &Value, tool: &Tool, job: &Job) -> Vec<Answer> 
                 // and so is one an env failed in: Node keeps a module that failed to load (an ES module half-linked),
                 // and the next env requiring it would fail on that instead of on its own ("not yet fully loaded")
                 let failed = r["errors"].as_array().is_some_and(|e| !e.is_empty());
-                if failed || r["heapUsed"].as_u64().is_some_and(|h| h > HOST_HEAP_LIMIT) {
+                heap = r["heapUsed"].as_u64().unwrap_or(0);
+                if failed || heap > HOST_HEAP_LIMIT {
                     host.restart();
+                    heap = 0;
                 }
-                answers.push(Answer::Done(r));
+                answer(Answer::Done(r));
             }
             Err(e) => {
+                heap = 0;
                 let why = format!("{e:#}").lines().next().unwrap_or_default().to_string();
                 if why == "the env host exited" && range.len() > 1 {
                     let mid = range.start + range.len() / 2;
@@ -216,11 +316,11 @@ fn run_job(host: &EnvHost, base: &Value, tool: &Tool, job: &Job) -> Vec<Answer> 
                     queue.push(range.start..mid);
                     continue;
                 }
-                answers.push(Answer::Failed(job.ids[range].to_vec(), why));
+                answer(Answer::Failed(job.ids[range].to_vec(), why));
             }
         }
     }
-    answers
+    heap
 }
 
 /// Core envs whose linter and formatter are ReactEnv's (react itself, and node/aspect/env merged with it)
@@ -341,18 +441,26 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
         // in batches: a type-aware linter loads a TypeScript program over every file it gets, and an env's whole set
         // of components at once can outgrow Node's heap (legacy runs out of memory on bit-cloud)
         let first_job = jobs.len();
-        for batch in comps.chunks(batch_size(comps.len(), hosts)) {
+        let mut listed = Vec::with_capacity(comps.len());
+        for (id, root_dir) in comps {
+            let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&format!("{root_dir}/"))).cloned().collect();
+            let files = crate::workspace::files::component_files(&ignore, &root_dir, &nested)?;
+            listed.push((id, root_dir, files));
+        }
+        let sizes: Vec<usize> = listed.iter().map(|(_, _, f)| f.len()).collect();
+        let mut listed: Vec<Option<_>> = listed.into_iter().map(Some).collect();
+        // as many batches as chunks of batch_size would make, balanced by files, each up to BATCH components
+        for batch in balanced_batches(&sizes, sizes.len().div_ceil(batch_size(sizes.len(), hosts)), BATCH) {
             let mut job = Job { env: plans.len(), ids: Vec::new(), components: Vec::new(), files: 0 };
-            for (id, root_dir) in batch {
-                let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&format!("{root_dir}/"))).cloned().collect();
-                let files = crate::workspace::files::component_files(&ignore, root_dir, &nested)?;
+            for i in batch {
+                let (id, root_dir, files) = listed[i].take().expect("a component in one batch");
                 job.files += files.len();
-                job.ids.push(id.clone());
                 job.components.push(json!({
                     "id": id.to_string(),
                     "dir": root_dir,
                     "files": files.iter().map(|f| json!({ "path": f.abs, "relative": f.relative_path })).collect::<Vec<_>>(),
                 }));
+                job.ids.push(id);
             }
             jobs.push(job);
         }
@@ -362,7 +470,16 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
     if !jobs.is_empty() {
         crate::install::heal_runtime_links(&ws.root);
     }
-    let answers = run_jobs(&plans, &jobs, tool, hosts);
+    let order = job_order(&plans, &jobs, &cache.as_ref().map(|c| c.env_costs()).unwrap_or_default());
+    // each answer's results kept for the next run as it comes: a run stopped halfway keeps what it linted
+    let (answers, took) = run_jobs(&plans, &jobs, order, tool, hosts, |j, answer| {
+        if let (Some(cache), Answer::Done(r)) = (cache.as_ref(), answer) {
+            keep(cache, &plans[jobs[j].env], r);
+        }
+    });
+    if let Some(cache) = cache.as_ref() {
+        cache.save_env_costs(measured_costs(&plans, &jobs, &took));
+    }
     // merged in the envs' order, each env's cached results first, then its batches' in turn
     for plan in &plans {
         let (env_id, ver) = (&plan.env_id, &plan.ver);
@@ -389,26 +506,12 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
                     continue;
                 }
             };
-            let failed = r["errors"].as_array().is_some_and(|e| !e.is_empty());
             for (e, m) in r["errors"].as_array().into_iter().flatten().zip(r["messages"].as_array().into_iter().flatten()) {
                 report.errors.push(e.clone());
                 report.error_messages.push((env_id.clone(), m.as_str().unwrap_or_default().to_string()));
             }
             if r["totals"].is_object() {
                 report.env_totals.push(r["totals"].clone());
-            }
-            // kept for the next run - when the linter's totals are its components' sums (the cached components'
-            // totals are computed from their results) and no file failed the batch
-            if let (Some(cache), false) = (cache.as_ref(), failed) {
-                let rows: Vec<&Value> = r["results"].as_array().into_iter().flatten().collect();
-                let total_keys: Vec<String> = r["totals"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-                if Value::Object(crate::task_cache::lint_totals(rows.iter().map(|x| &x["legacy"]), &total_keys)) == r["totals"] {
-                    for x in rows {
-                        if let Some(key) = x["id"].as_str().and_then(|id| plan.keys.get(id)) {
-                            cache.put(x["id"].as_str().unwrap_or_default(), key, &json!({ "row": x, "keys": total_keys, "buildLints": r["buildLints"] }));
-                        }
-                    }
-                }
             }
             for x in r["results"].as_array().into_iter().flatten() {
                 report.results.push(component_result(x, env_id, ver, r["buildLints"].as_bool()));
@@ -423,6 +526,36 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
         report.skipped = native.skipped;
     }
     Ok(report)
+}
+
+/// A host's lint answer kept for the next run - when the linter's totals are its components' sums (the cached
+/// components' totals are computed from their results) and no file failed the batch.
+fn keep(cache: &crate::task_cache::LintCache, plan: &EnvPlan, r: &Value) {
+    if r["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        return;
+    }
+    let rows: Vec<&Value> = r["results"].as_array().into_iter().flatten().collect();
+    let total_keys: Vec<String> = r["totals"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    if Value::Object(crate::task_cache::lint_totals(rows.iter().map(|x| &x["legacy"]), &total_keys)) != r["totals"] {
+        return;
+    }
+    for x in rows {
+        if let Some(key) = x["id"].as_str().and_then(|id| plan.keys.get(id)) {
+            cache.put(x["id"].as_str().unwrap_or_default(), key, &json!({ "row": x, "keys": total_keys, "buildLints": r["buildLints"] }));
+        }
+    }
+}
+
+/// What each env that ran took per file this run, in ms (`<env>@<version>` → ms): its jobs' time over their files.
+fn measured_costs(plans: &[EnvPlan], jobs: &[Job], took: &[std::time::Duration]) -> HashMap<String, f64> {
+    plans
+        .iter()
+        .filter_map(|p| {
+            let files: usize = p.jobs.clone().map(|j| jobs[j].files).sum();
+            let ms: f64 = p.jobs.clone().map(|j| took[j].as_secs_f64() * 1000.0).sum();
+            (files > 0 && ms > 0.0).then(|| (format!("{}@{}", p.env_id, p.ver), ms / files as f64))
+        })
+        .collect()
 }
 
 /// A component's result as the env host reports it.
@@ -526,5 +659,51 @@ mod tests {
         assert_eq!(batch_size(20, 8), 8);
         assert_eq!(batch_size(3, 8), 8);
         assert_eq!(batch_size(1000, 8), 40);
+    }
+
+    /// as many batches as contiguous chunks would make, balanced by files: a large component gets a batch of its own
+    /// instead of carrying its neighbours; each batch in the components' order, the batches by their first component
+    #[test]
+    fn batches_are_balanced_by_files() {
+        // 12 components, one large: chunks of 6 would put it with 5 neighbours (85 files and 30)
+        let files = [60, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+        assert_eq!(balanced_batches(&files, 2, 40), vec![vec![0], (1..12).collect::<Vec<_>>()]);
+        // at most `max` in a batch, even when the files would put more there
+        assert_eq!(balanced_batches(&files, 2, 8), vec![vec![0, 9, 10, 11], (1..9).collect::<Vec<_>>()]);
+        // equal sizes: spread evenly, in order
+        assert_eq!(balanced_batches(&[1; 6], 3, 40), vec![vec![0, 3], vec![1, 4], vec![2, 5]]);
+        assert!(balanced_batches(&[], 0, 40).is_empty());
+    }
+
+    fn plan(env_id: &str, jobs: std::ops::Range<usize>) -> EnvPlan {
+        EnvPlan { env_id: env_id.into(), ver: "1.0.0".into(), base: Value::Null, unsupported: None, hits: Vec::new(), keys: HashMap::new(), jobs }
+    }
+
+    fn job(env: usize, files: usize) -> Job {
+        Job { env, ids: Vec::new(), components: Vec::new(), files }
+    }
+
+    /// the costliest env's batches first, biggest batch first: by files when no env was timed, by files times each
+    /// env's ms per file when some were (an env not timed costs the timed ones' median per file)
+    #[test]
+    fn the_costliest_envs_start_first() {
+        let plans = [plan("a", 0..1), plan("b", 1..3), plan("c", 3..4)];
+        let jobs = [job(0, 30), job(1, 10), job(1, 15), job(2, 20)];
+        assert_eq!(job_order(&plans, &jobs, &HashMap::new()), vec![0, 2, 1, 3]);
+        let costs = HashMap::from([("a@1.0.0".to_string(), 1.0), ("b@1.0.0".to_string(), 10.0)]);
+        // b: 25 files × 10 ms; c: 20 × the median of 1 and 10 (10); a: 30 × 1
+        assert_eq!(job_order(&plans, &jobs, &costs), vec![2, 1, 3, 0]);
+    }
+
+    /// a host stays on its env's jobs while there are some, then takes the next job in order
+    #[test]
+    fn a_host_stays_on_its_env_while_it_has_jobs() {
+        let jobs = [job(0, 1), job(1, 1), job(0, 1), job(2, 1)];
+        let mut q = Queue { rest: vec![0, 1, 2, 3] };
+        assert_eq!(q.next(&jobs, None), Some(0));
+        assert_eq!(q.next(&jobs, Some(0)), Some(2));
+        assert_eq!(q.next(&jobs, Some(0)), Some(1));
+        assert_eq!(q.next(&jobs, Some(1)), Some(3));
+        assert_eq!(q.next(&jobs, Some(2)), None);
     }
 }

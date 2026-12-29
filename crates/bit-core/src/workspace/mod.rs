@@ -9,6 +9,7 @@ pub mod manifest;
 pub mod manifest_deps;
 pub mod manifest_version;
 pub mod stat_cache;
+pub mod tag_manifests;
 
 use std::path::{Path, PathBuf};
 use crate::program::BIT;
@@ -111,7 +112,15 @@ impl Workspace {
         let bitmap = if self.is_manifest_mode() {
             let config = self.config()?;
             let default_scope = self.default_scope()?.unwrap_or_else(|| "my-scope".into());
-            manifest::synthesize(&self.root, &self.scope_path, &default_scope, config.as_ref())?
+            let mut bitmap = manifest::synthesize(&self.root, &self.scope_path, &default_scope, config.as_ref())?;
+            // a command that only reads bit.lock: its released soft tags are the current versions here, in memory -
+            // bit.lock isn't rewritten for them (crate::read_only::settle_in_memory)
+            if crate::read_only::settles_in_memory() && (self.scope_path.join("objects").is_dir() || self.scope_path.join("scope.json").is_file()) {
+                if let Ok(repo) = crate::repo::Repository::open(&self.scope_path) {
+                    crate::snap::settle_in(&self.root, &mut bitmap, &repo);
+                }
+            }
+            bitmap
         } else {
             let mut bitmap = BitMap::load(&self.root.join(BITMAP))?;
             // a crate's, a Python project's, a Java module's component never versioned, configuring no env (nor its
@@ -168,9 +177,15 @@ impl Workspace {
         if self.is_manifest_mode() {
             return manifest::persist(&self.root, &self.scope_path, bitmap, self.config()?.as_ref());
         }
-        // the core envs bitmap() implied: not written (what a component configures itself is)
+        // the core envs bitmap() implied: not written (what a component configures itself is). Only a component never
+        // versioned has one implied: a versioned one configuring its core env (`bitx env set`, back from another env)
+        // configures it itself, and keeps it - else it would read its recorded env again
         let mut bitmap = bitmap.clone();
         for e in bitmap.entries.iter_mut() {
+            let new = e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id());
+            if !new {
+                continue;
+            }
             let implied = crate::core_envs::implied_env_config(&self.root, &self.root.join(e.root_dir()), true);
             let Some(v) = e.value.as_object_mut() else { continue };
             let Some(c) = v.get_mut("config").and_then(|c| c.as_object_mut()) else { continue };

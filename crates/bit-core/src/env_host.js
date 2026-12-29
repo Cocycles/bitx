@@ -466,7 +466,7 @@ async function buildLints(job) {
  * pipeline can't be read here (a core env's is Bit's own).
  */
 async function buildTasks(job) {
-  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null });
+  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null, description: (t && typeof t.description === 'string' && t.description) || null });
   const noop = new Proxy(function () {}, { get: () => noop, apply: () => noop });
   const context = new Proxy({ envId: job.envId, createLogger: () => logger, getAspect: () => noop }, { get: (t, k) => (k in t ? t[k] : noop) });
   const resolve = (t) => (typeof t.handler === 'function' ? t.handler(context) : t);
@@ -1106,4 +1106,10 @@ rl.on('line', (line) => {
       clearInterval(beat);
     }
   });
+});
+// bitx closes the input when it has every answer it asked for: end once the jobs read are done. An env's linter or
+// compiler leaves handles open (timers, watchers, workers), so waiting for the event loop to drain kept every host
+// alive until bitx killed it 5 s later - on the run's critical path for the last host.
+rl.on('close', () => {
+  queue.then(() => process.exit(0));
 });

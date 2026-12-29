@@ -136,8 +136,10 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     let elapsed = if units.is_some() { started.elapsed() } else { elapsed };
     if !as_json && !classic {
         let st = crate::pretty::Style::detect();
+        // (.env files git tracks in components: never recorded, said so)
+        let env_note = crate::remote_cmds::left_out_env_note(&ws, &st).map(|n| format!(" {n}\n")).unwrap_or_default();
         if let Some(view) = &units {
-            print!("{}", crate::units_view::render(&report, view, &name, elapsed, &opts, &st));
+            print!("{}{env_note}", crate::units_view::render(&report, view, &name, elapsed, &opts, &st));
             return exit_for_issues(fail);
         }
         let unchecked = crate::pretty::Unchecked { ids: &pending, refresh: refresh.as_ref(), judging: false };
@@ -147,7 +149,7 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             print!("{}", redraw(&before, &text, &report, &judging, &st));
             return exit_for_issues(fail);
         }
-        print!("{text}");
+        print!("{text}{env_note}");
         return exit_for_issues(fail);
     }
     let c = &report.components;

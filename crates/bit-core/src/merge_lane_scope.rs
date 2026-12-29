@@ -310,34 +310,12 @@ pub(crate) fn flattened_deps(repo: &Repository, v: &Version) -> Result<Vec<(Comp
         .collect())
 }
 
-/// legacy filterIdsFromPoolIdsByPattern: comma-separated patterns (a version ignored, `!` excludes) matched against
-/// `scope/name` (multimatch: each pattern's matches in the pool's order, then the next pattern's).
+/// legacy filterIdsFromPoolIdsByPattern (`crate::pattern`, without a workspace): comma-separated patterns (a version
+/// ignored, `!` excludes, `{a,b}` braces), each pattern's matches in the pool's order, then the next pattern's.
 fn filter_by_pattern(pattern: &str, ids: &[ComponentId]) -> Result<Vec<ComponentId>> {
-    let mut patterns: Vec<String> = pattern.split(',').map(|p| p.trim().to_string()).collect();
-    if patterns.iter().all(|p| p.starts_with('!')) {
-        patterns.insert(0, "**".into());
-    }
-    let matcher = |p: &str| -> Option<globset::GlobMatcher> { globset::GlobBuilder::new(p).literal_separator(true).build().ok().map(|g| g.compile_matcher()) };
-    let mut out: Vec<ComponentId> = Vec::new();
-    for p in &patterns {
-        let p = p.split('@').next().unwrap_or_default();
-        let (negated, p) = match p.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, p),
-        };
-        let Some(m) = matcher(p) else { continue };
-        if negated {
-            out.retain(|id| !m.is_match(id.to_string()));
-        } else {
-            for id in ids.iter().filter(|id| m.is_match(id.to_string())) {
-                if !out.contains(id) {
-                    out.push(id.clone());
-                }
-            }
-        }
-    }
+    let out = crate::pattern::Pattern::parse(pattern).filter(ids)?;
     if out.is_empty() {
-        bail!("unable to find any component matching the \"{pattern}\" pattern");
+        return Err(crate::pattern::no_match(pattern));
     }
     Ok(out)
 }
@@ -1719,6 +1697,8 @@ mod tests {
         assert_eq!(names(filter_by_pattern("t/c, s/a@abc", &ids).unwrap()), ["t/c", "s/a"]);
         assert_eq!(names(filter_by_pattern("s/**", &ids).unwrap()), ["s/a", "s/ui/b"]);
         assert_eq!(names(filter_by_pattern("!s/a", &ids).unwrap()), ["s/ui/b", "t/c"]);
+        // braces keep their commas
+        assert_eq!(names(filter_by_pattern("s/{a,ui/b}, !s/ui/**", &ids).unwrap()), ["s/a"]);
         assert!(filter_by_pattern("x/y", &ids).unwrap_err().to_string().contains("unable to find any component matching the \"x/y\" pattern"));
     }
 }

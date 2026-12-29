@@ -95,8 +95,8 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
         }
     }
     let files: Vec<String> = given.iter().map(|(_, rel, _)| rel.clone()).collect();
-    // component patterns: comma-separated lists too (`"a, b"`), like the other commands
-    let patterns: Vec<String> = pattern_args.iter().flat_map(|a| a.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>()).collect();
+    // component patterns: comma-separated lists too (`"a, b"`, `"**, !x"`), like the other commands
+    let patterns: Vec<String> = pattern_args.iter().map(|a| a.trim().to_string()).filter(|p| !p.is_empty()).collect();
     let changed = patterns.is_empty() && files.is_empty() && !unmodified;
     let repo = Repository::open(&ws.scope_path).ok();
     let report = crate::status::status(ws)?;
@@ -105,8 +105,12 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     let ctx = crate::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, config.as_ref());
     let matches = |id: &ComponentId| {
         // with spec files given, every component is a candidate and only those files run
-        patterns.is_empty() || patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p)
+        patterns.is_empty() || patterns.iter().any(|p| crate::models::matches_pattern(id, p))
     };
+    // (legacy idsByPattern: a pattern matching no workspace component is an error, not "nothing to test")
+    if !patterns.is_empty() && !report.components.iter().any(|st| matches(&st.id)) {
+        return Err(crate::pattern::no_match(&patterns.join(", ")));
+    }
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut selected: Vec<ComponentId> = Vec::new();
     // by default the new and modified components and their workspace dependents, transitively (legacy's
@@ -169,7 +173,9 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
             // a `components` glob's - which runs with its own component)
             .filter(|f| entry.root_dir() != "." || !root_dirs.iter().any(|d| d != "." && f.starts_with(&format!("{d}/"))))
             .collect();
-        // a file given by path must be one of its component's spec files (legacy getComponentsByTestFiles)
+        // (those its own test runner runs: a Python project's, not a nested project's, under its `testpaths`)
+        // a file given by path must be one of its component's spec files (legacy getComponentsByTestFiles) - any
+        // of them: one its runner leaves out by itself (outside its testpaths) runs when asked for, as pytest runs it
         for (arg, rel, _) in given.iter().filter(|(_, _, owner)| owner == entry.root_dir()) {
             let in_comp = if entry.root_dir() == "." { rel.as_str() } else { &rel[prefix.len()..] };
             if !all_specs.iter().any(|s| s == in_comp) {
@@ -181,7 +187,19 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
                 bail!("the file \"{arg}\" is not a recognized test file. {suggestion}");
             }
         }
-        let specs: Vec<String> = all_specs.into_iter().map(|f| format!("{prefix}{f}")).filter(|f| files.is_empty() || files.contains(f)).collect();
+        let all_specs = match core {
+            Some(e) if files.is_empty() => {
+                let (selected, note) = e.select_tests(&dir, all_specs, &st.id.to_string());
+                if let Some(n) = note {
+                    eprintln!(" ℹ {n}");
+                }
+                selected
+            }
+            _ => all_specs,
+        };
+        // (the workspace root's component: its files' paths are the workspace's)
+        let in_ws = |f: String| if entry.root_dir() == "." { f } else { format!("{prefix}{f}") };
+        let specs: Vec<String> = all_specs.into_iter().map(in_ws).filter(|f| files.is_empty() || files.contains(f)).collect();
         if specs.is_empty() {
             continue;
         }
@@ -312,7 +330,7 @@ fn run_tester(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<O
     let status = match &group.runner {
         Runner::CoreEnv(t) => {
             let components: Vec<(String, Vec<String>)> = group.components.iter().map(|c| (c.root_dir.clone(), c.specs.clone())).collect();
-            return crate::core_envs::of(*t).test(ws, &components).map(|ok| Some(if ok { 0 } else { 1 }));
+            return crate::core_envs::of(*t).test(ws, &components, false).map(|r| Some(if r.passed { 0 } else { 1 }));
         }
         Runner::Vitest { bin, config } => {
             // Bit's VitestTester config (globals, jsdom, …) merged with the env's, like legacy
@@ -549,7 +567,7 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
 }
 
 /// An XML attribute value, escaped as xmlbuilder escapes it.
-fn xml_attr(s: &str) -> String {
+pub(crate) fn xml_attr(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\t', "&#x9;").replace('\n', "&#xA;").replace('\r', "&#xD;")
 }
 
