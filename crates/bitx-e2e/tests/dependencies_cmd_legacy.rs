@@ -15,7 +15,7 @@
 //! - `adding another dep as a devDep › ejecting config and changing a dependency`: kept, but `eject-conf` is
 //!   missing in bitx (ignored).
 
-mod common;
+use crate::common;
 
 use common::*;
 

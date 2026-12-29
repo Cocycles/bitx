@@ -12,7 +12,7 @@
 //! `--fork-lane-new-scope` (bitx lacks it on `lane create`; forking from main it changes nothing), pinned by
 //! `lane_create_accepts_fork_lane_new_scope`. Lane merges pass `-x` (no dependency installation).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

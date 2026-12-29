@@ -34,7 +34,7 @@
 //! - scenario 21 (install errors clearly when a workspace component depends on an unpublished updateDependent): needs
 //!   legacy's npm CI registry (Verdaccio) for the unpublished package to 404 (2 its).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

@@ -18,7 +18,7 @@ pub fn scope_owner(scope: &str) -> String {
 /// Whether bit.cloud may be asked: always, but with `BITX_BIT_CLOUD=off` only a local stand-in of its API
 /// (loopback, for tests).
 pub fn bit_cloud_allowed() -> bool {
-    if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
+    if crate::remote::bit_cloud_off() {
         return crate::ripple::is_loopback(&crate::remote::GlobalConfig::load().symphony_url());
     }
     true

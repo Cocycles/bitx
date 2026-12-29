@@ -6,7 +6,7 @@
 //! but the build's (`buildStatus`, the builder's data), the date, `bitVersion` (bitx's marker), the batch id (random)
 //! and the new version's own hash in its edges.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

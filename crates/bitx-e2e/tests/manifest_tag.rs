@@ -4,7 +4,7 @@
 //! package's declaration files declare - none of them blocks. A folder whose only file is package.json isn't a
 //! package to version.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::json;

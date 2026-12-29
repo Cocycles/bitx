@@ -4,8 +4,8 @@
 //! `import --silent`. Each JSON assertion follows the caller's parsing code (quoted at the case); where the caller
 //! treats any stderr as a failure (`if (output?.stdErr || !output?.stdOut)`), stderr is asserted empty.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::{exported_main, fresh};
@@ -354,6 +354,25 @@ fn insights_find_circular_dependencies() {
     assert_eq!(v[0]["message"], "Found 1 cycle.");
     let text = h.bit("insights");
     assert!(text.contains("Found 1 cycle.") && text.contains(" → "), "{text}");
+    // `deps circular` (legacy DependenciesCircularCmd), which status points to: the same cycles
+    let (deps, _) = stdout_json(&h, "deps circular --json");
+    assert_eq!(deps, json!(cycles), "{deps}");
+    // (legacy's renderCycles: the shared scope and version in the header, the loop drawn)
+    let text = h.bit("deps circular");
+    assert!(text.contains("Cycle - 2 components   (scope: my-scope)") && (text.contains("comp1  ───>  comp2  ───┘") || text.contains("comp2  ───>  comp1  ───┘")), "{text}");
+    // status names the issue and the command, which exists
+    let st = h.bit("status");
+    assert!(st.contains("circular dependencies") && st.contains("deps circular"), "{st}");
+    assert!(!st.contains("\n       issue "), "{st}");
+}
+
+/// `deps circular` with no cycles says so
+#[test]
+fn deps_circular_without_cycles() {
+    let h = tagged_pair();
+    assert!(h.bit("deps circular").contains("No circular dependencies found"));
+    let (v, _) = stdout_json(&h, "deps circular --json");
+    assert_eq!(v, json!([]));
 }
 
 // ---- lane merge --build ----

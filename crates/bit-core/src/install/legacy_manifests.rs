@@ -153,11 +153,7 @@ fn spread(first: &Map<String, Value>, second: &Map<String, Value>) -> Map<String
 
 /// legacy snapToSemver: a snap's hash as `0.0.0-<hash>`
 fn snap_to_semver(v: &str) -> String {
-    if crate::hash::is_hash(v) {
-        format!("0.0.0-{v}")
-    } else {
-        v.to_string()
-    }
+    super::package_version(v).into_owned()
 }
 
 /// `+`, `+^`, `+~`: "the version the workspace has"
@@ -335,6 +331,7 @@ pub(crate) fn root_range(ranges: &[&str]) -> String {
 /// versions only, those other than the most common; ranges only, those outside the intersection the root takes; both,
 /// the same (the most common version can't outcount the intersection, which counts it too). pnpm then links into the component's node_modules the kept ones
 /// whose version differs from the root's (dedupeDirectDeps).
+#[cfg(test)]
 pub(crate) fn kept_in_component(items: &[(&str, &str)]) -> Vec<bool> {
     let ranges: Vec<&str> = items.iter().map(|(r, _)| *r).collect();
     if items.len() <= 1 || ranges.iter().all(|r| *r == ranges[0]) {
@@ -664,6 +661,13 @@ mod tests {
         // (ranges and a version they allow: their intersection, the version)
         assert_eq!(root_range(&["^1.0.0", "^1.0.0", "^1.0.0", "1.2.0"]), "1.2.0");
         assert_eq!(root_range(&["^7.0.0"]), "^7.0.0");
+        // exact versions outvoted by ranges agreeing on another: 6.0.0 ×3 and ^6.0.0 against 5.9.5, ^5.9.5 ×2 and
+        // ~5.9.5 - four each, and the 5.9.5 intersection outcounts the most common version (6.0.0, three)
+        let mix = ["6.0.0", "6.0.0", "6.0.0", "^6.0.0", "5.9.5", "^5.9.5", "^5.9.5", "~5.9.5"];
+        assert_eq!(root_range(&mix), "5.9.5");
+        let mut reversed = mix;
+        reversed.reverse();
+        assert_eq!(root_range(&reversed), "5.9.5");
     }
 
     #[test]

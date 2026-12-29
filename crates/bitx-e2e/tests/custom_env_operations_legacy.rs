@@ -25,7 +25,7 @@
 //!   legacy's aspect loading): bitx loads no env as an aspect and passes it, so it runs here.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

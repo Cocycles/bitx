@@ -7,7 +7,7 @@
 //! plus the value read back; `config get` of a key that isn't set prints nothing and exits 0 in legacy
 //! (`ConfigGet.report` returns `value || ''`), so legacy's suite runs it with `runCmd` (which throws on failure).
 
-mod common;
+use crate::common;
 
 use common::*;
 

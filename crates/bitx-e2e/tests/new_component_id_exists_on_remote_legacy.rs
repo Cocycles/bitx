@@ -6,7 +6,7 @@
 //! / `bit rename` matched as `bit(x) import` / `bit(x) rename`, the binary's name).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

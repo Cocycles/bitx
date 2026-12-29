@@ -6,7 +6,7 @@
 //! bitx has no `pattern` command yet ("bitx doesn't have \"pattern\" yet"), so every case is kept with
 //! `#[ignore = "bitx missing: pattern"]`.
 
-mod common;
+use crate::common;
 
 use common::*;
 

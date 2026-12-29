@@ -137,6 +137,11 @@ impl Credential {
     }
 }
 
+/// The key bitx's own routing `.npmrc` sets (ui/runtime.rs `route_to_bit_cloud`: a runtime project installed from
+/// bit.cloud's registry over a company registry). npm and pnpm ignore it; here it keeps a user's unscoped credentials
+/// off bit.cloud's registry ([`NpmConfig::rescope_unscoped_credentials`]).
+pub const BIT_CLOUD_ROUTE_KEY: &str = "bitx-bit-cloud-route";
+
 const AUTH_KEYS: [&str; 4] = ["_authToken", "_auth", "username", "_password"];
 
 impl NpmConfig {
@@ -218,13 +223,32 @@ impl NpmConfig {
     /// The credentials npm sends with a request to `url`: those of the longest `//host/path` prefix of it that has
     /// any (npm-registry-fetch's `regKeyFromURI`), else - a request to the host of `registry`, a tarball an
     /// Artifactory serves somewhere else on its host - the registry's.
+    /// A URL that could name another host than it seems to (userinfo, a backslash: `https://registry@evil.com/`,
+    /// `https://evil.com\@registry/`) gets none, unless its authority is exactly the registry's own (a registry
+    /// configured with `user:pass@` in its URL); the registry's own credentials go only to the same scheme, host and
+    /// port.
     pub fn credential_for(&self, url: &str, registry: Option<&str>) -> Option<Credential> {
+        let own_authority = registry.is_some_and(|r| authority(r).is_some() && authority(r) == authority(url));
+        if !own_authority && credential_origin(url).is_none() {
+            return None;
+        }
         if let Some(c) = self.credential_by_prefix(url) {
             return Some(c);
         }
         let registry = registry?;
-        if registry != url && host_of(registry).is_some() && host_of(registry) == host_of(url) {
-            return self.credential_by_prefix(&format!("{}/", registry.trim_end_matches('/')));
+        // (a registry configured as `https://user:pass@host/`: compared, and its credentials looked up, without them)
+        let bare = without_userinfo(registry);
+        // (a URL that passed the check above: plain, or with exactly the registry's userinfo)
+        let own_origin = same_origin(&bare, &without_userinfo(url));
+        if registry != url && own_origin {
+            if let Some(c) = self.credential_by_prefix(&format!("{}/", bare.trim_end_matches('/'))) {
+                return Some(c);
+            }
+        }
+        // its `user:pass@` is the registry's Basic credential, for its own scheme, host and port (pnpm's auth header
+        // reads it off the URL; a tarball the registry's packument names on its host carries none)
+        if own_origin {
+            return userinfo_basic(registry).map(Credential::Basic);
         }
         None
     }
@@ -283,15 +307,25 @@ impl NpmConfig {
     }
 
     /// Unscoped credentials (`_authToken=…`, `_auth=…`, `username`/`_password`) belong to a registry: the one the same
-    /// source sets, else the default registry in effect (pnpm pins them so; npm 9+ refuses them).
+    /// source sets, else the default registry in effect (pnpm pins them so; npm 9+ refuses them) - unless that default
+    /// is set by bitx's own routing `.npmrc` ([`BIT_CLOUD_ROUTE_KEY`]: Bit's runtime, the default preview and the core
+    /// templates installed from bit.cloud's registry - or a self-hosted Bit's - over a company registry). Those were
+    /// set for the company registry, not for the routed one: they stay unpinned, sent nowhere (and go to the company
+    /// registry when the install falls back to it, without the routing file). The marker alone decides: whatever
+    /// registry the route names, an unscoped credential never follows it.
     fn rescope_unscoped_credentials(&mut self) {
         let default = self.registry().map(|(r, _)| r).unwrap_or_else(super::registry::npm_registry);
+        let routed = self.layers.iter().find(|l| l.get("registry").is_some_and(is_url)).is_some_and(|l| l.get(BIT_CLOUD_ROUTE_KEY).is_some());
         for l in &mut self.layers {
             let unscoped: Vec<&str> = AUTH_KEYS.iter().copied().filter(|k| l.values.contains_key(*k)).collect();
             if unscoped.is_empty() {
                 continue;
             }
-            let registry = l.get("registry").filter(|r| is_url(r)).map(|r| r.trim_end_matches('/').to_string()).unwrap_or_else(|| default.clone());
+            let registry = match l.get("registry").filter(|r| is_url(r)) {
+                Some(r) => r.trim_end_matches('/').to_string(),
+                None if routed => continue,
+                None => default.clone(),
+            };
             let Some(nerf) = nerf_dart(&format!("{registry}/")) else { continue };
             for k in unscoped {
                 let scoped = format!("{nerf}:{k}");
@@ -329,6 +363,86 @@ pub fn split_url(url: &str) -> Option<(&str, String, String)> {
     (!host.is_empty()).then_some((scheme, host, path))
 }
 
+/// `url` without the `user:pass@` of its authority.
+pub fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{}", &rest[end..]),
+        None => url.to_string(),
+    }
+}
+
+/// The base64 `user:password` of a URL's userinfo (percent-decoded, as a URL parser gives them), when it has one.
+fn userinfo_basic(url: &str) -> Option<String> {
+    let a = authority(url)?;
+    let (info, _) = a.rsplit_once('@')?;
+    let (user, pass) = info.split_once(':').unwrap_or((info, ""));
+    let decode = |v: &str| -> String {
+        let b = v.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(x) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
+                    out.push(x);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    (!user.is_empty() || !pass.is_empty()).then(|| base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", decode(user), decode(pass))))
+}
+
+/// A URL's raw authority (`user:pass@host:port` as written), when it has one.
+fn authority(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&rest[..end]).filter(|a| !a.is_empty())
+}
+
+/// A URL's scheme (lowercase) and `host[:port]` (as [`split_url`]), for deciding where credentials may go: None for
+/// anything but plain `http(s)://host[:port]` - userinfo (`https://registry@evil.com/` is evil.com's), a backslash
+/// (`https://evil.com\@registry/`: a URL parser that reads it as `/` asks evil.com), whitespace or control
+/// characters anywhere, or an empty host.
+pub fn credential_origin(url: &str) -> Option<(String, String)> {
+    if url.chars().any(|c| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, _) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let a = authority(url)?;
+    if a.contains('@') || a.starts_with(':') || a.ends_with(':') {
+        return None;
+    }
+    let (_, host, _) = split_url(url)?;
+    Some((scheme, host))
+}
+
+/// Same scheme, host and port (default ports as their scheme's), each a plain URL ([`credential_origin`]).
+pub fn same_origin(a: &str, b: &str) -> bool {
+    matches!((credential_origin(a), credential_origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// `url` is at or under `base` (a registry, a server's URL): the same origin ([`same_origin`]), and its path `base`'s
+/// path or below it at a `/` boundary (`/npm` holds `/npm` and `/npm/x`, not `/npm-evil`).
+pub fn under(url: &str, base: &str) -> bool {
+    if !same_origin(url, base) {
+        return false;
+    }
+    let path = |u: &str| split_url(u).map(|(_, _, p)| p).unwrap_or_default();
+    let (p, b) = (path(url), path(base));
+    let b = b.trim_end_matches('/');
+    b.is_empty() || p == b || p.starts_with(&format!("{b}/"))
+}
+
 /// A URL's `host[:port]` (as [`split_url`]).
 pub fn host_of(url: &str) -> Option<String> {
     split_url(url).map(|(_, h, _)| h)
@@ -343,12 +457,7 @@ pub fn nerf_dart(url: &str) -> Option<String> {
 
 /// A URL with any `user:password@` replaced, for messages.
 pub fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
-    let end = rest.find('/').unwrap_or(rest.len());
-    match rest[..end].rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://***@{host}{}", &rest[end..]),
-        None => url.to_string(),
-    }
+    crate::diag::redact::url_credentials(url)
 }
 
 /// npm's directory (its builtin config is `npmrc` there): from the `npm` on PATH (`…/lib/node_modules/npm/bin/npm-cli.js`
@@ -704,6 +813,39 @@ mod tests {
         let c = NpmConfig::from_inputs(&ws, &inputs(&root, &[]));
         assert_eq!(c.credential_for(&format!("{reg}/x"), Some(reg)), Some(Credential::Basic("dXNlcjpwYXNz".into())));
         assert_eq!(c.credential_for("https://registry.npmjs.org/x", None), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A company registry set in the global config, bit.cloud's set over it by bitx's routing `.npmrc` in the
+    /// project: the user's unscoped token, beside no registry, is the company's - never bit.cloud's. bit.cloud's set
+    /// by the user's own files: the token goes there, as pnpm pins it.
+    #[test]
+    fn unscoped_credentials_never_go_to_bit_cloud_through_bitxs_route() {
+        let root = scratch();
+        let ws = root.join("ws");
+        let bit = super::super::registry::BIT_REGISTRY;
+        let art = "https://art.example.com/api/npm/npm";
+        write(&root.join("global/npmrc"), &format!("registry={art}/\n"));
+        write(&root.join("home/.npmrc"), "_authToken=company-secret\n");
+        write(&ws.join(".npmrc"), &format!("{BIT_CLOUD_ROUTE_KEY}=true\nregistry={bit}/\n"));
+        let env = [("NPM_CONFIG_GLOBALCONFIG", root.join("global/npmrc").display().to_string())];
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
+        assert_eq!(c.credential_for(&format!("{bit}/x"), Some(bit)), None);
+        assert_eq!(c.credential_for(&format!("{art}/x"), Some(art)), None);
+        // a route to a self-hosted Bit's registry: the same (the marker decides, not the host)
+        let own = "https://node-registry.bit.example.com";
+        write(&ws.join(".npmrc"), &format!("{BIT_CLOUD_ROUTE_KEY}=true\nregistry={own}/\n"));
+        let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
+        assert_eq!(c.credential_for(&format!("{own}/x"), Some(own)), None);
+        // the user's own project .npmrc naming bit.cloud's registry: the token is pinned there, as before
+        write(&ws.join(".npmrc"), &format!("registry={bit}/\n"));
+        let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
+        assert_eq!(c.credential_for(&format!("{bit}/x"), Some(bit)), Some(Credential::Bearer("company-secret".into())));
+        // without a project .npmrc (the fallback): the company registry's
+        std::fs::remove_file(ws.join(".npmrc")).unwrap();
+        let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
+        assert_eq!(c.credential_for(&format!("{art}/x"), Some(art)), Some(Credential::Bearer("company-secret".into())));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -369,6 +369,22 @@ fn generation(suffix: &str) -> Vec<u64> {
     suffix.split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
 }
 
+/// `root` and every process descending from it, from (pid, parent pid) pairs.
+fn own_tree(root: u32, procs: &[(u32, u32)]) -> HashSet<u32> {
+    let mut tree: HashSet<u32> = HashSet::from([root]);
+    loop {
+        let before = tree.len();
+        for (pid, ppid) in procs {
+            if tree.contains(ppid) && *pid != 0 {
+                tree.insert(*pid);
+            }
+        }
+        if tree.len() == before {
+            return tree;
+        }
+    }
+}
+
 /// The running processes, as far as this machine tells: their command lines (`ps`), and the files they have open,
 /// their working directories and executables among them (`lsof`; on Linux without it, `/proc`).
 struct Users {
@@ -380,7 +396,25 @@ struct Users {
 impl Users {
     fn now() -> Self {
         let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let args = run("ps", &["-axo", "args="]).map(|t| t.lines().map(String::from).collect()).unwrap_or_default();
+        // (pid, parent, command line) of each process
+        let table: Vec<(u32, u32, String)> = run("ps", &["-axo", "pid=,ppid=,args="])
+            .map(|t| {
+                t.lines()
+                    .filter_map(|l| {
+                        let mut it = l.trim_start().splitn(2, char::is_whitespace);
+                        let pid = it.next()?.parse().ok()?;
+                        let rest = it.next()?.trim_start();
+                        let mut it = rest.splitn(2, char::is_whitespace);
+                        let ppid = it.next()?.parse().ok()?;
+                        Some((pid, ppid, it.next().unwrap_or("").trim_start().to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // this bitx and what it started (a child it's still waiting on, a tool its env host runs) don't hold anything
+        // against it: only other processes count
+        let own = own_tree(std::process::id(), &table.iter().map(|(p, pp, _)| (*p, *pp)).collect::<Vec<_>>());
+        let args = table.iter().filter(|(p, _, _)| !own.contains(p)).map(|(_, _, a)| a.clone()).collect();
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         // (lsof -F: a `p<pid>` line, then `n<name>` for each of that process's files)
         let mut open: Vec<(u32, PathBuf)> = run("lsof", &["-n", "-P", "-Fpn"])
@@ -407,6 +441,7 @@ impl Users {
                 open.extend(fs::read_dir(p.join("fd")).into_iter().flatten().flatten().filter_map(|f| fs::read_link(f.path()).ok()).map(|f| (pid, f)));
             }
         }
+        open.retain(|(pid, _)| !own.contains(pid));
         Users { args, open }
     }
 
@@ -482,6 +517,28 @@ fn prune_store_slice(v1: &Path, live: &HashSet<PathBuf>, opts: &PruneOptions, r:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_tree_is_its_root_and_every_descendant() {
+        let procs = [(10, 1), (11, 10), (12, 11), (13, 1), (14, 13)];
+        assert_eq!(own_tree(10, &procs), HashSet::from([10, 11, 12]));
+    }
+
+    /// bitx's own child (a `node --version`, a tool it runs) working in a runtime directory doesn't make the directory
+    /// in use: bitx would otherwise put off its own update.
+    #[cfg(unix)]
+    #[test]
+    fn this_processs_own_children_dont_hold_a_directory() {
+        let dir = std::env::temp_dir().join(format!("bitx-in-use-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new("sleep").arg("5").current_dir(&dir).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let found = in_use(&dir);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(found, None);
+    }
 
     /// `p` (a file or a directory) last modified `days` ago
     fn set_age(p: &Path, days: u64) {
@@ -735,8 +792,10 @@ mod tests {
             fs::create_dir_all(rt.join(n).join("node_modules")).unwrap();
         }
         let current = vec!["default-preview-1.0.10-2".to_string(), "generators-2.2.164".to_string()];
-        // a stand-in for an app running from it: a process whose working directory is in it
-        let mut user = std::process::Command::new("sleep").arg("60").current_dir(rt.join("default-preview-1.0.10/node_modules")).spawn().unwrap();
+        // a stand-in for an app running from it: a process whose working directory is in it - another process's, not
+        // this one's child (bitx's own children never count): started by a shell that leaves it behind
+        let out = std::process::Command::new("sh").args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]).current_dir(rt.join("default-preview-1.0.10/node_modules")).output().unwrap();
+        let user: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
         // (ps and lsof see it once it runs)
         std::thread::sleep(Duration::from_millis(300));
         assert!(remove_earlier_generations_in(&rt, "default-preview-1.0.10-2", &current).is_empty());
@@ -748,8 +807,11 @@ mod tests {
         assert!(rt.join("generators-2.2.163").exists());
         drop(lock);
 
-        user.kill().unwrap();
-        user.wait().unwrap();
+        unsafe {
+            libc::kill(user, libc::SIGKILL);
+        }
+        // (gone from ps and lsof)
+        std::thread::sleep(Duration::from_millis(300));
         let mut r = PruneReport::default();
         prune_runtime_once_released(&rt, &current, &PruneOptions { max_age: DAY, runtime_grace: Duration::ZERO, dry_run: false }, &mut r, &[&rt.join("generators-2.2.163")]);
         r.runtime_projects.sort();

@@ -6,7 +6,7 @@
 //! scope's URL from the case's scope URL cache, as bit.cloud's lookup would give it); the importer is `bitx scope
 //! serve` on a copy of the scope taken earlier, behind a front that maps the importer's paths to the scope's.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{Read, Write};

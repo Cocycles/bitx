@@ -132,6 +132,10 @@ fn graph(plan: &Plan) -> Graph {
     let meta = |id: &str, integrity: Option<&str>, entry: Option<&Value>, has_bin: bool| -> Value {
         // (in pnpm's key order)
         let mut m = json!({ "resolution": remote_resolution(id, integrity) });
+        // (a registry tarball not at the standard path: where it is, as pnpm records it)
+        if let Some(t) = entry.and_then(|e| e["tarball"].as_str()).filter(|_| m["resolution"]["tarball"].is_null()) {
+            m["resolution"]["tarball"] = t.into();
+        }
         // (a key that isn't `name@version` says its version: a tarball's, a repository's)
         if let Some(v) = entry.and_then(|e| e["version"].as_str()) {
             m["version"] = v.into();
@@ -842,6 +846,9 @@ pub fn read_packages(root: &Path) -> Option<Value> {
             None => snapshot_deps(&snap),
         };
         let mut e = json!({ "integrity": meta["resolution"]["integrity"], "deps": deps, "hasBin": meta["hasBin"].as_bool().unwrap_or(false) });
+        if let Some(t) = meta["resolution"]["tarball"].as_str().filter(|_| parse_node_id(&id).is_some_and(|(_, v)| !super::remote::is_remote_version(&v))) {
+            e["tarball"] = t.into();
+        }
         if !unknown_peers.contains(id.as_str()) {
             e["peers"] = meta["peerDependencies"].as_object().map(|m| Value::Object(m.clone())).unwrap_or_else(|| json!({}));
             let optional: Vec<&String> = meta["peerDependenciesMeta"].as_object().into_iter().flatten().filter(|(_, m)| m["optional"].as_bool() == Some(true)).map(|(n, _)| n).collect();
@@ -1049,8 +1056,10 @@ fn convert(src: &str) -> Option<Value> {
     let doc = lock_document(src)?;
     let mut resolved: BTreeMap<String, Value> = BTreeMap::new();
     // metadata: integrity, bin, platform (v9: `packages`; v6: the same entries carry dependencies too)
+    // (an injected workspace component, `pkg@file:<dir>`, is linked from the workspace: no package to resolve - and one
+    // that left the workspace is resolved from what its dependents declare, never from its directory)
     for (key, meta) in doc["packages"].as_hash().into_iter().flatten() {
-        let Some(id) = scalar(key).and_then(|k| node_id(&k)) else { continue };
+        let Some(id) = scalar(key).and_then(|k| node_id(&k)).filter(|id| parse_node_id(id).is_none_or(|(_, v)| !super::is_local_version(&v))) else { continue };
         let mut v = json!({ "deps": [], "hasBin": meta["hasBin"].as_bool().unwrap_or(false) });
         if let Some(i) = scalar(&meta["resolution"]["integrity"]) {
             v["integrity"] = i.into();
@@ -1274,6 +1283,37 @@ snapshots:
         // one document, or only pnpm's: that document
         assert!(lock_document(V9).unwrap()["importers"]["packages/ui"].as_hash().is_some());
         assert!(lock_document(PM_DOC).unwrap()["packages"]["pnpm@12.18.0"].as_hash().is_some());
+    }
+
+    /// A legacy lockfile's injected workspace component (`pkg@file:<dir>`) is no package to resolve: never seeded.
+    #[test]
+    fn injected_workspace_components_are_not_seeded() {
+        let src = "lockfileVersion: '9.0'
+importers:
+  node_modules/.bit_roots/acme.ws_environment_react-env:
+    dependencies:
+      '@acme/ws.templates.component':
+        specifier: workspace:*
+        version: file:ws/templates/component(react@19.0.0)
+  ws/templates/component:
+    dependencies:
+      react:
+        specifier: 19.0.0
+        version: 19.0.0
+packages:
+  '@acme/ws.templates.component@file:ws/templates/component':
+    resolution: {directory: ws/templates/component, type: directory}
+  react@19.0.0:
+    resolution: {integrity: sha512-r}
+snapshots:
+  '@acme/ws.templates.component@file:ws/templates/component(react@19.0.0)':
+    dependencies:
+      react: 19.0.0
+  react@19.0.0: {}
+";
+        let v = convert(src).unwrap();
+        assert_eq!(v["resolved"].as_object().unwrap().keys().collect::<Vec<_>>(), ["react@19.0.0"]);
+        assert_eq!(v["roots"], json!({ "react": "react@19.0.0" }));
     }
 
     #[test]

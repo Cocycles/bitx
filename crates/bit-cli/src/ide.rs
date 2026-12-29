@@ -205,6 +205,17 @@ pub(crate) fn run_json(args: &[&str]) -> Result<Value> {
     serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
 }
 
+/// [`run_json`] in read-only mode (`BITX_READ_ONLY=1`, crate::read_only): the command writes nothing in the workspace
+/// or its scope.
+fn run_json_read_only(args: &[&str]) -> Result<Value> {
+    let exe = std::env::current_exe()?;
+    let out = std::process::Command::new(exe).args(args).env("BITX_READ_ONLY", "1").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output()?;
+    if !out.status.success() {
+        bail!("{BIT} {} failed", args.join(" "));
+    }
+    serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
+}
+
 /// legacy's adjustCheckoutResultsToIde, from the .bitmap before and after: the components whose version changed
 /// succeeded, the others were skipped.
 fn checkout_results(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Value {
@@ -230,7 +241,8 @@ fn changed_ids(before: &BTreeMap<String, String>, after: &BTreeMap<String, Strin
 fn cli(cmd: &str, args: &[Value], options: &Map<String, Value>) -> Result<Value> {
     match cmd {
         "version" => Ok(json!({ "bit": bit_core::install::bit_runtime_version(), "bitx": env!("CARGO_PKG_VERSION") })),
-        "status" => run_json(&["status", "--json"]),
+        // (read-only: the IDE's status writes nothing - no bit.lock settle, no .bitmap sync)
+        "status" => run_json_read_only(&["status", "--json"]),
         "mini-status" => mini_status(arg_str(args, 0).as_deref()),
         "show" => run_json(&["show", &req_str(args, 0, "a component id")?, "--json"]),
         "log" => {
@@ -666,7 +678,8 @@ fn data_to_init_scm() -> Result<Value> {
 /// What the modified components' public API changes do, for the IDE to mark in the code: each change where it's
 /// declared now, the workspace components that use the component (transitively), and each place a direct dependent
 /// uses what changed in a way that breaks it or needs a look. `remote`: also bit.cloud's dependents (a network call).
-/// Paths are absolute, lines and columns 1-based.
+/// Paths are absolute, lines and columns 1-based. `notRead` (when there are any): the components whose API couldn't be read
+/// (their reader stopped), id → why - not compared, so not among the changes.
 ///
 /// What the changes are measured from, as `bitx impact`: `base` (a git revision) when given; else, in a workspace whose
 /// packages were never versioned, where the branch left the default branch; else each component's last version. A
@@ -693,6 +706,8 @@ fn api_impact(options: &Value) -> Result<Value> {
         None => crate::component_cmds::default_base(&ws),
     };
     // the changes, and the exports TypeScript couldn't compare (types left to inference: a change behind them can't be seen)
+    // (and the components whose API wasn't read - their reader stopped: not compared, id → why)
+    let mut not_read: BTreeMap<String, String> = BTreeMap::new();
     let (st, mut api, not_compared): (bit_core::status::StatusReport, BTreeMap<ComponentId, Vec<bit_core::api::ApiChange>>, BTreeMap<String, Vec<String>>) = match &base {
         Some((commit, _)) => {
             // the comparison with the revision and the status don't need each other: side by side
@@ -704,6 +719,7 @@ fn api_impact(options: &Value) -> Result<Value> {
             let since = since?;
             let ids: HashMap<String, &ComponentId> = by_id.keys().map(|id| (id.to_string(), id)).collect();
             let api = since.api_changes.into_iter().filter_map(|(id, c)| ids.get(&id).map(|i| ((*i).clone(), c))).collect();
+            not_read = since.types.partial.iter().filter(|(_, why)| why.starts_with(bit_core::api_python::NOT_READ)).map(|(id, why)| (id.clone(), why.clone())).collect();
             (st??, api, since.types.uncompared)
         }
         None => {
@@ -715,10 +731,15 @@ fn api_impact(options: &Value) -> Result<Value> {
     api.retain(|_, c| !c.is_empty());
     let base_label = base.as_ref().map(|(_, label)| label.clone());
     if api.is_empty() {
-        return Ok(json!({ "components": [], "base": base_label }));
+        let mut out = json!({ "components": [], "base": base_label });
+        if !not_read.is_empty() {
+            out["notRead"] = json!(not_read);
+        }
+        return Ok(out);
     }
     let seeds: Vec<ComponentId> = api.keys().cloned().collect();
-    // dependent → the changed components it reaches; and each changed component's direct users (they import it:
+    // dependent → the changed components it reaches (components pending import included: an impact view, as
+    // `impact` counts them); and each changed component's direct users (they import it:
     // the ones whose code can use what changed)
     let dependents = bit_core::impact::workspace_dependents(&st, &seeds);
     let mut direct: BTreeMap<ComponentId, Vec<ComponentId>> = BTreeMap::new();
@@ -749,7 +770,7 @@ fn api_impact(options: &Value) -> Result<Value> {
     for dependent in scanned {
         let Some(de) = by_id.get(dependent) else { continue };
         let ddir = comp_dir(&ws, de);
-        for u in bit_core::consumers::check_dir(&ddir, &dependent.to_string(), &targets).uses {
+        for u in bit_core::consumers::check_dir(&ddir, &dependent.to_string(), &targets).uses.into_iter().filter(|u| u.verdict != bit_core::consumers::SAFE) {
             let Some(id) = owner_of(&u.package) else { continue };
             uses.entry(id).or_default().push(json!({ "dependent": dependent.to_string(), "file": path_str(&ddir.join(&u.file)), "line": u.line, "export": u.export, "verdict": u.verdict, "note": u.note }));
         }
@@ -807,6 +828,9 @@ fn api_impact(options: &Value) -> Result<Value> {
         }
     }
     let mut out = json!({ "components": components, "base": base_label, "packages": packages });
+    if !not_read.is_empty() {
+        out["notRead"] = json!(not_read);
+    }
     match remote_impact {
         // the breakdown: your scope, the rest of your organization (by scope), other organizations
         Some(Ok(r)) => {
@@ -957,7 +981,7 @@ fn env_icon(dir: &Path, url: &str) -> Option<PathBuf> {
         return Some(path);
     }
     // (bounded: a stalled download leaves the icon out rather than holding the IDE's component list)
-    let agent: ureq::Agent = bit_core::platform::http_config().timeout_global(Some(std::time::Duration::from_secs(10))).build().into();
+    let agent: bit_core::platform::HttpAgent = bit_core::platform::http_agent("ide", |c| c.timeout_global(Some(std::time::Duration::from_secs(10))));
     let svg = agent.get(url).call().ok()?.into_body().read_to_string().ok()?;
     std::fs::create_dir_all(dir).ok()?;
     std::fs::write(&path, svg).ok()?;

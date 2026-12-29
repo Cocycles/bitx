@@ -10,8 +10,8 @@
 //! `bit cat-lane lane-a --scope <remote scope dir>` (bitx's cat-lane doesn't run inside a bare scope). The last
 //! describe's workspace has only the remote-scope remote (scope-b is disconnected from it).
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

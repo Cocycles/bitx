@@ -8,7 +8,7 @@
 //! - `populateComponents(3)`: comp1 -> comp2 -> comp3 by package name, added, linked and compiled.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

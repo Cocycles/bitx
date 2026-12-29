@@ -6,7 +6,7 @@
 //! to its `.ts` source; comp2 is on lib-env, whose compile copies its files and checks nothing. A type error in
 //! comp2's source is comp1's compile failure - lib-env's own compile never reports it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;
@@ -140,7 +140,8 @@ fn a_type_error_another_envs_compile_doesnt_check_fails_the_build_run_after_run(
     h.write("comp2/index.js", "// TYPE_ERROR\nmodule.exports = () => 'comp2';\n");
     let first = build(&h, &[]);
     assert_failed(&first, "error TS2322: Type 'string' is not assignable to type 'number'.");
-    assert!(first.out.contains("comp2/index.js(1,1)"), "the diagnostic names comp2's file:\n{}", first.out);
+    // (the env joins the capsule's path with node's `path`: `\` on Windows)
+    assert!(first.out.contains("comp2/index.js(1,1)") || first.out.contains("comp2\\index.js(1,1)"), "the diagnostic names comp2's file:\n{}", first.out);
     // a failed run leaves nothing a later one replays as a success
     let second = build(&h, &[]);
     assert_failed(&second, "error TS2322");
@@ -208,9 +209,123 @@ fn ci_verify_and_ci_pr_build_fail_on_the_compile_failure_and_export_nothing() {
     let verify = h.run("ci verify");
     assert!(!verify.ok, "ci verify passed:\n{}", verify.out);
     assert!(verify.out.contains("error TS2322"), "{}", verify.out);
+    // the error names the workspace's file, not the build's capsule
+    assert!(verify.out.contains("comp2/index.js(1,1): error TS2322"), "{}", verify.out);
+    assert!(!verify.out.lines().any(|l| l.contains("/capsules/") && l.contains("error TS2322")), "{}", verify.out);
 
     let r = h.run("ci pr --build");
     assert!(!r.ok, "ci pr --build passed:\n{}", r.out);
     assert!(r.out.contains("Failed task 1: \"teambit.compilation/compiler:TypeCheckCompile\"") && r.out.contains("error TS2322"), "{}", r.out);
     assert!(remote_lanes(&h).is_empty(), "nothing exported");
+}
+
+// ---------------------------------------------------------------- ci verify runs the tester inside the build
+
+/// gated-env: a compile that fails every component, the tester (depending on the compile, as an env's tester does)
+/// and a task after it that throws when it runs - as a linter whose plugin the failed setup left out. Legacy's
+/// pipeline skips every task after a failure once a task depending on the failed one comes up: the tester.
+const GATED_ENV: &str = r#"const fs = require('fs');
+const path = require('path');
+const says = (c: any, what: string) => fs.existsSync(path.join(c.path, 'index.js')) && fs.readFileSync(path.join(c.path, 'index.js'), 'utf8').includes(what);
+
+class FailingCompile {
+  readonly aspectId = 'teambit.compilation/compiler';
+  readonly name = 'FailingCompile';
+  readonly description = 'fails a component whose source says COMPILE_FAILS';
+  async execute(context: any) {
+    return { componentsResults: context.capsuleNetwork.seedersCapsules.map((c: any) => ({ component: c.component, errors: says(c, 'COMPILE_FAILS') ? [new Error('GATED_COMPILE_FAILED')] : [] })) };
+  }
+}
+
+class GateTest {
+  readonly aspectId = 'teambit.defender/tester';
+  readonly name = 'GateTest';
+  readonly description = 'fails a test (as Jest reports one) of a component whose source says TEST_FAILS';
+  readonly dependencies = ['teambit.compilation/compiler'];
+  async execute(context: any) {
+    return { componentsResults: context.capsuleNetwork.seedersCapsules.map((c: any) => ({ component: c.component, errors: says(c, 'TEST_FAILS') ? [new Error('  ● comp1 › GATED_TEST_FAILED\n\n    expect(received).toBe(expected)\n\n    Expected: 2\n    Received: 1\n')] : [] })) };
+  }
+}
+
+class ThrowingLint {
+  readonly aspectId = 'teambit.defender/linter';
+  readonly name = 'ThrowingLint';
+  readonly description = 'throws when it runs after a failed compile';
+  async execute(context: any) {
+    if (context.capsuleNetwork.seedersCapsules.some((c: any) => says(c, 'COMPILE_FAILS'))) throw new Error('GATED_LINT_THREW');
+    return { componentsResults: context.capsuleNetwork.seedersCapsules.map((c: any) => ({ component: c.component })) };
+  }
+}
+
+export class GatedEnv {
+  name = 'gated-env';
+  build() {
+    return { compute: () => [new FailingCompile(), new GateTest(), new ThrowingLint()] };
+  }
+}
+
+export default new GatedEnv();
+"#;
+
+/// A workspace with gated-env (compiled, installed) and comp1 on it.
+fn gated_ws() -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("gated-env/gated-env.bit-env.ts", GATED_ENV);
+    h.write("gated-env/index.ts", "export { GatedEnv } from './gated-env.bit-env';\n");
+    h.bit("add gated-env");
+    h.bit("env set gated-env teambit.envs/env");
+    h.populate_in(R, 1);
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set comp1 {R}/gated-env"));
+    h.bit("install");
+    h
+}
+
+/// `ci verify` of a workspace whose env's compile fails: its build runs the tester task, as legacy's `ci verify`
+/// does, so the tasks after the failure are skipped (none throws) and the pipeline's summary counts them.
+#[test]
+fn ci_verify_runs_the_tester_in_the_build_so_a_failed_compile_skips_the_rest() {
+    let h = gated_ws();
+    h.write("comp1/index.js", "// COMPILE_FAILS\nmodule.exports = () => 'comp1';\n");
+    let r = h.run_with("ci verify", &[("BITX_BUILD_OUTPUT", "all")]);
+    assert!(!r.ok, "ci verify passed:\n{}", r.out);
+    assert!(r.out.contains("GATED_COMPILE_FAILED"), "the compile's error isn't reported:\n{}", r.out);
+    assert!(!r.out.contains("GATED_LINT_THREW") && !r.out.contains("the pipeline stopped"), "a task after the failed compile ran:\n{}", r.out);
+    assert!(r.out.contains("task \"teambit.defender/tester:GateTest\" has skipped due to \"teambit.compilation/compiler:FailingCompile\" failure"), "{}", r.out);
+    let summary = r.out.lines().find(|l| l.contains("Total ") && l.contains(" skipped.")).unwrap_or_else(|| panic!("no pipeline summary:\n{}", r.out));
+    assert!(summary.contains(" 1 failed. ") && !summary.contains(" 0 skipped."), "the summary doesn't count the skipped tasks: {summary}\n{}", r.out);
+}
+
+/// The same failed compile, every component's tests run by its own test script (their envs' testers leave them out): the tester is
+/// still skipped for the failed compile it depends on - said so - and so is every task after it (none throws).
+#[test]
+fn ci_verify_skips_a_script_tested_envs_tester_after_a_failed_compile() {
+    let h = gated_ws();
+    h.write("comp1/index.js", "// COMPILE_FAILS\nmodule.exports = () => 'comp1';\n");
+    h.write("comp1/index.spec.js", "it('runs', () => {});\n");
+    h.write("comp1/package.json", r#"{ "scripts": { "test": "node -e 0" } }"#);
+    // (the env component too: no other env's tester runs - one would mark the failed compile for the builder first,
+    // and the tasks after it would be skipped whatever gated-env's tester did)
+    h.write("gated-env/index.spec.js", "it('runs', () => {});\n");
+    h.write("gated-env/package.json", r#"{ "scripts": { "test": "node -e 0" } }"#);
+    let r = h.run_with("ci verify", &[("BITX_BUILD_OUTPUT", "all")]);
+    assert!(!r.ok, "ci verify passed:\n{}", r.out);
+    assert!(r.out.contains("GATED_COMPILE_FAILED"), "{}", r.out);
+    assert!(!r.out.contains("GATED_LINT_THREW") && !r.out.contains("the pipeline stopped"), "a task after the failed compile ran:\n{}", r.out);
+    assert!(r.out.contains("task \"teambit.defender/tester:GateTest\" has skipped due to \"teambit.compilation/compiler:FailingCompile\" failure"), "{}", r.out);
+    assert!(!r.out.contains("own test scripts run instead"), "the tester's skip isn't the failed compile's:\n{}", r.out);
+}
+
+/// A build failing on its tester task only: `ci verify` says the tests failed (the pull request's comment and the
+/// job summary show it), from the pipeline's results - the tests run once, in the build.
+#[test]
+fn ci_verify_reports_the_pipelines_test_failure() {
+    let h = gated_ws();
+    h.write("comp1/index.js", "// TEST_FAILS\nmodule.exports = () => 'comp1';\n");
+    let r = h.run_with("ci verify", &[("BITX_BUILD_OUTPUT", "all")]);
+    assert!(!r.ok, "ci verify passed:\n{}", r.out);
+    assert!(r.out.contains("GATED_TEST_FAILED"), "{}", r.out);
+    assert!(r.out.contains("error: tests failed: 1 failed test in fail-scope/gated-env"), "the failure doesn't say which tests failed:\n{}", r.out);
+    assert!(!r.out.contains("🧪"), "the tests ran again after the build:\n{}", r.out);
 }

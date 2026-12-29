@@ -105,6 +105,15 @@ pub struct BitMap {
     pub schema: String,
     pub lane: Option<Value>,
     pub entries: Vec<BitMapEntry>,
+    /// manifest mode: released deletions' records bit.lock keeps (path, record) - not components; a recovery puts the
+    /// package back at its path
+    pub released_deletions: Vec<(String, Value)>,
+    /// manifest mode: bit.lock entries whose directory another package holds now (path, entry) - kept as they are,
+    /// not components; a tag of the package there is refused while one is
+    pub displaced: Vec<(String, Value)>,
+    /// manifest mode: paths whose package has another name than bit.lock's entry there and the local scope can't tell
+    /// whether it's the same component (adopted; a tag refuses it until an import)
+    pub unsure_packages: Vec<String>,
 }
 
 impl BitMap {

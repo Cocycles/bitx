@@ -10,7 +10,7 @@
 //! - `loadBit` throwing `InvalidScopeName`: a workspace command (`bit status`) failing.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

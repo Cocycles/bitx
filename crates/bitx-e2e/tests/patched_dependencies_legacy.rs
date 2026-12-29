@@ -12,7 +12,7 @@
 //!   Node's lookup from `build/comp1` up (`build/comp1/node_modules`, then `build/node_modules`).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::PathBuf;

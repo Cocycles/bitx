@@ -180,6 +180,12 @@ pub fn python_kind(v: &toml::Value, rel: &str, importers: usize, importable: boo
     if importable && importers > 0 {
         return info(Some(LIBRARY), importers_reason(importers));
     }
+    // (a library that ships a command too - a web framework's, a test runner's - says what it is for importers: its
+    // classifiers publish its types or file it under libraries)
+    let library_classifier = v.get("project").and_then(|p| p.get("classifiers")).and_then(|c| c.as_array()).into_iter().flatten().filter_map(|c| c.as_str()).find(|c| *c == "Typing :: Typed" || c.starts_with("Topic :: Software Development :: Libraries"));
+    if let Some(c) = library_classifier.filter(|_| importable && scripts) {
+        return info(Some(LIBRARY), format!("an importable package (classifier {c}), with scripts"));
+    }
     if scripts {
         return info(Some(APP), "has scripts (project.scripts)".into());
     }
@@ -211,6 +217,11 @@ pub fn java_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
     if let Some((k, folder)) = folder_kind(rel) {
         return info(Some(k), format!("in {folder}"));
     }
+    // a main method in a module nothing imports: a program (`java -cp … Main`)
+    let main = crate::java::main_file(dir);
+    if main.starts_with("src/main/") && std::fs::read_to_string(dir.join(&main)).is_ok_and(|s| s.contains("static void main(") || s.contains("fun main(")) {
+        return info(Some(APP), format!("has a main method ({})", main.rsplit('/').next().unwrap_or(&main)));
+    }
     if dir.join("src/main").is_dir() {
         return info(Some(LIBRARY), "a library module (src/main)".into());
     }
@@ -235,6 +246,14 @@ pub struct Unit {
     pub api_bump: Option<&'static str>,
     /// a package name Bit Cloud's registry doesn't serve for this unit, and the registry its build publishes to
     pub custom_package: Option<crate::package_naming::CustomPackage>,
+    /// deleted from the repo (its directory gone, its last version exported): the next snap or tag records the
+    /// removal, and export marks it deleted in its scope
+    pub deleted: bool,
+    /// back in the repo while its version records its deletion: the next snap or tag recovers it
+    pub restored: bool,
+    /// not modified itself, but its dependencies (or its env's version) differ from its last tag: the next tag
+    /// releases it (legacy status lists it as modified)
+    pub dependencies_changed: bool,
 }
 
 /// The units view: every unit, and the git branch.
@@ -242,6 +261,8 @@ pub struct Unit {
 pub struct UnitsView {
     pub units: Vec<Unit>,
     pub branch: Option<String>,
+    /// bit.lock's packages not on disk for a reason git can't vouch for (path, id): kept, never treated as deleted
+    pub missing: Vec<(String, String)>,
 }
 
 /// One `git status` of the workspace: the branch, and the paths (relative to the workspace root) that differ from
@@ -325,13 +346,20 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                 });
                 let version = crate::workspace::manifest_version::read(&ws.root, e.root_dir());
                 let custom_package = custom.get(&id).cloned();
-                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package }
+                // (deleted: the version it had, as bit.lock recorded it)
+                let deleted = e.is_soft_removed();
+                let version = if deleted { Some(e.version().to_string()).filter(|v| !v.is_empty()) } else { version };
+                let restored = dir.is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
+                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package, deleted, restored, dependencies_changed: false }
             })
             .collect();
         let git = git.join().ok().flatten();
         let dirs: Vec<String> = units.iter().map(|u| u.path.clone()).collect();
         let mut git_dirty: HashSet<String> = HashSet::new();
-        for p in git.iter().flat_map(|g| g.1.iter()) {
+        // (bitx's own files - workspace.jsonc, bit.lock, its local scope in .bit, its caches in node_modules - aren't
+        // the root unit's: `bitx init`, a tag or a build writing them changes no unit)
+        let own = |p: &str| crate::workspace::files::WORKSPACE_OWN_FILES.contains(&p) || ["node_modules", ".bit"].iter().any(|d| p == format!("{d}/") || p.starts_with(&format!("{d}/")));
+        for p in git.iter().flat_map(|g| g.1.iter()).filter(|p| !own(p)) {
             if let Some(d) = owner(p, &dirs) {
                 git_dirty.insert(d.clone());
             }
@@ -343,14 +371,17 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
         for u in units.iter_mut() {
             // tagged by bitx: changed since that version (status compared the files); never tagged: since git's HEAD
             u.modified = match by_id.get(&u.id) {
+                _ if u.deleted || u.restored => false,
                 Some(s) if !s.is_new => s.has_own_changes(),
                 _ => git_dirty.contains(&u.path),
             };
+            u.dependencies_changed = !u.modified && !u.deleted && !u.restored && by_id.get(&u.id).is_some_and(|s| !s.is_new && s.is_dependency_update_only());
             u.api_bump = report.api.as_ref().and_then(|a| a.get(&u.id)).filter(|_| u.modified).map(|c| crate::api::bump(c));
         }
         units.sort_by(|a, b| a.id.to_string().cmp(&b.id.to_string()));
         crate::progress::log(&format!("status: {} units at {} ms", units.len(), t0.elapsed().as_millis()));
-        Ok(UnitsView { units, branch: git.and_then(|g| g.0) })
+        let missing = crate::workspace::manifest::uncertain_gone(&ws.root, ws.config().ok().flatten().as_ref());
+        Ok(UnitsView { units, branch: git.and_then(|g| g.0), missing })
     })
 }
 
@@ -363,6 +394,18 @@ mod tests {
         let k = npm_kind(&pj, rel, importers);
         assert_eq!(k.manifest_type, "package");
         (k.kind, k.reason)
+    }
+
+    #[test]
+    fn a_typed_library_with_a_command_is_a_library() {
+        let kind = |src: &str, importable: bool| python_kind(&toml::from_str(src).unwrap(), ".", 0, importable).kind;
+        let typed = "[project]\nname = \"web\"\nclassifiers = [\"Typing :: Typed\"]\n\n[project.scripts]\nweb = \"web.cli:main\"\n";
+        assert_eq!(kind(typed, true), Some(LIBRARY));
+        let topic = "[project]\nname = \"web\"\nclassifiers = [\"Topic :: Software Development :: Libraries :: Python Modules\"]\n\n[project.scripts]\nweb = \"web.cli:main\"\n";
+        assert_eq!(kind(topic, true), Some(LIBRARY));
+        // a command with no such signal stays an app, and so does a typed script that isn't a package
+        assert_eq!(kind("[project]\nname = \"tool\"\n\n[project.scripts]\ntool = \"tool:main\"\n", true), Some(APP));
+        assert_eq!(kind(typed, false), Some(APP));
     }
 
     fn cargo(src: &str, rel: &str, importers: usize, lib: bool, bin: bool) -> KindInfo {

@@ -4,7 +4,7 @@
 //! repository turns the linking off altogether (`linkCoreAspects: false`; isBitRepoWorkspace when Bit runs from it).
 //! The other core aspects still come from the runtime: the envs require them.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

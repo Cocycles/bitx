@@ -12,7 +12,7 @@
 //!   remote is `my-org.remote`.
 //! - Wording-only assertions are rewritten as the behavior they report (versions in the local scope, files, .bitmap).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

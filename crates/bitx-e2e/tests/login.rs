@@ -6,7 +6,7 @@
 //! bit.cloud is never reached: `symphony_url` points at a closed port, so `whoami` falls back to the saved username,
 //! and the test plays the browser's redirect itself.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -83,6 +83,45 @@ fn refresh_token_logs_in_again_and_updates_npmrc() {
     let npmrc = std::fs::read_to_string(npmrc(&h)).unwrap();
     assert!(npmrc.contains(&format!("{NPMRC_KEY}=new-token")) && !npmrc.contains("stale-token"), "{npmrc}");
     assert!(npmrc.contains("registry=https://registry.npmjs.org/"), "other lines stay: {npmrc}");
+    // the token's files readable by the user alone: the config, and ~/.npmrc (written 0644 above) as npm writes it
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&config_json(&h)), 0o600);
+        assert_eq!(mode(&home.join(".npmrc")), 0o600);
+    }
+}
+
+#[cfg(unix)]
+fn mode(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).permissions().mode() & 0o777
+}
+
+fn config_json(h: &Helper) -> std::path::PathBuf {
+    h.root.join("home").join("Library").join("Caches").join("Bitx").join("config").join("config.json")
+}
+
+/// The token in bitx's config is readable by the user alone: the file 0600 in a 0700 directory - and a file an
+/// earlier bitx left 0644 is 0600 after the next write.
+#[test]
+#[cfg(unix)]
+fn the_saved_token_is_readable_by_the_user_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Helper::new();
+    let config = config_json(&h);
+    // (an earlier command may have made the directory: a new one is 0700)
+    let dir_existed = config.parent().unwrap().exists();
+    h.bit("config set user.token fake-token");
+    assert_eq!(mode(&config), 0o600);
+    if !dir_existed {
+        assert_eq!(mode(config.parent().unwrap()), 0o700);
+    }
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    h.bit("config set user.name someone");
+    assert_eq!(mode(&config), 0o600);
+    assert_eq!(h.bit("config get user.token").trim(), "fake-token", "the other keys stay");
+    h.bit("config del user.token");
+    assert_eq!(mode(&config), 0o600);
 }
 
 /// The legacy CLI's login is read as a fallback, and its files are never written: `bitx logout` logs out of it all

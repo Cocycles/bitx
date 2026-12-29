@@ -7,8 +7,8 @@
 //! - `create react button --env teambit.react/react` + `install` (public npm) as legacy's.
 
 #[allow(unused_imports)]
-mod common;
-mod harmony_helpers;
+use crate::common;
+use crate::harmony_helpers;
 
 use common::*;
 use harmony_helpers::*;

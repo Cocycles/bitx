@@ -5,7 +5,7 @@
 //! "should display a successful message" / "not unable to import" are asserted as the command succeeding and the
 //! component's local change kept; "show them as modified" through `status --json`.
 
-mod common;
+use crate::common;
 
 use common::*;
 

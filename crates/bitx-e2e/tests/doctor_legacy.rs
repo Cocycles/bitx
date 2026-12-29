@@ -15,7 +15,7 @@
 //!   scope's own name, so none).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

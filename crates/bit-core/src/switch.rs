@@ -274,7 +274,12 @@ fn plan(
         if check_stale && !maybe_stale && from_hash != to_hash {
             maybe_stale = VersionGraph::load(repo, &id)?.ancestors(&from_hash)?.contains(&to_hash);
         }
-        if let Some(plan) = crate::checkout::plan_component(ws, repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &to_hash, checkout_opts, &mut report)? {
+        if let Some(mut plan) = crate::checkout::plan_component(ws, repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &to_hash, checkout_opts, &mut report)? {
+            // manifest mode: a package deleted from the repo (git doesn't have its files) stays deleted - its version
+            // follows the target, its files aren't written back
+            if ws.is_manifest_mode() && entry.is_soft_removed() && !ws.root.join(entry.root_dir()).is_dir() {
+                plan.writes.clear();
+            }
             plans.push(plan);
         }
     }
@@ -345,6 +350,11 @@ pub fn reset_lane_components_to_new(ws: &Workspace) -> Result<Vec<ComponentId>> 
         fresh.insert("defaultScope".into(), json!(id.scope));
         fresh.insert("mainFile".into(), json!(e.main_file()));
         fresh.insert("rootDir".into(), json!(e.root_dir()));
+        // the workspace config (`env set`, `deps set`) set after the lane snap lives only here; dropping it would
+        // tag the component on main with the lane snap's config instead
+        if let Some(config) = e.value.get("config").cloned() {
+            fresh.insert("config".into(), config);
+        }
         e.value = serde_json::Value::Object(fresh);
         if let Some(m) = ModelComponent::load(&repo, &id)? {
             txn.remove_object(m.hash.clone());

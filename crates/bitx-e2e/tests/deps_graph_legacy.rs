@@ -11,7 +11,7 @@
 //! so there is no `install --restore` either. The legacy `it`s are listed one per test, for when it exists.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 const NEEDS: &str = "needs bitx's dependencies graph (dependenciesGraphRef, install --restore)";
 

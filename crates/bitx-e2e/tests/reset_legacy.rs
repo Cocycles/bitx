@@ -19,7 +19,7 @@
 //!   and that the model is unchanged, not the wording.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

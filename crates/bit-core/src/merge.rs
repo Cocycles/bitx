@@ -467,6 +467,13 @@ pub(crate) fn plan_merge(
                     None => Vec::new(),
                 };
                 let (cur, oth) = (read(c)?, read(o)?);
+                // binary (git merge-file refuses it): legacy's binaryConflict - a conflict, the workspace's file left
+                // as is (manual), or the side the strategy picks
+                if binary_for_merge(&base_content, &cur, &oth) {
+                    plan.conflicts.push(p.clone());
+                    text_merges.push((p.clone(), cur));
+                    continue;
+                }
                 match merge_text(&base_content, &cur, &oth, &current_label, &other_label) {
                     Ok(merged) => {
                         plan.merged.push(p.clone());
@@ -550,6 +557,13 @@ pub struct ConfigSync {
 /// wins a genuine conflict), and an unmerged.json entry recorded with main's head - so the next snap is a merge snap
 /// carrying the merged config. Source files stay git's. Best-effort per component.
 pub fn sync_config_from_main(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec<ConfigSync>> {
+    config_from_main(ws, remote, true)
+}
+
+/// `sync_config_from_main`, applied (`write`: main's heads and histories fetched, the unmerged.json entries recorded)
+/// or only worked out from what the local scope has (`!write`: nothing fetched, nothing written - what it would sync;
+/// `ci pr`'s import has fetched main's heads by then).
+pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: bool) -> Result<Vec<ConfigSync>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let Some(lane_id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else { return Ok(Vec::new()) };
@@ -560,8 +574,10 @@ pub fn sync_config_from_main(ws: &Workspace, remote: &crate::remote::Remote) -> 
     }
     let ids: Vec<ComponentId> = tracked.iter().map(|(id, _)| id.clone()).collect();
     // main's heads as the remote has them (the lane switch fetched the lane's side only)
-    if let Err(e) = crate::import::fetch_main_heads(&repo, remote, &ids) {
-        crate::progress::log(&format!("ci pr: fetching main heads for the config sync: {e:#}"));
+    if write {
+        if let Err(e) = crate::import::fetch_main_heads(&repo, remote, &ids) {
+            crate::progress::log(&format!("ci pr: fetching main heads for the config sync: {e:#}"));
+        }
     }
     // main's head Versions, the histories down to the fork points and the common snaps (a fresh runner never fetched
     // them), in bulk
@@ -572,7 +588,9 @@ pub fn sync_config_from_main(ws: &Workspace, remote: &crate::remote::Remote) -> 
             Some((id.clone(), lane_head.clone(), main_head))
         })
         .collect();
-    crate::lane_merge::prefetch_for_compare(&repo, remote, &pairs, Some(&lane_id), None);
+    if write {
+        crate::lane_merge::prefetch_for_compare(&repo, remote, &pairs, Some(&lane_id), None);
+    }
     let ctx = MergeContext::new(&bitmap, &[]);
     let mut unmerged = Unmerged::load(&repo)?;
     let mut out = Vec::new();
@@ -628,8 +646,16 @@ pub fn sync_config_from_main(ws: &Workspace, remote: &crate::remote::Remote) -> 
             Err(e) => out.push(skip(format!("{e:#}"))),
         }
     }
-    unmerged.write(&repo)?;
+    if write {
+        unmerged.write(&repo)?;
+    }
     Ok(out)
+}
+
+/// Whether `git merge-file` refuses these as binary ("Cannot merge binary files", which legacy reports as a
+/// binaryConflict): git's `buffer_is_binary` - a NUL in the first 8000 bytes - of any of the three.
+pub(crate) fn binary_for_merge(base: &[u8], current: &[u8], other: &[u8]) -> bool {
+    [base, current, other].iter().any(|b| b[..b.len().min(8000)].contains(&0))
 }
 
 /// A file's 3-way merge, like legacy (`git merge-file -L <current> -L "Base File" -L <other> … -p`): the merged

@@ -9,7 +9,7 @@
 //! - An MDX `export` inside a JSX expression (`<code>{`…`}</code>`, a code sample in a template literal) isn't an ESM
 //!   statement: what it names isn't a dependency.
 
-mod common;
+use crate::common;
 
 use common::*;
 

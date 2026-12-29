@@ -9,8 +9,8 @@
 //! `objects/<hash[..2]>/<hash[2..]>` from `.bit` and from the remote scope directory (bitx's loose-object layout is
 //! legacy's).
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

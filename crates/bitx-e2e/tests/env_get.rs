@@ -4,7 +4,7 @@
 //! a core env (teambit.harmony/node, the default), whose answers come from Bit's own aspects.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -7,7 +7,7 @@
 //! hoisting_legacy.rs.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

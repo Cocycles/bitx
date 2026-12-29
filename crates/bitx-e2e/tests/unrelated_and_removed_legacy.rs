@@ -9,8 +9,8 @@
 //! 'lane-a')` writes comp1 as `comp1lane-a`. `reInitWorkspace()` is a new workspace of the case. The merged file is
 //! read at `<remote>/comp1/index.js` (the default directory of a component the workspace doesn't have).
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

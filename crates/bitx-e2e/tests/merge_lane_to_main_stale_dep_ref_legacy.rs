@@ -24,7 +24,7 @@
 //!   (explicit import of the pinned version) runs without that step.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

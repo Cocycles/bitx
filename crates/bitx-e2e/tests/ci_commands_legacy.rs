@@ -39,7 +39,7 @@
 //! - `ci pr --build` runs bitx's local pipeline (compile, tests, PackComponents) in the job; ExtractSchema and
 //!   PublishComponents aren't in it, so the case asserting they run stays ignored.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -775,6 +775,27 @@ fn behind_main_reports_skipping_the_merge() {
     assert!(lower(&second.out).contains("pr branch is behind the default branch"), "{}", second.out);
 }
 
+/// bitx: the note names what isn't synced - and a branch behind a main with no newer config (main's code moved, a
+/// release's commit) gets none: a stale branch alone is no news on every run.
+#[test]
+fn behind_main_names_the_config_and_says_nothing_without_any() {
+    let (_h, second) = behind_main();
+    assert!(second.out.contains("main's newer config of remote-scope/comp1 isn't synced onto the lane"), "{}", second.out);
+
+    let (h, branch) = repo(2);
+    git(&h, &["checkout", "-q", "-b", "feature/behind-code-only"]);
+    commit_file(&h, "comp1/comp1.js", "console.log(\"pr commit 1\");", "feat: pr commit 1");
+    h.bit("ci pr --keep-lane --message \"first pr commit\"");
+    git(&h, &["checkout", "-q", &branch]);
+    commit_file(&h, "README.md", "# the repository\n", "docs: readme on main");
+    git(&h, &["push", "-q", "origin", &branch]);
+    git(&h, &["checkout", "-q", "feature/behind-code-only"]);
+    commit_file(&h, "comp2/comp2.js", "console.log(\"pr commit 2\");", "feat: pr commit 2");
+    let r = h.run("ci pr --keep-lane --message \"second pr commit\"");
+    assert!(r.ok, "{}", r.out);
+    assert!(!lower(&r.out).contains("behind the default branch"), "{}", r.out);
+}
+
 /// … when the PR branch is behind › should NOT propagate main's deps-set change to comp1 on the lane.
 #[test]
 fn behind_main_does_not_propagate_deps_set() {
@@ -1339,6 +1360,35 @@ fn new_comps_lane_deletes_the_remote_lane() {
     assert!(remote_lane_names(&h).is_empty(), "{}", remote_lanes(&h));
 }
 
+/// bit ci merge of components created on a lane whose env was set in .bitmap after the lane snap › should tag them
+/// on main with the .bitmap env, not the lane snap's (resetting them to new must keep their .bitmap config).
+#[test]
+fn new_comps_lane_keeps_the_bitmap_env_set_after_the_snap() {
+    let h = Helper::with_remote(R);
+    setup_git_remote(&h);
+    h.write(".gitignore", "node_modules/\n.bit/\n");
+    git(&h, &["add", "."]);
+    git(&h, &["commit", "-q", "-m", "initial commit"]);
+    let branch = git(&h, &["branch", "--show-current"]);
+    git(&h, &["push", "-q", "-u", "origin", &branch]);
+    h.bit("lane create new-comps-lane");
+    h.populate_in(R, 1);
+    h.bit("snap -m snap-message");
+    h.bit("export");
+    // the env set after the snap lives only in .bitmap; the lane snap still has the default env
+    h.bit("env set comp1 teambit.harmony/aspect");
+    git(&h, &["checkout", "-q", "-b", "feature/new-comps"]);
+    git(&h, &["add", "."]);
+    git(&h, &["commit", "-q", "-m", "feat: comp1 on the lane, env set"]);
+    git(&h, &["checkout", "-q", &branch]);
+    git(&h, &["merge", "-q", "feature/new-comps"]);
+    let out = h.run("ci merge --message \"merge new lane components\"");
+    assert!(out.ok, "{}", out.out);
+
+    let env = aspect_config(&h, &format!("{R}/comp1"), "teambit.envs/envs");
+    assert_eq!(env["config"]["env"], "teambit.harmony/aspect", "{env}");
+}
+
 // ---------------------------------------------------------------- cross-scope lane with a foreign new component
 
 /// bit ci merge of a cross-scope lane carrying a NEW component of another scope › should tag and export only the
@@ -1735,12 +1785,23 @@ fn same_component_both_runners_succeed() {
     assert!(r.b.ok, "runner B output:\n{}", r.b.out);
 }
 
-/// … SAME component … › the loser should rebase its snap onto the winner's head.
+/// … SAME component … › the loser should rebase its snap onto the winner's head. (The runs can also not overlap: the
+/// second fetches the lane after the first exported, and snaps on top of it with nothing to adopt. Either way the
+/// later snap's parent is the earlier one's.)
 #[test]
 fn same_component_loser_rebases() {
     let r = concurrent_same_component();
     let m = "adopting the remote lane and rebasing local snaps";
-    assert!(lower(&r.a.out).contains(m) || lower(&r.b.out).contains(m), "runner A:\n{}\nrunner B:\n{}", r.a.out, r.b.out);
+    if lower(&r.a.out).contains(m) || lower(&r.b.out).contains(m) {
+        return;
+    }
+    let w = imported_lane(&r.h, "feature-concurrent-same-component", "fresh");
+    let log = log_at(&w, &w.ws, &format!("{R}/comp1"));
+    let entry = |m: &str| log.iter().find(|e| e["message"].as_str().is_some_and(|s| s.contains(m))).cloned();
+    let (a, b) = (entry("same-A"), entry("same-B"));
+    let (Some(a), Some(b)) = (a, b) else { panic!("both snaps in the lane's history: {log:?}\nrunner A:\n{}\nrunner B:\n{}", r.a.out, r.b.out) };
+    let on_top = |x: &Value, y: &Value| x["parents"].as_array().is_some_and(|p| p.iter().any(|h| h == &y["hash"]));
+    assert!(on_top(&a, &b) || on_top(&b, &a), "the later snap builds on the earlier one: {log:?}");
 }
 
 /// … SAME component … › after the race … › should preserve BOTH conflicting snaps of comp1 (winner in history, loser

@@ -9,7 +9,7 @@
 //!   status output) is the ImportNonMainFiles issue's data in `status --json`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

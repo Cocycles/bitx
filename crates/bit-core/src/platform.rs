@@ -165,6 +165,78 @@ pub fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
     written.with_context(|| format!("writing {}", path.display()))
 }
 
+/// Write a file that holds a secret (the bit.cloud token, the signing key) whole, readable by its owner alone: a
+/// temporary file beside it, created 0600, renamed over it - so an existing file that was 0644 ends up 0600 too, and
+/// a reader at the same time sees the old content or the new. A missing parent directory is created 0700. A link at
+/// `path` is written through (a dotfiles repo's ~/.npmrc stays a link). Windows: no permissions to set.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_secret_file(path, bytes, 0o600)
+}
+
+/// [`write_private`], the file left at `mode` (unix; ~/.npmrc keeps a mode of its own when only its owner can read
+/// it).
+pub fn write_secret_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = &match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+    };
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        create_private_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.bitx-write-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        // exactly `mode`, whatever the umask
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
+}
+
+/// `create_dir_all`, `dir` itself - a directory that holds secrets - created 0700 (unix; its ancestors as usual). An
+/// existing one stays as it is.
+pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    match b.create(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        r => r,
+    }
+}
+
 /// Remove a link (or file / empty junction) at `path`, ignoring absence.
 pub fn remove_link(path: &Path) {
     if fs::symlink_metadata(path).is_err() {
@@ -228,6 +300,33 @@ pub fn shell(line: &str) -> std::process::Command {
         let mut c = std::process::Command::new("sh");
         c.arg("-c").arg(line);
         c
+    }
+}
+
+/// Windows: this process's own standard handles (stdin, stdout, stderr) no longer inherited by every child it starts.
+/// std spawns with handle inheritance on, which passes a child *every* inheritable handle of this process - its
+/// standard ones included, whatever the child's own stdio is - and on down to what the child starts. A daemon a
+/// lifecycle script leaves running would hold the pipe a caller reads bitx's output through (a test, `execSync`)
+/// until it exits. Children still get them where asked (`Stdio::inherit`): std duplicates a handle for each child.
+/// Unix: nothing (std's descriptors are close-on-exec; a child gets only its own 0-2).
+pub fn keep_std_handles_from_children() {
+    #[cfg(windows)]
+    {
+        type Handle = *mut core::ffi::c_void;
+        extern "system" {
+            fn GetStdHandle(which: u32) -> Handle;
+            fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        }
+        const HANDLE_FLAG_INHERIT: u32 = 0x1;
+        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+        for which in [-10i32, -11, -12] {
+            unsafe {
+                let h = GetStdHandle(which as u32);
+                if !h.is_null() && h as isize != -1 {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
     }
 }
 
@@ -378,11 +477,53 @@ mod tests {
         }
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A secret's file is 0600 in a 0700 directory it creates; one that was 0644 ends up 0600; nothing left beside it.
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("bitx-private-{}", uuid::Uuid::new_v4().simple()));
+        let file = base.join("config").join("config.json");
+        write_private(&file, b"{\"user.token\":\"fake-token\"}").unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&base.join("config")), 0o700);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"user.token\":\"fake-token\"}");
+        // an existing install's world-readable file
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&file, b"{}").unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
+        assert_eq!(fs::read_dir(base.join("config")).unwrap().count(), 1, "no temporary file left");
+        // an existing directory keeps its mode
+        let open_dir = base.join("open");
+        fs::create_dir_all(&open_dir).unwrap();
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        write_private(&open_dir.join("f"), b"x").unwrap();
+        assert_eq!(mode(&open_dir), 0o755);
+        assert_eq!(mode(&open_dir.join("f")), 0o600);
+        // a narrower mode is kept exactly; a link is written through, still a link
+        write_secret_file(&open_dir.join("ro"), b"x", 0o400).unwrap();
+        assert_eq!(mode(&open_dir.join("ro")), 0o400);
+        std::os::unix::fs::symlink(open_dir.join("f"), base.join("link")).unwrap();
+        write_private(&base.join("link"), b"through").unwrap();
+        assert!(fs::symlink_metadata(base.join("link")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(open_dir.join("f")).unwrap(), "through");
+        fs::remove_dir_all(&base).unwrap();
+    }
 }
 
-/// An HTTP agent's configuration with the OS's trust store: certificates the system trusts (a corporate proxy's
-/// CA, a local dev CA like mkcert's for api.local.bit.cloud) verify as they do in curl and browsers - the bundled
-/// web roots alone reject them ("invalid peer certificate: UnknownIssuer").
-pub fn http_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    ureq::Agent::config_builder().tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+pub use crate::net::HttpAgent;
+
+/// The HTTP client every non-install request uses (scope servers, bit.cloud, its APIs): Bit's proxy, no-proxy and
+/// TLS settings as legacy's scope requests honor them ([`crate::net`]), `configure` adding timeouts and status
+/// handling. `purpose` labels its requests ("scope", "bit-cloud", ...).
+pub fn http_agent(purpose: &'static str, configure: impl Fn(ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> HttpAgent {
+    crate::net::http_agent(purpose, configure)
 }

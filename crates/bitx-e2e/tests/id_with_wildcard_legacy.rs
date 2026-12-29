@@ -13,7 +13,7 @@
 //! `bit list <remote> "bar/*" --json`. `removeComponentFromRemote` is legacy's `bit delete <id> --silent --hard` with `BIT_FEATURES=hard-delete` (as its helper
 //! runs it).
 
-mod common;
+use crate::common;
 
 use common::*;
 

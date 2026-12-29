@@ -10,7 +10,7 @@
 //!   status passing doesn't show the repair; the case also checks the object is non-empty again.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

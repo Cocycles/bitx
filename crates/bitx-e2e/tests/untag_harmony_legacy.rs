@@ -8,7 +8,7 @@
 //! - `getHashPathOfObject(hash)` + `fs.deleteObject`: removes `.bit/objects/<2>/<38>`.
 //! - `expectStatusToBeClean(exclude)`: every legacy `status --json` section empty, except the excluded ones.
 
-mod common;
+use crate::common;
 use common::*;
 
 const R: &str = "untag-remote";

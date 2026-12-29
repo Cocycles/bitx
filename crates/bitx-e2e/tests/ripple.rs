@@ -3,7 +3,7 @@
 //! paths. Nothing reaches bit.cloud: every run sets BITX_BIT_CLOUD=off (bitx then only talks to a loopback API),
 //! points the API at the mock and uses a fake token in a private HOME.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -82,12 +82,7 @@ impl Mock {
                 if let Some(rest) = req.path.strip_prefix("/ripple-ci/api/job/log/") {
                     let container = rest.rsplit('/').next().unwrap_or_default();
                     match logs.iter().find(|(c, _)| c == container) {
-                        Some((_, lines)) => {
-                            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
-                            for l in lines {
-                                let _ = write!(out, "data: {}\n\n", json!({ "message": l }));
-                            }
-                        }
+                        Some((_, lines)) => serve_sse_log(out, lines),
                         None => {
                             let _ = write!(out, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                         }

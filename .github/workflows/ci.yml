@@ -1,13 +1,12 @@
 name: ci
 
 # pushes run CI on main only; other branches get it through their pull request (a branch without one runs nothing).
-# Pushes and pull requests run Linux only (macOS minutes count 10x, Windows 2x: full runs on every push reached the
-# account's Actions usage cap); "Run workflow" with full=true, or a pull request labelled full-ci, adds macOS and
-# Windows - before a release, or for a change that's platform-specific. A full run is free now that the repo is public,
-# but Windows takes ~2 hours and would hold up the PRs' Linux runs: it runs nightly instead, and a failure goes to Slack
+# Pushes and pull requests run Linux only; "Run workflow" with full=true, or a pull request labelled full-ci, adds macOS
+# and Windows - before a release, or for a change that's platform-specific. Windows (~2 hours) also runs nightly, alone:
+# Linux runs on every change already, and macOS is what the team develops on. A nightly failure goes to Slack
 on:
   # 04:30 UTC (11:30pm ET, 6:30am Israel): of the 3 weeks to 2026-12-07, 04:00-08:00 UTC had 5 runs and 6 commits
-  # all told - every other hour had more in a day. A full run takes ~2 hours: done before the day's work starts
+  # all told - every other hour had more in a day. The Windows run takes ~2 hours: done before the day's work starts
   schedule:
     - cron: "30 4 * * *"
   push:
@@ -34,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["windows-latest"]' || (((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]')) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -42,16 +41,29 @@ jobs:
       # the runner was shut down mid-job - the preinstalled toolchains bitx never uses go first)
       - name: free disk space (Linux)
         if: runner.os == 'Linux'
+        # (only when short of space: the runners have 145 GB now, ~100 GB free, and a shard uses ~2 GB of it - the
+        # cleanup took 1-2.5 minutes a job; it stays for an image with less)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          free_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "$free_gb" -lt 20 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          fi
           df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # the workspace UI (`start --next`): type-checked and built, then embedded by every build below
+      - name: workspace UI
+        shell: bash
+        run: scripts/build-ui.sh --check-types
       # the crates' own tests (the end-to-end suite runs in the e2e job, against the built binary)
       - name: unit tests
         run: cargo test --release --workspace --exclude bitx-e2e
+        env:
+          BITX_REQUIRE_UI: 1
       - name: build bitx
         run: cargo build --release
+        env:
+          BITX_REQUIRE_UI: 1
       - name: build the developers' debug commands
         run: cargo check --release -p bit-cli --features dev-tools
 
@@ -119,20 +131,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["windows-latest"]' || (((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]')) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)
         if: runner.os == 'Linux'
+        # (only when short of space: the runners have 145 GB now, ~100 GB free, and a shard uses ~2 GB of it - the
+        # cleanup took 1-2.5 minutes a job; it stays for an image with less)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          free_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "$free_gb" -lt 20 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          fi
           df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: build bitx and the suite's test binaries
         shell: bash
+        env:
+          BITX_REQUIRE_UI: 1
         run: |
+          scripts/build-ui.sh
           cargo build --release -p bit-cli
           BITX_E2E_BIN=unused E2E_PACK=dist/e2e ./scripts/e2e.sh
           cp "target/release/bit$( [ "$RUNNER_OS" = Windows ] && echo .exe )" dist/e2e/
@@ -149,10 +169,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # the test files dealt out by their last timings (scripts/e2e-timings.tsv): 6 Linux shards, 4 macOS - 2 ran
+        # the test files dealt out by their last timings (scripts/e2e-timings.tsv): 20 Linux shards (6 took 13-17 minutes;
+        # runners are free on a public repo, and the Team plan runs 60 jobs at once), 4 macOS - 2 ran
         # past GitHub's 2-hour job limit (the account runs 5 macOS jobs at a time: one may queue). Linux runners
-        # have 8 GB: 2 tests at once there, 4 on macOS; 4 Windows shards of 2 tests (4 at once lost both runners)
-        include: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2},{"os":"macos-latest","shard":1,"of":4,"threads":4},{"os":"macos-latest","shard":2,"of":4,"threads":4},{"os":"macos-latest","shard":3,"of":4,"threads":4},{"os":"macos-latest","shard":4,"of":4,"threads":4},{"os":"windows-latest","shard":1,"of":4,"threads":2},{"os":"windows-latest","shard":2,"of":4,"threads":2},{"os":"windows-latest","shard":3,"of":4,"threads":2},{"os":"windows-latest","shard":4,"of":4,"threads":2}]' || '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2}]') }}
+        # have 8 GB: 2 tests at once there, 4 on macOS; 6 Windows shards of 2 tests (4 at once lost both runners; with 4 shards, one ran its tests for ~6,500 s and hit the 2-hour limit)
+        include: ${{ fromJSON(github.event_name == 'schedule' && '[{"os":"windows-latest","shard":1,"of":6,"threads":2},{"os":"windows-latest","shard":2,"of":6,"threads":2},{"os":"windows-latest","shard":3,"of":6,"threads":2},{"os":"windows-latest","shard":4,"of":6,"threads":2},{"os":"windows-latest","shard":5,"of":6,"threads":2},{"os":"windows-latest","shard":6,"of":6,"threads":2}]' || (((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '[{"os":"ubuntu-latest","shard":1,"of":20,"threads":2},{"os":"ubuntu-latest","shard":2,"of":20,"threads":2},{"os":"ubuntu-latest","shard":3,"of":20,"threads":2},{"os":"ubuntu-latest","shard":4,"of":20,"threads":2},{"os":"ubuntu-latest","shard":5,"of":20,"threads":2},{"os":"ubuntu-latest","shard":6,"of":20,"threads":2},{"os":"ubuntu-latest","shard":7,"of":20,"threads":2},{"os":"ubuntu-latest","shard":8,"of":20,"threads":2},{"os":"ubuntu-latest","shard":9,"of":20,"threads":2},{"os":"ubuntu-latest","shard":10,"of":20,"threads":2},{"os":"ubuntu-latest","shard":11,"of":20,"threads":2},{"os":"ubuntu-latest","shard":12,"of":20,"threads":2},{"os":"ubuntu-latest","shard":13,"of":20,"threads":2},{"os":"ubuntu-latest","shard":14,"of":20,"threads":2},{"os":"ubuntu-latest","shard":15,"of":20,"threads":2},{"os":"ubuntu-latest","shard":16,"of":20,"threads":2},{"os":"ubuntu-latest","shard":17,"of":20,"threads":2},{"os":"ubuntu-latest","shard":18,"of":20,"threads":2},{"os":"ubuntu-latest","shard":19,"of":20,"threads":2},{"os":"ubuntu-latest","shard":20,"of":20,"threads":2},{"os":"macos-latest","shard":1,"of":4,"threads":4},{"os":"macos-latest","shard":2,"of":4,"threads":4},{"os":"macos-latest","shard":3,"of":4,"threads":4},{"os":"macos-latest","shard":4,"of":4,"threads":4},{"os":"windows-latest","shard":1,"of":6,"threads":2},{"os":"windows-latest","shard":2,"of":6,"threads":2},{"os":"windows-latest","shard":3,"of":6,"threads":2},{"os":"windows-latest","shard":4,"of":6,"threads":2},{"os":"windows-latest","shard":5,"of":6,"threads":2},{"os":"windows-latest","shard":6,"of":6,"threads":2}]' || '[{"os":"ubuntu-latest","shard":1,"of":20,"threads":2},{"os":"ubuntu-latest","shard":2,"of":20,"threads":2},{"os":"ubuntu-latest","shard":3,"of":20,"threads":2},{"os":"ubuntu-latest","shard":4,"of":20,"threads":2},{"os":"ubuntu-latest","shard":5,"of":20,"threads":2},{"os":"ubuntu-latest","shard":6,"of":20,"threads":2},{"os":"ubuntu-latest","shard":7,"of":20,"threads":2},{"os":"ubuntu-latest","shard":8,"of":20,"threads":2},{"os":"ubuntu-latest","shard":9,"of":20,"threads":2},{"os":"ubuntu-latest","shard":10,"of":20,"threads":2},{"os":"ubuntu-latest","shard":11,"of":20,"threads":2},{"os":"ubuntu-latest","shard":12,"of":20,"threads":2},{"os":"ubuntu-latest","shard":13,"of":20,"threads":2},{"os":"ubuntu-latest","shard":14,"of":20,"threads":2},{"os":"ubuntu-latest","shard":15,"of":20,"threads":2},{"os":"ubuntu-latest","shard":16,"of":20,"threads":2},{"os":"ubuntu-latest","shard":17,"of":20,"threads":2},{"os":"ubuntu-latest","shard":18,"of":20,"threads":2},{"os":"ubuntu-latest","shard":19,"of":20,"threads":2},{"os":"ubuntu-latest","shard":20,"of":20,"threads":2}]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     # (Windows: reported, not yet required - until the suite has been green on the Windows runners. Except nightly,
@@ -160,12 +181,19 @@ jobs:
     continue-on-error: ${{ matrix.os == 'windows-latest' && github.event_name != 'schedule' }}
     env:
       BITX_BIT_CLOUD: "off"
+      # (the binary carries the workspace UI: `start --next`'s case checks it, not skips)
+      BITX_REQUIRE_UI: 1
     steps:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)
         if: runner.os == 'Linux'
+        # (only when short of space: the runners have 145 GB now, ~100 GB free, and a shard uses ~2 GB of it - the
+        # cleanup took 1-2.5 minutes a job; it stays for an image with less)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          free_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "$free_gb" -lt 20 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          fi
           df -h /
       # (cases build Cargo crates: the toolchain, not a build of bitx)
       - uses: dtolnay/rust-toolchain@stable
@@ -182,6 +210,21 @@ jobs:
       # them, as on a developer's machine. Without it each case installed its own (a cold runner has none) - the
       # shards ran past the 2-hour limit - and with bit.cloud off those installs couldn't reach the templates,
       # which only bit.cloud's registry serves (392 Linux failures). bit.cloud is reachable for this step only.
+      # ~/.bitx as the warm step leaves it (Bit's runtime, the templates, the package store), cached: a hit leaves the
+      # warm step little to do (it took ~1 minute a shard). Keyed by the pinned runtime and the install code, exactly -
+      # no partial match: a store laid out by older install code is never reused. Not on Windows: pnpm links a
+      # package's dependencies there with junctions, which the cache's tar doesn't bring back - a restored
+      # generators runtime couldn't find its own dependencies (`Cannot find module 'prompts'` at `bit create`)
+      - name: Bit's runtime version
+        id: runtime
+        shell: bash
+        run: echo "version=$(grep -A1 'pub fn bit_runtime_version' crates/bit-core/src/install/mod.rs | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bitx-home
+        if: runner.os != 'Windows'
+        with:
+          path: ~/.bitx
+          key: bitx-home-v1-${{ runner.os }}-${{ steps.runtime.outputs.version }}-${{ hashFiles('crates/bit-core/src/install/**', 'crates/bit-pnpm/src/**') }}
       - name: warm Bit's runtime and the core templates
         shell: bash
         env:
@@ -206,6 +249,12 @@ jobs:
           done
           "$BITX" build --skip-tests || true   # (warms the preview's runtime; a build failure here isn't the suite's)
           ls "$HOME/.bitx/runtime"
+      # (saved here, not at the job's end: the cases write into ~/.bitx too)
+      - uses: actions/cache/save@v4
+        if: runner.os != 'Windows' && steps.bitx-home.outputs.cache-hit != 'true'
+        with:
+          path: ~/.bitx
+          key: ${{ steps.bitx-home.outputs.cache-primary-key }}
       - name: end-to-end suite (shard ${{ matrix.shard }}/${{ matrix.of }})
         shell: bash
         run: |
@@ -218,12 +267,28 @@ jobs:
           # (Linux: memory and disk every 30s - a runner was shut down mid-job)
           if [ "$RUNNER_OS" = Linux ]; then (while sleep 30; do free -m | awk 'NR==2 {printf "[mem] used %s MB of %s MB", $3, $2}'; df -h / | awk 'NR==2 {print " · [disk] used " $3 " of " $2 " (" $5 ")"}'; done) & fi
           SHARD=${{ matrix.shard }}/${{ matrix.of }} JOBS=1 THREADS=${{ matrix.threads }} ./scripts/e2e.sh
+      # (a shard cut at its time limit is cancelled, not failed: its logs show which file hung)
       - name: test logs
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: e2e-logs-${{ matrix.os }}-${{ matrix.shard }}
-          path: target/e2e-logs/
+          # the registry proxy's errors.log too: a shard cancelled at its time limit never reaches e2e.sh's copy of it
+          path: |
+            target/e2e-logs/
+            target/e2e-registry-cache/errors.log
+      # each file's seconds on this runner: the shards' files together refresh scripts/e2e-timings.tsv, which deals the
+      # files out (a file missing from it counts as 60s - 72 were, and the shard that got the slow ones ran twice as
+      # long as the rest). Merged with: gh run download <run> -p 'e2e-timings-ubuntu-latest-*' and a sort. Windows' into
+      # scripts/e2e-timings-windows.tsv (-p 'e2e-timings-windows-latest-*'): its seconds differ too much to share Linux's
+      - name: test timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-timings-${{ matrix.os }}-${{ matrix.shard }}
+          path: target/e2e-timings.tsv
+          retention-days: 7
+          if-no-files-found: ignore
 
   # the nightly run's failures go to Slack (SLACK_WEBHOOK_URL: an incoming webhook of the channel), not only to the
   # Actions tab, where nobody looks at a run nobody started
@@ -244,6 +309,6 @@ jobs:
           if [ -z "$SLACK_WEBHOOK_URL" ]; then echo "::warning::SLACK_WEBHOOK_URL isn't set - nothing posted"; exit 0; fi
           FAILED=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" \
             --jq '.jobs[] | select(.conclusion == "failure") | "• " + .name')
-          TEXT=$(printf '🚨 *bitx nightly CI failed* (Linux, macOS, Windows) on `%s`\n%s\n<%s|View the run>' \
+          TEXT=$(printf '🚨 *bitx nightly CI failed* (Windows) on `%s`\n%s\n<%s|View the run>' \
             "${GITHUB_SHA::7}" "$FAILED" "$RUN_URL")
           jq -n --arg text "$TEXT" '{text: $text}' | curl -sSf -X POST -H 'Content-Type: application/json' --data @- "$SLACK_WEBHOOK_URL"

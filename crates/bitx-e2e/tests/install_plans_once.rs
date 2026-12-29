@@ -3,7 +3,7 @@
 //! install plans) for its env.jsonc peers, instead of an install that lays everything out without them and a second one
 //! once the env is in node_modules. Every package is laid out with its own dependencies (no "planned without" repair).
 
-mod common;
+use crate::common;
 
 use common::*;
 

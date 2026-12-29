@@ -4,7 +4,7 @@
 //! renderer) says the version the tag gives. An API that couldn't be worked out stops a tag bumping by it, never
 //! reading as "no API change".
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::path::{Path, PathBuf};
@@ -105,6 +105,69 @@ fn below_one_a_feature_is_a_patch_in_the_comment_and_the_tag() {
     assert_eq!(version(&h, "button"), "0.0.72", "{out}");
 }
 
+/// reads the tooltip as a whole module: its type is the module object's, which grows with an export added
+const ALL: &str = "import * as tooltip from '@my-scope/tooltip';\nexport const all: typeof tooltip = tooltip;\n";
+
+/// What the case's bitx logged since `clear_log`.
+fn log(h: &Helper) -> String {
+    std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default()
+}
+
+fn clear_log(h: &Helper) {
+    let _ = std::fs::write(h.root.join("home/.bitx/logs/bitx.log"), "");
+}
+
+/// A dependency whose change only adds an export (its comments reworded beside), another whose API stays the same:
+/// their dependents aren't compared - no old versions written, no TypeScript - and get the patch the full comparison
+/// gives them (one reaching the dependency through another dependent too). One reading it as a whole module
+/// (`import * as`) still is.
+#[test]
+fn dependents_of_a_dependency_that_only_added_exports_are_not_compared() {
+    let Some(h) = workspace("2.0.88", "2.1.20", "1.4.0") else {
+        return;
+    };
+    h.write("ui/label/index.ts", LABEL);
+    h.write("ui/field/index.ts", FIELD);
+    h.write("ui/all/index.ts", ALL);
+    for c in ["label", "field", "all"] {
+        h.bit(&format!("add ui/{c}"));
+    }
+    h.bit("link");
+    for (c, v) in [("label", "1.1.0"), ("field", "0.3.2"), ("all", "1.0.0")] {
+        h.bit(&format!("tag {c} --ver {v} -m first --skip-build"));
+    }
+    h.write("ui/tooltip/index.ts", &format!("// the tooltip: where it shows, and what\n{TOOLTIP}export function hide(): void {{}}\n"));
+    // (the label's comment only: its API the same - the field reaches the tooltip through it)
+    h.write("ui/label/index.ts", &format!("{LABEL}// a label\n"));
+    clear_log(&h);
+    let out = h.bit("tag -m feature --skip-build");
+    for (id, v) in [("tooltip", "2.1.0"), ("button", "2.1.21"), ("badge", "1.4.1"), ("label", "1.1.1"), ("field", "0.3.3")] {
+        assert_eq!(version(&h, id), v, "{id}: {out}");
+    }
+    assert!(tag_line(&out, "all").contains("dependency bumped"), "{out}");
+    let log = log(&h);
+    assert!(log.contains("3 dependent(s) not compared: their changed dependencies only added exports"), "{log}");
+    assert!(!log.contains("/button written") && !log.contains("/badge written") && !log.contains("/field written"), "{log}");
+    assert!(log.contains("/all written"), "the one reading the tooltip whole is compared: {log}");
+}
+
+/// A dependency whose change narrows an export (and adds one): every dependent is compared, as before.
+#[test]
+fn dependents_of_a_narrowed_dependency_are_all_compared() {
+    let Some(h) = workspace("2.0.88", "2.1.20", "1.4.0") else {
+        return;
+    };
+    h.write("ui/tooltip/index.ts", &format!("{TOOLTIP_NARROWED}export function hide(): void {{}}\n"));
+    clear_log(&h);
+    let out = h.bit("tag -m narrowed --skip-build");
+    assert_eq!(version(&h, "tooltip"), "3.0.0", "{out}");
+    assert_eq!(version(&h, "button"), "3.0.0", "{out}");
+    assert_eq!(version(&h, "badge"), "1.4.1", "{out}");
+    let log = log(&h);
+    assert!(!log.contains("not compared: their changed dependencies only added exports"), "{log}");
+    assert!(log.contains("/button written") && log.contains("/badge written"), "{log}");
+}
+
 /// `--auto-tag-increment patch` keeps the dependents' patch - and the tag warns that the button's API broke.
 #[test]
 fn an_auto_tag_increment_given_keeps_its_bump_and_warns() {
@@ -167,9 +230,11 @@ fn dependent_bumps_are_the_same_cold_and_warm() {
 
 /// The object of a file of the tooltip's version, by its content's hash (a source's object hash is its sha1).
 fn file_object(h: &Helper, content: &str) -> PathBuf {
-    let tmp = h.root.join("content.tmp");
-    std::fs::write(&tmp, content).unwrap();
-    let out = std::process::Command::new(common::sha1_tool()).arg(&tmp).output().unwrap();
+    use std::io::Write;
+    // (fed on stdin: GNU sha1sum escapes a file name with backslashes, a Windows path, and prefixes the hash with `\`)
+    let mut child = std::process::Command::new(common::sha1_tool()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(content.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
     let hash = String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or_default().to_string();
     h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..])
 }

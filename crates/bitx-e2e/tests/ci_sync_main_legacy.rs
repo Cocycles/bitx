@@ -9,9 +9,8 @@
 //! as the e2e crate has no regex dependency. `bit init` in a fresh git repository is bitx's `init` (it writes a
 //! `.bitmap` workspace with defaultScope `my-scope`, as legacy's).
 
-mod common;
-#[path = "common/ci_sync.rs"]
-mod ci_sync;
+use crate::common;
+use crate::ci_sync;
 
 use ci_sync::*;
 use common::*;

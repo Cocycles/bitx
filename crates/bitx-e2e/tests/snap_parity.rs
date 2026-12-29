@@ -7,7 +7,7 @@
 //! - a component with component dependencies gets its complete dependencies graph (its component dependencies'
 //!   package trees, its env's packages), and a fresh import installs from it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -120,7 +120,11 @@ fn probe_diag(h: &Helper, out: &str) -> String {
 }
 
 fn planned(h: &Helper) -> Vec<String> {
-    let v = version_of(h, "button");
+    planned_of(h, "button")
+}
+
+fn planned_of(h: &Helper, name: &str) -> Vec<String> {
+    let v = version_of(h, name);
     ext(&v, "teambit.pipelines/builder")["data"]["plannedTasks"].as_array().unwrap_or(&vec![]).iter().map(|t| t["taskName"].as_str().unwrap_or_default().to_string()).collect()
 }
 
@@ -293,6 +297,96 @@ fn the_env_probe_reads_the_workspaces_objects_and_node_modules() {
     assert_eq!(planned(&h), ["true", "true"], "{}", probe_diag(&h, &out));
 }
 
+// ---- the env's answer stored on its Version ----
+
+/// The env [`ENV`] as a real env component (an env file), tagged with the stand-in runtime planning `tasks`: its
+/// Version stores its answer for the components on it. Returns the workspace (the env in it, installed).
+fn tagged_env_component(tasks: &[&str]) -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("custom-env/custom-env.bit-env.js", "module.exports = class CustomEnv { name = 'custom-env'; };\n");
+    h.write("custom-env/index.js", "module.exports = require('./custom-env.bit-env');\n");
+    h.bit("add custom-env");
+    h.bit("envs set custom-env teambit.harmony/empty-env");
+    h.bit("install");
+    fake_bit_runtime(&h, tasks);
+    let out = h.bit("tag --skip-build custom-env -m env");
+    let v = version_of(&h, "custom-env");
+    let stored = &ext(&v, "teambit.envs/envs")["data"]["bitxEnvData"];
+    let names: Vec<&str> = stored["plannedTasks"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    assert_eq!(names, tasks, "the env's Version stores its answer: {stored}\n{}", probe_diag(&h, &out));
+    assert!(stored["build"].as_str().is_some_and(|b| !b.is_empty()) && stored["v"] == 1, "{stored}");
+    h
+}
+
+/// A component on an env whose Version stores its answer, the cache empty (a fresh CI runner): the snap records the
+/// stored plan without asking the env (the stand-in now plans something else); without the env's Version in the scope
+/// (nothing stored to read), the env is asked as before.
+#[test]
+fn an_env_answer_stored_on_its_version_is_used_without_asking_the_env() {
+    let h = tagged_env_component(&["Compile", "Lint"]);
+    h.bit("export");
+    let ws = h.another_workspace("ws2", R);
+    ws.write("button/index.ts", "export const Button = () => 1;\n");
+    ws.bit("add button");
+    let text = ws.read(".bitmap");
+    let at = text.find("{\n").unwrap();
+    let mut bitmap: Value = serde_json::from_str(&text[at..]).unwrap();
+    bitmap["button"]["config"] = json!({ ENV: {}, "teambit.envs/envs": { "env": format!("{R}/custom-env") } });
+    ws.write(".bitmap", &format!("{}{}", &text[..at], serde_json::to_string_pretty(&bitmap).unwrap()));
+    ws.keep(h);
+    fake_bit_runtime(&ws, &["Asked"]);
+    // the env's Version isn't in this scope: nothing stored to read, the env is asked (today's path)
+    let out = ws.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
+    assert_eq!(planned(&ws), ["Asked"], "{}", probe_diag(&ws, &out));
+    // with it, and the cache empty: the stored answer, the env not asked
+    ws.bit(&format!("import {R}/custom-env --objects"));
+    fs::remove_dir_all(ws.root.join("home/.bitx/env-data")).unwrap();
+    fake_bit_runtime(&ws, &["Other"]);
+    ws.write("button/index.ts", "export const Button = () => 2;\n");
+    let out = ws.bit("snap --skip-build -m second --ignore-issues NonLoadedEnv");
+    assert_eq!(planned(&ws), ["Compile", "Lint"], "{}", probe_diag(&ws, &out));
+    assert!(!env_cache(&ws).exists(), "the env wasn't asked: {}", probe_diag(&ws, &out));
+    let log = fs::read_to_string(ws.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("env data: {ENV} read from the env's version")), "{}", probe_diag(&ws, &out));
+}
+
+/// A workspace env's stored answer serves the workspace's components while the env's build is the one it was stored
+/// for; once the env's code changes, the env is asked again.
+#[test]
+fn a_workspace_envs_stored_answer_is_used_only_for_its_build() {
+    let h = tagged_env_component(&["Compile", "Lint"]);
+    h.write("card/index.ts", "export const card = 1;\n");
+    h.bit("add card");
+    h.bit(&format!("envs set card {R}/custom-env"));
+    fs::remove_dir_all(h.root.join("home/.bitx/env-data")).unwrap();
+    fake_bit_runtime(&h, &["Other"]);
+    let out = h.bit("snap --skip-build card -m first --ignore-issues NonLoadedEnv");
+    assert_eq!(planned_of(&h, "card"), ["Compile", "Lint"], "{}", probe_diag(&h, &out));
+    // the env edited (another build): its stored answer isn't for it
+    h.write("custom-env/custom-env.bit-env.js", "module.exports = class CustomEnv { name = 'custom-env'; v = 2; };\n");
+    h.write("card/index.ts", "export const card = 2;\n");
+    let out = h.bit("snap --skip-build card -m second --ignore-issues NonLoadedEnv");
+    assert_eq!(planned_of(&h, "card"), ["Other"], "{}", probe_diag(&h, &out));
+}
+
+/// The install's background warm-up (`__warm-env-data`, run here in the foreground) asks the envs the workspace's
+/// components were snapped with and caches their answers: the next snap asks nothing.
+#[test]
+fn the_warm_up_caches_the_envs_answers_for_the_next_snap() {
+    let h = on_custom_env();
+    fake_bit_runtime(&h, &["Compile"]);
+    h.bit("snap --skip-build -m first");
+    fs::remove_dir_all(h.root.join("home/.bitx/env-data")).unwrap();
+    fake_bit_runtime(&h, &["Compile", "JestTest"]);
+    h.bit("__warm-env-data");
+    assert!(fs::read_to_string(env_cache(&h)).is_ok_and(|c| c.contains("JestTest")), "{}", probe_diag(&h, ""));
+    // (the env would answer otherwise now: the snap reads the warm-up's answer)
+    fake_bit_runtime(&h, &["Other"]);
+    h.write("button/index.ts", "export const Button = () => 2;\n");
+    let out = h.bit("snap --skip-build -m second --ignore-issues NonLoadedEnv");
+    assert_eq!(planned(&h), ["Compile", "JestTest"], "{}", probe_diag(&h, &out));
+}
+
 // ---- bit-app application data ----
 
 #[test]
@@ -307,6 +401,88 @@ fn a_bit_app_records_its_name_without_a_type() {
     h.bit("snap -m first");
     assert_eq!(ext(&version_of(&h, "gateway"), "teambit.harmony/application")["data"], json!({ "appName": "gateway" }));
     assert_eq!(ext(&version_of(&h, "typed"), "teambit.harmony/application")["data"], json!({ "appName": "typed", "type": "gateway-app" }));
+}
+
+/// An app whose type only an installed aspect registers, an aspect legacy doesn't load (neither workspace.jsonc nor the
+/// component configures it): legacy doesn't know the type, finds no app, and records no application data - nor does
+/// bitx, though `app list` shows the app.
+#[test]
+fn an_app_type_legacy_does_not_load_is_not_recorded() {
+    let h = Helper::new();
+    installed_app_type_fixture(&h);
+    assert_eq!(h.json("app list")[0]["name"], "portal", "app list shows the app");
+    h.bit("snap -m first");
+    assert_eq!(ext(&version_of(&h, "portal"), "teambit.harmony/application"), &Value::Null);
+}
+
+/// The same app with the aspect registering its type among the component's own aspects: legacy loads that aspect with
+/// the component, knows the type and records the app.
+#[test]
+fn an_app_type_of_an_aspect_the_component_configures_is_recorded() {
+    let h = Helper::new();
+    installed_app_type_fixture(&h);
+    h.bit("deps set portal @acme/edge.edge-host@1.0.0");
+    edit_bitmap_config(&h, "portal", "acme.edge/edge-host@1.0.0", json!({}));
+    h.bit("snap -m first");
+    assert_eq!(ext(&version_of(&h, "portal"), "teambit.harmony/application")["data"], json!({ "appName": "portal", "type": "edge-host" }));
+}
+
+/// A react-native-style env family in node_modules: `@acme/rn.rn-app-type` (an app type named `rn-app` unless its options
+/// name it), the base env `@acme/rn.rn-env` (component `acme.rn/rn-env`) whose `apps()` lists that app type, and
+/// `@acme/envs.my-rn` (component `acme.envs/my-rn`) extending the base env without its own `apps()`. Plus a workspace
+/// component `mobile` with an app file `mobile.rn-app.js`: a type only its env registers.
+fn rn_env_family(h: &Helper) {
+    let pkg = |name: &str, scope: &str, comp: &str| json!({ "name": name, "version": "1.0.0", "main": "dist/index.js", "componentId": { "scope": scope, "name": comp, "version": "1.0.0" } }).to_string();
+    h.write("node_modules/@acme/rn.rn-app-type/package.json", &pkg("@acme/rn.rn-app-type", "acme.rn", "rn-app-type"));
+    h.write(
+        "node_modules/@acme/rn.rn-app-type/dist/rn.app-type.js",
+        "\"use strict\";\nclass RnAppType {\n  constructor(name) {\n    this.name = name;\n  }\n  static from(appTypeOptions = {}) {\n    return (context) => {\n      const name = appTypeOptions.name || 'rn-app';\n      return new RnAppType(name);\n    };\n  }\n}\nexports.RnAppType = RnAppType;\n",
+    );
+    h.write("node_modules/@acme/rn.rn-env/package.json", &pkg("@acme/rn.rn-env", "acme.rn", "rn-env"));
+    h.write(
+        "node_modules/@acme/rn.rn-env/dist/rn-env.bit-env.js",
+        "\"use strict\";\nfunction _rnAppType() {\n  const data = require(\"@acme/rn.rn-app-type\");\n  _rnAppType = function () { return data; };\n  return data;\n}\nclass RnEnv {\n  apps() {\n    return _application().AppTypeList.from([_rnAppType().RnAppType.from()]);\n  }\n}\nexports.RnEnv = RnEnv;\n",
+    );
+    h.write("node_modules/@acme/envs.my-rn/package.json", &pkg("@acme/envs.my-rn", "acme.envs", "my-rn"));
+    h.write(
+        "node_modules/@acme/envs.my-rn/dist/my-rn.bit-env.js",
+        "\"use strict\";\nfunction _rnEnv() {\n  const data = require(\"@acme/rn.rn-env\");\n  _rnEnv = function () { return data; };\n  return data;\n}\n// (no apps() of its own: the base env's)\nclass MyRn extends _rnEnv().RnEnv {\n  name = 'my-rn';\n}\nexports.MyRn = MyRn;\n",
+    );
+    h.write("mobile/mobile.rn-app.js", "module.exports = { name: 'mobile' };\n");
+    h.write("mobile/index.js", "module.exports = require('./mobile.rn-app.js');\n");
+    h.bit("add mobile");
+}
+
+/// The application data `mobile` (rn_env_family) gets on its first snap with `env` (an env id, or none).
+fn rn_app_data(env: Option<&str>) -> Value {
+    let h = Helper::new();
+    rn_env_family(&h);
+    if let Some(env) = env {
+        edit_bitmap_config(&h, "mobile", &format!("{env}@1.0.0"), json!({}));
+    }
+    assert_eq!(h.json("app list")[0]["name"], "mobile", "app list shows the app");
+    h.bit("snap -m first");
+    ext(&version_of(&h, "mobile"), "teambit.harmony/application")["data"].clone()
+}
+
+/// An app type only an env's `apps()` registers (a `*-app` file suffix, as react-native's): recorded when the
+/// component's env is that env, or one extending it without its own `apps()` (legacy runs the inherited one); not
+/// recorded with no such env, as legacy never registers the type.
+#[test]
+fn an_app_type_an_env_registers_is_recorded_with_that_env_or_one_extending_it() {
+    let recorded = json!({ "appName": "mobile", "type": "rn-app" });
+    assert_eq!(rn_app_data(Some("acme.rn/rn-env")), recorded, "the base env");
+    assert_eq!(rn_app_data(Some("acme.envs/my-rn")), recorded, "an env extending it");
+    assert_eq!(rn_app_data(None), Value::Null, "no env registering the type");
+}
+
+/// `.bitmap`'s config for `name`: `aspect` set to `config`.
+fn edit_bitmap_config(h: &Helper, name: &str, aspect: &str, config: Value) {
+    let text = h.read(".bitmap");
+    let start = text.find("{\n").unwrap();
+    let mut bitmap: Value = serde_json::from_str(&text[start..]).unwrap();
+    bitmap[name]["config"][aspect] = config;
+    h.write(".bitmap", &format!("{}{}\n", &text[..start], serde_json::to_string_pretty(&bitmap).unwrap()));
 }
 
 // ---- offline snap ----
@@ -384,6 +560,40 @@ fn an_offline_snap_takes_missing_dependencies_from_the_parent_graph() {
     let r = ws.run_with("snap -m second", &[("BITX_BIT_CLOUD", "off")]);
     assert!(r.ok, "{}", r.out);
     assert_eq!(flattened(&ws), online);
+}
+
+/// Offline or firewalled, bit.cloud's lookup host refuses the connection: the snap tries it once - not three times
+/// per scope with waits in between, again for the dependents' scopes - and makes the same versions as before.
+#[test]
+fn a_refused_lookup_host_is_tried_once_and_the_snap_goes_on() {
+    let (_h, ws) = with_an_external_dependency();
+    let before = ws.root.join("ws2-before");
+    copy_dir(&ws.ws, &before);
+    ws.bit("snap -m second");
+    let online = flattened(&ws);
+    fs::remove_dir_all(&ws.ws).unwrap();
+    copy_dir(&before, &ws.ws);
+    // the remote known only through bit.cloud's lookup, which a closed port stands for (connection refused)
+    forget_dependency(&ws);
+    let p = ws.path(".bit/scope.json");
+    let mut scope: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    scope["remotes"] = json!({});
+    fs::write(&p, scope.to_string()).unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let lookup = format!("127.0.0.1:{}", closed.local_addr().unwrap().port());
+    drop(closed);
+    ws.bit(&format!("config set symphony_url http://{lookup}"));
+    let log = ws.root.join("home/.bitx/logs/bitx.log");
+    let _ = fs::remove_file(&log);
+    let t = std::time::Instant::now();
+    let r = ws.run_with("snap -m second", &[("BITX_BIT_CLOUD", "off")]);
+    let took = t.elapsed();
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(flattened(&ws), online);
+    let text = fs::read_to_string(&log).unwrap_or_default();
+    // (each request's own line, not the command's closing summary of them)
+    let tries = text.lines().filter(|l| l.contains(&format!("http: POST {lookup}/graphql failed"))).count();
+    assert_eq!(tries, 1, "the lookup host was tried {tries} times ({took:?}):\n{text}");
 }
 
 #[test]

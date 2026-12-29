@@ -3,7 +3,7 @@
 //! `.bitmap`, `status --json`, `show --json`, the model (`cat-component` / `cat-object`), the remote scope directory.
 //! Cases that only check the local build pipeline (`--build`, tests, artifacts) aren't ported.
 
-mod common;
+use crate::common;
 use common::*;
 
 const R: &str = "tag-remote";

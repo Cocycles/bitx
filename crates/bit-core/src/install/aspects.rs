@@ -16,7 +16,8 @@
 //! `*.aspect.js` (read from the store, where the package's integrity puts it), or a workspace component with an
 //! `*.aspect.*` file or the aspect env (`teambit.harmony/aspect`). Envs (an `*.env.*` file; the envs components are
 //! configured with) keep their versions - components choose their env version - and so do Bit's core aspects (the
-//! runtime's own copies). A package not in the store yet is undecided: the install plans once more after fetching it.
+//! runtime's own copies). A package not in the store yet, that the install can fetch (it has an integrity), is undecided:
+//! the install plans once more after fetching it.
 //!
 //! The workspace can turn the rule off: `"aspectsAsPeers": false` in workspace.jsonc's
 //! `teambit.dependencies/dependency-resolver` config installs every dependent's pinned version, as legacy does.
@@ -62,11 +63,16 @@ pub(crate) struct Detector<'a> {
     /// a package not in the store yet is fetched into it (an install's planning: its kind decided now, not by
     /// planning everything again once the install fetched it)
     fetch: Option<Fetch<'a>>,
+    /// packages whose fetch failed: not fetched again by this detector (planning reads kinds more than once - a
+    /// registry failing slowly cost every one of them its timeouts each time)
+    failed: Mutex<HashSet<String>>,
+    /// (fetches tried, of which failed)
+    fetches: Mutex<(usize, usize)>,
 }
 
 impl<'a> Detector<'a> {
     pub(crate) fn new() -> Self {
-        Detector { store: Store::open().ok(), kinds: Mutex::new(HashMap::new()), app_types: Mutex::new(BTreeSet::new()), fetch: None }
+        Detector { store: Store::open().ok(), kinds: Mutex::new(HashMap::new()), app_types: Mutex::new(BTreeSet::new()), fetch: None, failed: Mutex::new(HashSet::new()), fetches: Mutex::new((0, 0)) }
     }
 
     /// A detector that fetches a package missing from the store to read its kind.
@@ -80,7 +86,21 @@ impl<'a> Detector<'a> {
             return *k;
         }
         let fetched = |st: &Store, i: &str| {
-            st.has(i) || self.fetch.as_ref().zip(parse_node_id(base)).is_some_and(|(f, (name, version))| f(&name, &version, i) && st.has(i))
+            if st.has(i) {
+                return true;
+            }
+            if self.failed.lock().unwrap().contains(base) {
+                return false;
+            }
+            let Some((f, (name, version))) = self.fetch.as_ref().zip(parse_node_id(base)) else { return false };
+            let ok = f(&name, &version, i) && st.has(i);
+            let mut n = self.fetches.lock().unwrap();
+            n.0 += 1;
+            if !ok {
+                n.1 += 1;
+                self.failed.lock().unwrap().insert(base.to_string());
+            }
+            ok
         };
         let dir = self.store.as_ref().zip(integrity).filter(|(st, i)| fetched(st, i)).and_then(|(st, i)| st.path_for(i).ok());
         let (kind, types) = match dir {
@@ -92,6 +112,11 @@ impl<'a> Detector<'a> {
             self.kinds.lock().unwrap().insert(base.to_string(), kind);
         }
         kind
+    }
+
+    /// (packages fetched to read their kind, of which failed)
+    pub(crate) fn fetch_stats(&self) -> (usize, usize) {
+        *self.fetches.lock().unwrap()
     }
 
     pub(crate) fn app_types(&self) -> BTreeSet<String> {
@@ -300,7 +325,12 @@ pub(crate) fn plan(detector: &Detector, i: &Inputs) -> Rule {
     for (name, vs) in kinds {
         let aspect = vs.iter().any(|(_, k)| *k == Kind::Aspect);
         if !aspect {
-            rule.undecided |= vs.len() > 1 && vs.iter().any(|(_, k)| *k == Kind::Unknown) && !vs.iter().any(|(_, k)| *k == Kind::Other);
+            // (only a version this install could fetch - one with an integrity - is decided by planning again: one without
+            // is never laid out from the store, and stays unknown however often it's planned. A workspace component's
+            // other versions, as the stored graphs of the components depending on it record them (injected: no
+            // resolution), are those - a workspace of imported components planned twice on every install)
+            let fetchable_unknown = vs.iter().any(|(v, k)| *k == Kind::Unknown && i.integrity.contains_key(&format!("{name}@{v}")));
+            rule.undecided |= vs.len() > 1 && fetchable_unknown && !vs.iter().any(|(_, k)| *k == Kind::Other);
             continue;
         }
         // versions the install can lay out (described: an integrity)
@@ -735,6 +765,22 @@ mod tests {
         assert_eq!(applied.collapsed, set(&["@s/x@1.0.0", "@s/ws@0.0.1"]));
         assert_eq!(lock["a@1.0.0"]["deps"], json!(["@s/x@2.0.0"]));
         assert!(!lock.contains_key("@s/x@1.0.0") && !lock.contains_key("only-old@1.0.0"));
+    }
+
+    #[test]
+    fn only_a_version_the_install_can_fetch_is_undecided() {
+        let detector = Detector::new();
+        let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        edges.insert("a@1.0.0".into(), set(&["@s/comp@1.0.0", "@s/comp@1.1.0"]));
+        let (votes, ws_aspects, policy, exempt) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), HashSet::new());
+        // two versions no integrity describes (a workspace component's, as dependents' stored graphs record it): decided
+        let none = BTreeMap::new();
+        let inputs = Inputs { edges: &edges, root_votes: &votes, integrity: &none, ws_aspects: &ws_aspects, exempt: &exempt, policy: &policy, apps: &[] };
+        assert!(!plan(&detector, &inputs).undecided);
+        // one of them fetchable but not in the store yet: undecided until it's fetched
+        let one = BTreeMap::from([("@s/comp@1.1.0".to_string(), "sha512-bm90IGluIGFueSBzdG9yZQ==".to_string())]);
+        let inputs = Inputs { integrity: &one, ..inputs };
+        assert!(plan(&detector, &inputs).undecided);
     }
 
     #[test]

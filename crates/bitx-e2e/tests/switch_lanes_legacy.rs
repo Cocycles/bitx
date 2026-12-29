@@ -22,8 +22,8 @@
 //! "automatic merge has failed", bitx "automatic merge failed"; asserted as "automatic merge" + the
 //! `--auto-merge-resolve` way out. The npm-CI-registry case would reach registry.npmjs.org; don't run it.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

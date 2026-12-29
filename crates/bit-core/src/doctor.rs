@@ -133,6 +133,8 @@ fn npm_registry(t: &Target) -> ExamineResult {
         }
     }
     lines.extend(regs.network().describe());
+    let scope_net = crate::net::current();
+    lines.extend(scope_net.settings.describe());
     let read: Vec<String> = regs.npm_config().files.iter().filter(|(_, exists)| *exists).map(|(f, _)| f.clone()).collect();
     let mut problems: Vec<String> = regs
         .npm_config()
@@ -141,6 +143,7 @@ fn npm_registry(t: &Target) -> ExamineResult {
         .map(|(src, key, vars)| format!("{key} in {src} uses {}, which isn't set", vars.iter().map(|v| format!("${{{v}}}")).collect::<Vec<_>>().join(", ")))
         .collect();
     problems.extend(regs.network().warnings.iter().cloned());
+    problems.extend(scope_net.settings.warnings.iter().map(|w| format!("scope requests: {w}")));
     let data = json!({ "registry": format!("{}/", redact(default)), "source": source, "bitDefault": regs.bit_is_default(), "settings": lines, "configFiles": read });
     if problems.is_empty() {
         return ExamineResult::passed(NPM_REGISTRY, Some(data));
@@ -456,7 +459,8 @@ pub fn save(file: &str, results: &[ExamineResult], meta: &Value, ws: Option<&Wor
         ("debug.log", crate::remote::GlobalConfig::legacy_dir().join("logs").join("debug.log")),
     ];
     for (name, path) in logs {
-        if let Ok(log) = std::fs::read(&path) {
+        // (a regular file only: reading a FIFO there would hang)
+        if let Some(log) = path.is_file().then(|| std::fs::read(&path).ok()).flatten() {
             add(&mut tar, name, crate::ripple::strip_ansi(&String::from_utf8_lossy(&log)).as_bytes())?;
         }
     }

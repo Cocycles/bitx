@@ -11,7 +11,7 @@
 //! `reset comp1`; "should not throw" / "should throw" are checked as the exit code.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

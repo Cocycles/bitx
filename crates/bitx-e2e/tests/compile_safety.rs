@@ -8,8 +8,8 @@
 //! links): the store's files are compared byte for byte before and after. The component package comes from the
 //! case's scope directory (offline).
 
-mod common;
-mod harmony_helpers;
+use crate::common;
+use crate::harmony_helpers;
 
 use common::*;
 use harmony_helpers::*;

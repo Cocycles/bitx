@@ -8,7 +8,7 @@
 //! - The env (`bitdev.react/react-env`) is a bit.cloud package: installing it needs bit.cloud's registry.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

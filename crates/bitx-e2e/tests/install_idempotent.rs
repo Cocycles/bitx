@@ -13,7 +13,7 @@
 //!
 //! And the hidden hoist (`node_modules/.pnpm/node_modules`) keeps no link to a node the plan no longer has.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::collections::BTreeMap;
@@ -148,6 +148,7 @@ fn registry(h: &Helper, packages: &[Package]) {
     for p in packages {
         reg.publish(h, p);
     }
+    reg.publish_default_env_types(h);
     reg.route_all(h);
     h.keep(reg);
 }

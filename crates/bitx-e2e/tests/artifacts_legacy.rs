@@ -6,7 +6,7 @@
 //! - `getHead('comp1')`: the `head` of `cat-component comp1`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

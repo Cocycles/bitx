@@ -470,9 +470,16 @@ pub fn delete(patterns: &[String], update_main: bool, lane: bool, range: Option<
     Ok(())
 }
 
-pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
+pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::remove::recover(&workspace()?, pattern)?;
+    // `--path`: one component, into a directory of the workspace that's free - checked before anything is written
+    if let Some(p) = &path {
+        if pattern.contains(['*', '?', '{', '[']) {
+            anyhow::bail!("--path takes one component: \"{pattern}\" is a pattern - recover them one by one");
+        }
+        bit_core::remove::check_recover_path(&workspace()?, p)?;
+    }
+    let r = bit_core::remove::recover_with(&workspace()?, Some(&bit_core::remote::Remote::new()), pattern)?;
     if !r.restored.is_empty() {
         println!(" {} {} {}", st.green("✓"), st.bold(&format!("recovered {}", which(&r.restored))), st.dim("files written back from the local scope"));
     }
@@ -483,7 +490,29 @@ pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
         println!(" {} {}", st.dim("·"), st.dim(&format!("{} wasn't deleted", which(&r.not_deleted))));
     }
     if !r.to_import.is_empty() {
-        crate::remote_cmds::import_with(r.to_import.clone(), None, false, true, false, skip_install, true)?;
+        let ws = workspace()?;
+        let remote = bit_core::remote::Remote::new();
+        let mut written: Vec<(String, String, Vec<String>)> = Vec::new();
+        for id in &r.to_import {
+            // the files of its last version before the deletion (a deletion's Version doesn't keep them all), where
+            // --path says, else in the workspace's default directory (the scope records no directory)
+            let at = match bit_core::remove::last_version_before_deletion(&ws, &remote, id) {
+                Some(v) => format!("{id}@{v}"),
+                None => id.clone(),
+            };
+            // where: --path, else (manifest mode) where bit.lock recorded it before its deletion, else under the
+            // workspace's package globs - the default directory otherwise. Nothing in the workspace is written over:
+            // the directory is free
+            let place = path.clone().or_else(|| bit_core::remove::recover_dir(&ws, id));
+            crate::remote_cmds::import_with(vec![at], place.clone(), false, true, false, true, place.is_none())?;
+            let ws = workspace()?;
+            let dir = ws.bitmap()?.entries.iter().find(|e| e.id() == bit_core::models::ComponentId::parse_scoped(id).0).map(|e| e.root_dir().to_string());
+            if let Some(dir) = dir {
+                // manifest mode: its package.json, made from what its Version records
+                let missing = bit_core::remove::write_package_json_from_scope(&ws, id, &dir)?;
+                written.push((id.clone(), dir, missing));
+            }
+        }
         // back in .bitmap at their deleted head: marked recovered (`removed: false`) so the next snap undoes the deletion
         let ws = workspace()?;
         let mut again = Vec::new();
@@ -495,11 +524,52 @@ pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
         if !again.is_empty() {
             println!(" {} {} {}", st.green("✓"), st.bold(&format!("recovered {}", which(&again))), st.dim("not deleted on the next snap or tag"));
         }
+        for (id, dir, missing) in &written {
+            println!("   {} {}", st.dim(&format!("{id} restored in")), dir);
+            if !missing.is_empty() {
+                println!("   {} {}", st.yellow("!"), st.dim(&format!("its package.json is made from what its version records - check: {}", missing.join("; "))));
+            }
+        }
+        if !skip_install {
+            println!();
+            recover_install(&st);
+        }
+        // a pnpm-lock.yaml bitx doesn't keep (not pnpm mode) that doesn't list the package: pnpm's frozen installs fail
+        // until it does - said (in pnpm mode the install above updated it)
+        let ws = workspace()?;
+        if let Ok(lock) = std::fs::read_to_string(ws.root.join("pnpm-lock.yaml")) {
+            let missing: Vec<&str> = written.iter().map(|(_, d, _)| d.as_str()).filter(|d| !lock.contains(&format!("\n  {d}:"))).collect();
+            if !missing.is_empty() {
+                println!(" {} pnpm-lock.yaml doesn't list {} yet: run {} to add it (bitx updates it only with \"lockfile\": \"pnpm\" in workspace.jsonc)", st.yellow("⚠"), missing.join(", "), if skip_install { bit_core::cmds!("{BIT} install").to_string() } else { "pnpm install".to_string() });
+            }
+        }
+    }
+    // recovered in place (its files there already) with a pnpm-lock.yaml: installed, so the lockfile lists it again
+    // as install keeps it (pnpm mode; otherwise install says the lockfile isn't bitx's)
+    if r.to_import.is_empty() && (!r.undeleted.is_empty() || !r.restored.is_empty()) && !skip_install && workspace()?.root.join("pnpm-lock.yaml").is_file() {
+        println!();
+        recover_install(&st);
+        let ws = workspace()?;
+        let lock = std::fs::read_to_string(ws.root.join("pnpm-lock.yaml")).unwrap_or_default();
+        let bitmap = ws.bitmap()?;
+        let missing: Vec<String> = r.undeleted.iter().chain(r.restored.iter()).filter_map(|id| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string())).filter(|d| !lock.contains(&format!("\n  {d}:"))).collect();
+        if !missing.is_empty() {
+            println!(" {} pnpm-lock.yaml doesn't list {} yet: run pnpm install to add it (bitx updates it only with \"lockfile\": \"pnpm\" in workspace.jsonc)", st.yellow("⚠"), missing.join(", "));
+        }
     }
     if !r.restored.is_empty() || !r.undeleted.is_empty() {
         println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} snap (or {BIT} tag), then {BIT} export")));
     }
     Ok(())
+}
+
+/// recover's install of the recovered components' dependencies: a failure doesn't undo the recovery (it's done) -
+/// said, with what to run.
+fn recover_install(st: &Style) {
+    if let Err(e) = crate::remote_cmds::install(false, false, false, false, false, false) {
+        bit_core::ci_format::end_group();
+        println!(" {} recovered; the install failed ({}): run {}", st.yellow("⚠"), format!("{e:#}").lines().next().unwrap_or_default(), bit_core::cmds!("{BIT} install"));
+    }
 }
 
 pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOptions) -> Result<()> {
@@ -890,9 +960,12 @@ fn lint_json(ws: &bit_core::workspace::Workspace, r: &bit_core::defender::Defend
     let mut errors = r.errors.clone();
     errors.extend(r.unsupported.iter().map(|(id, env, why)| json!({ "componentId": id.to_string(), "env": env, "message": why })));
     lint_results.insert("errors".into(), Value::Array(errors));
+    // (crates, Python projects, Java modules no linter ran for, and why)
+    let skipped: Vec<Value> = r.skipped.iter().map(|(id, why)| json!({ "componentId": id.to_string(), "reason": why })).collect();
     Ok(json!({
         "duration": { "elapsed": elapsed.as_millis() as u64 },
         "lintResults": Value::Object(lint_results),
+        "skipped": skipped,
         "componentsIdsToLint": ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
     }))
 }
@@ -927,13 +1000,13 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
         println!("{}", serde_json::to_string_pretty(&out)?);
         let errors = out["lintResults"]["totalErrorCount"].as_u64().unwrap_or(0) + out["lintResults"]["totalFatalErrorCount"].as_u64().unwrap_or(0);
         if errors > 0 {
-            std::process::exit(1);
+            bit_core::diag::exit(1);
         }
     } else if json_out {
         // legacy's `bit format --json`; with --check, exit code 1 when a file isn't formatted
         println!("{}", serde_json::to_string_pretty(&format_json(&ws, &r)?)?);
         if !r.errors.is_empty() || (check && r.results.iter().any(|c| !c.unformatted.is_empty())) {
-            std::process::exit(1);
+            bit_core::diag::exit(1);
         }
     } else if lint {
         // a component whose env's build pipeline has no lint task: legacy's `bit lint` reports it all the same, but a
@@ -946,6 +1019,10 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
                 println!(" {}", st.bold(&c.id));
             }
             println!("{}", c.output.trim_end());
+        }
+        // crates, Python projects, Java modules no linter ran for: each, and why
+        for (id, why) in &r.skipped {
+            println!(" {} {}  {}", st.dim("·"), id, st.dim(&format!("not linted: {why}")));
         }
         let (e, w, f) = r.results.iter().fold((0, 0, 0), |a, c| (a.0 + c.errors, a.1 + c.warnings, a.2 + c.fixable));
         let dirty = r.results.iter().filter(|c| c.errors + c.warnings > 0).count();
@@ -1017,11 +1094,11 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
         }
     }
     if !r.unsupported.is_empty() {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     let failed = !r.errors.is_empty() || if lint { r.results.iter().any(|c| c.errors > 0) } else { check && r.results.iter().any(|c| !c.unformatted.is_empty()) };
     if failed {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
@@ -1136,7 +1213,7 @@ pub fn check_types(pattern: Option<&str>, unmodified: bool, strict: bool, json_o
         }
     }
     if strict && !r.diagnostics.is_empty() {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
@@ -1161,12 +1238,23 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
                 p.finish();
             }
             let r = r?;
-            let changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)> =
-                r.seeds.iter().map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default()))).collect();
+            // (a component whose API wasn't read - its reader stopped - couldn't be compared: said, not "no change")
+            let unread: Vec<(String, String)> = r.types.partial.iter().filter(|(_, why)| why.starts_with(bit_core::api_python::NOT_READ)).map(|(id, why)| (id.clone(), why.clone())).collect();
+            let changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)> = r
+                .seeds
+                .iter()
+                .filter(|id| !unread.iter().any(|(u, _)| *u == id.to_string()))
+                .map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default())))
+                .collect();
+            if !json_out {
+                for (id, why) in &unread {
+                    println!(" {} {}", st.yellow("⚠"), format!("{id}: API not compared - {why}"));
+                }
+            }
             if changes.is_empty() {
                 if json_out {
                     println!("[]");
-                } else {
+                } else if unread.is_empty() {
                     println!(" {} {}", st.dim("·"), st.dim(&format!("no component changed since {label}")));
                 }
                 return Ok(());
@@ -1390,7 +1478,22 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     let top = if details { usize::MAX } else { 8 };
     let org = r.lane_scope.split_once('.').map(|(o, _)| o.to_string()).unwrap_or_else(|| r.lane_scope.clone());
     // `teambit.dot-cloud/bit-cloud` → `dot-cloud/bit-cloud`: the organization is in the section title
-    let in_org = |id: &str| id.split('@').next().unwrap_or(id).strip_prefix(&format!("{org}.")).map(String::from).unwrap_or_else(|| id.split('@').next().unwrap_or(id).to_string());
+    // a repository of packages (no .bitmap): an unscoped package's id is only the default scope's (`my-scope/rxjs`) -
+    // named by its package instead
+    let manifest_mode = ws.is_manifest_mode();
+    let packages: std::collections::HashMap<String, String> = if manifest_mode {
+        ws.bitmap().map(|b| b.entries.iter().filter_map(|e| bit_core::impact::package_name(&ws.root.join(e.root_dir())).filter(|n| !n.starts_with('@')).map(|n| (e.id().to_string(), n))).collect()).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let in_org = |id: &str| {
+        let bare = id.split('@').next().unwrap_or(id);
+        if let Some(p) = packages.get(bare) {
+            return p.clone();
+        }
+        bare.strip_prefix(&format!("{org}.")).map(String::from).unwrap_or_else(|| bare.to_string())
+    };
+    let unit = if manifest_mode { "package" } else { "component" };
     let in_scope = |id: &str| id.split('@').next().unwrap_or(id).split_once('/').map(|(_, n)| n.to_string()).unwrap_or_else(|| id.to_string());
     // like status's sections: TITLE count  hint
     let section = |title: &str, count: String, hint: String| {
@@ -1410,7 +1513,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     // the summary line: total, then where
     let others: usize = r.accounts.iter().map(|a| a.count).sum();
     let across: usize = r.scopes.iter().map(|s| s.count).sum();
-    let mut chips = vec![format!("{} {}", st.bold(&r.total.to_string()), if r.total == 1 { "component uses it" } else if r.seeds.len() == 1 { "components use it" } else { "components use them" })];
+    let mut chips = vec![format!("{} {}", st.bold(&r.total.to_string()), if r.total == 1 { format!("{unit} uses it") } else if r.seeds.len() == 1 { format!("{unit}s use it") } else { format!("{unit}s use them") })];
     if !r.components.is_empty() {
         chips.push(format!("{} in {}", st.bold(&r.components.len().to_string()), r.lane_scope));
     }
@@ -1424,7 +1527,9 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     // the changes' own dependents among themselves: changing together, so checked together
     let within_n: usize = r.within.values().map(|v| v.len()).sum();
     if r.total == 0 {
-        println!("\n {}", st.dim(if within_n > 0 { "nothing outside these changes uses them, but they use each other (below)" } else { "nothing outside these changes uses them" }));
+        // (a repository with this one package: nothing else here to use it - `--repo` names repositories that do)
+        let alone = manifest_mode && r.seeds.len() == 1 && ws.bitmap().map(|b| b.entries.len() == 1).unwrap_or(false);
+        println!("\n {}", st.dim(if alone { "no other package in this repository (--repo <path> checks a repository that uses it)" } else if within_n > 0 { "nothing outside these changes uses them, but they use each other (below)" } else { "nothing outside these changes uses them" }));
     }
 
     // --base: what changed in each component's public API since the revision (removed first: what can break callers)
@@ -1437,7 +1542,12 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         let since = r.base.clone().unwrap_or_else(|| "the last version".into());
         let unchanged_note = if unchanged > 0 && r.base.is_some() { format!(" · {} with no public API change", plural(unchanged, "component")) } else { String::new() };
         section("api changes", n.to_string(), format!("since {since}{unchanged_note}"));
-        for (id, changes) in &r.api_changes {
+        // (without --details: the components whose only changes are inferred types with `any` - an app's `default`
+        // export reading `() => any` before - one line for all of them, after the others)
+        let any_only = |changes: &Vec<bit_core::api::ApiChange>| !details && changes.iter().all(|c| review_cause(c).is_some_and(|k| k.starts_with("inferred types")));
+        let any_only_ids: Vec<&String> = r.api_changes.iter().filter(|(_, l)| any_only(l)).map(|(id, _)| id).collect();
+        let any_only_ids = if any_only_ids.len() > 1 { any_only_ids } else { Vec::new() };
+        for (id, changes) in r.api_changes.iter().filter(|(id, _)| !any_only_ids.contains(id)) {
             // the component's verdict: its worst change and the version bump it calls for
             let verdict = match bit_core::api::bump(changes) {
                 "major" => st.red("breaking · major"),
@@ -1459,8 +1569,33 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                     _ => format!("{}{}", st.dim("compatible"), st.dim(&reason)),
                 }
             };
-            for c in sorted.iter().take(if details { usize::MAX } else { 12 }) {
+            // (without --details: the reviews TypeScript couldn't judge for one cause - through one declaration, or an
+            // inferred type with `any` where the versions differ - one line per cause, naming the exports)
+            let mut shown: Vec<Result<&bit_core::api::ApiChange, (String, Vec<&bit_core::api::ApiChange>)>> = Vec::new();
+            for c in &sorted {
+                match review_cause(c).filter(|_| !details) {
+                    Some(cause) => match shown.iter_mut().find_map(|s| s.as_mut().err().filter(|(k, _)| *k == cause)) {
+                        Some((_, list)) => list.push(c),
+                        None => shown.push(Err((cause, vec![c]))),
+                    },
+                    None => shown.push(Ok(c)),
+                }
+            }
+            let shown: Vec<_> = shown.into_iter().map(|s| match s {
+                Err((_, list)) if list.len() == 1 => Ok(list[0]),
+                s => s,
+            }).collect();
+            for s in shown.iter().take(if details { usize::MAX } else { 12 }) {
                 let line = |s: &Option<String>| fit(&s.as_deref().unwrap_or_default().replace('\n', " "), (term / 2).max(30));
+                let c = match s {
+                    Ok(c) => *c,
+                    Err((cause, list)) => {
+                        let names: Vec<&str> = list.iter().take(4).map(|c| c.name.as_str()).collect();
+                        let more = if list.len() > names.len() { format!(" +{}", list.len() - names.len()) } else { String::new() };
+                        println!("     {} {} {}  {}{}", st.yellow("~"), list.len(), cause, st.yellow("review"), st.dim(&format!(" · TypeScript couldn't judge them: {}{more}", names.join(", "))));
+                        continue;
+                    }
+                };
                 match c.change.as_str() {
                     "removed" => println!("     {} {}  {}  {}", st.red("−"), c.name, tag(c), st.dim(&line(&c.before))),
                     // (the same text, another type - through a declaration it names: its declaration once)
@@ -1469,9 +1604,17 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                     _ => println!("     {} {}  {}", st.green("+"), c.name, tag(c)),
                 }
             }
-            if !details && changes.len() > 12 {
-                println!("     {}", st.dim(&format!("+{} more · {BIT} impact{} --details", changes.len() - 12, r.base.as_ref().map(|b| format!(" --base {b}")).unwrap_or_default())));
+            if !details && shown.len() > 12 {
+                let hidden: usize = shown.iter().skip(12).map(|s| s.as_ref().map_or_else(|(_, l)| l.len(), |_| 1)).sum();
+                println!("     {}", st.dim(&format!("+{hidden} more · {BIT} impact{} --details", r.base.as_ref().map(|b| format!(" --base {b}")).unwrap_or_default())));
             }
+        }
+        if !any_only_ids.is_empty() {
+            let n: usize = any_only_ids.iter().filter_map(|id| r.api_changes.get(*id)).map(Vec::len).sum();
+            let names: Vec<String> = any_only_ids.iter().take(4).map(|id| in_org(id)).collect();
+            let more = if any_only_ids.len() > names.len() { format!(" +{}", any_only_ids.len() - names.len()) } else { String::new() };
+            println!("   {}  {}", st.cyan(&format!("{} more {unit}s", any_only_ids.len())), st.yellow("review · major if it breaks callers, else minor"));
+            println!("     {} {} inferred types with `any` where the versions differ  {}{}", st.yellow("~"), n, st.yellow("review"), st.dim(&format!(" · TypeScript couldn't judge them: {}{more}", names.join(", "))));
         }
         // what the verdicts rest on
         let reviews = r.api_changes.values().flatten().filter(|c| c.verdict == bit_core::api::REVIEW).count();
@@ -1486,35 +1629,69 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         println!("\n {n}");
     }
     for (id, why) in r.types.iter().flat_map(|t| t.partial.iter()) {
-        println!("\n {} {}", st.yellow("⚠"), format!("{id}: API {} - {why}", bit_core::api::NOT_FULLY_ANALYSED));
+        println!("\n {} {}", st.yellow("⚠"), format!("{id}: API {} - {why}", bit_core::api::partial_label(why)));
     }
     // --repo: each repository named, and where the changes reach its code
     for c in &r.consumers {
-        let breaks: Vec<&bit_core::consumers::Use> = c.uses.iter().filter(|u| u.verdict == "breaks").collect();
-        let reviews = c.uses.iter().filter(|u| u.verdict != "breaks").count();
-        let files_of = |v: &str| c.uses.iter().filter(|u| (u.verdict == "breaks") == (v == "breaks")).map(|u| u.file.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+        // (the uses listed as safe are JSON's: who uses a changed export)
+        let findings: Vec<&bit_core::consumers::Use> = c.findings().collect();
+        let breaks: Vec<&bit_core::consumers::Use> = findings.iter().copied().filter(|u| u.verdict == "breaks").collect();
+        let reviews = findings.iter().filter(|u| u.verdict != "breaks").count();
+        let files_of = |v: &str| findings.iter().filter(|u| (u.verdict == "breaks") == (v == "breaks")).map(|u| u.file.as_str()).collect::<std::collections::BTreeSet<_>>().len();
         let to_review = if reviews > 0 { format!(" · {} to review", plural(reviews, "use")) } else { String::new() };
+        // what a "breaks" rests on, when it isn't typed code TypeScript checked
+        let tier = if c.confidence == bit_core::consumers::INFERRED_FROM_JS { " (inferred from JavaScript)" } else { "" };
         let verdict = match c.verdict() {
-            "breaks" => st.red(&format!("breaks · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
+            "breaks" => st.red(&format!("breaks{tier} · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
             "review" => st.yellow(&format!("review · {} to check, in {}", plural(reviews, "use"), plural(files_of("review"), "file"))),
             "unknown" => st.yellow("unknown"),
-            _ if c.files_using == 0 => st.dim("doesn't import what changed"),
+            // (nothing found, but nothing type-checked either: never "safe")
+            bit_core::consumers::NOT_CHECKED => st.yellow(&format!("not checked · {} {} {}, none of {} type-checked", plural(c.files_using, "file"), if c.files_using == 1 { "imports" } else { "import" }, c.the_packages(), if c.files_using == 1 { "it" } else { "them" })),
+            _ if c.imports_nothing() => st.dim("doesn't import what changed"),
             _ => st.green("safe"),
         };
-        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} the packages safely", if c.uses.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" })) } else { String::new() };
+        // (files with nothing found are "safe" only as far as TypeScript checked them)
+        let typed = c.typescript.as_ref().is_some_and(|t| t.ran && t.checked > 0);
+        let safe = if c.files_safe > 0 && c.verdict() != bit_core::consumers::NOT_CHECKED {
+            let files = if findings.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) };
+            let how = if typed { " safely" } else { ": nothing found by syntax" };
+            st.dim(&format!(" · {files} {} {}{how}", if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages()))
+        } else {
+            String::new()
+        };
         section(&c.kind, String::new(), c.target.clone());
+        // the type check failed: said first - what follows is syntax's, and none of it is a "breaks"
+        if let Some(t) = c.typescript.as_ref().filter(|t| !t.ran) {
+            println!("   {} {}", st.yellow("⚠"), st.yellow(&format!("TypeScript didn't run: {} · syntax only: can't tell what breaks", typescript_why(t.skipped.as_deref().unwrap_or_default()))));
+        }
         println!("   {verdict}{safe}");
         if let Some(e) = &c.error {
             println!("   {} {e}", st.yellow("⚠"));
         }
         match &c.typescript {
-            Some(t) if t.ran => println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes", t.version, plural(t.checked, "file")))),
-            Some(t) => println!("   {}", st.dim(&format!("syntax only: {}", typescript_why(t.skipped.as_deref().unwrap_or_default())))),
+            // (through the repo's own files too: more than import the packages - both said, so neither reads as wrong)
+            Some(t) if t.ran => {
+                let js = if t.checked_js > 0 { format!(" · {} of them plain JavaScript, its types inferred", t.checked_js) } else { String::new() };
+                println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes{js}{}", t.version, plural(t.checked, "file"), if t.checked != c.files_using { format!(" · {} importing them", c.files_using) } else { String::new() })));
+                if !t.unreached.is_empty() {
+                    println!("   {} {}", st.yellow("⚠"), st.dim(&format!("TypeScript couldn't reach the changed code of {} from here (its imports find another copy): those uses are syntax only", t.unreached.join(", "))));
+                }
+            }
+            Some(_) => {}
+            // (no TypeScript pass at all - turned off: what the verdict rests on, said)
+            None if c.unchecked() => println!("   {} {}", st.yellow("⚠"), st.yellow("TypeScript didn't run · syntax only: can't tell what breaks")),
             None => {}
+        }
+        if let Some(t) = &c.types_from {
+            println!("   {}", st.dim(&format!("declarations from {t}")));
+        }
+        // (a package whose verdict isn't wholly type-checked: its source repository is)
+        if let (Some(src), true) = (&c.source, c.confidence != bit_core::consumers::TYPE_CHECKED) {
+            println!("   {}", st.dim(&format!("its source: {src} · --repo {src} for a type-checked verdict")));
         }
         // one line per file and change, with every line it's on (`pay.ts:1,3`; a long list cut short)
         let mut grouped: Vec<(Vec<usize>, &bit_core::consumers::Use)> = Vec::new();
-        for u in &c.uses {
+        for u in findings.iter().copied() {
             match grouped.iter_mut().find(|(_, g)| g.file == u.file && g.export == u.export && g.verdict == u.verdict && g.note == u.note) {
                 Some(g) => g.0.push(u.line),
                 None => grouped.push((vec![u.line], u)),
@@ -1632,9 +1809,21 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         section("within your changes", within_n.to_string(), "changing together · check them together".into());
         let w = name_w(&mut r.within.keys().take(top).map(|c| in_org(c).len()));
         for (c, users) in r.within.iter().take(top) {
-            let mut names: Vec<String> = users.iter().map(|u| in_org(u)).collect();
-            names.sort();
-            println!("   {} {}", fit(&in_org(c), w), st.dim(&format!("used by {}", names.join(", "))));
+            // those that import it themselves, then those reaching it through another component (not an import of it)
+            let through = r.within_through.get(c);
+            let via = |u: &String| through.and_then(|t| t.get(u));
+            let mut direct: Vec<String> = users.iter().filter(|u| via(u).is_none()).map(|u| in_org(u)).collect();
+            let mut indirect: Vec<String> = users.iter().filter_map(|u| via(u).map(|v| format!("{} through {}", in_org(u), in_org(v)))).collect();
+            direct.sort();
+            indirect.sort();
+            let mut parts = Vec::new();
+            if !direct.is_empty() {
+                parts.push(format!("used by {}", direct.join(", ")));
+            }
+            if !indirect.is_empty() {
+                parts.push(format!("reached by {}", indirect.join(", ")));
+            }
+            println!("   {} {}", fit(&in_org(c), w), st.dim(&parts.join(" · ")));
         }
         if r.within.len() > top {
             println!("   {}", st.dim(&format!("+{} more · {BIT} impact --json", r.within.len() - top)));
@@ -1798,6 +1987,21 @@ fn signature_delta(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
     (added, removed)
 }
 
+/// What a review TypeScript couldn't judge comes from, for `impact`'s text to list such reviews one line per cause:
+/// `exports through \`X\`` (an export whose text didn't change, seen through a declaration it names) or `inferred types
+/// with \`any\`` (one version's type unresolved). None for any other change.
+fn review_cause(c: &bit_core::api::ApiChange) -> Option<String> {
+    if c.verdict != bit_core::api::REVIEW {
+        return None;
+    }
+    let reason = c.reason.as_deref()?;
+    let reason = reason.split_once(": ").filter(|(l, _)| *l == "internal API").map(|(_, r)| r).unwrap_or(reason);
+    if let Some((via, _)) = reason.strip_prefix("through `").and_then(|r| r.split_once("`: ")) {
+        return Some(format!("exports through `{via}`"));
+    }
+    reason.contains("with `any` in it").then(|| "inferred types with `any` where the versions differ".to_string())
+}
+
 /// The exports left to inference that weren't compared: a change behind them can't be seen, so it's said
 /// (`⚠ 2 exports with inferred types not compared: acme/lib (total, sum) · the workspace isn't installed`)
 pub(crate) fn uncompared_note(st: &Style, t: &bit_core::api::TypesPass) -> Option<String> {
@@ -1843,14 +2047,37 @@ pub(crate) fn default_base(ws: &bit_core::workspace::Workspace) -> Option<(Strin
 }
 
 /// Why the TypeScript pass didn't run, in a reader's terms: the worker's own error (a Node stack, `ENOENT … lstat`)
-/// says the workspace has no TypeScript, which is all that needs saying
+/// says the workspace has no TypeScript, which is all that needs saying (a consumer's - `--repo` - says where it
+/// looked for the repository's own, as is)
 pub(crate) fn typescript_why(w: &str) -> String {
     let lower = w.to_lowercase();
-    if lower.contains("typescript isn't installed") || lower.contains("cannot find module 'typescript'") {
+    if lower.contains("isn't installed for this repository") {
+        w.lines().next().unwrap_or(w).to_string()
+    } else if lower.contains("typescript isn't installed") || lower.contains("cannot find module 'typescript'") {
         "TypeScript isn't installed in the workspace".into()
     } else if lower.contains("node isn't installed") {
         "Node.js isn't installed".into()
     } else {
         w.lines().next().unwrap_or(w).to_string()
+    }
+}
+
+#[cfg(test)]
+mod review_cause_tests {
+    use super::review_cause;
+    use bit_core::api::ApiChange;
+
+    fn change(verdict: &str, reason: &str) -> ApiChange {
+        ApiChange { name: "X".into(), kind: "type".into(), change: "changed".into(), before: None, after: None, verdict: verdict.into(), reason: Some(reason.into()), probe: false }
+    }
+
+    /// the reviews TypeScript couldn't judge, by cause: through a declaration, or `any` where the versions differ
+    #[test]
+    fn reviews_group_by_what_they_come_from() {
+        assert_eq!(review_cause(&change("review", "through `QueryClient`: type changed, with `any` in it: assignability can't judge it")).as_deref(), Some("exports through `QueryClient`"));
+        assert_eq!(review_cause(&change("review", "internal API: through `Client`: narrower")).as_deref(), Some("exports through `Client`"));
+        assert_eq!(review_cause(&change("review", "inferred type: type changed, with `any` in it: assignability can't judge it")).as_deref(), Some("inferred types with `any` where the versions differ"));
+        assert_eq!(review_cause(&change("breaking", "through `QueryClient`: narrower")), None);
+        assert_eq!(review_cause(&change("review", "parameter `updater` type changed")), None);
     }
 }

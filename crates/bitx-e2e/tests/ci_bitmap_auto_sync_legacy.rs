@@ -23,9 +23,8 @@
 //! - `helper.fs.deletePath(helper.scopes.remotePath)`: the remote scope directory removed.
 
 #[allow(unused_imports)]
-mod common;
-#[path = "common/ci_sync.rs"]
-mod ci_sync;
+use crate::common;
+use crate::ci_sync;
 
 use ci_sync::*;
 use common::*;

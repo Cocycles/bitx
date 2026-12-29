@@ -14,6 +14,14 @@ pub fn script(dir: &Path, name: &str) -> Option<String> {
     pj["scripts"][name].as_str().filter(|s| !s.trim().is_empty()).map(String::from)
 }
 
+/// The component at `root_dir` builds itself with its own `build` script, as its repo does, instead of through an env:
+/// a manifest-mode package with one, or a .bitmap component whose Version recorded its own package.json (a package
+/// imported from a manifest-mode repository)
+pub fn builds_itself(root: &Path, root_dir: &str) -> bool {
+    let dir = root.join(root_dir);
+    script(&dir, "build").is_some() && (!root.join(crate::workspace::BITMAP).exists() || crate::workspace::files::recorded_root_files(root, root_dir).contains("package.json"))
+}
+
 /// The user agent scripts see: the repo's own package manager (package.json `packageManager`, else its lockfile) with
 /// bitx after it - `pnpm/11.5.2 bitx/0.1.0 darwin arm64`; npm's when the repo has none
 pub fn user_agent(root: &Path) -> String {
@@ -96,18 +104,20 @@ pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>
 
 /// `cmd`'s exit status and output; None for the status when `timeout` passed first - the command and every process
 /// it started (its process group, on Unix) are killed then
-fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
     use std::io::Read;
+    // (Windows: a process the script leaves running doesn't get bitx's own output, and hold its reader past bitx's exit)
+    crate::platform::keep_std_handles_from_children();
     let Some(limit) = timeout else {
-        let out = cmd.output()?;
+        let out = crate::diag::proc::output(cmd)?;
         return Ok((Some(out.status), out.stdout, out.stderr));
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    // (its own tree: killed whole at the limit, and with bitx when a Ctrl-C or a kill ends bitx meanwhile)
+    crate::children::own_tree(cmd);
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = crate::diag::proc::spawn(cmd)?;
+    crate::children::register_tree(&child);
+    let tracked = crate::diag::proc::track(cmd, child.id());
     // each pipe read as it comes, into a buffer shared with this thread
     let read = |mut r: Box<dyn Read + Send>| {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -127,23 +137,26 @@ fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> 
     let err = child.stderr.take().map(|e| read(Box::new(e)));
     let started = Instant::now();
     let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {}
+            // (not left running: killed and reaped)
+            Err(e) => {
+                crate::children::kill_tree(&mut child);
+                let _ = child.wait();
+                crate::children::unregister_tree(child.id());
+                return Err(e.into());
+            }
         }
         if started.elapsed() >= limit {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            // (Windows: the whole tree - npm → cmd → node - not just the shell)
-            #[cfg(windows)]
-            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-            let _ = child.kill();
+            // (the whole tree - npm → sh → node - not just the shell)
+            crate::children::kill_tree(&mut child);
             let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
+    crate::children::unregister_tree(child.id());
     // a process the script left running (a daemon it started) can hold the pipes open: what's been read within a
     // moment is the output - the install never waits on it
     let grace = Instant::now();
@@ -151,12 +164,20 @@ fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> 
         std::thread::sleep(Duration::from_millis(20));
     }
     let take = |r: &Option<(std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)>| r.as_ref().map(|(b, _)| b.lock().unwrap().clone()).unwrap_or_default();
-    Ok((status, take(&out), take(&err)))
+    let (out, err) = (take(&out), take(&err));
+    match &status {
+        Some(st) => tracked.finish_output(st, &err),
+        None => {
+            crate::progress::log_file(&format!("process: timed out after {}s: killed", limit.as_secs()));
+            tracked.stopped();
+        }
+    }
+    Ok((status, out, err))
 }
 
 /// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any
 /// dependency field)
-fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
+pub(crate) fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
     let read = |d: &std::path::PathBuf| std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
     let pjs: Vec<Value> = dirs.iter().map(read).collect();
     let names: Vec<Option<&str>> = pjs.iter().map(|p| p["name"].as_str()).collect();
@@ -185,8 +206,13 @@ pub fn jobs() -> usize {
 /// Runs `work` for each of `dirs`, up to `jobs` at once, a package starting once the workspace packages it depends on
 /// are done (a failure doesn't hold back the others: their own build reports what's missing); `done` gets each result
 /// as it finishes, in this thread
-pub fn run_parallel<T: Send>(dirs: &[std::path::PathBuf], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, mut done: impl FnMut(&std::path::Path, T)) {
-    let deps = workspace_deps(dirs);
+pub fn run_parallel<T: Send>(dirs: &[std::path::PathBuf], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, done: impl FnMut(&std::path::Path, T)) {
+    run_parallel_with(dirs, &workspace_deps(dirs), jobs, work, done)
+}
+
+/// [`run_parallel`] with each package's dependencies given (`deps[i]`: indices into `dirs`) - a component's, which
+/// its imports decide, not only its package.json
+pub fn run_parallel_with<T: Send>(dirs: &[std::path::PathBuf], deps: &[Vec<usize>], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, mut done: impl FnMut(&std::path::Path, T)) {
     let n = dirs.len();
     let mut finished = vec![false; n];
     let mut started = vec![false; n];

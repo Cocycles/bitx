@@ -26,7 +26,7 @@ const STATE: &str = ".bitx-lifecycle";
 
 /// How long one lifecycle script may run (`BITX_LIFECYCLE_TIMEOUT`, seconds; 10 minutes): one that doesn't finish (it
 /// waits on something, or starts a server) is stopped with everything it started, and reported
-fn timeout() -> Duration {
+pub(crate) fn timeout() -> Duration {
     Duration::from_secs(std::env::var("BITX_LIFECYCLE_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(600))
 }
 

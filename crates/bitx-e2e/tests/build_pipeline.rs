@@ -4,7 +4,7 @@
 //! with every task run by its own code (`BITX_BUILD_RUNTIME_ONLY=1`, legacy's builder end to end) records the same
 //! pipeline and artifacts as bitx's (whose ExtractSchema is native).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;
@@ -249,7 +249,7 @@ fn node_ws() -> Helper {
 
 /// A built version as legacy's tag writes it: the schema's JSDoc tags in legacy's shapes (`@param` a
 /// PropertyLikeTagSchema "parameter" with its name, `@returns` a ReturnTagSchema "return"), the packed package.json
-/// without what only the workspace link has (`exported`, `source`), and the package.json only in the pkg task's
+/// without what only the workspace link has (`exported`, `source`) and without `types` (RemoveTypesProp), and the package.json only in the pkg task's
 /// aspectsData - the pkg aspect's own data unchanged by the build.
 #[test]
 fn a_built_version_records_what_legacys_build_does() {
@@ -293,6 +293,31 @@ fn a_built_version_records_what_legacys_build_does() {
     for k in ["exported", "source", "_bit_local"] {
         assert!(pj.get(k).is_none(), "the packed package.json has the workspace link's {k}: {pj}");
     }
+    // legacy's RemoveTypesProp runs before the pack: no `types` (the env's `{main}.ts`), as Ripple publishes it
+    assert!(pj.get("types").is_none() && pj["main"].is_string(), "the packed package.json has `types`: {pj}");
+}
+
+/// A snap to a directory scope without `--build` is still built and packed (bitx's own compile and pack, nothing else
+/// builds it): its package has no top-level `types` either - legacy's RemoveTypesProp runs before every snap and tag
+/// pack, whatever the component's own `packageJson` config sets `types` to - and keeps the `exports` map's.
+#[test]
+fn a_package_packed_without_the_pipeline_has_no_types_as_ripples() {
+    let h = Helper::with_remote(R);
+    h.write("trim/index.ts", "export function trim(text: string): string {\n  return text.trim();\n}\n");
+    h.bit("add trim");
+    let exports = json!({ ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } });
+    let text = h.read(".bitmap");
+    let header = text[..text.find('{').unwrap()].to_string();
+    let mut bitmap = h.bitmap();
+    bitmap["trim"]["config"] = json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/index.d.ts", "exports": exports } } });
+    h.write(".bitmap", &format!("{header}{}", serde_json::to_string_pretty(&bitmap).unwrap()));
+    h.bit("install");
+    let out = run_with(&h, "snap -m packed", &[]);
+    let id = format!("{R}/trim");
+    let data = builder_data(&h, &id);
+    let pj = data["aspectsData"].as_array().unwrap().iter().find(|a| a["aspectId"] == "teambit.pkg/pkg").map(|a| a["data"]["pkgJson"].clone()).unwrap_or_else(|| panic!("not packed: {out}\n{data}"));
+    assert!(pj.get("types").is_none() && pj["main"].is_string(), "the packed package.json has `types`: {pj}");
+    assert_eq!(pj["exports"], exports, "{pj}");
 }
 
 #[test]
@@ -482,7 +507,8 @@ fn an_env_importing_core_aspects_before_they_are_linked_still_gives_its_package_
     for e in std::fs::read_dir(nm.join("@teambit")).unwrap().flatten() {
         let into_runtime = std::fs::canonicalize(e.path()).is_ok_and(|t| t.to_string_lossy().contains(&format!(".bitx{}runtime", std::path::MAIN_SEPARATOR)));
         if e.path().symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && into_runtime {
-            let _ = std::fs::remove_file(e.path());
+            // (on Windows a junction, which remove_file refuses)
+            unlink(&e.path());
         }
     }
     assert!(!nm.join("@teambit/workspace").exists());

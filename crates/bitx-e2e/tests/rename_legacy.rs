@@ -11,7 +11,7 @@
 //! - `showAspectConfig(id, aspect)`: the aspect's config in `show --json`'s `extensions` (falls back to `.bitmap`).
 //! - `catComponent('comp1').head`: `cat-component comp1`'s `head`. `getHeadOfLane`: `lane show --json`.
 
-mod common;
+use crate::common;
 
 use common::*;
 

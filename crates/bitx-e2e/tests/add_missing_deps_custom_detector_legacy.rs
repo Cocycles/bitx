@@ -10,7 +10,7 @@
 //! - The second `it` is `it.skip` in legacy itself (a reverted fix, PR #10044): ported, ignored for that reason.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

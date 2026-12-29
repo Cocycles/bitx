@@ -5,7 +5,7 @@
 //! scripts), `mcp-server setup|rules` writing the Cloud MCP setup (bitx runs no local stdio MCP server).
 //! Nothing contacts mcp.bit.cloud: these only write files.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -18,7 +18,7 @@ const AGENTS_TEMPLATE: &str = include_str!("../../bit-core/templates/agents-temp
 const AGENTS_TEMPLATE_GIT: &str = include_str!("../../bit-core/templates/agents-template-git.md");
 
 /// A case whose workspace directory is empty (no `init` run yet).
-fn bare() -> Helper {
+pub(crate) fn bare() -> Helper {
     let h = Helper::new();
     for e in fs::read_dir(&h.ws).unwrap().flatten() {
         let p = e.path();
@@ -31,7 +31,7 @@ fn bare() -> Helper {
     h
 }
 
-fn git_init(h: &Helper) {
+pub(crate) fn git_init(h: &Helper) {
     let ok = Command::new("git").args(["init", "-q"]).current_dir(&h.ws).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).status().unwrap();
     assert!(ok.success(), "git init failed");
 }
@@ -297,7 +297,7 @@ fn mcp_server_has_no_local_server() {
 // interactive mode: a Git repository, on a terminal (a pseudo-terminal from script(1))
 
 /// `bitx init <args>` on a pseudo-terminal, the answers typed in; its output.
-fn init_on_tty(h: &Helper, args: &str, answers: &str) -> Option<String> {
+pub(crate) fn init_on_tty(h: &Helper, args: &str, answers: &str) -> Option<String> {
     let bin = bin();
     let mut cmd = Command::new("script");
     if cfg!(target_os = "macos") {
@@ -330,7 +330,10 @@ fn interactive_connects_chosen_agent() {
     let ws = h.read("workspace.jsonc");
     assert!(ws.contains("\"defaultDirectory\": \"bit-components/{scope}/{name}\""), "{ws}");
     assert!(ws.contains("\"envs\": [\"bitdev.node/node-env\"]"), "{ws}");
-    assert!(h.read(".gitignore").starts_with("# Bit\n.bit\n"));
+    // intended difference from classic: legacy appends its unanchored `# Bit` block (`.bit`, `public`, `tsconfig.json`,
+    // `.eslintrc.json`, `.prettierrc.cjs`, `node_modules` at any depth); bitx writes its managed block, bitx's own
+    // state anchored to the root (crate::init_gitignore)
+    assert_eq!(h.read(".gitignore"), crate::init_gitignore::BLOCK);
     assert!(!h.path("AGENTS.md").exists(), "a Git repository's AGENTS.md comes from the MCP step only");
     h.bit("status");
 }
@@ -357,7 +360,9 @@ fn interactive_skipped_by_flags() {
         let Some(out) = init_on_tty(&h, args, "") else { return };
         assert!(!out.contains("Interactive setup"), "{args}: {out}");
         assert!(h.path("workspace.jsonc").is_file(), "{args}");
-        assert!(!h.path(".gitignore").exists(), "{args}");
+        // intended difference from classic: legacy writes .gitignore only from the interactive setup; bitx's init
+        // writes the same managed block either way (crate::init_gitignore)
+        assert_eq!(h.read(".gitignore"), crate::init_gitignore::BLOCK, "{args}");
     }
 }
 

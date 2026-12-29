@@ -8,7 +8,7 @@
 //! Numbers are from `export --json` (`objects`, `bytes`: compressed, as sent). Remotes are scope directories
 //! (`file://`, the target asked directly) and a scope server (`bitx scope serve`, asked through GraphQL `hasObjects`).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

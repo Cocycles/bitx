@@ -3,7 +3,7 @@
 //! scope-directory remote, import/switch it in another workspace, merge it to main, remove and rename lanes, stash.
 //! Cases whose scenario hits a bitx bug are kept with `#[ignore = "bitx bug: …"]`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

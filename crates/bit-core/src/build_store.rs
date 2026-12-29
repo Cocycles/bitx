@@ -8,7 +8,9 @@
 //! resort. pnpm's links inside the store are relative and stay inside the clone; a link that leaves the workspace's
 //! store (an absolute one, or a global virtual store's node) is pointed at the clone's copy, else at its target.
 //! The store is keyed on the workspace's install (its plan and the store's state) and reused while that stays the
-//! same; a new one is built beside it and swapped in, so a store that's there is always complete.
+//! same; a new one is built beside it and swapped in, so a store that's there is always complete. The build adds nodes
+//! of its own to it (build_pipeline's `place_node`: a package fetched for the build, a peer variant bound to the
+//! build's type libraries), named as pnpm names nodes; a new clone leaves them behind.
 
 use std::collections::HashMap;
 use crate::platform::Canonical;
@@ -39,16 +41,135 @@ pub struct StoreMap {
     root_nm: PathBuf,
     /// the workspace's top-level packages: name → real path
     top: HashMap<String, PathBuf>,
+    /// `dir`'s real path ([`ensure`] sets it once the store is there)
+    dir_real: PathBuf,
 }
 
 impl StoreMap {
-    /// The build root's copy of a path of the workspace's install (given by its real path), if it has one.
+    /// The build root's store (`<root>/node_modules/.pnpm`).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The build root's store's real path.
+    fn dir_real(&self) -> &Path {
+        &self.dir_real
+    }
+
+    /// The build root's copy of a path of the workspace's install (given by its real path), if it has one. A path in
+    /// the build root's store already (a node the build made there: a package bound to the build's type libraries,
+    /// one fetched for it) is its own.
     pub fn locate(&self, real: &Path) -> Option<PathBuf> {
         if let Ok(rest) = real.strip_prefix(&self.ws_store) {
             return Some(self.dir.join(rest));
         }
+        if real.starts_with(&self.dir) || real.starts_with(self.dir_real()) {
+            return Some(real.to_path_buf());
+        }
         real.ancestors().find_map(|a| Some(self.dir.join(self.linked.get(a)?).join(real.strip_prefix(a).ok()?)))
     }
+
+    /// The workspace install's path of a build root's copy ([`StoreMap::locate`]'s inverse; given by its real path),
+    /// if it's one: the same package, as the workspace's packages are bound to it. Not a node the build made in its
+    /// store (the workspace's store has no such node).
+    pub fn unlocate(&self, copy: &Path) -> Option<PathBuf> {
+        let rest = match copy.strip_prefix(&self.dir) {
+            Ok(rest) => rest.to_path_buf(),
+            Err(_) => copy.strip_prefix(self.dir_real()).ok()?.to_path_buf(),
+        };
+        let mut parts = rest.components();
+        let first = parts.next()?;
+        if let Some((real, _)) = self.linked.iter().find(|(_, name)| std::ffi::OsStr::new(name.as_str()) == first.as_os_str()) {
+            return Some(real.join(parts.as_path()));
+        }
+        fs::symlink_metadata(self.ws_store.join(first.as_os_str())).ok()?;
+        Some(self.ws_store.join(rest))
+    }
+
+    /// A workspace component's package dir (`<ws>/node_modules/<package>`, real: bitx's link of the component, its
+    /// files linked to its sources, its `dist` and `node_modules` its own) copied to `at` in the build root, its
+    /// dependency links pointed into the build's store - as legacy's capsule of a dependency resolves only what its
+    /// capsules root holds. A link to the workspace's package instead had the component's compiled code resolve its
+    /// dependencies from the workspace's store, by its real path: a second copy of every package the build's own
+    /// copies are also loaded from - two Reacts in one test ("Invalid hook call"), two instances of a context.
+    /// A copy-on-write clone where the filesystem has one; what was at `at` is replaced.
+    pub fn materialize(&self, package_dir: &Path, at: &Path) -> Result<()> {
+        crate::platform::remove_link(at);
+        if let Some(parent) = at.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let how = clone_tree(package_dir, at, None).with_context(|| format!("copying {} into the build root", package_dir.display()))?;
+        // a hard-linked dist would share its files with the workspace's: a workspace compile rewriting them in place
+        // during the build would change the build's copy too (a clone is copy-on-write; links elsewhere are replaced
+        // by copies - a dist is small)
+        let dist = at.join("dist");
+        if how != "cloned" && fs::symlink_metadata(&dist).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&dist)?;
+            link_tree(&package_dir.join("dist"), &dist, &AtomicBool::new(false))?;
+        }
+        let nm = at.join("node_modules");
+        if fs::symlink_metadata(&nm).is_ok_and(|m| m.is_dir()) {
+            relink_level(&nm, &package_dir.join("node_modules"), "", true, self)?;
+        }
+        // its own files (bitx links them to the component's sources) copied in: a link into the workspace has a tool
+        // that resolves real paths (Jest, through an env's `<package>/index.ts` mapping; a bundler) load the source
+        // from the workspace and its imports from the workspace's node_modules - a second React beside the build's.
+        // Legacy's capsule of a component holds its files themselves.
+        let source = package_dir.canonical().unwrap_or_else(|_| package_dir.to_path_buf());
+        own_files_copied(at, at, &source)?;
+        Ok(())
+    }
+}
+
+/// A published package (an extracted package in bitx's store, `package_dir`) copied to `at` in the build root: a
+/// clone (or hard links) of its files - the store's own entry is never written to (its `node_modules`, the build's
+/// links to its dependencies, is made in the copy).
+pub fn copy_package(package_dir: &Path, at: &Path) -> Result<()> {
+    crate::platform::remove_link(at);
+    if let Some(parent) = at.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    clone_tree(package_dir, at, None).with_context(|| format!("copying {} into the build root", package_dir.display()))?;
+    // (the store's completion marker isn't the package's)
+    let _ = fs::remove_file(at.join(".complete"));
+    Ok(())
+}
+
+/// The links among a materialized package's own files (all but its `node_modules`) that lead out of it replaced by
+/// copies of what they point at (a dir's tree, followed). A dangling link is dropped, and so is a link to a dir the
+/// package (`source`, its workspace dir by its real path) is inside: copying it would copy the package into itself.
+pub(crate) fn own_files_copied(dir: &Path, top: &Path, source: &Path) -> Result<()> {
+    for e in fs::read_dir(dir)?.flatten() {
+        let path = e.path();
+        let kind = e.file_type()?;
+        if dir == top && e.file_name() == "node_modules" {
+            continue;
+        }
+        if kind.is_dir() {
+            own_files_copied(&path, top, source)?;
+            continue;
+        }
+        if !kind.is_symlink() {
+            continue;
+        }
+        let Ok(real) = path.canonical() else {
+            crate::platform::remove_link(&path);
+            continue;
+        };
+        if real.starts_with(top) {
+            continue;
+        }
+        crate::platform::remove_link(&path);
+        if real.is_dir() && source.starts_with(&real) {
+            continue;
+        }
+        if real.is_dir() {
+            crate::preview_build::copy_deref(&real, &path).with_context(|| format!("copying {} into the build root", real.display()))?;
+        } else {
+            fs::copy(&real, &path).with_context(|| format!("copying {} into the build root", real.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// `<root_nm>/.pnpm`, made current with the workspace's `<ws_nm>/.pnpm`: kept when it was cloned from the same
@@ -61,9 +182,11 @@ pub fn ensure(ws_nm: &Path, root_nm: &Path) -> Result<Option<StoreMap>> {
     }
     let linked = linked_entries(&ws_store);
     let top = top_level_packages(ws_nm).into_iter().collect();
-    let map = StoreMap { dir: root_nm.join(STORE_DIR), ws_store, linked, root_nm: root_nm.to_path_buf(), top };
+    let dir = root_nm.join(STORE_DIR);
+    let mut map = StoreMap { dir_real: dir.clone(), dir, ws_store, linked, root_nm: root_nm.to_path_buf(), top };
     let key = store_key(ws_nm, &map.ws_store);
     if fs::read_to_string(map.dir.join(KEY_FILE)).is_ok_and(|k| k == key) {
+        map.dir_real = map.dir.canonical().unwrap_or_else(|_| map.dir.clone());
         return Ok(Some(map));
     }
     crate::progress::phase("setting up the build's package store", 0);
@@ -85,6 +208,7 @@ pub fn ensure(ws_nm: &Path, root_nm: &Path) -> Result<Option<StoreMap>> {
         discard(&map.dir, root_nm)?;
     }
     fs::rename(&tmp, &map.dir)?;
+    map.dir_real = map.dir.canonical().unwrap_or_else(|_| map.dir.clone());
     crate::progress::log(&format!("build package store {how} from {} in {} ms", map.ws_store.display(), started.elapsed().as_millis()));
     Ok(Some(map))
 }
@@ -455,6 +579,77 @@ mod tests {
         let left: Vec<String> = fs::read_dir(&root_nm).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert_eq!(left, vec![STORE_DIR.to_string()]);
         // (the replaced store is removed in the background)
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// a workspace component's package dir, copied into the build root: its compiled code resolves its dependencies
+    /// from the build's store (one copy of each package, as the capsules have), never the workspace's
+    #[cfg(unix)]
+    #[test]
+    fn a_materialized_component_resolves_from_the_builds_store() {
+        let base = scratch("materialize");
+        let (ws, root, outside) = (base.join("ws"), base.join("root"), base.join("elsewhere/c"));
+        install(&ws, &outside);
+        // bitx's link of a component: a real dir with its sources linked, its dist and its dependency links
+        let comp = ws.join("node_modules/@s/theme");
+        fs::create_dir_all(comp.join("dist")).unwrap();
+        fs::create_dir_all(comp.join("node_modules")).unwrap();
+        fs::write(comp.join("package.json"), "{\"name\":\"@s/theme\",\"_bit_local\":true}").unwrap();
+        fs::write(comp.join("dist/index.js"), "require('b')").unwrap();
+        fs::write(ws.join("comps/w/index.ts"), "export const w = 1;").unwrap();
+        std::os::unix::fs::symlink(ws.join("comps/w/index.ts"), comp.join("index.ts")).unwrap();
+        std::os::unix::fs::symlink(ws.join("comps/w"), comp.join("assets")).unwrap();
+        std::os::unix::fs::symlink("../../../.pnpm/b@1.0.0/node_modules/b", comp.join("node_modules/b")).unwrap();
+        std::os::unix::fs::symlink("../../../w", comp.join("node_modules/w")).unwrap();
+        let root_nm = root.join("node_modules");
+        let map = ensure(&ws.join("node_modules"), &root_nm).unwrap().unwrap();
+        let at = root_nm.join("@s/theme");
+        map.materialize(&comp, &at).unwrap();
+        let store = root_nm.join(STORE_DIR).canonical().unwrap();
+        assert!(!fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(at.join("dist/index.js")).unwrap(), "require('b')");
+        assert!(at.join("dist/index.js").canonical().unwrap().starts_with(root.canonical().unwrap()));
+        assert!(at.join("node_modules/b/package.json").canonical().unwrap().starts_with(&store));
+        // another workspace component: through the build root's own top-level link
+        assert_eq!(fs::read_link(at.join("node_modules/w")).unwrap(), PathBuf::from("../../../w"));
+        // its sources are copies (as a capsule's files are), never links back into the workspace - a source loaded
+        // from there would resolve its imports from the workspace's node_modules; the workspace's own dir is untouched
+        let root_real = root.canonical().unwrap();
+        assert!(!fs::symlink_metadata(at.join("index.ts")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(at.join("index.ts")).unwrap(), "export const w = 1;");
+        assert!(at.join("assets/index.ts").canonical().unwrap().starts_with(&root_real));
+        assert_eq!(fs::read_link(comp.join("index.ts")).unwrap(), ws.join("comps/w/index.ts"));
+        assert_eq!(fs::read_link(comp.join("node_modules/b")).unwrap(), PathBuf::from("../../../.pnpm/b@1.0.0/node_modules/b"));
+        // made again over the previous copy
+        map.materialize(&comp, &at).unwrap();
+        assert!(at.join("dist/index.js").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// a materialized package's dir links that point at an ancestor - of the package (its workspace dir) or of the
+    /// dir being copied - are left out instead of copied forever
+    #[cfg(unix)]
+    #[test]
+    fn a_materialized_package_s_links_to_an_ancestor_are_left_out() {
+        let base = scratch("loops");
+        let (ws, root, outside) = (base.join("ws"), base.join("root"), base.join("elsewhere/c"));
+        install(&ws, &outside);
+        let comp = ws.join("node_modules/@s/loop");
+        fs::create_dir_all(&comp).unwrap();
+        fs::write(comp.join("package.json"), "{\"name\":\"@s/loop\"}").unwrap();
+        // the workspace (an ancestor of the package) linked in, and a source dir whose link points back up at it
+        fs::create_dir_all(ws.join("comps/loop/assets")).unwrap();
+        fs::write(ws.join("comps/loop/assets/a.svg"), "<svg/>").unwrap();
+        std::os::unix::fs::symlink("..", ws.join("comps/loop/assets/up")).unwrap();
+        std::os::unix::fs::symlink(&ws, comp.join("workspace")).unwrap();
+        std::os::unix::fs::symlink(ws.join("comps/loop"), comp.join("src")).unwrap();
+        let root_nm = root.join("node_modules");
+        let map = ensure(&ws.join("node_modules"), &root_nm).unwrap().unwrap();
+        let at = root.join(".bitx-deps/@s/loop");
+        map.materialize(&comp, &at).unwrap();
+        assert!(fs::symlink_metadata(at.join("workspace")).is_err(), "a link to the package's own ancestor is dropped");
+        assert_eq!(fs::read_to_string(at.join("src/assets/a.svg")).unwrap(), "<svg/>");
+        assert!(!at.join("src/assets/up").exists(), "a link back up the copied tree isn't followed");
         let _ = fs::remove_dir_all(&base);
     }
 

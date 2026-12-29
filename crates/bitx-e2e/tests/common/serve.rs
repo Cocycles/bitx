@@ -124,6 +124,9 @@ pub struct NpmRegistry {
 
 /// A package to publish: package.json fields over `{name, version, main: index.js}`, and its files (an `index.js`
 /// exporting nothing unless given).
+/// The default env's (teambit.harmony/node) forced dev packages and the versions its policy sets.
+pub const DEFAULT_ENV_TYPES: [(&str, &str); 2] = [("@types/jest", "26.0.20"), ("@types/node", "22.10.5")];
+
 pub struct Package {
     pub name: String,
     pub version: String,
@@ -211,6 +214,19 @@ impl NpmRegistry {
         assert!(status == 201, "publishing {name}@{version}: HTTP {status} {text}");
     }
 
+    /// Stubs of the default env's forced dev packages (teambit.harmony/node's `@types/jest`, `@types/node`), which
+    /// every component with no env configured asks for: a case's registry that every package comes from serves them.
+    /// (each with an index.d.ts, as a type library TypeScript loads from node_modules/@types)
+    pub fn publish_default_env_types(&self, h: &Helper) {
+        for (name, version) in DEFAULT_ENV_TYPES {
+            // (once: a case may set its registry up more than once)
+            if self.packument(name).is_some_and(|p| p["versions"].get(version).is_some()) {
+                continue;
+            }
+            self.publish(h, &Package::new(name, version).manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", "export {};\n"));
+        }
+    }
+
     /// The registry's packument of `name` (None: it doesn't serve the package).
     pub fn packument(&self, name: &str) -> Option<Value> {
         let (status, text) = http_as(&self.url, "GET", &format!("/{name}"), b"", self.token.as_deref());
@@ -260,6 +276,26 @@ pub fn http_as(base: &str, method: &str, path: &str, body: &[u8], token: Option<
     let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
     (status, body)
+}
+
+/// Answer a request on `out` with a build log as server-sent events (bit.cloud's Ripple CI log stream), then close
+/// the connection as a server does: the whole response in one write, the write side shut down once it's sent, and
+/// what the client still sends read before the socket is dropped. A close with unread input is a reset, and on
+/// Windows a reset discards what the client hasn't read yet - a log's last few dozen KB (what was in flight)
+/// would be lost; nor is the stream sent as thousands of tiny writes, each one a packet on Windows' loopback.
+pub fn serve_sse_log(mut out: TcpStream, lines: &[String]) {
+    let mut resp = String::from("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+    for l in lines {
+        resp.push_str(&format!("data: {}\n\n", json!({ "message": l })));
+    }
+    let _ = out.set_nodelay(true);
+    if out.write_all(resp.as_bytes()).and_then(|_| out.flush()).is_err() {
+        return;
+    }
+    let _ = out.shutdown(std::net::Shutdown::Write);
+    // (until the client closes its side, which it does once it has read to the end)
+    let _ = out.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = std::io::copy(&mut out, &mut std::io::sink());
 }
 
 fn base64(bytes: &[u8]) -> String {

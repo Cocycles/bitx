@@ -7,7 +7,7 @@
 //!   the `configuration` fragment of `show --json`, read from there.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

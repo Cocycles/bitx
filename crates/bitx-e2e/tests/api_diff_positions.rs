@@ -3,7 +3,7 @@
 //! literals setting it, no longer compile), and the exports whose types name a changed declaration - their text the
 //! same - are compared too: a function's parameters as inputs, its return as an output, a type alias both ways.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::path::{Path, PathBuf};
@@ -139,6 +139,7 @@ fn a_props_variant_losing_its_members_is_breaking_through_the_types_that_name_it
     assert!(reason("Button").contains("xSmall"), "{text}");
     let diff = h.bit("api --diff");
     assert!(diff.contains("breaking · major"), "{diff}");
+    h.judge_status_api();
     let status = h.bit("status");
     assert!(status.contains("⚠ breaking"), "{status}");
     let json = h.json("status").to_string();
@@ -185,6 +186,7 @@ fn parameters_are_inputs_and_returns_are_outputs() {
     // the union: code creating a `Size` no longer fits, and `pad` (the same text) no longer takes `'lg'`
     assert_eq!(verdict_of(&changes, "Size"), "breaking", "{text}");
     assert_eq!(verdict_of(&changes, "pad"), "breaking", "{text}");
+    h.judge_status_api();
     let status = h.bit("status");
     assert!(status.contains("⚠ breaking"), "{status}");
 }
@@ -196,6 +198,7 @@ fn status_shows_a_compatible_api_change() {
         return;
     };
     h.write("ui/card/index.ts", "type Base = { id: string };\nexport type CardProps = Base & { title?: string; subtitle?: string };\nexport function Card({ id }: CardProps) { return id; }\n");
+    h.judge_status_api();
     let status = h.bit("status");
     assert!(status.contains("· api compatible"), "{status}");
     assert!(!status.contains("breaking") && !status.contains("api review"), "{status}");

@@ -3,7 +3,7 @@
 //! nothing read as changed and every component was tagged as a patch. Its auto-tagged dependents are bumped by their
 //! API change through their dependencies, as `bitx tag` bumps them.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::{Path, PathBuf};

@@ -166,7 +166,7 @@ pub fn print(req: &Request, name: &str) {
     };
     if req.bare {
         eprint!("{page}");
-        std::process::exit(2);
+        bit_core::diag::exit(2);
     }
     print!("{page}");
 }

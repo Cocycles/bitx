@@ -7,7 +7,7 @@
 //! Skipped: none. (`Should print tracking component: id` and `add the main file when it was removed before ›
 //! should add the main file successfully` grep the console; they are asserted on the `.bitmap` entry instead.)
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::Path;

@@ -10,6 +10,34 @@ const path = require('path');
 const fs = require('fs');
 const readline = require('readline');
 
+// (deps_cache_guard.js is appended: an env's compiler or linter writing over a file in a sandbox that runs as root but
+// may not chown)
+tolerateChownRefusal();
+
+// Every compiler package (`@teambit/compilation.babel-compiler`, `@teambit/mdx.compilers.mdx-compiler`,
+// `@teambit/typescript.typescript-compiler`) exports its build task from its index, and the task's base
+// (`@teambit/compilation.compiler-task`) requires Bit's core `@teambit/compiler` when it loads - only for the aspect id
+// it records when a build runs the task. An install on a machine without Bit's runtime leaves the core aspects unlinked
+// (an import's install never gets the runtime), so loading the compiler failed and its components were counted as
+// failed to compile, though transpiling never touches the task. There, the task's base is a stand-in that fails only
+// when a task is made (never in a compile: build tasks run in build_pipeline.js, on Bit's runtime).
+const COMPILER_TASK = '@teambit/compilation.compiler-task';
+const CORE_ASPECT_MISSING = /Cannot find module '@teambit\/[^/.']+'/;
+function compilerTaskStandIn() {
+  const fail = () => {
+    throw new Error(`${COMPILER_TASK} needs Bit's core aspects, which aren't linked (Bit's runtime isn't installed): \`bitx install\` gets them`);
+  };
+  class CompilerTask {
+    constructor() {
+      fail();
+    }
+    static from() {
+      fail();
+    }
+  }
+  return { CompilerTask };
+}
+
 // legacy's hookRequire, for everything this process loads: aspects' UI code requires its styles (Node can't
 // load them, legacy returns {}), and a package whose main isn't index.js is found by its main
 {
@@ -21,6 +49,7 @@ const readline = require('readline');
       return origRequire.call(this, id);
     } catch (firstErr) {
       if (!firstErr || firstErr.code !== 'MODULE_NOT_FOUND' || typeof id !== 'string') throw firstErr;
+      if (id === COMPILER_TASK && CORE_ASPECT_MISSING.test(firstErr.message)) return compilerTaskStandIn();
       try {
         const pkgJson = origRequire.call(this, path.join(id, 'package.json'));
         if (!pkgJson.main || pkgJson.main === 'index.js') throw firstErr;
@@ -106,6 +135,9 @@ function babelCompiler(envDir, babelConfig, babelOptionsFrom, fallbackDir) {
   // an env passing Babel's options object rather than a config file (the aspect env's `babelTransformOptions`)
   const options = babelOptionsFrom ? { babelTransformOptions: require(babelOptionsFrom).babelConfig } : { babelConfig };
   const babel = instantiate(BabelCompiler, { ...options, shouldCopyNonSupportedFiles: false });
+  // (the names its options give that Babel can't find from the dir it runs in: from the env's package, as the build
+  // host resolves them - deps_cache_guard.js, appended)
+  if (babel && babel.transformOptions && typeof babel.transformOptions === 'object') babel.transformOptions = withEnvBabelNames(babel.transformOptions, envDir);
   cache.set(key, babel);
   return babel;
 }
@@ -434,7 +466,7 @@ async function buildLints(job) {
  * pipeline can't be read here (a core env's is Bit's own).
  */
 async function buildTasks(job) {
-  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null });
+  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null, description: (t && typeof t.description === 'string' && t.description) || null });
   const noop = new Proxy(function () {}, { get: () => noop, apply: () => noop });
   const context = new Proxy({ envId: job.envId, createLogger: () => logger, getAspect: () => noop }, { get: (t, k) => (k in t ? t[k] : noop) });
   const resolve = (t) => (typeof t.handler === 'function' ? t.handler(context) : t);
@@ -976,9 +1008,11 @@ async function devPatterns(job) {
   // an aspect-based env stands on Bit's core envs, whose package.json props aren't here: unknown (null)
   const plugin = !(job.aspectEnvDir || job.coreReactDir);
   const packageJson = plugin ? packageJsonProps(env, job.envId) : null;
+  // whether the env has package.json props at all (`{}` above either way): legacy's RemoveTypesTask tells them apart
+  const packageJsonDefined = plugin ? typeof env.package === 'function' || typeof env.getPackageJsonProps === 'function' : null;
   // a *.bit-env's descriptor as legacy's EnvPlugin gives it (transformToLegacyEnv: `type` the env's type, else its name)
   const descriptor = plugin ? JSON.parse(JSON.stringify({ type: env.type || env.name, name: env.name, icon: env.icon, description: env.description })) : null;
-  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns'), packageJson, descriptor, previewConfig: plugin ? previewConfig(env, job.envId) : null };
+  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns'), packageJson, packageJsonDefined, descriptor, previewConfig: plugin ? previewConfig(env, job.envId) : null };
 }
 
 /** the env's preview config as legacy's preview aspect reads it (PreviewService.transform: `env.preview()(context)`'s
@@ -1051,18 +1085,25 @@ const protocol = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 console.log = console.info = console.warn = console.debug = (...a) => process.stderr.write(a.join(' ') + '\n');
 
+const HEARTBEAT_MS = Number(process.env.BITX_ENV_HOST_HEARTBEAT_MS) || 5000;
 const rl = readline.createInterface({ input: process.stdin });
 // one job at a time, in order; a job may return a promise (async writer methods)
 let queue = Promise.resolve();
 rl.on('line', (line) => {
   queue = queue.then(async () => {
     let job;
+    // alive while the job runs: bitx stops a host that stays silent (an env's code stuck in a loop), never one
+    // whose event loop is free (the env's code awaiting its own work)
+    let beat;
     try {
       job = JSON.parse(line);
+      beat = setInterval(() => protocol(JSON.stringify({ alive: job.id }) + '\n'), HEARTBEAT_MS);
       const result = await run(job);
       protocol(JSON.stringify({ id: job.id, ...result }) + '\n');
     } catch (e) {
       protocol(JSON.stringify({ id: job && job.id, error: String((e && e.stack) || e) }) + '\n');
+    } finally {
+      clearInterval(beat);
     }
   });
 });

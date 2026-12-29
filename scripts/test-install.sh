@@ -63,7 +63,9 @@ s.serve_forever()
 EOF
 python3 -I "$T/server.py" "$T/www" 1.1.0 "$T/port" &
 SERVER=$!
-for _ in $(seq 50); do [ -f "$T/port" ] && break; sleep 0.1; done
+# (up to 30s: a macOS runner's first python3 can take past 5s)
+for _ in $(seq 300); do [ -f "$T/port" ] && break; kill -0 "$SERVER" 2>/dev/null || break; sleep 0.1; done
+[ -f "$T/port" ] || { echo "the fake release server didn't start (python3 -I $T/server.py)" >&2; exit 1; }
 port=$(cat "$T/port")
 export BITX_RELEASES_URL="http://127.0.0.1:$port/releases"
 

@@ -12,7 +12,7 @@
 //!   quick JSON is `{ modified, newComponents }` (scopes/component/status/status-cmd.ts `json()`), asserted as is.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

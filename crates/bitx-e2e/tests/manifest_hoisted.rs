@@ -2,7 +2,7 @@
 //! a real copy in its node_modules, as npm and Yarn nest it - and goes when the component takes the root's version
 //! again (left there, it shadows the root's).
 
-mod common;
+use crate::common;
 
 use common::{Helper, Package};
 use serde_json::json;

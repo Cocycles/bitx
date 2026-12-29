@@ -17,7 +17,7 @@
 //! Lane merges pass `-x` (no dependency installation). `expectStatusToBeClean(sections)`: every status section other
 //! than `sections` (and `componentsWithIssues`) is empty, and `sections` aren't.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

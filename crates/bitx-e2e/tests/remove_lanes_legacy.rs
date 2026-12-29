@@ -7,8 +7,8 @@
 //! again reports and exits 0), which legacy contradicts; the legacy expectations are asserted here.
 //! Assertions are on state: `lane list --remote --json`, exit codes.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

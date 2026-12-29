@@ -21,7 +21,7 @@
 //!   tagged, exported, published, and installed as a package in a new workspace. Kept as written, ignored.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

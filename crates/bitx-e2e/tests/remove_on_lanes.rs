@@ -16,7 +16,7 @@
 //!   the removed component was skipped; › should suggest running bit recover
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

@@ -10,7 +10,7 @@
 //!   without a registry serving the package. (bitx has no `lane eject` yet either.)
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

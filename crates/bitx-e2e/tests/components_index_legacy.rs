@@ -15,7 +15,7 @@
 //!   `#[ignore = "by design: …"]`; their legacy assertions are kept.
 //! - `catScope()` is `bit cat-scope --json`, which bitx doesn't have.
 
-mod common;
+use crate::common;
 
 use common::*;
 

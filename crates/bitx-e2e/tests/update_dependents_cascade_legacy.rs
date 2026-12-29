@@ -26,7 +26,7 @@
 //!   legacy's npm CI registry (Verdaccio), and what it checks is the bare-scope `snapFromScope` itself, which bitx
 //!   doesn't have (3 its).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

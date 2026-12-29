@@ -25,7 +25,7 @@
 //! - `npm.addFakeNpmPackage(name)` is a package.json + index.js in node_modules.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

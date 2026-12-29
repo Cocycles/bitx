@@ -28,7 +28,7 @@
 //!   an offline stand-in (`common::standins`); `@teambit/compiler` comes from npm through its uplink.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

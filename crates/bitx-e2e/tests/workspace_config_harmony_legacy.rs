@@ -10,7 +10,7 @@
 //! - "any command should throw": `status` must fail, with the identifying part of legacy's message.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

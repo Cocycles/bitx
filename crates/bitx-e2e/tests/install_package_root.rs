@@ -5,7 +5,7 @@
 //! Offline: npm's registry is a `bitx scope serve` npm registry on 127.0.0.1 (`BITX_NPM_REGISTRY_URL`); the dependency is
 //! pinned, as one published a moment ago is too new for a range (minimumReleaseAge).
 
-mod common;
+use crate::common;
 
 use common::*;
 

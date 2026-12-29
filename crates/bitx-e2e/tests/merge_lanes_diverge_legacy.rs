@@ -12,7 +12,7 @@
 //! template literal, so the diffed lines match legacy's. legacy's `app.js` is written as `app.cjs`: bitx's workspace
 //! package.json declares `"type": "module"`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

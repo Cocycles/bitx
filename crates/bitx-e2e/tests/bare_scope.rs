@@ -3,7 +3,7 @@
 //! 2.2.164 both ways: legacy imports and exports with a bitx-created bare scope, lanes included, and bitx works with
 //! a legacy-created one.)
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

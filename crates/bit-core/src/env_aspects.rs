@@ -22,7 +22,8 @@ pub const DOCS_ASPECT: &str = "teambit.docs/docs";
 
 /// `(aspect, data)` in legacy's extension order, for a new component on `env` (`id` or `id@version`).
 /// Sources, best first: a component on the same env version, the env itself (asked through the installed
-/// Bit runtime, cached per env version), a component on another version of the env, Bit's core envs, and
+/// Bit runtime, cached per env version; for a workspace env, per build, and before the sibling), a component on
+/// another version of the env, Bit's core envs, and
 /// when the env can't be asked, what legacy records whatever the env ([`env_unreachable`]).
 pub fn for_new_component(
     root: &Path,
@@ -36,9 +37,20 @@ pub fn for_new_component(
     if let Some(readme) = readme_defaults(bare, main_file) {
         return readme;
     }
+    // bitx's core envs: from their descriptor, with the schema aspect's data legacy records whatever the env (no pkg
+    // props: no JavaScript package, as before they had descriptors)
+    if let Some(d) = crate::core_envs::descriptor_of(bare) {
+        let mut data = core_env_data(d);
+        insert_in_order(&mut data, SCHEMA_ASPECT, schema_data(root));
+        return data;
+    }
     let (same, other) = from_sibling(repo, components, own, env, bare);
-    let mut data = same
-        .or_else(|| from_runtime(root, env, main_file, Some(components)))
+    // a workspace env's code can change without a new version (and a new env has none), so a sibling's data on the
+    // same version may be another build's: the env's answer for its current build comes first, as legacy loads the env
+    // as it is; a sibling only when the env can't be asked
+    let workspace_env = components.contains_key(&ComponentId::parse_scoped(bare).0);
+    let first = if workspace_env { from_runtime(root, env, main_file, Some(components)).or(same) } else { same.or_else(|| from_runtime(root, env, main_file, Some(components))) };
+    let mut data = first
         .or(other)
         .or_else(|| core_defaults(bare))
         .or_else(|| from_env_host(root, env, main_file))
@@ -85,13 +97,20 @@ fn native_preview_data(root: &Path, repo: &Repository, components: &std::collect
     let _ = main_file;
     let config = env_host_answer_any(root, env)?.get("previewConfig").filter(|c| c.is_object()).cloned()?;
     let cid = ComponentId::parse_scoped(bare).0;
-    let version = env.split_once('@').map(|(_, v)| v.to_string()).or_else(|| components.get(&cid).map(|(v, _)| v.clone())).filter(|v| !v.is_empty())?;
-    let model = crate::models::ModelComponent::load(repo, &cid).ok()??;
-    let env_version = Version::load(repo, &model.resolve(&version)?).ok()??;
+    let version = env.split_once('@').map(|(_, v)| v.to_string()).or_else(|| components.get(&cid).map(|(v, _)| v.clone())).filter(|v| !v.is_empty());
     // what the env component's Version records it supports; a Version without it (bitx records no preview data on a
-    // component of a core env without a preview, the core empty env among them) gets what legacy computes for any env
-    // component (calculateDataForEnvComponent: isScaling by its preview config, true by default; the rest true)
-    let recorded = env_version.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(PREVIEW_ASPECT)).map(|e| e["data"].clone()).filter(|d| d.get("supportsOnlyOverview").is_some());
+    // component of a core env without a preview, the core empty env among them) - or a new workspace env, with no
+    // Version yet - gets what legacy computes for any env component (calculateDataForEnvComponent: isScaling by its
+    // preview config, true by default; the rest true)
+    let recorded = match version {
+        Some(version) => {
+            let model = crate::models::ModelComponent::load(repo, &cid).ok()??;
+            let env_version = Version::load(repo, &model.resolve(&version)?).ok()??;
+            env_version.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(PREVIEW_ASPECT)).map(|e| e["data"].clone()).filter(|d| d.get("supportsOnlyOverview").is_some())
+        }
+        None if components.contains_key(&cid) => None,
+        None => return None,
+    };
     let env_preview = recorded.unwrap_or_else(|| json!({ "isScaling": true, "supportsOnlyOverview": true, "supportsUseNameParam": true }));
     let strategy = config.get("strategyName").filter(|s| !s.is_null()).cloned();
     let does_scaling = strategy.as_ref().and_then(|s| s.as_str()) != Some("component") || env_preview["isScaling"] == true;
@@ -130,6 +149,37 @@ pub fn env_package_json(root: &Path, env: &str, workspace: bool, main_file: &str
     }
     let _ = main_file;
     env_host_answer_any(root, env)?.get("packageJson").filter(|m| m.is_object()).cloned()
+}
+
+/// What legacy's RemoveTypesTask reads of an env: whether it has package.json props at all (`getPackageJsonProps`,
+/// a `package()` generator's), and their `types`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvPackageTypes {
+    /// the env couldn't be asked (or answered `{}` from a cache that doesn't say which case it is)
+    Unknown,
+    /// the env has no package.json props (no `package()`, no `getPackageJsonProps`)
+    NoProps,
+    /// the env's props, with their `types` if they set one
+    Props(Option<String>),
+}
+
+/// [`EnvPackageTypes`] of `env`: Bit's core envs' values, the env's cached props when they say something, else the
+/// env loaded in the env host, which says whether the env defines package.json props at all.
+pub fn env_package_types(root: &Path, env: &str, main_file: &str) -> EnvPackageTypes {
+    let types = |m: &Value| m["types"].as_str().map(String::from);
+    let bare = env.split('@').next().unwrap_or(env);
+    if let Some(d) = readme_defaults(bare, main_file).or_else(|| core_defaults(bare)) {
+        return d.into_iter().find(|(n, _)| *n == PKG_ASPECT).map(|(_, d)| EnvPackageTypes::Props(types(&d["packageJsonModification"]))).unwrap_or(EnvPackageTypes::Unknown);
+    }
+    // (cached props that set something come from props the env has; `{}` may be an env with none)
+    if let Some(m) = env_pkg_modification(root, env, false).or_else(|| env_pkg_modification(root, env, true)).filter(|m| m.as_object().is_some_and(|o| !o.is_empty())) {
+        return EnvPackageTypes::Props(types(&m));
+    }
+    match env_host_answer_any(root, env) {
+        Some(a) if a["packageJsonDefined"] == Value::Bool(false) => EnvPackageTypes::NoProps,
+        Some(a) if a["packageJsonDefined"] == Value::Bool(true) && a["packageJson"].is_object() => EnvPackageTypes::Props(types(&a["packageJson"])),
+        _ => EnvPackageTypes::Unknown,
+    }
 }
 
 /// The package.json props of a Version's env, for a Version that recorded none (an older bitx's, whose env data
@@ -340,6 +390,26 @@ fn env_unreachable(env: &str) -> Vec<(&'static str, Value)> {
     vec![(DEV_FILES_ASPECT, json!({ "devPatterns": Value::Object(patterns) })), (COMPOSITIONS_ASPECT, json!({})), (DOCS_ASPECT, json!({}))]
 }
 
+/// What a component on one of bitx's core envs records about its env, from the env's descriptor: the env itself
+/// ([`core_envs_aspect_data`]), its test files as the tester's dev patterns, its fixtures and config as the env's own,
+/// its docs page; no compositions (they're JavaScript previews).
+pub fn core_env_data(d: &bitx_env::Descriptor) -> Vec<(&'static str, Value)> {
+    let mut patterns = Map::new();
+    patterns.insert("config".into(), json!([]));
+    patterns.insert("teambit.defender/tester".into(), json!(d.test_patterns));
+    patterns.insert(COMPOSITIONS_ASPECT.into(), json!([]));
+    patterns.insert(DOCS_ASPECT.into(), json!(d.docs));
+    patterns.insert(d.id.into(), json!(d.dev_patterns));
+    vec![(ENVS_ASPECT, core_envs_aspect_data(d)), (DEV_FILES_ASPECT, json!({ "devPatterns": Value::Object(patterns) })), (COMPOSITIONS_ASPECT, json!({})), (DOCS_ASPECT, json!({}))]
+}
+
+/// The envs aspect's data for a component on a core env, as legacy records an env's descriptor (environments.main
+/// getEnvDescriptorFromEnvDef: `{ type, id, name, icon, description }`, the id without a version): what Bit Cloud's
+/// env badge, its component cards and its env filter show.
+pub fn core_envs_aspect_data(d: &bitx_env::Descriptor) -> Value {
+    json!({ "type": d.kind, "id": d.id, "name": d.name, "icon": d.icon, "description": d.description })
+}
+
 /// The tester's default spec patterns (tester.main.runtime defaultConfig).
 const TESTER_PATTERNS: [&str; 2] = ["**/*.spec.+(js|ts|jsx|tsx)", "**/*.test.+(js|ts|jsx|tsx)"];
 /// The compositions aspect's default compositionFilePattern.
@@ -372,6 +442,8 @@ fn runtime_for_env_data(env: &str) -> Option<std::path::PathBuf> {
 /// `may_install` (a snap or tag: what it records about its envs comes from their answer through Bit, as with the
 /// runtime there) - never for an install or a link.
 fn workspace_bit(root: &Path, may_install: bool) -> Option<std::path::PathBuf> {
+    // (links the runtime's layout left dangling: re-pointed first)
+    crate::install::heal_runtime_links(root);
     let loadable = |bit: &Path| bit.join("dist").join("load-bit.js").exists();
     let nm = root.join("node_modules");
     if let Some(bit) = nm.join(crate::install::BIT_RUNTIME).canonical().ok().filter(|b| loadable(b)) {
@@ -405,7 +477,7 @@ fn bit_package(root: &Path, env: &str, workspace_ids: Option<&std::collections::
         return Some(bit);
     }
     let id = ComponentId::parse_scoped(env.split('@').next().unwrap_or(env)).0;
-    if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") || workspace_ids.is_none_or(|ids| ids.contains_key(&id)) || !nm.join(crate::deps::detect::component_package_name(&id)).join("package.json").exists() {
+    if crate::remote::bit_cloud_off() || workspace_ids.is_none_or(|ids| ids.contains_key(&id)) || !nm.join(crate::deps::detect::component_package_name(&id)).join("package.json").exists() {
         return None;
     }
     let bit = crate::ui::runtime::installed_bit_core()?.join(crate::install::BIT_RUNTIME);
@@ -489,16 +561,112 @@ fn mark_stopped(key: &str, why: String) {
     FAILED.lock().unwrap().get_or_insert_with(Default::default).insert(key.to_string(), why);
 }
 
-/// The env's cached answer. An error recorded by an older bitx (which cached failures) isn't an answer: it's
-/// dropped, so the env is asked again.
+/// The env's answer: cached on this machine, else stored on the env's own Version ([`stored`]). An error recorded by
+/// an older bitx (which cached failures) isn't an answer: it's dropped, so the env is asked again.
 fn cached(root: &Path, key: &str) -> Option<Value> {
     let path = env_cache(key);
-    let data: Value = serde_json::from_str(&from_cache(root, &std::fs::read_to_string(&path).ok()?)).ok()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return stored(root, key),
+    };
+    let Ok(data) = serde_json::from_str::<Value>(&from_cache(root, &text)) else { return stored(root, key) };
     if data.get("error").is_some() {
         let _ = std::fs::remove_file(&path);
-        return None;
+        return stored(root, key);
     }
     Some(data)
+}
+
+/// The key in an env component's envs data (`teambit.envs/envs`) under which a snap stores the env's answer for the
+/// components on it: what the env records on their snaps (`aspects`, `plannedTasks`, as the probe answers them, the
+/// workspace's paths as placeholders) and the env build it was asked at (`build`, the hash in a workspace env's cache
+/// key). A snap of a component on that env version then reads it instead of starting Bit's runtime to ask the env
+/// (~30s on a machine whose cache is empty: every fresh CI runner). Legacy keeps extension data it doesn't know as it
+/// is, and recomputes the envs data when it snaps the env itself.
+pub const STORED_ENV_DATA: &str = "bitxEnvData";
+
+/// The format of [`STORED_ENV_DATA`]: a reader skips any other.
+const STORED_ENV_DATA_FORMAT: u64 = 1;
+
+/// `(id, version, build)` of a cache key: `id@version` (an exported env), `id@version#build` (a workspace env).
+fn split_key(key: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (rest, build) = match key.split_once('#') {
+        Some((r, b)) => (r, Some(b)),
+        None => (key, None),
+    };
+    let (id, version) = rest.rsplit_once('@')?;
+    (!id.is_empty() && !version.is_empty()).then_some((id, version, build))
+}
+
+/// The answer stored on the env's Version at the key's version ([`STORED_ENV_DATA`]), read from the workspace's
+/// scope: for a workspace env only when it was stored for the build the key names (the env's code as installed now).
+/// Kept for the process; never written to the cache on disk, which holds what envs answered on this machine.
+/// `BITX_STORED_ENV_DATA=off`: not read (the env is asked, as before).
+fn stored(root: &Path, key: &str) -> Option<Value> {
+    type Stored = std::collections::HashMap<(std::path::PathBuf, String), Option<Value>>;
+    static STORED: std::sync::Mutex<Option<Stored>> = std::sync::Mutex::new(None);
+    if std::env::var("BITX_STORED_ENV_DATA").is_ok_and(|v| v == "off" || v == "0") {
+        return None;
+    }
+    let memo = (root.to_path_buf(), key.to_string());
+    if let Some(known) = STORED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&memo).cloned()) {
+        return known;
+    }
+    let found = read_stored(root, key);
+    if found.is_some() {
+        crate::progress::log(&format!("env data: {key} read from the env's version (not asked)"));
+    }
+    STORED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(memo, found.clone());
+    found
+}
+
+fn read_stored(root: &Path, key: &str) -> Option<Value> {
+    let (id, version, build) = split_key(key)?;
+    let ws = crate::workspace::Workspace::find(root).ok()?;
+    let repo = Repository::open(&ws.scope_path).ok()?;
+    let cid = ComponentId::parse_scoped(id).0;
+    let model = crate::models::ModelComponent::load(&repo, &cid).ok()??;
+    // a workspace env is probed at its exported head on main (a lane snap of it isn't loadable outside the lane), but
+    // its build may be the one .bitmap's version stored: that one too - the build is what must match
+    let mut versions = vec![version.to_string()];
+    if build.is_some() {
+        if let Some(v) = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.id() == cid).map(|e| e.version().to_string())).filter(|v| !v.is_empty() && v != version) {
+            versions.push(v);
+        }
+    }
+    versions.iter().find_map(|version| {
+        let v = Version::load(&repo, &model.resolve(version)?).ok()??;
+        let envs = v.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(ENVS_ASPECT))?;
+        stored_answer(root, &envs["data"][STORED_ENV_DATA], build)
+    })
+}
+
+/// An answer from a [`STORED_ENV_DATA`] entry, for `build` (a workspace env's) when given.
+fn stored_answer(root: &Path, entry: &Value, build: Option<&str>) -> Option<Value> {
+    if entry["v"].as_u64() != Some(STORED_ENV_DATA_FORMAT) || !entry["aspects"].is_object() || !entry["plannedTasks"].as_array().is_some_and(|t| !t.is_empty()) {
+        return None;
+    }
+    if build.is_some_and(|b| entry["build"].as_str() != Some(b)) {
+        return None;
+    }
+    let data = json!({ "aspects": entry["aspects"], "plannedTasks": entry["plannedTasks"] });
+    serde_json::from_str(&from_cache(root, &data.to_string())).ok()
+}
+
+/// What a snap of the workspace env `env` (its id) stores on its new Version ([`STORED_ENV_DATA`]): the env's answer
+/// for its build as installed now, when it's known (it answered, here or on the Version it was snapped from), else
+/// `parent`'s entry (the Version snapped from) when that was stored for the same build. None: nothing to store.
+pub fn env_data_to_store(root: &Path, env: &str, parent: &Value) -> Option<Value> {
+    let key = env_key(root, env, true)?;
+    let build = split_key(&key)?.2?;
+    match cached(root, &key).filter(|d| d["aspects"].is_object() && d["plannedTasks"].as_array().is_some_and(|t| !t.is_empty())) {
+        Some(data) => {
+            let text = to_cache(root, &json!({ "aspects": data["aspects"], "plannedTasks": data["plannedTasks"] }));
+            let data: Value = serde_json::from_str(&text).ok()?;
+            Some(json!({ "v": STORED_ENV_DATA_FORMAT, "build": build, "aspects": data["aspects"], "plannedTasks": data["plannedTasks"] }))
+        }
+        None => (parent["v"].as_u64() == Some(STORED_ENV_DATA_FORMAT) && parent["build"].as_str() == Some(build)).then(|| parent.clone()),
+    }
 }
 
 /// The workspace's scope objects: a probe loads the envs' components from them, as the workspace would, instead of
@@ -508,20 +676,115 @@ fn scope_objects(root: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// A workspace env as Bit would load it: the version installed in node_modules (its compiled package), and that
-/// build's content, so an edited env is asked again.
+/// build's content, so an edited env is asked again. Kept for the process for each (workspace, env) while none of the
+/// files and directories it was computed from changed (their modification times, a stat each): a command asks for
+/// it several times per component (the env's plan, package.json props, preview, descriptor, whether it's cached),
+/// and a long-running one (`start`) sees the env rebuilt.
 fn installed_env(root: &Path, env: &str) -> Option<(String, String)> {
+    type Installed = std::collections::HashMap<(std::path::PathBuf, String), ((String, String), Stamp)>;
+    static INSTALLED: std::sync::Mutex<Option<Installed>> = std::sync::Mutex::new(None);
     let id = env.split('@').next().unwrap_or(env);
+    let key = (root.to_path_buf(), id.to_string());
+    let known = INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
+    if let Some((out, stamp)) = known {
+        if stamp.iter().all(|(p, t)| modified(p) == *t) {
+            return Some(out);
+        }
+    }
     let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0);
     let dir = root.join("node_modules").join(&pkg);
     let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
     let ver = pj["componentId"]["version"].as_str().or(pj["version"].as_str())?.to_string();
-    // the compiled entry's content: changes when the env's code does (a timestamp would change on every copy)
-    let main = pj["main"].as_str().unwrap_or("dist/index.js");
-    let built = std::fs::read(dir.join(main)).map(|b| crate::hash::sha1_hex(&b)[..12].to_string()).unwrap_or_default();
+    // the env's build: changes when its code does - the env class, its preview config, an env it extends - not only
+    // the entry file, which typically just re-exports the class (a timestamp would change on every copy)
+    let nm = root.join("node_modules");
+    let envs = workspace_env_packages(root);
+    let mut stamp: Stamp = vec![(dir.join("package.json"), modified(&dir.join("package.json")))];
+    let built = crate::hash::sha1_hex(build_fingerprint(&nm, &pkg, &envs, &mut Default::default(), &mut stamp).as_bytes())[..12].to_string();
     // asked at a version Bit can load: a local snap that isn't exported yet is unknown outside this workspace,
-    // so the env is asked at its exported head (the key keeps the build, which is what the answer depends on)
+    // so the env is asked at its exported head. The key is what the probe loads - that version and the build - not
+    // the installed version: each snap of the env writes a new local version into its package.json, and the answer
+    // for the same build at the same exported head is the same
     let probe = exported_version(root, id, &ver).unwrap_or_else(|| ver.clone());
-    Some((format!("{id}@{probe}"), format!("{id}@{ver}#{built}")))
+    let out = (format!("{id}@{probe}"), format!("{id}@{probe}#{built}"));
+    INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, (out.clone(), stamp));
+    Some(out)
+}
+
+/// The files and directories an env's key was computed from, with their modification times then.
+type Stamp = Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>;
+
+fn modified(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// The workspace's components that are envs, by package name: those whose installed build has an env file
+/// (`*.bit-env.js`, `*.env.js`). An env's key follows only these among the packages it imports - the envs it extends -
+/// never every workspace component it mentions. (Asked only when an env's key is computed, which [`installed_env`]
+/// keeps.)
+fn workspace_env_packages(root: &Path) -> std::collections::HashSet<String> {
+    let nm = root.join("node_modules");
+    crate::workspace::Workspace::find(root)
+        .ok()
+        .and_then(|ws| ws.bitmap().ok())
+        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).filter(|p| crate::compile::env_main_file(&nm.join(p)).is_some()).collect())
+        .unwrap_or_default()
+}
+
+/// What a workspace env's build is, for its cache key: its compiled files (`dist/`, source maps left out; a plain-JS
+/// env without one: its own files outside node_modules, package.json left out - a snap rewrites its version), each as
+/// path and content hash, then the same for the workspace envs it extends (`envs`: among the packages its package.json
+/// lists or its scripts require), each once. Cheap next to the probe it saves: an env's build is small.
+fn build_fingerprint(nm: &Path, pkg: &str, envs: &std::collections::HashSet<String>, seen: &mut std::collections::HashSet<String>, stamp: &mut Stamp) -> String {
+    if !seen.insert(pkg.to_string()) {
+        return String::new();
+    }
+    let dir = nm.join(pkg);
+    let Ok(pj_bytes) = std::fs::read(dir.join("package.json")) else { return String::new() };
+    let mut out = format!("{pkg}\n");
+    let built = if dir.join("dist").is_dir() { dir.join("dist") } else { dir.clone() };
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut stack = vec![built.clone()];
+    while let Some(d) = stack.pop() {
+        stamp.push((d.clone(), modified(&d)));
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && name != "node_modules" => stack.push(p),
+                Ok(t) if !t.is_dir() && !name.ends_with(".map") && !(d == dir && name == "package.json") => {
+                    stamp.push((p.clone(), modified(&p)));
+                    let rel = p.strip_prefix(&built).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    files.push((rel, p));
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    let pj: Value = serde_json::from_slice(&pj_bytes).unwrap_or(Value::Null);
+    // the envs it extends: workspace envs its package.json lists, or its scripts require (a new component's
+    // package.json doesn't list its component dependencies yet)
+    let others: Vec<&String> = envs.iter().filter(|e| e.as_str() != pkg).collect();
+    let mut deps: Vec<String> = ["dependencies", "peerDependencies", "devDependencies"]
+        .iter()
+        .flat_map(|k| pj[*k].as_object().into_iter().flat_map(|m| m.keys().cloned()))
+        .filter(|d| d != pkg && envs.contains(d))
+        .collect();
+    for (rel, p) in files {
+        let bytes = std::fs::read(&p).unwrap_or_default();
+        out.push_str(&format!("{rel} {}\n", crate::hash::sha1_hex(&bytes)));
+        if !others.is_empty() && [".js", ".cjs", ".mjs"].iter().any(|x| rel.ends_with(x)) {
+            let text = String::from_utf8_lossy(&bytes);
+            deps.extend(others.iter().filter(|w| text.contains(&format!("\"{w}")) || text.contains(&format!("'{w}"))).map(|w| (*w).clone()));
+        }
+    }
+    deps.sort();
+    deps.dedup();
+    for d in deps {
+        out.push_str(&build_fingerprint(nm, &d, envs, seen, stamp));
+    }
+    out
 }
 
 /// The version to load a workspace env at when `ver` isn't exported (a local snap, or one a reset undid): its
@@ -583,6 +846,10 @@ pub fn prewarm(root: &Path, envs: &[(String, bool, String)]) -> Vec<(String, Str
         let mut seen = std::collections::HashSet::new();
         asked.iter().filter_map(|(env, key)| Some((env.clone(), failed(key)?))).filter(|(env, _)| seen.insert(env.clone())).collect()
     };
+    // the install's background warm-up asking this workspace's envs now: its answers are waited for, not asked twice
+    if !jobs.is_empty() && wait_for_warm_up(root) {
+        jobs.retain(|j| j["key"].as_str().is_some_and(|k| cached(root, k).is_none()));
+    }
     if jobs.is_empty() {
         return failures(&asked);
     }
@@ -636,6 +903,90 @@ pub fn prewarm(root: &Path, envs: &[(String, bool, String)]) -> Vec<(String, Str
 /// Probe processes asking a snap's envs (each a Bit runtime, asking its share of the envs in turn).
 const PROBE_PROCESSES: usize = 2;
 
+/// Set in the process running [`warm_up`]: its own probes don't wait for its lock.
+static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long a snap waits for the install's warm-up to answer before asking the envs itself.
+const WARM_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The lock a workspace's warm-up holds while it asks the envs (`~/.bitx/env-probes/warm-<workspace>.lock`).
+fn warm_up_lock(root: &Path) -> std::path::PathBuf {
+    let real = crate::platform::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    crate::platform::bitx_dir().join("env-probes").join(format!("warm-{}.lock", &crate::hash::sha1_hex(real.to_string_lossy().as_bytes())[..12]))
+}
+
+/// Waits (up to [`WARM_UP_WAIT`]) while the install's warm-up of this workspace runs. Whether it waited at all.
+fn wait_for_warm_up(root: &Path) -> bool {
+    if WARMING.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let path = warm_up_lock(root);
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { return false };
+    match f.try_lock() {
+        Ok(()) | Err(std::fs::TryLockError::Error(_)) => false,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let t = std::time::Instant::now();
+            crate::progress::phase("waiting for the install's warm-up asking the envs for their build tasks", 0);
+            let _ = crate::diag::lock::flock_with(&f, &path, "the envs' warm-up", Some(WARM_UP_WAIT), false, || {});
+            crate::progress::log(&format!("env data: waited {:?} for the install's warm-up", t.elapsed()));
+            true
+        }
+    }
+}
+
+/// The envs the workspace's components were last snapped with that aren't known yet (not cached, not stored on the
+/// env's version): (env, whether it's a workspace component, a main file), as [`prewarm`] takes them. Read from
+/// `.bitmap` and the scope only - a warm-up runs beside other commands.
+pub fn envs_to_warm(root: &Path) -> Vec<(String, bool, String)> {
+    let Ok(ws) = crate::workspace::Workspace::find(root) else { return Vec::new() };
+    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    let Ok(repo) = Repository::open(&ws.scope_path) else { return Vec::new() };
+    let in_ws: std::collections::HashSet<String> = bitmap.entries.iter().map(|e| e.id().to_string()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in &bitmap.entries {
+        let id = e.id();
+        if e.version().is_empty() {
+            continue;
+        }
+        let Some(model) = crate::models::ModelComponent::load(&repo, &id).ok().flatten() else { continue };
+        let Some(v) = model.resolve(e.version()).and_then(|h| Version::load(&repo, &h).ok().flatten()) else { continue };
+        let Some(env) = crate::snap::env_of(&v.value) else { continue };
+        let bare = env.split('@').next().unwrap_or(&env).to_string();
+        let workspace = in_ws.contains(&bare);
+        // (a workspace env: asked as installed, whatever version its components recorded)
+        let env = if workspace { bare } else { env };
+        if crate::env_policy::is_core_env(&env) || !seen.insert(env.clone()) || is_cached(root, &env, workspace) {
+            continue;
+        }
+        out.push((env, workspace, e.main_file().to_string()));
+    }
+    out
+}
+
+/// The install's background step (`__warm-env-data`): asks the workspace's envs not known yet, so the first snap
+/// finds their answers cached instead of asking them (~30s and more on a fresh machine). Holds the workspace's
+/// warm-up lock meanwhile - a snap waits for it rather than asking the same envs again; another warm-up of the same
+/// workspace already running is left to it. Best effort: what fails is logged, and asked again by the snap.
+pub fn warm_up(root: &Path) -> Result<usize, String> {
+    WARMING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let path = warm_up_lock(root);
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(root));
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if f.try_lock().is_err() {
+        return Err("another warm-up of this workspace is running".into());
+    }
+    crate::diag::lock::write_pid(&f);
+    let envs = envs_to_warm(root);
+    if envs.is_empty() {
+        return Ok(0);
+    }
+    let t = std::time::Instant::now();
+    let failures = prewarm(root, &envs);
+    crate::progress::log(&format!("env data: warm-up asked {} env(s) in {:?}; {} failed{}", envs.len(), t.elapsed(), failures.len(), failures.iter().map(|(e, why)| format!("\n  {e}: {why}")).collect::<String>()));
+    Ok(envs.len() - failures.len())
+}
+
 /// A probe workspace directory under `base` that only this probe uses: `<name>`, held by a lock file created
 /// exclusively next to it (`<name>.lock`, removed by the caller after the probe), else - another bitx process probes
 /// the same env of the same workspace now - `<name>-<pid>-<random>`. A lock or directory left by a probe that
@@ -685,6 +1036,7 @@ fn probe_envs(node: &Path, script: &Path, bit: &Path, nm: &Path, objects: Option
         let _ = std::fs::remove_file(&answers_file);
         let t = std::time::Instant::now();
         let mut cmd = crate::env_host::node_command(node);
+        crate::node_env::engine_process(&mut cmd);
         cmd.arg(script).arg(bit).arg(nm).arg(jobs_file).arg(probe_dir).arg(objects.unwrap_or(Path::new(""))).arg(ws_file).arg(&answers_file);
         if probes_offline(root) {
             cmd.env("BITX_PROBE_OFFLINE", "1");
@@ -833,7 +1185,7 @@ pub(crate) fn parse_timeout(v: Option<&str>, default: std::time::Duration) -> Op
 
 /// CPU time the watchdog counts as progress: any (a probe booting Bit on a busy machine can go minutes without a word
 /// at a sliver of a core; one waiting on the network uses none)
-const CPU_PROGRESS_MS: u64 = 50;
+pub(crate) const CPU_PROGRESS_MS: u64 = 50;
 
 /// Runs a probe with a watchdog: its output collected (as `Command::output`), and the probe stopped - with every
 /// process it started (its process group; on Windows its process tree), so a child holding its pipes can't keep bitx
@@ -850,7 +1202,8 @@ fn run_probe(cmd: &mut std::process::Command, answers: &Path, idle: Option<std::
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn()?;
+    let mut child = crate::diag::proc::spawn(cmd)?;
+    let tracked = crate::diag::proc::track(cmd, child.id());
     // (its own process group, out of the terminal's: bitx's signal handlers stop the group)
     crate::children::register_group(child.id());
     let started = std::time::Instant::now();
@@ -922,6 +1275,11 @@ fn run_probe(cmd: &mut std::process::Command, answers: &Path, idle: Option<std::
     };
     crate::children::unregister_group(child.id());
     let out = std::process::Output { status, stdout: out_thread.join().unwrap_or_default(), stderr: err_thread.join().unwrap_or_default() };
+    if stopped.is_some() {
+        tracked.stopped();
+    } else {
+        tracked.finish_output(&out.status, &out.stderr);
+    }
     // stopped from outside: SIGTERM or SIGKILL (a user, a CI step's timeout - and Linux's OOM killer). Any other signal
     // is a crash (SIGSEGV, SIGABRT): the envs it hadn't answered are asked again
     #[cfg(unix)]
@@ -956,7 +1314,7 @@ fn leader_exited(pid: u32) -> bool {
 
 /// Whether the probes' CPU can be read here ([`group_cpu_ms`]): not on Windows, nor on a Unix with neither /proc nor
 /// `ps`.
-fn cpu_liveness() -> bool {
+pub(crate) fn cpu_liveness() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| cfg!(unix) && ((cfg!(target_os = "linux") && Path::new("/proc/self/stat").exists()) || ps_group_cpu_ms(0).is_some()))
 }
@@ -1036,6 +1394,76 @@ fn ps_group_cpu_ms(pgid: u32) -> Option<u64> {
         }
     }
     found.then_some(total)
+}
+
+/// The CPU time (ms) of process `pid` and each of its descendants, by pid: from /proc on Linux, else as `ps` reports
+/// it. None: not known (Windows, or neither source, or `pid` isn't running).
+pub(crate) fn tree_cpu_ms(pid: u32) -> Option<std::collections::HashMap<u32, u64>> {
+    if !cfg!(unix) {
+        return None;
+    }
+    proc_table().or_else(ps_table).and_then(|table| tree_of(pid, &table))
+}
+
+/// `pid` and its descendants' CPU, from a process table of (pid, ppid, CPU ms).
+fn tree_of(pid: u32, table: &[(u32, u32, u64)]) -> Option<std::collections::HashMap<u32, u64>> {
+    let mut tree: std::collections::HashMap<u32, u64> = table.iter().filter(|(p, ..)| *p == pid).map(|(p, _, c)| (*p, *c)).collect();
+    if tree.is_empty() {
+        return None;
+    }
+    // (parents may be listed after their children: grown until nothing joins)
+    loop {
+        let before = tree.len();
+        for (p, parent, cpu) in table {
+            if !tree.contains_key(p) && tree.contains_key(parent) {
+                tree.insert(*p, *cpu);
+            }
+        }
+        if tree.len() == before {
+            return Some(tree);
+        }
+    }
+}
+
+/// Every process's (pid, ppid, CPU ms) from /proc (Linux). None elsewhere.
+fn proc_table() -> Option<Vec<(u32, u32, u64)>> {
+    #[cfg(target_os = "linux")]
+    {
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks = if ticks > 0 { ticks as u64 } else { 100 };
+        let mut table = Vec::new();
+        for e in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+            let Some((_, cpu)) = parse_proc_stat(&stat) else { continue };
+            // (the field after the state: parse_proc_stat has checked there is one)
+            let Some(ppid) = stat[stat.rfind(')').unwrap_or(0) + 1..].split_whitespace().nth(1).and_then(|p| p.parse().ok()) else { continue };
+            table.push((pid, ppid, cpu * 1000 / ticks));
+        }
+        (!table.is_empty()).then_some(table)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Every process's (pid, ppid, CPU ms) as `ps` reports it.
+fn ps_table() -> Option<Vec<(u32, u32, u64)>> {
+    let out = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,time="]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_ps_table(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_ps_table(out: &str) -> Vec<(u32, u32, u64)> {
+    out.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parse_cpu_time(parts.next()?)?))
+        })
+        .collect()
 }
 
 /// `ps`'s cumulative CPU time - `[[dd-]hh:]mm:ss[.ss]` (Linux: `hh:mm:ss`, macOS: `mm:ss.ss`) - in ms.
@@ -1138,6 +1566,15 @@ pub fn env_descriptor(root: &Path, env: &str, workspace: bool) -> Option<Value> 
     (out.contains_key("type") && out.contains_key("id")).then_some(Value::Object(out))
 }
 
+/// The preview settings a component on `env` records (legacy's calcPreviewData), from the warmed env cache.
+pub fn env_preview(root: &Path, env: &str, workspace: bool) -> Option<Value> {
+    if crate::env_policy::is_core_env(env.split('@').next().unwrap_or(env)) {
+        return None;
+    }
+    let data = cached(root, &env_key(root, env, workspace)?)?;
+    data["aspects"][PREVIEW_ASPECT].is_object().then(|| preview_settings(&data["aspects"][PREVIEW_ASPECT]))
+}
+
 pub fn env_self(root: &Path, env: &str, workspace: bool) -> Option<Value> {
     let data = cached(root, &env_key(root, env, workspace)?)?;
     data.get("self").filter(|s| s.is_object()).cloned()
@@ -1153,11 +1590,28 @@ pub fn pkg_modification(root: &Path, env: &str, main_file: &str) -> Option<Value
 }
 
 /// Asks the env (env_data.js in the installed runtime, see [`bit_package`]) what it records on a snap. `None`
-/// for core envs, unversioned envs, no runtime to ask through, or a probe that failed (tried once per command;
-/// a failure isn't cached, so a later command asks again).
+/// for core envs, unversioned envs outside the workspace, no runtime to ask through, or a probe that failed (tried
+/// once per command; a failure isn't cached, so a later command asks again).
 fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&std::collections::HashMap<ComponentId, (String, String)>>) -> Option<Vec<(&'static str, Value)>> {
-    if crate::env_policy::is_core_env(env) || !env.contains('@') {
+    // a workspace env (a new one has no version yet) is asked as the workspace installed it: the batch probe, keyed by
+    // its build, loads it from its link - the single-env probe below loads an env by id@version, which a new env
+    // doesn't have and a local snap's isn't loadable at (Bit falls back to its default env there)
+    let bare = env.split('@').next().unwrap_or(env);
+    let workspace = workspace_ids.is_some_and(|ids| ids.contains_key(&ComponentId::parse_scoped(bare).0));
+    if crate::env_policy::is_core_env(env) || (!workspace && !env.contains('@')) {
         return None;
+    }
+    if workspace {
+        let key = env_key(root, env, true)?;
+        // one probe at a time: the snap builds its new components in parallel, and every component on a new env would
+        // otherwise start its own Bit runtime for the same env; the ones waiting find its answer cached
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        if cached(root, &key).is_none() && failed(&key).is_none() {
+            let _ = prewarm(root, &[(env.to_string(), true, main_file.to_string())]);
+        }
+        let data = cached(root, &key).filter(|d| d["aspects"].is_object())?;
+        return Some(runtime_aspects(&data));
     }
     // v2: with preview settings
     let cache = crate::platform::bitx_dir().join("env-data").join(format!("{}.v2.json", env.replace(['/', '@'], "_")));
@@ -1180,6 +1634,7 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
             std::fs::write(&script, concat!(include_str!("env_data.js"), include_str!("deps_cache_guard.js"))).ok()?;
             crate::progress::phase(format!("asking {env} what it records on a snap (once per env version)"), 0);
             let mut cmd = crate::env_host::node_command(crate::env_host::node_binary()?);
+            crate::node_env::engine_process(&mut cmd);
             cmd.arg(&script).arg(&bit).arg(&nm).arg(env).arg(main_file.rsplit('/').next().unwrap_or(main_file));
             if let Some(objects) = scope_objects(root) {
                 cmd.arg(objects);
@@ -1212,6 +1667,11 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
             d
         }
     };
+    Some(runtime_aspects(&data))
+}
+
+/// The env aspects in an answer of Bit's runtime (the batch or the single-env probe), in legacy's order.
+fn runtime_aspects(data: &Value) -> Vec<(&'static str, Value)> {
     let a = &data["aspects"];
     let mut out = Vec::new();
     if a[ENVS_ASPECT].is_object() {
@@ -1234,7 +1694,7 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
     if data["plannedTasks"].as_array().is_some_and(|t| !t.is_empty()) {
         out.push((BUILDER_ASPECT, json!({ "plannedTasks": data["plannedTasks"] })));
     }
-    (!out.is_empty()).then_some(out)
+    out
 }
 
 type EnvData = Vec<(&'static str, Value)>;
@@ -1589,6 +2049,42 @@ pub fn planned_from_pipeline(pipeline: &[Value]) -> Vec<Value> {
 mod cache_path_tests {
     use super::*;
 
+    #[test]
+    fn cache_keys_split_into_id_version_and_build() {
+        assert_eq!(split_key("acme.envs/react@1.2.3"), Some(("acme.envs/react", "1.2.3", None)));
+        assert_eq!(split_key("acme.envs/react@0.0.4#3446e8034837"), Some(("acme.envs/react", "0.0.4", Some("3446e8034837"))));
+        assert_eq!(split_key("acme.envs/react"), None);
+        assert_eq!(split_key("@1.0.0"), None);
+    }
+
+    /// A stored answer is read for the build it was stored for (any, for an exported env's key), in its format only,
+    /// with a plan; its placeholders become the reading workspace's paths.
+    #[test]
+    fn a_stored_answer_is_read_only_for_its_build_and_format() {
+        let root = std::env::temp_dir().join(format!("bitx-env-stored-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = json!({
+            "v": STORED_ENV_DATA_FORMAT,
+            "build": "abc",
+            "aspects": { PKG_ASPECT: { "packageJsonModification": { "types": "<bitx:workspace>/types.d.ts" } } },
+            "plannedTasks": [{ "taskId": "acme.envs/react", "taskName": "Compile", "taskDescription": "" }],
+        });
+        let a = stored_answer(&root, &entry, Some("abc")).unwrap();
+        assert_eq!(a["plannedTasks"][0]["taskName"], "Compile");
+        let [_, given] = ws_forms(&root);
+        assert_eq!(a["aspects"][PKG_ASPECT]["packageJsonModification"]["types"].as_str().unwrap(), format!("{}/types.d.ts", given.replace("\\\\", "\\")));
+        assert!(stored_answer(&root, &entry, None).is_some(), "an exported env's version is the build");
+        assert!(stored_answer(&root, &entry, Some("other")).is_none(), "another build of a workspace env");
+        let mut other_format = entry.clone();
+        other_format["v"] = json!(2);
+        assert!(stored_answer(&root, &other_format, Some("abc")).is_none());
+        let mut no_plan = entry.clone();
+        no_plan["plannedTasks"] = json!([]);
+        assert!(stored_answer(&root, &no_plan, Some("abc")).is_none());
+        assert!(stored_answer(&root, &Value::Null, None).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// One env's answer serves any copy of the workspace: its root's paths are stored as placeholders and come back
     /// as the reading workspace's; a sibling directory whose name starts with the root's isn't the workspace.
     #[test]
@@ -1615,6 +2111,24 @@ mod cache_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a component on a core env records the env's badge as legacy records an env's descriptor: type, id (no
+    /// version), name, icon and description - for each language
+    #[test]
+    fn core_env_data_records_each_languages_badge() {
+        for (lang, kind, name, icon) in [("python", "python", "Python", "python.svg"), ("java", "java", "Java", "java.svg"), ("rust", "rust", "Rust", "rust-lang.svg")] {
+            let d = crate::core_envs::descriptor_of(&format!("cocycles.envs/{lang}@1.0.0")).unwrap();
+            let data = core_env_data(d);
+            let envs = &data.iter().find(|(n, _)| *n == ENVS_ASPECT).unwrap().1;
+            let keys: Vec<&str> = envs.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(keys, ["type", "id", "name", "icon", "description"], "{lang}");
+            assert_eq!(envs["type"], kind);
+            assert_eq!(envs["id"], format!("cocycles.envs/{lang}"));
+            assert_eq!(envs["name"], name);
+            assert_eq!(envs["icon"], format!("https://static.bit.dev/extensions-icons/{icon}"));
+            assert!(envs["description"].as_str().is_some_and(|s| !s.is_empty()), "{lang}");
+        }
+    }
 
     /// the env's own group of env.jsonc patterns is keyed by the env as loaded (its id with its version): a new group
     /// takes that key, and a group the parent keyed by another version of the env (or none) is rekeyed
@@ -1851,8 +2365,9 @@ mod probe_watchdog_tests {
         let _ = std::fs::remove_file(&answers);
         let mut cmd = std::process::Command::new("sh");
         let a = answers.display();
-        cmd.args(["-c", &format!("for i in 1 2 3 4; do sleep 0.6; echo '{{}}' >> '{a}'; done; echo done")]);
-        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(1))).unwrap();
+        // (answers every 0.4s against a 2s watchdog, 3.2s in all: wide enough for a loaded machine)
+        cmd.args(["-c", &format!("for i in 1 2 3 4 5 6 7 8; do sleep 0.4; echo '{{}}' >> '{a}'; done; echo done")]);
+        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(2))).unwrap();
         let _ = std::fs::remove_file(&answers);
         match end {
             ProbeEnd::Exited(out) => {
@@ -1881,6 +2396,16 @@ mod probe_watchdog_tests {
         assert_eq!(parse_cpu_time("01:02:03"), Some(3_723_000));
         assert_eq!(parse_cpu_time("1-00:00:01"), Some(86_401_000));
         assert_eq!(parse_cpu_time("x"), None);
+    }
+
+    /// A process tree from `ps`: the root and its descendants (parents listed after their children too), nobody else.
+    #[test]
+    fn a_process_tree_from_the_table() {
+        let table = parse_ps_table("  1     0   1:00.00\n 40    30   0:02.00\n 30    10   0:01.00\n 10     1   0:00.50\n 99     1   9:00.00\nbad line\n");
+        assert_eq!(table.len(), 5);
+        let tree = tree_of(10, &table).unwrap();
+        assert_eq!(tree, std::collections::HashMap::from([(10, 500), (30, 1000), (40, 2000)]));
+        assert_eq!(tree_of(12345, &table), None);
     }
 
     #[test]

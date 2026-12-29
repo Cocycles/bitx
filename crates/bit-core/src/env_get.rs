@@ -28,6 +28,7 @@ pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: boo
     let bitmap = ws.bitmap()?;
     let Some(entry) = crate::show::find_entry(ws, &bitmap.entries, pattern) else { bail!("component for env {pattern} was not found") };
     // Bit's framework: the workspace's own, else bitx's runtime in ~/.bitx (as `bitx run` loads it)
+    crate::install::heal_runtime_links(&ws.root);
     let mut bit_nm = ws.root.join("node_modules");
     if !bit_nm.join(crate::install::BIT_RUNTIME).join("package.json").exists() {
         bit_nm = crate::ui::runtime::bit_core().context("the env's services are Bit's own aspects")?;
@@ -36,10 +37,11 @@ pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: boo
     let script = std::env::temp_dir().join(format!("bitx-env-get-{}.cjs", std::process::id()));
     std::fs::write(&script, SCRIPT)?;
     let mut cmd = crate::env_host::node_command(&node);
+    crate::node_env::engine_process(&mut cmd);
     cmd.arg(&script).arg(bit_nm.join(crate::install::BIT_RUNTIME)).arg(&ws.root).arg(entry.id().to_string()).arg(services.unwrap_or_default());
     cmd.env("FORCE_COLOR", if color { "1" } else { "0" });
     crate::progress::phase(format!("loading Bit's runtime to ask {}'s env services", entry.id()), 0);
-    let out = cmd.output().with_context(|| format!("starting {}", node.display()));
+    let out = crate::diag::proc::output(&mut cmd).with_context(|| format!("starting {}", node.display()));
     let _ = std::fs::remove_file(&script);
     let out = out?;
     if !out.status.success() {

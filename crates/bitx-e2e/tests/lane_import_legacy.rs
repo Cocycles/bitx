@@ -11,12 +11,11 @@
 //!   the user is already on the lane and the workspace was not updated; › should prominently tell the user to run
 //!   "bit checkout head" to update the workspace
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const R: &str = "remote-scope";
 
@@ -38,8 +37,7 @@ fn len(v: &Value) -> usize {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
-    assert!(ok, "cp -a {}", src.display());
+    copy_dir_skipping_locks(src, dst);
 }
 
 /// A copy of the workspace (`cloneWorkspace`), restorable with `restore`.

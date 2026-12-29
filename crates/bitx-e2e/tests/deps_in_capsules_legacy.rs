@@ -15,8 +15,8 @@
 //!   builds each component under build/<name> on the workspace install, the full pipeline runs on Ripple CI).
 
 #[allow(unused_imports)]
-mod common;
-mod harmony_helpers;
+use crate::common;
+use crate::harmony_helpers;
 
 use common::*;
 use harmony_helpers::*;

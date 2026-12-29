@@ -7,8 +7,8 @@
 //! Translation notes: `laneHistoryParsed()` is `lane history --json`; its last entry's `id` is the entry before the
 //! deletion. `softRemoveOnLane(id)` is `delete <id> --silent --lane`. Lane checkout/revert pass `-x`.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

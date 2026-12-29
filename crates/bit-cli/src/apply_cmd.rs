@@ -129,7 +129,7 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
     let a = cmd.try_get_matches_from(std::iter::once(OsString::from("apply")).chain(args)).and_then(|m| <ApplyArgs as clap::FromArgMatches>::from_arg_matches(&m)).map_err(|e| {
         if matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) {
             let _ = e.print();
-            std::process::exit(0);
+            bit_core::diag::exit(0);
         }
         anyhow!("{}", e.to_string().trim_start_matches("error: ").trim_end())
     })?;
@@ -157,7 +157,7 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
             // legacy ApplyCmd.json's failure: { code: 1, error, stack }, exit code 1
             let out = json!({ "code": 1, "error": format!("{e:#}"), "stack": format!("{e:?}") });
             println!("{}", if a.stream { serde_json::to_string(&out)? } else { serde_json::to_string_pretty(&out)? });
-            std::process::exit(1);
+            bit_core::diag::exit(1);
         }
     }
 }

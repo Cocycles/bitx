@@ -21,7 +21,7 @@
 //! - `expectStatusToHaveIssue` / `expectStatusToNotHaveIssue`: the issue types in `status --json`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

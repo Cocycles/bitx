@@ -8,7 +8,7 @@
 //!   replaced by the server's URL (`connect_url`).
 //! - `catObject(hash, false, <dir>)`: `cat-object <hash> --scope <dir>` succeeding.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

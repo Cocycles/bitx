@@ -11,7 +11,7 @@
 //!   precondition, so none is added here.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

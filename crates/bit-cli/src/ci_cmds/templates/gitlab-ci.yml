@@ -12,8 +12,10 @@ workflow:
 #   - a merge request's pipeline, or a push to a branch: the branch's lane snapped and exported; for a merge request,
 #     its bit.cloud change request opened or updated and the Ripple CI build reported on it (the "bitx" comment and
 #     commit status)
-#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci],
-#     the merged branch's lane archived
+#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap (bit.lock in manifest mode)
+#     committed back [skip ci]; with `--release-mode pr` (opt-in, manifest mode) the release merge request
+#     (bitx/release) updated with the next versions instead - merging it tags and exports; the merged branch's lane
+#     archived
 # GitLab runs no pipeline for a merge request closed without merging or a deleted branch: archive such a lane with
 # `bitx lane remove --remote <lane>`.
 #
@@ -28,7 +30,8 @@ bit:
     WORKSPACE_DIR: {{working-directory}}
   # one run per branch at a time, never cancelled mid-export
   resource_group: bit-$CI_COMMIT_REF_SLUG
-  # GitLab caches paths inside the project only: ~/.bitx/store and ~/.bitx/runtime are linked to these directories
+  # GitLab caches paths inside the project only: ~/.bitx/store, ~/.bitx/runtime and ~/.bitx/env-data are linked to
+  # these directories
   cache:
     - key:
         files: ['{{workspace-prefix}}bit.lock']
@@ -36,8 +39,12 @@ bit:
     # Bit's runtime (~1 GB, the envs' build tools' host): fetched once, then updated in place by a newer bitx
     - key: bitx-runtime
       paths: [.bitx-runtime/]
+    # what each env version records on a snap (its build tasks): a few KB, asked through Bit's runtime once (~30s
+    # and more), kept up to date by every job
+    - key: bitx-env-data
+      paths: [.bitx-env-data/]
   before_script:
-    - mkdir -p .bitx-store .bitx-runtime ~/.bitx && ln -sfn "$CI_PROJECT_DIR/.bitx-store" ~/.bitx/store && ln -sfn "$CI_PROJECT_DIR/.bitx-runtime" ~/.bitx/runtime
+    - mkdir -p .bitx-store .bitx-runtime .bitx-env-data ~/.bitx && ln -sfn "$CI_PROJECT_DIR/.bitx-store" ~/.bitx/store && ln -sfn "$CI_PROJECT_DIR/.bitx-runtime" ~/.bitx/runtime && ln -sfn "$CI_PROJECT_DIR/.bitx-env-data" ~/.bitx/env-data
     - npm i -g @cocycles/bitx
   script:
     # GitLab checks out a detached commit: the branch by name, for the lane and the merge's .bitmap commit
@@ -46,4 +53,4 @@ bit:
     - if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then git remote set-url origin "https://oauth2:${BIT_CI_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"; fi
     - cd "$WORKSPACE_DIR"
     # --wait: the "bitx" commit status waits for the Ripple CI build and fails with it
-    - bitx ci run --wait
+    - bitx ci run --wait{{release-flags}}

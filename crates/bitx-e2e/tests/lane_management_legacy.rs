@@ -6,8 +6,8 @@
 //! alias by lanes.rs `rename_exported_lane`.
 //! Assertions are on state: `lane list --json`, `lane list --remote --json`, `.bitmap`.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

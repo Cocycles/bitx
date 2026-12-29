@@ -2,7 +2,7 @@
 //! and one whose .bitmap version the local scope lacks while its remote has it stops the command
 //! (ComponentsPendingImport) - even when it isn't one of the components being snapped.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

@@ -55,6 +55,12 @@ pub struct ImportOptions {
     /// collects the ids (asked without a version) the remote doesn't have (legacy missingIds: listed, not an
     /// error); None: such an id fails the import
     pub missing: Option<std::cell::RefCell<Vec<String>>>,
+    /// the components are laid out as they are in their repository, under the root build their graphs recorded (a
+    /// sign): their builds aren't joined to this workspace's
+    pub as_in_repository: bool,
+    /// a lane-only component asked at its snap is written though it has no main head (sign's checkout of a lane's
+    /// seeders); a workspace's import of one refuses it, as legacy does
+    pub lane_snaps: bool,
 }
 
 /// Patterns → the matching ids from each scope's component list (legacy's getRemoteCompIdsByWildcards, where `*`
@@ -303,7 +309,9 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 .collect::<Result<_>>()
         })
     };
+    let took = std::time::Instant::now();
     let fetched_by_scope = fetch_all(&requests, false)?;
+    let fetch_took = took.elapsed();
     let mut objects_of: HashMap<String, usize> = HashMap::new();
     // each component's head as the remote has it (the merged local model's head may be a local, unexported tag)
     let mut remote_head: HashMap<String, String> = HashMap::new();
@@ -319,6 +327,12 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
         }
         write_objects(&repo, fetched)?;
     }
+    crate::progress::log(&format!(
+        "import: {} objects in {} requests fetched in {fetch_took:?}, written in {:?}",
+        objects_of.values().sum::<usize>(),
+        requests.len(),
+        took.elapsed() - fetch_took
+    ));
     if let Some(ls) = &lane_scope {
         let have = |id: &ComponentId, v: &Option<String>| {
             ModelComponent::load(&repo, id).ok().flatten().is_some_and(|m| match v {
@@ -370,6 +384,8 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
     // the default dirs of the components this run writes new, made unique and non-nested as one batch (legacy's
     // fixDirsIfEqual + fixDirsIfNested over all the component writers): with "bar" and "bar/foo" both imported,
     // "bar" moves to "bar_1" whichever is written first
+    // (parents whose nested components sit inside them as in their own repository: never moved off for them)
+    let mut source_nested: std::collections::HashSet<ComponentId> = std::collections::HashSet::new();
     let batch_dirs: HashMap<ComponentId, String> = if opts.objects_only {
         HashMap::new()
     } else {
@@ -383,9 +399,20 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 planned.push((id.clone(), component_dir(&default_dir, id)));
             }
         }
+        let orig = planned.clone();
         resolve_dirs(&mut planned, &existing);
+        keep_source_nesting(&repo, &by_scope, &orig, &mut planned, &existing, &mut source_nested);
         planned.into_iter().collect()
     };
+    // the components' files, index entries and remote refs, written after the loop all at once ([`PendingWrites`]):
+    // one component after the other, an import spent most of its time waiting on the file system
+    let mut pending = PendingWrites { ws, repo: &repo, list: Vec::new(), index: Vec::new(), refs: Vec::new() };
+    // .bitmap as the loop leaves it (each component added is written, and kept here: read again for each component,
+    // with workspace.jsonc, it was most of placing them)
+    let mut bitmap_now = ws.bitmap()?;
+    // (what the workspace tracked before this import: the rest is new here, placed by the import)
+    let tracked_before: std::collections::BTreeSet<ComponentId> = bitmap_now.entries.iter().map(|e| e.id()).collect();
+    let took = std::time::Instant::now();
     for (scope, comps) in by_scope {
         // counted once per scope (on its first component), so totals add up
         let mut object_count = objects_of.get(&scope).copied().unwrap_or(0);
@@ -401,24 +428,28 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 }
             };
             let lane_head = ws_lane.as_ref().and_then(|l| l.components.get(&id).cloned()).or_else(|| remote_lane_heads.get(&id).cloned());
-            let Some(head) = lane_head.clone().or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)) else {
+            // (a lane-only component asked at its snap - what `bitx sign --lane` checks out - has no main head: the
+            // snap asked is the one written, main's ref left alone)
+            let asked_snap = version.as_deref().filter(|v| crate::hash::is_hash(v)).and_then(|v| model.resolve(v)).filter(|_| opts.lane_snaps && lane_head.is_none() && model.head().is_none() && model.latest_tag().is_none());
+            let Some(head) = lane_head.clone().or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)).or_else(|| asked_snap.clone()) else {
                 // fetching main heads (checkout, switch): a lane-only component has none, that's fine
                 if opts.objects_only {
                     continue;
                 }
                 bail!("{id} has no versions");
             };
-            update_index(&repo, &id, &model.hash)?;
+            pending.index.push((id.clone(), model.hash.clone()));
             match (&lane_head, &ws_lane) {
                 // the lane's own head: main's remote ref stays as the remote has it
                 (Some(_), Some(_)) => {
                     if let Some(h) = remote_head.get(&model.hash) {
-                        update_remote_ref(&repo, &id, h)?;
+                        pending.refs.push((id.clone(), h.clone()));
                     }
                 }
                 // (a component only the lane's scope returned: main's ref stays as it was)
                 _ if !from_own_scope.contains(&model.hash) && lane_scope.is_some() => {}
-                _ => update_remote_ref(&repo, &id, remote_head.get(&model.hash).unwrap_or(&head))?,
+                _ if asked_snap.is_some() => {}
+                _ => pending.refs.push((id.clone(), remote_head.get(&model.hash).unwrap_or(&head).clone())),
             }
 
             let version_str = version.clone().unwrap_or_else(|| model.display_version(&head));
@@ -457,7 +488,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             // the workspace's version and the remote's head each moved on (diverged): nothing is written - the
             // histories merge first (legacy's ComponentsPendingMerge)
             if !opts.objects_only && !opts.override_local && version.is_none() && lane_head.is_none() {
-                if let (Some(entry), Some(theirs)) = (ws.bitmap()?.entries.iter().find(|e| e.id() == id).cloned(), remote_head.get(&model.hash)) {
+                if let (Some(entry), Some(theirs)) = (bitmap_now.entries.iter().find(|e| e.id() == id).cloned(), remote_head.get(&model.hash)) {
                     if let Some(ours) = model.resolve(entry.version()).filter(|o| o != theirs) {
                         let graph = crate::heads::VersionGraph::load(&repo, &id)?;
                         let ours_has_theirs = graph.ancestors(&ours).is_ok_and(|a| a.iter().any(|h| h == theirs));
@@ -475,7 +506,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 results.push(Imported { id, version: version_str, root_dir: String::new(), files: 0, latest, objects, deleted: is_deleted(&ver), conflicts: Vec::new() });
                 continue;
             }
-            let existing_root_dir = existing_dir(ws, &id)?;
+            let existing_root_dir = bitmap_now.entries.iter().find(|e| e.id() == id).map(|e| e.root_dir().to_string());
             // --merge: a workspace component is merged into the imported version (all of them at once, below)
             if let (Some(_), Some(dir)) = (opts.merge, &existing_root_dir) {
                 merges.push((id.clone(), version_hash.clone()));
@@ -491,17 +522,19 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 },
                 (None, Some(d)) => d,
                 (None, None) => {
-                    let existing: Vec<String> = ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect();
+                    let existing: Vec<String> = bitmap_now.entries.iter().map(|e| e.root_dir().to_string()).collect();
                     let dir = component_dir(&default_dir, &id);
                     if let Some(bad) = dir.split('{').nth(1).and_then(|r| r.split('}').next()) {
                         bail!("defaultDirectory \"{default_dir}\" has an unknown placeholder {{{bad}}} (known: {{name}}, {{scope}}, {{scopeId}}, {{owner}})");
                     }
                     let dir = batch_dirs.get(&id).cloned().unwrap_or(dir);
                     let mut planned = vec![(id.clone(), dir)];
-                    resolve_dirs(&mut planned, &existing);
+                    if !source_nested.contains(&id) {
+                        resolve_dirs(&mut planned, &existing);
+                    }
                     let dir = planned.remove(0).1;
                     // --write-to-empty-dir: `<dir>_1`, `<dir>_2`… until one is empty (or absent) and no component's
-                    let occupied = |d: &str| existing.iter().any(|e| e == d) || fs::read_dir(ws.root.join(d)).is_ok_and(|mut x| x.next().is_some());
+                    let occupied = |d: &str| existing.iter().any(|e| e == d) || pending.has_dir(d) || fs::read_dir(ws.root.join(d)).is_ok_and(|mut x| x.next().is_some());
                     if opts.write_to_empty_dir && occupied(&dir) {
                         (1..).map(|n| format!("{dir}_{n}")).find(|d| !occupied(d)).expect("a free directory")
                     } else {
@@ -514,19 +547,35 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             // ordinary component update, not a workspace-root write - every other write at the root stays guarded
             let own_package_root = root_dir == root
                 && existing_root_dir.as_deref() == Some(root)
-                && ws.bitmap()?.entries.iter().any(|e| e.is_package_root() && e.id() == ComponentId::new(&id.scope, &id.name));
+                && bitmap_now.entries.iter().any(|e| e.is_package_root() && e.id() == ComponentId::new(&id.scope, &id.name));
             if (root_dir == root || existing_root_dir.as_deref() == Some(root)) && !own_package_root {
                 check_workspace_root_write(ws, &repo, &id, &ver, &root_dir, existing_root_dir.as_deref(), asked_path.map(String::as_str), opts.override_local)?;
             }
-            // a directory no component tracks, with files in it: not written over (legacy)
+            // a directory no component tracks, with files in it (or files this import writes there): not written over
+            // (legacy)
             else if !opts.override_local && !opts.track_only && existing_root_dir.is_none() {
                 let abs = ws.root.join(&root_dir);
-                if fs::read_dir(&abs).is_ok_and(|mut d| d.next().is_some()) {
+                if pending.has_dir(&root_dir) || fs::read_dir(&abs).is_ok_and(|mut d| d.next().is_some()) {
                     bail!("unable to import {id} into {root_dir}: the directory isn't empty. use --path to choose another, or --override to write over it");
                 }
             }
-            let files = if opts.track_only { 0 } else { write_files(ws, &repo, &ver, &root_dir)? };
-            add_to_bitmap(ws, &id, &version_str, ver.main_file().unwrap_or("index.ts"), &root_dir)?;
+            let files = if opts.track_only {
+                0
+            } else {
+                // (every path checked now, as the write did: nothing of a version naming a file outside is written)
+                let files = files_that_land(ws, &ver, &root_dir);
+                check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
+                let n = files.len();
+                let before = bitmap_now.entries.iter().find(|e| e.id() == id).cloned();
+                pending.list.push(PendingFiles { id: id.clone(), root_dir: root_dir.clone(), files, before });
+                n
+            };
+            add_bitmap_entry(&mut bitmap_now, &id, &version_str, ver.main_file().unwrap_or("index.ts"), &root_dir);
+            ws.write_bitmap(&bitmap_now)?;
+            // (a manifest-mode workspace's map is made from its manifests: as they now read)
+            if ws.is_manifest_mode() {
+                bitmap_now = ws.bitmap()?;
+            }
             let deleted = version_deleted(&repo, remote, &model, &ver);
             written.push(Version { hash: ver.hash.clone(), value: ver.value.clone() });
             if opts.save_in_lane && ws_lane.as_ref().is_some_and(|l| !l.contains(&id)) {
@@ -535,6 +584,9 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             results.push(Imported { id, version: version_str, root_dir, files, latest, objects, deleted, conflicts: Vec::new() });
         }
     }
+    let (planned_took, queued) = (took.elapsed(), pending.list.iter().map(|p| p.files.len()).sum::<usize>());
+    pending.flush()?;
+    crate::progress::log(&format!("import: {} components placed in {planned_took:?}, their {queued} files written in {:?}", results.len(), took.elapsed() - planned_took));
     if let (Some(strategy), false) = (opts.merge, merges.is_empty()) {
         let report = crate::checkout::merge_versions(ws, remote, &merges, strategy)?;
         for c in report.checked {
@@ -546,11 +598,13 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
     }
     // crates and Python projects: built here by their own tools (their manifest as it builds outside its repository,
     // what they depend on brought along, registered as members)
-    let native = crate::import_native::after_import(ws, remote, &repo, &mut results, opts)?;
+    let took = std::time::Instant::now();
+    let native = crate::import_native::after_import(ws, remote, &repo, &mut results, &tracked_before, opts)?;
     IMPORT_NOTES.lock().unwrap().extend(native);
     if !written.is_empty() {
         update_policy_after_import(ws, &written)?;
     }
+    crate::progress::log(&format!("import: native projects and workspace.jsonc's policy in {:?}", took.elapsed()));
     if let (Some(l), false) = (&ws_lane, lane_adds.is_empty()) {
         let mut txn = crate::repo::Transaction::new();
         txn.replace_object(crate::checkout::lane_object_with(&repo, l, &lane_adds)?);
@@ -612,6 +666,12 @@ fn update_policy_after_import(ws: &Workspace, written: &[Version]) -> Result<()>
 /// Whether the Version `hash` records its component's deletion (false when the scope doesn't have it).
 pub(crate) fn head_is_deleted(repo: &Repository, hash: &str) -> bool {
     Version::load(repo, hash).ok().flatten().is_some_and(|v| is_deleted(&v))
+}
+
+/// Whether the Version `hash` records its component's deletion: None when the local scope can't say (the Version
+/// isn't here, or can't be read) - for a guard that must not let an unknown through.
+pub fn deleted_state(repo: &Repository, hash: &str) -> Option<bool> {
+    Version::load(repo, hash).ok().flatten().map(|v| is_deleted(&v))
 }
 
 /// Whether the imported version is deleted: it records the deletion, or the head's deletion covers it (`delete
@@ -698,8 +758,20 @@ fn merge_non_origin(local: Option<&Value>, incoming: &Value) -> Value {
 /// `write_objects`; `own_scope`: fetched from the components' own scope (not a dependent's copy), whose Component
 /// is authoritative - a local one with an unrelated history (the component deleted and created again there) keeps
 /// its versions as orphaned (legacy).
+///
+/// The objects that point at others (Components, Lanes) are written after the rest, in the order received; the rest
+/// (Versions, files, histories: each its own file, independent of the others) side by side - one after the other,
+/// an import of a few thousand objects spent most of its time waiting on the file system. Copies of one object
+/// (two scopes' answers) are still written in turn.
 pub(crate) fn write_objects_from(repo: &Repository, fetched: &[RawFetched], own_scope: bool) -> Result<()> {
-    for f in fetched {
+    use rayon::prelude::*;
+    let (pointers, content): (Vec<&RawFetched>, Vec<&RawFetched>) = fetched.iter().partition(|f| matches!(f.object.kind, ObjectType::Component | ObjectType::Lane | ObjectType::LaneHistory));
+    let mut copies: HashMap<&str, Vec<&RawFetched>> = HashMap::new();
+    for f in content {
+        copies.entry(f.hash.as_str()).or_default().push(f);
+    }
+    copies.into_par_iter().try_for_each(|(_, same)| same.into_iter().try_for_each(|f| write_content_object(repo, f)))?;
+    for f in pointers {
         if f.object.kind == ObjectType::Component {
             let _guard = component_writes();
             match repo.load(&f.hash)? {
@@ -713,15 +785,21 @@ pub(crate) fn write_objects_from(repo: &Repository, fetched: &[RawFetched], own_
             }
             continue;
         }
-        if f.object.kind == ObjectType::VersionHistory {
-            write_version_history(repo, f)?;
-        } else if f.object.kind == ObjectType::Version {
-            write_version(repo, f)?;
-        } else if !repo.has(&f.hash) || matches!(f.object.kind, ObjectType::Lane | ObjectType::LaneHistory) {
-            repo.write_compressed(&f.hash, &f.compressed)?;
-        }
+        // a Lane or a LaneHistory: as fetched
+        repo.write_compressed(&f.hash, &f.compressed)?;
     }
     Ok(())
+}
+
+/// A fetched object that points at no other (not a Component or a Lane): a VersionHistory merged, a Version unless
+/// the local one is newer, anything else when the scope lacks it.
+fn write_content_object(repo: &Repository, f: &RawFetched) -> Result<()> {
+    match f.object.kind {
+        ObjectType::VersionHistory => write_version_history(repo, f),
+        ObjectType::Version => write_version(repo, f),
+        _ if !repo.has(&f.hash) => repo.write_compressed(&f.hash, &f.compressed),
+        _ => Ok(()),
+    }
 }
 
 /// A fetched Version written over the local copy unless the local one is newer (legacy
@@ -771,9 +849,11 @@ fn component_writes() -> std::sync::MutexGuard<'static, ()> {
 /// main and on a lane in another scope come from different scopes and neither copy has the other's snaps:
 /// overwriting one with the other loses half the graph, and divergence falls back to walking Version objects.
 pub(crate) fn write_version_history(repo: &Repository, f: &RawFetched) -> Result<()> {
-    // (one read-modify-write at a time: parallel fetches may bring the same component's history from two scopes)
-    static MERGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = MERGING.lock().unwrap_or_else(|e| e.into_inner());
+    // (one read-modify-write of a history at a time: parallel fetches may bring the same component's history from two
+    // scopes - a lock per first hex digit of its hash, so different histories are written side by side)
+    static MERGING: [std::sync::Mutex<()>; 16] = [const { std::sync::Mutex::new(()) }; 16];
+    let stripe = f.hash.as_bytes().first().and_then(|b| (*b as char).to_digit(16)).unwrap_or(0) as usize;
+    let _guard = MERGING[stripe].lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut local) = repo.load(&f.hash)?.and_then(|o| o.json_value().ok()) else {
         return repo.write_compressed(&f.hash, &f.compressed);
     };
@@ -1003,27 +1083,61 @@ fn merge_component_maps(local: &Value, remote: &Value, authoritative: bool) -> V
 }
 
 pub(crate) fn update_index(repo: &Repository, id: &ComponentId, hash: &str) -> Result<()> {
+    update_index_many(repo, &[(id.clone(), hash.to_string())])
+}
+
+/// [`update_index`] for several components (component, its Component object's hash), index.json written once: as
+/// one call each, in order, would leave it.
+pub(crate) fn update_index_many(repo: &Repository, entries: &[(ComponentId, String)]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let path = repo.path.join("index.json");
     let mut v = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if v.is_array() {
         v = json!({ "components": v, "lanes": [] });
     }
     let comps = v["components"].as_array_mut().ok_or_else(|| anyhow!("index.json is malformed"))?;
-    comps.retain(|c| !(c["id"]["scope"].as_str() == Some(id.scope.as_str()) && c["id"]["name"].as_str() == Some(id.name.as_str())));
-    comps.push(json!({ "id": { "scope": id.scope, "name": id.name }, "isSymlink": false, "hash": hash }));
+    replace_id_entries(comps, entries, |id, hash| json!({ "id": { "scope": id.scope, "name": id.name }, "isSymlink": false, "hash": hash }));
     fs::write(path, format!("{}\n", crate::json::stringify_indent(&v, 2)?))?;
     Ok(())
+}
+
+/// The entries of `items` (`{ id: { scope, name }, … }`) for the components of `entries` dropped, and each of those
+/// appended (`make`), the last one of a component that's there twice: as dropping and appending them one at a time.
+fn replace_id_entries(items: &mut Vec<Value>, entries: &[(ComponentId, String)], make: impl Fn(&ComponentId, &str) -> Value) {
+    let last: HashMap<(&str, &str), usize> = entries.iter().enumerate().map(|(i, (id, _))| ((id.scope.as_str(), id.name.as_str()), i)).collect();
+    items.retain(|c| !matches!((c["id"]["scope"].as_str(), c["id"]["name"].as_str()), (Some(s), Some(n)) if last.contains_key(&(s, n))));
+    items.extend(entries.iter().enumerate().filter(|(i, (id, _))| last[&(id.scope.as_str(), id.name.as_str())] == *i).map(|(_, (id, h))| make(id, h)));
 }
 
 pub(crate) fn update_remote_ref(repo: &Repository, id: &ComponentId, head: &str) -> Result<()> {
     update_lane_ref(repo, &id.scope, "main", id, head)
 }
 
+/// [`update_remote_ref`] for several components (component, head), each remote scope's ref written once.
+pub(crate) fn update_remote_refs(repo: &Repository, entries: &[(ComponentId, String)]) -> Result<()> {
+    let mut by_scope: BTreeMap<&str, Vec<(ComponentId, String)>> = BTreeMap::new();
+    for (id, head) in entries {
+        by_scope.entry(id.scope.as_str()).or_default().push((id.clone(), head.clone()));
+    }
+    for (scope, entries) in by_scope {
+        update_lane_refs(repo, scope, "main", &entries)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn update_lane_ref(repo: &Repository, remote_scope: &str, lane: &str, id: &ComponentId, head: &str) -> Result<()> {
+    update_lane_refs(repo, remote_scope, lane, &[(id.clone(), head.to_string())])
+}
+
+fn update_lane_refs(repo: &Repository, remote_scope: &str, lane: &str, entries: &[(ComponentId, String)]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let path = repo.path.join("refs").join("remotes").join(remote_scope).join(lane);
     let mut items = crate::repo::read_json_opt(&path)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
-    items.retain(|c| !(c["id"]["scope"].as_str() == Some(id.scope.as_str()) && c["id"]["name"].as_str() == Some(id.name.as_str())));
-    items.push(json!({ "id": { "scope": id.scope, "name": id.name }, "head": head }));
+    replace_id_entries(&mut items, entries, |id, head| json!({ "id": { "scope": id.scope, "name": id.name }, "head": head }));
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(path, crate::json::stringify_indent(&Value::Array(items), 2)?)?;
     Ok(())
@@ -1037,6 +1151,57 @@ fn increment_path(p: &str, all: &[String]) -> String {
             return candidate;
         }
         n += 1;
+    }
+}
+
+/// The folder a component's version recorded it in, in its own repository: its bitx graph's root package's `dir` (a
+/// Java module's). None without one.
+fn recorded_dir(repo: &Repository, id: &ComponentId, version: &Option<String>) -> Option<String> {
+    let model = ModelComponent::load(repo, id).ok()??;
+    let hash = match version {
+        Some(v) => model.resolve(v)?,
+        None => model.head().or_else(|| model.latest_tag().map(|(_, h)| h))?,
+    };
+    let v = Version::load(repo, &hash).ok()??;
+    let g = repo.load(v.value["dependenciesGraphRef"].as_str()?).ok()??.json_value().ok()?;
+    if g["schemaVersion"] != "bitx/1" {
+        return None;
+    }
+    let root = g["root"].as_str()?;
+    g["packages"][root]["dir"].as_str().map(|d| crate::core_envs::normalize(d))
+}
+
+/// After [`resolve_dirs`]: a parent moved off its folder (`moshi` → `moshi_1`) only because components nested in it
+/// take folders inside (`moshi/japicmp`) gets its folder back when its own repository had them so - each nested one at
+/// the same path under the parent's folder there as here (a Gradle project and its subprojects): the import lays them
+/// out as their build has them, and their project paths and settings match it. Such parents and their nested ones go
+/// into `kept`: placed where planned, never moved off each other.
+fn keep_source_nesting(repo: &Repository, by_scope: &BTreeMap<String, Vec<(ComponentId, Option<String>)>>, orig: &[(ComponentId, String)], planned: &mut [(ComponentId, String)], existing: &[String], kept: &mut std::collections::HashSet<ComponentId>) {
+    let version_of = |id: &ComponentId| by_scope.values().flatten().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap_or(None);
+    let mut recorded: HashMap<ComponentId, Option<String>> = HashMap::new();
+    let mut rec = |id: &ComponentId| recorded.entry(id.clone()).or_insert_with(|| recorded_dir(repo, id, &version_of(id))).clone();
+    for i in 0..planned.len() {
+        let (id, o) = &orig[i];
+        if planned[i].1 == *o || existing.iter().any(|e| e == o || e.starts_with(&format!("{o}/"))) {
+            continue;
+        }
+        let children: Vec<usize> = (0..orig.len()).filter(|&j| j != i && orig[j].1.starts_with(&format!("{o}/"))).collect();
+        if children.is_empty() || children.iter().any(|&j| planned[j].1 != orig[j].1) {
+            continue;
+        }
+        let Some(parent_src) = rec(id) else { continue };
+        let nested_as_there = children.iter().all(|&j| {
+            let rest = &orig[j].1[o.len() + 1..];
+            let want = if parent_src == "." { rest.to_string() } else { format!("{parent_src}/{rest}") };
+            rec(&orig[j].0).is_some_and(|d| d == want)
+        });
+        // (and only to a folder no other component of this import has: else the legacy rule's)
+        if nested_as_there && !(0..planned.len()).any(|j| j != i && planned[j].1 == *o) {
+            planned[i].1 = o.clone();
+            kept.insert(id.clone());
+            // (and the nested ones stay inside it, written after it or before)
+            kept.extend(children.iter().map(|&j| orig[j].0.clone()));
+        }
     }
 }
 
@@ -1094,11 +1259,6 @@ pub fn component_dir(template: &str, id: &ComponentId) -> String {
     let dir = template.replace("{name}", &id.name).replace("{scopeId}", &id.scope).replace("{scope}", scope_name).replace("{owner}", owner);
     // always inside the workspace: an empty placeholder (no scope, no owner) leaves no leading or doubled `/`
     dir.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..").collect::<Vec<_>>().join("/")
-}
-
-/// The rootDir a component already has in .bitmap (re-importing writes over it).
-fn existing_dir(ws: &Workspace, id: &ComponentId) -> Result<Option<String>> {
-    Ok(ws.bitmap()?.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string()))
 }
 
 /// Whether a Version is of a workspace-root component: the marker its versions carry (`isRoot` aspect data).
@@ -1173,9 +1333,18 @@ fn check_workspace_root_write(ws: &Workspace, repo: &Repository, id: &ComponentI
 }
 
 pub(crate) fn write_files(ws: &Workspace, repo: &Repository, ver: &Version, root_dir: &str) -> Result<usize> {
-    let base = ws.root.join(root_dir);
     let files = files_that_land(ws, ver, root_dir);
-    for f in &files {
+    // (a Version is a scope's data: none of its files is written outside the component's folder - every path is
+    // checked before any is written)
+    check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
+    write_version_files(ws, repo, root_dir, &files)?;
+    Ok(files.len())
+}
+
+/// `files` (checked by [`check_contained_paths`]) written into `root_dir`.
+fn write_version_files(ws: &Workspace, repo: &Repository, root_dir: &str, files: &[crate::models::VersionFile]) -> Result<()> {
+    let base = ws.root.join(root_dir);
+    for f in files {
         let src = repo.load_required(&f.hash).with_context(|| format!("file {} of the component", f.relative_path))?;
         let path = base.join(&f.relative_path);
         if let Some(parent) = path.parent() {
@@ -1183,11 +1352,134 @@ pub(crate) fn write_files(ws: &Workspace, repo: &Repository, ver: &Version, root
         }
         fs::write(path, &src.body)?;
     }
-    Ok(files.len())
+    Ok(())
 }
 
-pub(crate) fn add_to_bitmap(ws: &Workspace, id: &ComponentId, version: &str, main_file: &str, root_dir: &str) -> Result<()> {
+/// A component's files [`import`] writes after deciding where every component goes (paths checked already).
+struct PendingFiles {
+    id: ComponentId,
+    root_dir: String,
+    files: Vec<crate::models::VersionFile>,
+    /// its .bitmap entry before the import (None: a component new to the workspace) - put back when its files
+    /// can't be written
+    before: Option<BitMapEntry>,
+}
+
+/// What [`import`] has queued for the components it placed - their files, index.json entries and main's remote refs:
+/// written when it's done, or when a later component stops it (those before it are tracked already, and stay as an
+/// import that stopped there left them).
+struct PendingWrites<'a> {
+    ws: &'a Workspace,
+    repo: &'a Repository,
+    list: Vec<PendingFiles>,
+    /// (component, its Component object's hash)
+    index: Vec<(ComponentId, String)>,
+    /// (component, main's head on its scope)
+    refs: Vec<(ComponentId, String)>,
+}
+
+impl PendingWrites<'_> {
+    /// Whether this import writes a component's files into `dir`.
+    fn has_dir(&self, dir: &str) -> bool {
+        self.list.iter().any(|p| p.root_dir == dir)
+    }
+
+    /// Everything queued written (the index and refs even when files fail: as before, they were written first).
+    fn flush(&mut self) -> Result<()> {
+        let files = write_pending_files(self.ws, self.repo, std::mem::take(&mut self.list));
+        update_index_many(self.repo, &std::mem::take(&mut self.index))?;
+        update_remote_refs(self.repo, &std::mem::take(&mut self.refs))?;
+        files
+    }
+}
+
+impl Drop for PendingWrites<'_> {
+    fn drop(&mut self) {
+        // (the import is failing already: its own error is the one reported)
+        let _ = self.flush();
+    }
+}
+
+/// The queued components' files, side by side. Components whose folders are the same or nested (a version imported
+/// over another, a component inside another's folder) are written one after the other, in the order queued, so the
+/// last one's files win as before. A component whose files can't be written gets its .bitmap entry from before the
+/// import back (none for a new one), and the first such error is returned.
+fn write_pending_files(ws: &Workspace, repo: &Repository, pending: Vec<PendingFiles>) -> Result<()> {
+    use rayon::prelude::*;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let groups = nested_dir_groups(pending.iter().map(|p| p.root_dir.as_str()));
+    let failed: Vec<(usize, anyhow::Error)> = groups
+        .into_par_iter()
+        .flat_map_iter(|group| {
+            let alone = group.len() == 1;
+            group.into_iter().filter_map(|i| {
+                let p = &pending[i];
+                // (a component alone in its folder: its files side by side too - each a path of its own)
+                let written = if alone {
+                    p.files.par_iter().try_for_each(|f| write_version_files(ws, repo, &p.root_dir, std::slice::from_ref(f)))
+                } else {
+                    write_version_files(ws, repo, &p.root_dir, &p.files)
+                };
+                written.with_context(|| format!("writing {} into {}", p.id, p.root_dir)).err().map(|e| (i, e))
+            })
+            .collect::<Vec<_>>()
+        })
+        .collect();
+    let Some(first) = failed.iter().map(|(i, _)| *i).min() else { return Ok(()) };
     let mut bitmap = ws.bitmap()?;
+    for (i, _) in &failed {
+        let p = &pending[*i];
+        bitmap.entries.retain(|e| e.id() != p.id);
+        if let Some(before) = &p.before {
+            bitmap.entries.push(before.clone());
+        }
+    }
+    ws.write_bitmap(&bitmap)?;
+    Err(failed.into_iter().find(|(i, _)| *i == first).map(|(_, e)| e).expect("the first failure"))
+}
+
+/// The indexes of `dirs` grouped by the outermost of them each is in (itself, when none): the workspace root holds
+/// every other, a folder holds its sub-folders. Each group in the order given.
+fn nested_dir_groups<'a>(dirs: impl Iterator<Item = &'a str>) -> Vec<Vec<usize>> {
+    let dirs: Vec<String> = dirs.map(|d| d.replace('\\', "/").trim_matches('/').to_string()).collect();
+    let all: std::collections::HashSet<&str> = dirs.iter().map(String::as_str).collect();
+    let root = crate::workspace::files::WORKSPACE_ROOT_DIR;
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of: HashMap<&str, usize> = HashMap::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let outer = if all.contains(root) || all.contains("") {
+            root
+        } else {
+            // (dir is in `all` itself: one is always found)
+            dir.char_indices().filter(|(_, c)| *c == '/').map(|(n, _)| &dir[..n]).chain([dir.as_str()]).find(|p| all.contains(p)).unwrap_or(dir)
+        };
+        let g = *group_of.entry(outer).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+    }
+    groups
+}
+
+/// Every one of a version's file paths stays inside the component's folder: relative, no `..`, no root, no drive
+/// (a `:` elsewhere is a file name's on Unix; on Windows, never).
+fn check_contained_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    for rel in paths {
+        let p = rel.replace('\\', "/");
+        let drive = p.as_bytes().get(1) == Some(&b':') || (cfg!(windows) && p.contains(':'));
+        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        if p.starts_with('/') || drive || parts.is_empty() || parts.contains(&"..") {
+            bail!("the component's version names a file outside its folder: \"{rel}\" (a file's path must be relative, without \"..\", a root or a drive) - nothing was written");
+        }
+    }
+    Ok(())
+}
+
+/// `bitmap`'s entry of a component imported into `root_dir` (in place of one it had).
+fn add_bitmap_entry(bitmap: &mut crate::workspace::bitmap::BitMap, id: &ComponentId, version: &str, main_file: &str, root_dir: &str) {
     bitmap.entries.retain(|e| e.id() != *id);
     bitmap.entries.push(BitMapEntry {
         key: id.name.clone(),
@@ -1199,8 +1491,6 @@ pub(crate) fn add_to_bitmap(ws: &Workspace, id: &ComponentId, version: &str, mai
             "rootDir": root_dir,
         }),
     });
-    ws.write_bitmap(&bitmap)?;
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1518,8 +1808,10 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
 }
 
 /// The main heads of `ids` (their Component objects, merged into the local ones), fetched from their scopes in parallel
-/// batches, then index.json and refs/remotes/<scope>/main updated once. A component without versions on
-/// main (lane-only) is fine. Scopes that fail are reported after the others are recorded.
+/// batches - and a head that moved to a version the local scope lacks, its Version and VersionHistory - then written
+/// ([`write_heads`]): index.json and refs/remotes/<scope>/main once, the Components after. A component without
+/// versions on main (lane-only) is fine. Scopes that fail are reported after the others are recorded; a component
+/// whose moved head couldn't be traced is left as it was.
 /// Each batch asks its scope directly (the importer's cached pointers can be stale), hedged: a scope slow to answer
 /// has the importer asked too, whose heads are taken only when each is the one the local scope knows or after it
 /// (`verified_importer_heads`). The progress line names the scope waited on longest.
@@ -1581,34 +1873,237 @@ pub fn fetch_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId])
     // each fetched component's head as its remote has it (the merged local model's head may be a local snap: a
     // diverged component keeps its local head, and its remote ref must stay the remote's)
     let mut remote_heads: HashMap<String, String> = HashMap::new();
+    // the Components are written last (below), once what their heads need is here
+    let mut fetched: Vec<RawFetched> = Vec::new();
     for (scope, r) in results {
         match r {
             Ok(objs) => {
                 for f in objs.iter().filter(|f| f.object.kind == ObjectType::Component) {
-                    let fetched = ModelComponent { hash: f.hash.clone(), value: f.object.json_value()? };
-                    if let Some(h) = fetched.head().or_else(|| fetched.latest_tag().map(|(_, h)| h)) {
+                    let model = ModelComponent { hash: f.hash.clone(), value: f.object.json_value()? };
+                    if let Some(h) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) {
                         remote_heads.insert(f.hash.clone(), h);
                     }
                 }
-                write_objects(repo, &objs)?
+                fetched.extend(objs);
             }
             Err(e) => {
                 first_err.get_or_insert_with(|| e.context(format!("fetching from {scope}")));
             }
         }
     }
-    // index.json and the remote main refs, once
+    // a head that moved to a version the local scope doesn't have: its Version and VersionHistory first (legacy's
+    // fetch always brings them). A ref - or a merged Component's head - at a version of unknown ancestry has the
+    // local history look unexported to status, export and reset. One whose fetch failed is left as it was: neither
+    // its Component nor its ref is written
+    let moved: Vec<(&ComponentId, String)> = ids.iter().filter_map(|id| remote_heads.get(&id.object_hash()).filter(|h| !repo.has(h)).map(|h| (id, h.clone()))).collect();
+    let (moved_objs, failed, moved_err) = fetch_moved_heads(repo, remote, &moved);
+    if let Some(e) = moved_err {
+        first_err.get_or_insert(e);
+    }
+    let skipped: std::collections::HashSet<String> = failed.iter().map(|id| id.object_hash()).collect();
+    fetched.retain(|f| !skipped.contains(&f.hash));
+    fetched.extend(moved_objs);
     let mut entries: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for id in ids {
-        let Some(model) = ModelComponent::load(repo, id)? else { continue };
-        let head = remote_heads.get(&model.hash).cloned();
-        entries.push((id.clone(), model.hash, head));
+        let hash = id.object_hash();
+        if skipped.contains(&hash) || !(repo.has(&hash) || fetched.iter().any(|f| f.hash == hash)) {
+            continue;
+        }
+        let head = remote_heads.get(&hash).cloned();
+        entries.push((id.clone(), hash, head));
     }
-    write_index_and_main_refs(repo, &entries)?;
+    write_heads(repo, &fetched, &entries)?;
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Fetched heads written in an order no interruption can turn into a remote history that looks local: every object
+/// but the Components (Versions, VersionHistory, files), then index.json and the remote main refs (`entries`), then
+/// the Components merged in. Stopped before the refs, nothing points at the new objects; before the Components, the
+/// refs are ahead of the local heads - behind, never staged.
+fn write_heads(repo: &Repository, objs: &[RawFetched], entries: &[(ComponentId, String, Option<String>)]) -> Result<()> {
+    let (components, rest): (Vec<&RawFetched>, Vec<&RawFetched>) = objs.iter().partition(|f| f.object.kind == ObjectType::Component);
+    let clone = |v: Vec<&RawFetched>| -> Vec<RawFetched> { v.into_iter().map(|f| RawFetched { hash: f.hash.clone(), compressed: f.compressed.clone(), object: f.object.clone() }).collect() };
+    write_objects(repo, &clone(rest))?;
+    write_index_and_main_refs(repo, entries)?;
+    write_objects(repo, &clone(components))
+}
+
+/// The head Versions and VersionHistory objects of `moved` (component, its remote head: a version the local scope
+/// doesn't have) - what divergence needs, by hash - and the heads' files, straight from their scopes in parallel
+/// batches. Returns what came, the components whose head still can't be traced (its Version didn't come, or neither
+/// its VersionHistory nor its parents are here) or whose head's files didn't all come, and the first error.
+/// A head's Version is never returned without its files: Bit's runtime loads a component's files with its Version and
+/// fetches nothing when the Version is local ("The Source object is missing from the local scope"). A component moved
+/// to its remote head that way - an env `env set` resolved to its latest - failed every `bitx run` loading it.
+fn fetch_moved_heads(repo: &Repository, remote: &Remote, moved: &[(&ComponentId, String)]) -> (Vec<RawFetched>, Vec<ComponentId>, Option<anyhow::Error>) {
+    use rayon::prelude::*;
+    if moved.is_empty() {
+        return (Vec::new(), Vec::new(), None);
+    }
+    let opts = json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
+    let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, head) in moved {
+        let hashes = by_scope.entry(id.scope.clone()).or_default();
+        hashes.push(head.clone());
+        hashes.push(crate::hash::sha1_hex(format!("{id}:VersionHistory").as_bytes()));
+    }
+    let jobs: Vec<(String, Vec<String>)> = by_scope.into_iter().flat_map(|(scope, hashes)| hashes.chunks(100).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()).collect();
+    let results: Vec<Result<Vec<RawFetched>>> = jobs.par_iter().map(|(scope, chunk)| remote.fetch_direct(scope, chunk, opts.clone()).with_context(|| format!("fetching from {scope}"))).collect();
+    let mut objs = Vec::new();
+    let mut first_err = None;
+    for r in results {
+        match r {
+            Ok(o) => objs.extend(o.into_iter().filter(|f| matches!(f.object.kind, ObjectType::Version | ObjectType::VersionHistory))),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    let untraced = |objs: &[RawFetched]| -> Vec<(&ComponentId, String)> { moved.iter().filter(|(id, head)| !head_traced(repo, objs, id, head)).map(|(id, h)| (*id, h.clone())).collect() };
+    // a scope with no VersionHistory stored, or one that doesn't list the head yet (legacy builds it only for a
+    // component fetch with includeVersionHistory - getAndPopulateVersionHistory): asked again as components at their
+    // heads, for the Version and that history (and the head's files, which come along)
+    let again = untraced(&objs);
+    if !again.is_empty() {
+        let opts = json!({ "type": "component", "includeVersionHistory": true, "ignoreMissingHead": true, "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
+        let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (id, head) in &again {
+            by_scope.entry(id.scope.clone()).or_default().push(format!("{id}@{head}"));
+        }
+        let jobs: Vec<(String, Vec<String>)> = by_scope.into_iter().flat_map(|(scope, ids)| ids.chunks(50).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()).collect();
+        let results: Vec<Result<Vec<RawFetched>>> = jobs.par_iter().map(|(scope, chunk)| remote.fetch_direct(scope, chunk, opts.clone()).with_context(|| format!("fetching from {scope}"))).collect();
+        for r in results {
+            match r {
+                Ok(o) => {
+                    for f in o.into_iter().filter(|f| matches!(f.object.kind, ObjectType::Version | ObjectType::VersionHistory | ObjectType::Source)) {
+                        objs.retain(|x| x.hash != f.hash);
+                        objs.push(f);
+                    }
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+    }
+    let without_files = fetch_head_files(repo, remote, moved, &mut objs, &mut first_err);
+    // (a head whose files didn't come no longer has its Version here: it's reported for its files, not its history)
+    let mut failed: Vec<ComponentId> = untraced(&objs).into_iter().map(|(id, _)| id.clone()).filter(|id| !without_files.contains(id)).collect();
+    // (every request here is for these heads: a request that failed while a later one traced them all doesn't count)
+    if failed.is_empty() && without_files.is_empty() {
+        first_err = None;
+    }
+    if first_err.is_none() && !failed.is_empty() {
+        first_err = Some(anyhow!("{} didn't return the history of {}", failed[0].scope, failed.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+    }
+    if first_err.is_none() && !without_files.is_empty() {
+        first_err = Some(anyhow!("{} didn't return the files of {}", without_files[0].scope, without_files.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+    }
+    for id in without_files {
+        if !failed.contains(&id) {
+            failed.push(id);
+        }
+    }
+    (objs, failed, first_err)
+}
+
+/// The files of the moved heads whose Version came (in `objs`), fetched by hash from the components' scopes into
+/// `objs`. A head whose files didn't all come has its Version taken out of `objs` (it isn't written: a Version
+/// without its files is what Bit's runtime can't load); those components are returned. A failed request is kept in
+/// `first_err`.
+fn fetch_head_files(repo: &Repository, remote: &Remote, moved: &[(&ComponentId, String)], objs: &mut Vec<RawFetched>, first_err: &mut Option<anyhow::Error>) -> Vec<ComponentId> {
+    use rayon::prelude::*;
+    let head_files = |objs: &[RawFetched], head: &str| -> Option<Vec<String>> {
+        let v = objs.iter().find(|f| f.hash == head && f.object.kind == ObjectType::Version)?.object.json_value().ok()?;
+        Some(Version { hash: head.to_string(), value: v }.files().into_iter().map(|f| f.hash).filter(|h| !h.is_empty()).collect())
+    };
+    let have = |objs: &[RawFetched], h: &str| repo.has(h) || objs.iter().any(|f| f.hash == h);
+    let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, head) in moved {
+        for h in head_files(objs, head).unwrap_or_default() {
+            if !have(objs, &h) {
+                let hashes = by_scope.entry(id.scope.clone()).or_default();
+                if !hashes.contains(&h) {
+                    hashes.push(h);
+                }
+            }
+        }
+    }
+    if !by_scope.is_empty() {
+        let opts = json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
+        let jobs: Vec<(String, Vec<String>)> = by_scope.into_iter().flat_map(|(scope, hashes)| hashes.chunks(100).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()).collect();
+        let results: Vec<Result<Vec<RawFetched>>> = jobs.par_iter().map(|(scope, chunk)| remote.fetch_direct(scope, chunk, opts.clone()).with_context(|| format!("fetching from {scope}"))).collect();
+        for r in results {
+            match r {
+                Ok(o) => {
+                    for f in o.into_iter().filter(|f| f.object.kind == ObjectType::Source) {
+                        if !objs.iter().any(|x| x.hash == f.hash) {
+                            objs.push(f);
+                        }
+                    }
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+    }
+    let mut without = Vec::new();
+    for (id, head) in moved {
+        let Some(files) = head_files(objs, head) else { continue };
+        if files.iter().any(|h| !have(objs, h)) {
+            objs.retain(|f| f.hash != *head);
+            without.push((*id).clone());
+        }
+    }
+    without
+}
+
+/// Whether `head` (a moved main head of `id`) can be traced back to what the local scope knows, through what was
+/// fetched (`objs`: its Version, the scope's VersionHistory) and the local VersionHistory and Versions: every path
+/// from it reaches a version the local scope has, or a root.
+fn head_traced(repo: &Repository, objs: &[RawFetched], id: &ComponentId, head: &str) -> bool {
+    let vh_hash = crate::hash::sha1_hex(format!("{id}:VersionHistory").as_bytes());
+    let fetched_history: HashMap<String, Vec<String>> = objs
+        .iter()
+        .find(|f| f.hash == vh_hash)
+        .and_then(|f| f.object.json_value().ok())
+        .map(|v| {
+            v["versions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| Some((i["hash"].as_str()?.to_string(), i["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Ok(local) = crate::heads::VersionGraph::load(repo, id) else { return false };
+    let fetched_parents = |h: &str| -> Option<Vec<String>> {
+        let v = objs.iter().find(|f| f.hash == h && f.object.kind == ObjectType::Version)?.object.json_value().ok()?;
+        Some(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect())
+    };
+    // the head's own Version must have come: it's what the ref will point at
+    if fetched_parents(head).is_none() && !repo.has(head) {
+        return false;
+    }
+    let mut stack = vec![head.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(h) = stack.pop() {
+        if !seen.insert(h.clone()) {
+            continue;
+        }
+        if h != head && (local.knows(&h) || repo.has(&h)) {
+            continue;
+        }
+        match fetched_history.get(&h).cloned().or_else(|| fetched_parents(&h)) {
+            Some(ps) => stack.extend(ps),
+            None => return false,
+        }
+    }
+    true
 }
 
 /// index.json entries and refs/remotes/<scope>/main heads for `entries` (component, its Component object's hash, its
@@ -1668,8 +2163,8 @@ pub struct HeadsRefresh {
 /// scope's requests (up to 50 ids each) run in parallel, straight to the scopes (not the importer: its pointers can be
 /// stale). Best effort, chunk by chunk: a request refused (one component deleted there) is asked again id by id, a
 /// scope that's denied, unknown or slow is reported and the others go on, and a host that can't be connected to has
-/// its remaining requests dropped (the other hosts' go on). A scope that doesn't take the delta ([`delta_unsupported`]) gets main's heads (Component objects
-/// only, [`fetch_main_heads`]) and then only the components whose head moved, in full.
+/// its remaining requests dropped (the other hosts' go on). A scope that doesn't take the delta ([`delta_unsupported`]) gets main's heads ([`fetch_main_heads`]:
+/// Component objects, then each moved head's Version and history).
 pub fn refresh_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId]) -> HeadsRefresh {
     write_main_head_deltas(repo, remote, fetch_main_head_deltas(repo, remote, ids))
 }
@@ -1771,38 +2266,26 @@ pub fn fetch_main_head_deltas(repo: &Repository, remote: &Remote, ids: &[Compone
     HeadDeltas { ids: ids.to_vec(), report, objs, no_delta: no_delta.into_inner().unwrap(), known_refs }
 }
 
-/// What [`fetch_main_head_deltas`] brought, written: the Components merged with their head Versions, files and
-/// histories, index.json and the remote refs (each the fetched Component's head). A scope that didn't take the delta
-/// is refreshed here (main's heads, then the moved components in full).
+/// What [`fetch_main_head_deltas`] brought, written ([`write_heads`]): the head Versions, files and histories, index.json
+/// and the remote refs (each the fetched Component's head), then the Components merged in. A scope that didn't take
+/// the delta is refreshed here ([`fetch_main_heads`]).
 pub fn write_main_head_deltas(repo: &Repository, remote: &Remote, deltas: HeadDeltas) -> HeadsRefresh {
-    let HeadDeltas { ids, mut report, mut objs, no_delta, known_refs } = deltas;
-    let delta_opts = json!({ "type": "component", "returnNothingIfGivenVersionExists": true, "includeVersionHistory": true, "ignoreMissingHead": true, "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
-    // a scope that doesn't take the delta: main's heads (Component objects only), then in full only the components
-    // whose head moved
-    {
-        for scope in &no_delta {
-            let scope_ids: Vec<ComponentId> = ids.iter().filter(|i| i.scope == *scope).cloned().collect();
-            let before = known_refs.get(scope).cloned().unwrap_or_default();
-            crate::progress::log(&format!("head refresh: {scope} doesn't take a delta request: its heads first, then the changed components"));
-            report.requests += 1;
-            if let Err(e) = fetch_main_heads(repo, remote, &scope_ids) {
-                report.failed.push((scope.clone(), first_line(&e)));
-                continue;
-            }
-            let after: HashMap<String, String> = repo.remote_lane_heads(scope, "main").unwrap_or_default().into_iter().map(|h| (format!("{}/{}", h.scope, h.name), h.head)).collect();
-            let moved: Vec<String> = scope_ids.iter().map(|i| i.to_string()).filter(|s| after.get(s).is_some_and(|h| before.get(s) != Some(h) && !repo.has(h))).collect();
-            for chunk in moved.chunks(50) {
-                report.requests += 1;
-                let mut full = delta_opts.clone();
-                full["returnNothingIfGivenVersionExists"] = false.into();
-                match remote.fetch_direct(scope, chunk, full) {
-                    Ok(o) => objs.extend(o),
-                    Err(e) => report.failed.push((scope.clone(), first_line(&e))),
-                }
-            }
+    let HeadDeltas { ids, mut report, objs, no_delta, known_refs } = deltas;
+    // a scope that doesn't take the delta: main's heads ([`fetch_main_heads`], which brings each moved head's Version
+    // and history too)
+    for scope in &no_delta {
+        let scope_ids: Vec<ComponentId> = ids.iter().filter(|i| i.scope == *scope).cloned().collect();
+        let before = known_refs.get(scope).cloned().unwrap_or_default();
+        crate::progress::log(&format!("head refresh: {scope} doesn't take a delta request: its heads instead"));
+        report.requests += 1;
+        if let Err(e) = fetch_main_heads(repo, remote, &scope_ids) {
+            report.failed.push((scope.clone(), first_line(&e)));
         }
+        let after: HashMap<String, String> = repo.remote_lane_heads(scope, "main").unwrap_or_default().into_iter().map(|h| (format!("{}/{}", h.scope, h.name), h.head)).collect();
+        report.updated.extend(scope_ids.into_iter().filter(|i| after.get(&i.to_string()).is_some_and(|h| before.get(&i.to_string()) != Some(h))));
     }
     if objs.is_empty() {
+        report.updated.sort();
         return report;
     }
     // each fetched component's head as its remote has it (the merged local model's head may be a local snap: its
@@ -1815,10 +2298,6 @@ pub fn write_main_head_deltas(repo: &Repository, remote: &Remote, deltas: HeadDe
             remote_heads.insert(f.hash.clone(), h);
         }
     }
-    if let Err(e) = write_objects(repo, &objs) {
-        report.failed.push(("the local scope".into(), format!("{e:#}")));
-        return report;
-    }
     let mut entries: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for id in &ids {
         let hash = id.object_hash();
@@ -1828,7 +2307,7 @@ pub fn write_main_head_deltas(repo: &Repository, remote: &Remote, deltas: HeadDe
         }
     }
     report.updated.sort();
-    if let Err(e) = write_index_and_main_refs(repo, &entries) {
+    if let Err(e) = write_heads(repo, &objs, &entries) {
         report.failed.push(("the local scope".into(), format!("{e:#}")));
     }
     report
@@ -2174,6 +2653,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_versions_files_never_land_outside_the_component() {
+        assert!(check_contained_paths(["index.ts", "src/a.ts", "./lib/b.ts", "docs/ab:c.txt"].iter().copied()).is_ok() || cfg!(windows));
+        for bad in ["../escaped.ts", "src/../../escaped.ts", "/etc/passwd", "C:\\x", "c:/x", "..\\x", "src\\..\\..\\x", "", "."] {
+            let e = check_contained_paths(["index.ts", bad]).unwrap_err();
+            assert!(e.to_string().contains("outside its folder"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn a_non_origin_component_never_moves_the_head() {
         let local = json!({ "head": "b", "versions": { "0.0.2": "b" }, "orphanedVersions": {} });
         let stale = json!({ "head": "a", "versions": { "0.0.1": "a", "0.0.2": "b" } });
@@ -2295,6 +2783,69 @@ mod tests {
         assert!(has_orphans_that_are_versions(&saved.json_value().unwrap()));
         // idempotent
         assert_eq!(repair_orphaned_version_overlaps(&repo).unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn components_in_the_same_or_nested_folders_are_written_in_turn() {
+        assert_eq!(nested_dir_groups(["org/a", "org/b", "org/a/c", "x", "org/b"].into_iter()), vec![vec![0, 2], vec![1, 4], vec![3]]);
+        // (a folder named like another's prefix isn't inside it)
+        assert_eq!(nested_dir_groups(["org/a", "org/ab"].into_iter()), vec![vec![0], vec![1]]);
+        // the workspace root holds every other
+        assert_eq!(nested_dir_groups(["org/a", ".", "x"].into_iter()), vec![vec![0, 1, 2]]);
+        assert!(nested_dir_groups(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn index_and_ref_entries_written_at_once_are_as_written_one_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("bitx-index-batch-{}", uuid::Uuid::new_v4().simple()));
+        let (one, many) = (dir.join("one"), dir.join("many"));
+        for d in [&one, &many] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let (r1, r2) = (Repository { path: one.clone() }, Repository { path: many.clone() });
+        let (a, b, c) = (ComponentId::new("org.s1", "a"), ComponentId::new("org.s1", "b"), ComponentId::new("org.s2", "c"));
+        // a component already there, one twice in the batch, one of another scope
+        for r in [&r1, &r2] {
+            update_index(r, &b, "old").unwrap();
+            update_remote_ref(r, &b, "old").unwrap();
+        }
+        let batch = vec![(a.clone(), "1".to_string()), (b.clone(), "2".to_string()), (c.clone(), "3".to_string()), (a.clone(), "4".to_string())];
+        for (id, h) in &batch {
+            update_index(&r1, id, h).unwrap();
+            update_remote_ref(&r1, id, h).unwrap();
+        }
+        update_index_many(&r2, &batch).unwrap();
+        update_remote_refs(&r2, &batch).unwrap();
+        for rel in ["index.json", "refs/remotes/org.s1/main", "refs/remotes/org.s2/main"] {
+            assert_eq!(fs::read_to_string(one.join(rel)).unwrap(), fs::read_to_string(many.join(rel)).unwrap(), "{rel}");
+        }
+        // nothing to write: nothing written
+        let empty = Repository { path: dir.join("empty") };
+        update_index_many(&empty, &[]).unwrap();
+        update_remote_refs(&empty, &[]).unwrap();
+        assert!(!empty.path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetched_objects_written_side_by_side_are_all_there_and_copies_of_one_keep_their_order() {
+        let dir = std::env::temp_dir().join(format!("bitx-write-parallel-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        let repo = Repository { path: dir.clone() };
+        let mut fetched: Vec<RawFetched> = (0..300).map(|i| fetched_version(&format!("{i:040x}"), &json!({ "log": { "date": i.to_string() } }))).collect();
+        // two copies of one Version: the remote's later build, then an older copy (which leaves it)
+        let twice = "f".repeat(40);
+        fetched.push(fetched_version(&twice, &json!({ "log": { "date": "1000" }, "buildStatus": "succeed", "modified": [{ "date": "2000" }] })));
+        fetched.push(fetched_version(&twice, &json!({ "log": { "date": "1000" }, "buildStatus": "pending", "modified": [] })));
+        // a Component pointing at them
+        let id = ComponentId::new("org.scope", "button");
+        let comp = crate::object::RawObject::json(ObjectType::Component, id.object_hash(), &json!({ "scope": "org.scope", "name": "button", "versions": { "1.0.0": twice }, "head": twice })).unwrap();
+        fetched.insert(0, RawFetched { hash: id.object_hash(), compressed: comp.compress().unwrap(), object: comp });
+        write_objects(&repo, &fetched).unwrap();
+        assert!((0..300).all(|i| repo.has(&format!("{i:040x}"))));
+        assert_eq!(build_status(&repo, &twice), "succeed");
+        assert_eq!(repo.load(&id.object_hash()).unwrap().unwrap().json_value().unwrap()["head"], json!(twice));
         let _ = fs::remove_dir_all(&dir);
     }
 }
