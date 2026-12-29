@@ -788,7 +788,7 @@ fn runtime_links_resolve_to_the_runtimes_own_directories() {
 
     // a fresh runtime, installed by the workspace's install: every link resolves
     let r = h.run_with("install", &[("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0")]);
-    assert!(r.ok && r.out.contains("· getting Bit's runtime (first time, ~1 GB)"), "{}", r.out);
+    assert!(r.ok && r.out.contains("· setting up Bit's runtime (first time only)"), "{}", r.out);
     let rt = runtime_project(&h).join("node_modules");
     let links = runtime_links(&h);
     for name in ["@teambit/bit", "@teambit/builder", "@teambit/compiler", "@teambit/react"] {
