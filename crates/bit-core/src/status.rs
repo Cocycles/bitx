@@ -1171,6 +1171,10 @@ fn component_status(
     let pkg_dir = ws.root.join("node_modules").join(package_name_of(&version, &st.id));
     let own_toolchain = crate::toolchain::Toolchain::of(&ws.root, &dir).is_some();
     if own_toolchain || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
+        // a version recorded with a core env newer than this bitx's: built with this one's (sign says so too)
+        if crate::snap::env_of(&version.value).is_some_and(|e| crate::core_envs::newer_than_this_bitx(&e).is_some()) {
+            st.warnings.push("NewerCoreEnv");
+        }
     } else {
         // (manifest mode: see the new component's case)
         if !pkg_dir.exists() && !ws.is_manifest_mode() {
@@ -1502,6 +1506,7 @@ pub fn issue_text(t: &str) -> (&'static str, &'static str) {
         "MergeConfigHasConflict" => ("components with conflicts in the merged config", "resolve the conflicts in the merge-conflict file at the workspace root, then snap"),
         "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
         "MissingDists" => ("missing dists", "run \"bit compile\""),
+        "NewerCoreEnv" => ("recorded with a newer core env than this bitx's - built with this bitx's own", "upgrade bitx to build it with the env it recorded"),
         "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to the source", "run \"bit link\" to build missing links"),
         "CircularDependencies" => ("circular dependencies", "run `bit deps circular` to get the component-ids participating in the circular"),
         "RemovedDependencies" => ("dependencies used in the code were deleted", "if the dependencies are no longer needed, remove them from the code. otherwise, to get it installed from main run \"bit install <missing dep>\". to undo the delete, run \"bit recover\""),

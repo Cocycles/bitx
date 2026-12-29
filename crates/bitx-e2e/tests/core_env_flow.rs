@@ -63,7 +63,9 @@ fn release_envs_at(h: &Helper, ver: &dyn Fn(&str) -> String) -> Helper {
     git(&e, &["add", "-A"]);
     git(&e, &["commit", "-qm", "envs"]);
     let at = |lang: &str| format!("cocycles.envs/{lang}@{}", ver(lang));
-    e.bit(&format!("tag {} {} {} {} --skip-build -m envs", at("env"), at("python"), at("java"), at("rust")));
+    let out = e.bit(&format!("tag {} {} {} {} --skip-build -m envs", at("env"), at("python"), at("java"), at("rust")));
+    // (tagged at the versions given: nothing bumped, no first-tag warning)
+    assert!(!out.contains("bumped as a patch"), "{out}");
     for c in ["env", "python", "java", "rust"] {
         let v = head_version(&e, &format!("cocycles.envs/{c}"));
         // an env isn't its own env (nor the contract the rust env's, and the rust env the contract's: a cycle) - a
@@ -225,6 +227,27 @@ fn a_later_env_version_on_the_scope_doesnt_do() {
     assert!(out.contains(&format!("my-scope/shop-cli (cocycles.envs/python@{})", env_version("python"))), "{out}");
 }
 
+/// The env version recorded, deleted on its scope (`delete --range`): no longer one to build with - the export waits.
+#[test]
+fn an_env_version_deleted_on_its_scope_doesnt_do() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    h.bit("create python-app shop-cli");
+    h.bit("tag --skip-build -m first");
+    release_envs(&h);
+    // (deleted from a workspace that imports it)
+    let d = h.another_workspace("deleter", "cocycles.envs");
+    d.bit("import cocycles.envs/python");
+    d.bit(&format!("delete cocycles.envs/python --silent --range {}", env_version("python")));
+    d.bit("snap --skip-build -m drop");
+    d.bit("export");
+    let out = h.fails("export");
+    assert!(out.contains(&format!("my-scope/shop-cli (cocycles.envs/python@{})", env_version("python"))), "{out}");
+}
+
 /// Manifest mode (a bit.lock workspace): a variant aimed at a new Python project gives it its env - neither the implied
 /// core env nor the bare core id written over it - and its version records that env.
 #[test]
@@ -261,6 +284,24 @@ fn env_set_to_a_bitx_env_records_its_version() {
     h.bit("env set my-scope/money cocycles.envs/python");
     h.bit("tag --skip-build -m first");
     assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+}
+
+/// A component recorded with a core env newer than this bitx's: status warns that it's built with this bitx's own (the
+/// warning didn't block its tag).
+#[test]
+fn a_newer_core_env_than_this_bitxs_is_a_status_warning() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.bit("create python-lib money");
+    h.bit("env set my-scope/money cocycles.envs/python@99.0.0");
+    h.bit("tag --skip-build -m first");
+    assert_eq!(recorded_env(&h, "my-scope/money"), "cocycles.envs/python@99.0.0");
+    let v = h.json("status");
+    assert!(v.to_string().contains("NewerCoreEnv"), "{v}");
+    let out = h.bit("status");
+    assert!(out.contains("newer env than this bitx's"), "{out}");
 }
 
 /// A crate on the Node env (tagged before core envs had versions, or a variant setting it) takes none of the Node env's

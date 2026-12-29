@@ -353,6 +353,8 @@ upgrades, and `export` checks that env is on its scope.
   (`@cocycles/envs.python`), never their crate's. Language components need bitx; the classic CLI doesn't support them.
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
+  of a version recorded with a newer core env than the bitx running it says so, and so does `status` (a warning:
+  built with this bitx's own env until bitx is upgraded). An env version deleted on its scope doesn't count.
   of a version recorded with a newer core env than the bitx running it says so.
 - `bitx impact --fail-on breaking|review|never` exits 1 when the report reaches the level: `breaking` on a breaking
   API change or a consumer (`--repo`, `--package`) that breaks; `review` also on a change or consumer to review, a
@@ -396,6 +398,12 @@ upgrades, and `export` checks that env is on its scope.
   Init prints each pattern it adds or removes. A manifest-mode workspace only gets the old block replaced, and
   outside a Git repository nothing is written. `bitx ws-config write` adds the exact paths of the files it writes
   (not those under `node_modules`), and `ws-config clean` removes them again.
+- `status` shows a Maven module that takes its parent's version (or a crate taking its workspace's) at the version
+  it was tagged at, not the parent's: a tag can't write that version into the module's own manifest.
+- `tag <id>@<version>` no longer warns "first tag, no release to compare the API with - bumped as a patch": the
+  version was given, so nothing was bumped.
+- `tag --build` and `snap --build` show their new versions as pending ("kept once the build passes") rather than done,
+  since a failed build resets them.
 - `impact --repo` no longer reports a real break as safe in four cases:
   - An import of a subpath through a wildcard export (`@modelcontextprotocol/sdk/server/index.js`, `/types.js`, from
     `"./*": "./dist/esm/*"` or `typesVersions`) is resolved to the library's source, so TypeScript checks it. Before,
