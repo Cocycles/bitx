@@ -37,6 +37,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
+  `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
+  request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,
+  in the importing file's directory or the component's root; one that names no local file is still a package (#239).
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,

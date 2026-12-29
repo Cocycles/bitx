@@ -375,6 +375,49 @@ pub fn is_relative(spec: &str) -> bool {
     spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".."
 }
 
+/// A bare Sass / Less import that names a file, as legacy's filing-cabinet resolves it (sass-lookup, for `.scss`,
+/// `.sass` and `.less` files): `@use 'extends.scss'` or `@import 'theme'` with that file next to the importing one is
+/// relative, as the Sass compiler reads it, not a package. `file` is the importing file and `component_dir` the
+/// component's root, both relative to `ws_root`. Tries `<dir>/<spec>` and the partial `<dir>/_<name>` (the importing
+/// file's extension added when `spec` has none), in the file's directory and then in the component's root. The
+/// found file's workspace-relative path, if any; `None` for a `~package` import, a `sass:` module, or another file.
+pub fn style_file_lookup(ws_root: &std::path::Path, component_dir: &str, file: &str, spec: &str) -> Option<String> {
+    let ext = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "scss" | "sass" | "less") || spec.starts_with('~') || spec.contains(':') || spec.starts_with('/') {
+        return None;
+    }
+    let file_dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let (dep_dir, dep_base) = spec.rsplit_once('/').unwrap_or(("", spec));
+    let has_ext = dep_base.rsplit_once('.').is_some_and(|(stem, _)| !stem.is_empty());
+    let name = if has_ext { dep_base.to_string() } else { format!("{dep_base}.{ext}") };
+    let join = |parts: &[&str]| parts.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join("/");
+    for dir in [file_dir, component_dir] {
+        let search = join(&[dir, dep_dir]);
+        for candidate in [name.clone(), format!("_{name}")] {
+            let rel = normalize_path(&join(&[&search, &candidate]));
+            if ws_root.join(&rel).is_file() {
+                return Some(rel);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve `.` and `..` segments in a `/`-separated path.
+fn normalize_path(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
 /// Node built-ins never count as package dependencies.
 pub fn is_builtin(spec: &str) -> bool {
     if spec.starts_with("node:") {
@@ -422,6 +465,34 @@ mod tests {
         assert_eq!(super::scan_file("x.svelte", svelte).unwrap(), vec!["svelte".to_string(), "./s.css".to_string()]);
         // styles alone aren't read (the detector looks at a component with a script)
         assert!(super::scan_file("y.svelte", "<style>@import './s.css';</style>").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bare_sass_import_of_a_local_file_resolves_to_it() {
+        let root = std::env::temp_dir().join(format!("bitx-style-lookup-{}", uuid::Uuid::new_v4().simple()));
+        let w = |p: &str| {
+            let abs = root.join(p);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(abs, "").unwrap();
+        };
+        w("comp/styles/extends.scss");
+        w("comp/styles/_theme.scss");
+        w("comp/shared/_vars.scss");
+        w("comp/root.less");
+        let look = |file: &str, spec: &str| super::style_file_lookup(&root, "comp", file, spec);
+        assert_eq!(look("comp/styles/demo.scss", "extends.scss").as_deref(), Some("comp/styles/extends.scss"));
+        // the importing file's extension, and the partial
+        assert_eq!(look("comp/styles/demo.scss", "theme").as_deref(), Some("comp/styles/_theme.scss"));
+        assert_eq!(look("comp/styles/demo.scss", "../shared/vars").as_deref(), Some("comp/shared/_vars.scss"));
+        // a path from the component's root
+        assert_eq!(look("comp/styles/demo.scss", "shared/vars").as_deref(), Some("comp/shared/_vars.scss"));
+        assert_eq!(look("comp/styles/x.less", "root").as_deref(), Some("comp/root.less"));
+        // not a local file, a `~package`, a Sass module, a script
+        assert_eq!(look("comp/styles/demo.scss", "bootstrap/scss/bootstrap"), None);
+        assert_eq!(look("comp/styles/demo.scss", "~extends.scss"), None);
+        assert_eq!(look("comp/styles/demo.scss", "sass:math"), None);
+        assert_eq!(look("comp/styles/demo.ts", "extends.scss"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
