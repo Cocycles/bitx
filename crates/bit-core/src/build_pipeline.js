@@ -91,13 +91,19 @@ function errorText(e) {
   } else if (e !== undefined && e !== null) text = String(e);
   return text && text.trim() ? text : NO_MESSAGE;
 }
+const TESTER = 'teambit.defender/tester';
+// why a tester task didn't run for an env (`job.scriptTested`)
+const SCRIPT_TESTED = "its components' own test scripts run instead";
 const bare = (id) => id.toStringWithoutVersion();
 
 // what ran before a task threw (legacy's builder rethrows it: the pipeline stops, and its results are lost): the
 // pipes the builder ran, which tasks bitx ran natively, and the task that threw - reported with the error. And each
 // task the builder judged failed (its "has failed" line, the skips after it), by env: `taskRow` makes sure its
-// results say so
-const ran = { pipes: [], planned: new Map(), threw: undefined, failed: new Map() };
+// results say so. And the dependencies outside the build compiled only for their declarations (`compileOnly`, by bare
+// id; `compilingDependencies` while their compile runs), their compile errors and env by id (`dependencyErrors`,
+// `dependencyEnvs`), and the
+// compile tasks of theirs that failed (`dependencyFailures`: each task's env and rows), failed in the build as legacy's
+const ran = { pipes: [], planned: new Map(), threw: undefined, failed: new Map(), compileOnly: new Set(), compilingDependencies: false, dependencyErrors: new Map(), dependencyEnvs: new Map(), dependencyFailures: [] };
 
 /** `run` (the builder's executeTask of `task` for `env`), recording whether the builder judged the task failed */
 async function judged(pipe, task, env, run) {
@@ -140,6 +146,7 @@ function taskRow(t) {
     env: t.env.id,
     native: !!ran.planned.get(t.task),
     failed,
+    notRun: t.notRun,
     startTime: t.startTime,
     endTime: t.endTime,
     components,
@@ -180,11 +187,93 @@ function linkMissingDependencies(harmony, components, job, bitDir) {
 }
 
 /**
- * an env bitx resolves for a component that Bit's runtime couldn't load leaves the component on Bit's default env
- * (teambit.harmony/node): its tasks then fail by the thousand for the wrong reason (a React component compiled as
- * Node). Said once per env, before the pipeline runs, with what to do about it.
+ * Why Bit's runtime couldn't load an aspect (an env among them), by id with and without its version: the first line
+ * of the error its aspect loader swallowed (it loads a component's env best-effort and leaves the component on its
+ * default env). Recorded from before Bit loads (`recordAspectLoadFailures`).
  */
-function warnUnloadedEnvs(envs, components, expected) {
+const aspectLoadFailures = new Map();
+
+/**
+ * Records the errors Bit's aspect loader swallows (`aspectLoadFailures`): a require of the aspect that threw, after
+ * its own retry (a workspace aspect is compiled and required again), and a load of a list of aspects that threw.
+ * The loader's class is patched before Bit loads: a workspace's envs can load as early as the workspace does.
+ */
+function recordAspectLoadFailures(fromBit) {
+  let AspectLoaderMain;
+  try {
+    ({ AspectLoaderMain } = fromBit('@teambit/aspect-loader/dist/aspect-loader.main.runtime.js'));
+  } catch {
+    return;
+  }
+  if (!AspectLoaderMain || !AspectLoaderMain.prototype) return;
+  const firstLine = (e) => String((e && e.message) || e || '').split('\n')[0].trim();
+  // (an aspect's own require error is its reason; a list's load error, which may be another aspect's of the list,
+  // only when nothing of its own was recorded)
+  const own = new Set();
+  const record = (id, reason, isOwn) => {
+    if (!id || !reason) return;
+    for (const key of [String(id), String(id).split('@')[0]]) {
+      if (own.has(key) || (!isOwn && aspectLoadFailures.has(key))) continue;
+      aspectLoadFailures.set(key, reason);
+      if (isOwn) own.add(key);
+    }
+  };
+  const handle = AspectLoaderMain.prototype.handleExtensionLoadingError;
+  if (typeof handle === 'function') {
+    AspectLoaderMain.prototype.handleExtensionLoadingError = function (error, idStr, ...rest) {
+      record(idStr, firstLine(error), true);
+      return handle.call(this, error, idStr, ...rest);
+    };
+  }
+  // a workspace aspect's load that threw before any require: the workspace builds the aspect's graph first, importing
+  // the objects of the components it depends on (a component package an env imports) - one Bit's runtime can't
+  // fetch fails the load, and the workspace swallows it (an env loaded as a component's, or as itself)
+  try {
+    const { WorkspaceAspectsLoader } = fromBit('@teambit/workspace/dist/workspace-aspects-loader.js');
+    const load = WorkspaceAspectsLoader && WorkspaceAspectsLoader.prototype.loadAspects;
+    if (typeof load === 'function') {
+      WorkspaceAspectsLoader.prototype.loadAspects = async function (ids, ...rest) {
+        try {
+          return await load.call(this, ids, ...rest);
+        } catch (e) {
+          const list = (Array.isArray(ids) ? ids : []).map(String);
+          for (const id of list) record(id, firstLine(e), list.length === 1);
+          throw e;
+        }
+      };
+    }
+  } catch {}
+  const byManifests = AspectLoaderMain.prototype.loadExtensionsByManifests;
+  if (typeof byManifests === 'function') {
+    AspectLoaderMain.prototype.loadExtensionsByManifests = async function (manifests, ...rest) {
+      // (it catches what harmony's load throws and logs it: the logger's error call carries the error)
+      const logger = this.logger;
+      const error = logger && logger.error;
+      if (typeof error !== 'function') return byManifests.call(this, manifests, ...rest);
+      logger.error = function (msg, e, ...more) {
+        if (e instanceof Error) {
+          const ids = (manifests || []).map((m) => m && m.id).filter(Boolean);
+          const reason = firstLine(e) && (ids.length > 1 ? `loading it with ${ids.length - 1} other aspect${ids.length > 2 ? 's' : ''} failed: ${firstLine(e)}` : firstLine(e));
+          for (const id of ids) record(id, reason, false);
+        }
+        return error.call(this, msg, e, ...more);
+      };
+      try {
+        return await byManifests.call(this, manifests, ...rest);
+      } finally {
+        logger.error = error;
+      }
+    };
+  }
+}
+
+/**
+ * The envs bitx resolves for the build's components that Bit's runtime didn't load: Bit leaves such a component on
+ * its default env (teambit.harmony/node), and building it so runs another env's pipeline on it - a React component
+ * compiled and type-checked as Node, its tasks failing by the hundred for the wrong reason, or passing with the wrong
+ * output. Each env with its components and the reason Bit gave, when it gave one.
+ */
+function unloadedEnvs(envs, components, expected) {
   const DEFAULT_ENV = 'teambit.harmony/node';
   const noVersion = (id) => String(id).split('@')[0];
   const unloaded = new Map();
@@ -196,18 +285,41 @@ function warnUnloadedEnvs(envs, components, expected) {
       got = noVersion(envs.getEnv(c).id);
     } catch {}
     if (got && got !== DEFAULT_ENV) continue;
-    const env = noVersion(want);
-    if (!unloaded.has(env)) unloaded.set(env, []);
-    unloaded.get(env).push(bare(c.id));
+    if (!unloaded.has(want)) unloaded.set(want, []);
+    unloaded.get(want).push(bare(c.id));
   }
-  for (const [env, ids] of unloaded) {
+  return [...unloaded].map(([env, ids]) => ({ env, ids, reason: aspectLoadFailures.get(env) || aspectLoadFailures.get(noVersion(env)) }));
+}
+
+/**
+ * The error a build stops with when an env didn't load (`unloadedEnvs`): before any task runs, naming each env, the
+ * components it would have built and why Bit couldn't load it. `BITX_BUILD_ENV_FALLBACK=1` builds them with
+ * teambit.harmony/node instead, as legacy's build does after its warning (`unloadedEnvsWarning`).
+ */
+function unloadedEnvsError(unloaded) {
+  const cmd = process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx';
+  const error = new Error(
+    `${unloadedEnvsLines(unloaded).join('\n')}\n` +
+      `Not built: those components would build with teambit.harmony/node's pipeline instead of their env's. ` +
+      `If the env's package is missing or out of date in node_modules, run \`${cmd} install\` and build again ` +
+      `(BITX_BUILD_ENV_FALLBACK=1 builds them with teambit.harmony/node anyway, as the legacy CLI does).`
+  );
+  // (the message is the whole story: no stack)
+  error.stack = error.message;
+  return error;
+}
+
+/** Each unloaded env (`unloadedEnvs`) in a line: the env, some of its components, and why. */
+function unloadedEnvsLines(unloaded) {
+  return unloaded.map(({ env, ids, reason }) => {
     const some = ids.slice(0, 3).join(', ') + (ids.length > 3 ? `, and ${ids.length - 3} more` : '');
-    const one = ids.length === 1;
-    process.stderr.write(
-      `⚠ Bit couldn't load the env ${env}, so ${ids.length} component${one ? '' : 's'} (${some}) build${one ? 's' : ''} with ${DEFAULT_ENV} instead and ${one ? 'its' : 'their'} tasks will likely fail for it.\n` +
-        `  The env's package is probably missing or out of date in node_modules: run \`${process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx'} install\`, then build again.\n`
-    );
-  }
+    return `Bit couldn't load the env ${env} of ${ids.length} component${ids.length === 1 ? '' : 's'} (${some}): ${reason || "it didn't register an env when it loaded"}`;
+  });
+}
+
+/** With `BITX_BUILD_ENV_FALLBACK=1`: the unloaded envs said, the build going on with teambit.harmony/node for them. */
+function unloadedEnvsWarning(unloaded) {
+  for (const line of unloadedEnvsLines(unloaded)) process.stderr.write(`⚠ ${line}\n  (BITX_BUILD_ENV_FALLBACK=1: its components build with teambit.harmony/node)\n`);
 }
 
 /**
@@ -342,7 +454,9 @@ function reachedThroughPackages(capsuleDirs, deps) {
  * hasn't written them (a cycle, an env emitting none) still resolves to the source at its root, as Ripple's package
  * (it has the sources) does. `types` the env sets itself (not `{main}.ts`) stay, as RemoveTypesTask keeps them.
  * The compile tasks run dependencies first (`compileInWaves`). Returns what puts the files back as they
- * were (before the snap/tag pipeline, whose RemoveTypesTask takes `types` out for the package).
+ * were (before the snap/tag pipeline, whose RemoveTypesTask takes `types` out for the package), with `showSource(dir)`
+ * putting one capsule's back before then: a dependency whose compile failed has no declarations to resolve to (or
+ * some of a failed compile's), and its dependent compiles against its source as in legacy's capsule.
  */
 function hideSourceTypes(capsules, envs) {
   const hidden = [];
@@ -385,26 +499,33 @@ function hideSourceTypes(capsules, envs) {
       fs.mkdirSync(path.join(capsule.path, path.dirname(String(pj.main))), { recursive: true });
     } catch {}
   }
-  return () => {
-    for (const { file, text, written } of hidden) {
-      // (a task that rewrote the file meanwhile keeps its changes: only `types` comes back)
-      let now;
-      try {
-        now = fs.readFileSync(file, 'utf8');
-      } catch {
-        continue;
-      }
-      if (now === written) {
-        fs.writeFileSync(file, text);
-        continue;
-      }
-      try {
-        const pj = JSON.parse(now);
-        if (pj.types === undefined) pj.types = JSON.parse(text).types;
-        fs.writeFileSync(file, JSON.stringify(pj, null, 2) + '\n');
-      } catch {}
+  const putBack = ({ file, text, written }) => {
+    // (a task that rewrote the file meanwhile keeps its changes: only `types` comes back)
+    let now;
+    try {
+      now = fs.readFileSync(file, 'utf8');
+    } catch {
+      return;
     }
+    if (now === written) {
+      fs.writeFileSync(file, text);
+      return;
+    }
+    try {
+      const pj = JSON.parse(now);
+      if (pj.types === undefined) pj.types = JSON.parse(text).types;
+      fs.writeFileSync(file, JSON.stringify(pj, null, 2) + '\n');
+    } catch {}
   };
+  const restore = () => {
+    for (const entry of hidden.splice(0)) putBack(entry);
+  };
+  restore.showSource = (dir) => {
+    const file = path.join(dir, 'package.json');
+    const at = hidden.findIndex((h) => h.file === file);
+    if (at >= 0) putBack(hidden.splice(at, 1)[0]);
+  };
+  return restore;
 }
 
 const COMPILER = 'teambit.compilation/compiler';
@@ -502,30 +623,32 @@ function uncoveredDependencies(contexts, deps, singleProgramEnvs) {
     for (const c of context.capsuleNetwork.graphCapsules) capsules.set(bare(c.component.id), c.path);
     if (singleProgramEnvs.has(envId)) for (const c of context.capsuleNetwork.seedersCapsules) inOneProgram.add(bare(c.component.id));
   }
-  const referenced = (dir) => {
-    const out = new Set();
-    let files = [];
-    try {
-      files = fs.readdirSync(dir).filter((f) => /^tsconfig.*\.json$/.test(f));
-    } catch {}
-    for (const f of files) {
-      try {
-        for (const r of JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')).references || []) {
-          const p = path.resolve(dir, r.path);
-          out.add(p.endsWith('.json') ? path.dirname(p) : p);
-        }
-      } catch {}
-    }
-    return out;
-  };
   const cache = new Map();
   return (id) => {
     if (!cache.has(id)) {
-      const refs = inOneProgram.has(id) ? new Set() : referenced(capsules.get(id) || '');
+      const refs = inOneProgram.has(id) ? new Set() : tsconfigReferences(capsules.get(id) || '');
       cache.set(id, (deps.get(id) || []).filter((d) => !refs.has(capsules.get(d))));
     }
     return cache.get(id);
   };
+}
+
+/** The dirs a capsule's tsconfigs reference (their project references, each one's dir). */
+function tsconfigReferences(dir) {
+  const out = new Set();
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => /^tsconfig.*\.json$/.test(f));
+  } catch {}
+  for (const f of files) {
+    try {
+      for (const r of JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')).references || []) {
+        const p = path.resolve(dir, r.path);
+        out.add(p.endsWith('.json') ? path.dirname(p) : p);
+      }
+    } catch {}
+  }
+  return out;
 }
 
 /** A capsule's own tsconfig files (`tsconfig.json`, `tsconfig.<x>.json`), by path. */
@@ -552,26 +675,47 @@ function capsuleTsconfigs(dir) {
  * reproduce Ripple's actual outcome instead of failing earlier with a different error. It changes nothing else in
  * the env's config: bitx never adds compiler options (`rewriteRelativeImportExtensions`, `allowImportingTsExtensions`)
  * that legacy and Ripple don't.
+ *
+ * A reference by dir whose `tsconfig.json` is there names that file, as the pre-build names it when it finds it:
+ * the pre-build writes every capsule's tsconfig at once, and whether a dependency's was written by the time its
+ * dependent's checks for it is a race - the same build's capsule would say `<dep>` one run, `<dep>/tsconfig.json`
+ * the next (the same project to TypeScript). A capsule's files are its tasks' cache key (crate::task_cache): a
+ * dependent's tests and bundles would miss on a build that changed nothing.
  */
-function dropMissingReferences(dirs) {
+function settleReferences(dirs) {
   const changed = [];
   for (const dir of dirs) {
     for (const file of capsuleTsconfigs(dir)) {
+      let text;
       let config;
       try {
-        config = JSON.parse(fs.readFileSync(file, 'utf8'));
+        text = fs.readFileSync(file, 'utf8');
+        config = JSON.parse(text);
       } catch {
         continue;
       }
       if (!Array.isArray(config.references)) continue;
-      const kept = config.references.filter((r) => {
-        if (!r || typeof r.path !== 'string') return true;
+      let rewritten = false;
+      const kept = [];
+      for (const r of config.references) {
+        if (!r || typeof r.path !== 'string') {
+          kept.push(r);
+          continue;
+        }
         const p = path.resolve(dir, r.path);
-        return fs.existsSync(/\.json$/.test(p) ? p : path.join(p, 'tsconfig.json'));
-      });
-      if (kept.length === config.references.length) continue;
+        const byDir = !/\.json$/.test(p);
+        if (!fs.existsSync(byDir ? path.join(p, 'tsconfig.json') : p)) {
+          rewritten = true;
+          continue;
+        }
+        if (byDir) rewritten = true;
+        kept.push(byDir ? { ...r, path: path.join(r.path, 'tsconfig.json') } : r);
+      }
+      if (!rewritten) continue;
       config.references = kept;
-      fs.writeFileSync(file, JSON.stringify(config, null, 2));
+      // (in the file's own indentation: the pre-build's, whether a race left anything to rewrite or not)
+      const indent = (/^\{\r?\n([ \t]+)"/.exec(text) || [])[1] || 2;
+      fs.writeFileSync(file, JSON.stringify(config, null, indent));
       changed.push(file);
     }
   }
@@ -748,6 +892,8 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
     const capsule = capsuleOf(file, capsules, opts);
     const id = capsule && capsule.id;
     if ((id && !rowOf.has(id) && !seeders.has(id)) || (!capsule && file)) {
+      // (a compile-only dependency's error its own compile reported: a note already - `opts.compileOnly`)
+      if (recordedCompileOnlyError(opts.compileOnly, id, d.text)) continue;
       print(`✖ ${d.text.replace(/\s+$/, '')}\n`);
       continue;
     }
@@ -789,10 +935,12 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
  * a comparable form (`capsuleOf`: a file TypeScript names through a junction, a short name or `/` separators on
  * Windows is still its capsule's). A diagnostic in a capsule that is one of the task's components goes to it; one in
  * a capsule that isn't (a dependency compiled as a referenced project, another env's component whose TypeScript
- * source this compile type-checks through its package) leaves this task's results only when that component's own
- * compile already reported it (`opts.reportedOn`: id -> its reported texts). Otherwise it is this compile's failure -
- * the other env's compiler may not type-check at all (one that copies or strips its sources): dropped, the builder
- * would have failed the task ("has failed", its dependents skipped) on results that show no error. A diagnostic that
+ * source this compile type-checks through its package) leaves this task's results only when that component is of
+ * this task's env (`opts.ownEnv`), compiled in an earlier wave, and its own compile already reported it
+ * (`opts.reportedOn`: id -> its reported texts): legacy compiles the env in one task, which reports it once. Another
+ * env's component's diagnostic on a row stays this compile's failure, as in legacy: only a compiler pinning
+ * diagnostics on a project of its own puts it there (typescript-compiler 2.x: every one on the first project built;
+ * compiler 5 leaves it to that component's env), and legacy's builder fails the row it is on. A diagnostic that
  * can't be placed (no capsule holds its file, or it isn't diagnostic text) is never dropped either: it stays on a row
  * the builder keeps - its own row when that is one of the task's components, else the task's first component.
  */
@@ -821,8 +969,9 @@ function attributeDiagnostics(result, network, opts = {}) {
       if (id && id !== from && rowOf.has(id)) {
         changed = true;
         byRow.get(rowOf.get(id)).errors.push(error);
-      } else if (id && id !== from && seeders.size && !seeders.has(id) && reportedOn(id).has(error)) {
-        // (another env's component whose own compile already reported it: once is enough)
+      } else if (id && id !== from && seeders.size && !seeders.has(id) && (!opts.ownEnv || opts.ownEnv.has(id)) && reportedOn(id).has(error)) {
+        // (a component of this env compiled in an earlier wave, whose compile already reported it: legacy compiles
+        // the env in one task, which reports it once)
         changed = true;
       } else if (seeders.size && from && !seeders.has(from) && id !== from) {
         // (on a row the builder drops - no capsule holds it, or its component has no row of its own: kept on the
@@ -837,6 +986,181 @@ function attributeDiagnostics(result, network, opts = {}) {
   if (!changed) return result;
   // (rows of one run share their first one's errors array: each gets its own)
   return { ...result, componentsResults: moved.map(({ row, errors }) => ({ ...row, errors })) };
+}
+
+/**
+ * A compile error of a dependency compiled only for its declarations, recorded in `state` (`ran`: its `compileOnly`
+ * ids and their `dependencyErrors`).
+ */
+function recordCompileOnlyError(state, id, error) {
+  const text = errorText(error);
+  if (!state.dependencyErrors.has(id)) state.dependencyErrors.set(id, []);
+  const errors = state.dependencyErrors.get(id);
+  if (!errors.includes(text)) errors.push(text);
+}
+
+/** Whether `text` is a compile error `state` already recorded for the compile-only dependency `id`. */
+function recordedCompileOnlyError(state, id, text) {
+  return !!(state && id && state.compileOnly.has(id) && (state.dependencyErrors.get(id) || []).includes(errorText(text)));
+}
+
+/**
+ * The workspace components outside the build that the build reaches - its components' component dependencies (runtime,
+ * dev and peer, as legacy's isolator graph has them), and theirs - among `candidates` (bare id → dir: the ones the
+ * build root holds as workspace copies, not published packages). A published package's dependencies are never
+ * candidates (bitx keeps that set dependency-closed). Loaded from the workspace, dependencies first.
+ */
+async function reachedCompileOnly(workspace, depResolver, from, candidates) {
+  const found = new Map();
+  for (let frontier = from; frontier.length; ) {
+    const next = new Set();
+    for (const c of frontier) {
+      for (const d of depResolver.getDependencies(c).toTypeArray('component')) {
+        const id = bare(d.componentId);
+        if (Object.prototype.hasOwnProperty.call(candidates, id) && !found.has(id)) next.add(id);
+      }
+    }
+    if (!next.size) break;
+    let loaded = [];
+    try {
+      loaded = await workspace.getMany(await workspace.resolveMultipleComponentIds([...next]));
+    } catch (e) {
+      process.stderr.write(`bitx: couldn't load the dependencies outside the build (${[...next].join(', ')}) to compile them: ${errorText(e)}\n`);
+    }
+    frontier = loaded.filter((c) => !found.has(bare(c.id)));
+    for (const c of frontier) found.set(bare(c.id), c);
+  }
+  return [...found.values()];
+}
+
+/**
+ * The components' own aspects (their extensions: an app type's aspect, a scanner's) loaded, as legacy's sign loads
+ * them before it builds. Bit's loader logs an aspect it can't load and goes on (throwOnError or not), so each one is
+ * checked loaded after: one that isn't throws, naming it - a build without it would skip what it adds (an app's build)
+ * and still pass. Core aspects and the component's env aren't checked (an env that didn't load is warnUnloadedEnvs').
+ */
+async function loadComponentsAspects(harmony, workspace, envs, components) {
+  for (const c of components) {
+    const extensions = c.state._consumer.extensions;
+    try {
+      await workspace.loadComponentsExtensions(extensions, c.id, { throwOnError: true });
+    } catch (e) {
+      throw new Error(`couldn't load the aspects of ${c.id.toString()}: ${errorText(e)}`);
+    }
+    let env;
+    try {
+      env = String(envs.getEnvId(c)).split('@')[0];
+    } catch {}
+    const missing = [];
+    for (const ext of extensions) {
+      if (!ext.extensionId) continue;
+      const id = (await workspace.resolveComponentId(ext.extensionId)).toString();
+      if (id.split('@')[0] === env) continue;
+      const loadedExt = harmony.extensions.get(id) || harmony.extensions.get(id.split('@')[0]);
+      if (!loadedExt || !loadedExt.loaded) missing.push(id);
+    }
+    if (missing.length) {
+      throw new Error(
+        `couldn't load the aspects of ${c.id.toString()}: ${missing.join(', ')} (Bit's runtime logged why: see its debug log). A build without them would skip what they add to it - an app type's build_application among them`
+      );
+    }
+  }
+}
+
+/**
+ * The compile-only components, each with its own env loaded (`expected`: bare id → `<env>@<version>`, as bitx resolves
+ * it). One the build reached as an aspect first (an env component a build component imports) was loaded without its
+ * env's aspect - Bit's default env in its place, which can't compile it: that env is loaded, and the component again.
+ */
+async function withTheirEnvs(workspace, envs, components, expected) {
+  const noVersion = (id) => String(id).split('@')[0];
+  const envOf = (c) => {
+    try {
+      return noVersion(envs.getEnvId(c));
+    } catch {
+      return undefined;
+    }
+  };
+  const wrong = components.filter((c) => expected && expected[bare(c.id)] && envOf(c) !== noVersion(expected[bare(c.id)]));
+  if (!wrong.length) return components;
+  try {
+    await workspace.loadAspects([...new Set(wrong.map((c) => expected[bare(c.id)]))], false, 'the dependencies outside the build');
+    workspace.clearComponentsCache(wrong.map((c) => c.id));
+    const again = new Map((await workspace.getMany(wrong.map((c) => c.id))).map((c) => [bare(c.id), c]));
+    return components.map((c) => again.get(bare(c.id)) || c);
+  } catch (e) {
+    process.stderr.write(`bitx: couldn't load the envs of the dependencies outside the build: ${errorText(e)}\n`);
+    return components;
+  }
+}
+
+/**
+ * A compile task's results with a dependency compiled only for its declarations (`state.compileOnly`, a graph capsule
+ * of the build's compile: TypeScript's project references build it again when its own compile failed) reported once:
+ * an error its own compile recorded is the build's already (`failDependencies` puts that compile's failure in the
+ * build), so it's left out here - from its row, and from the row of a dependent of its own env (`opts.envId`: the
+ * task's env), whose compile task legacy compiles it in, reporting it once. On another env's dependent's row (a
+ * compiler pinning every diagnostic on the first project it built put it there) it stays, as `attributeDiagnostics`
+ * keeps another env's component's: legacy's builder fails that row. One its compile didn't report stays on its row (legacy's compile task has its row too); one in a file of
+ * the task's own component (a compiler pinning every diagnostic on the first project it built) goes to that component.
+ * Its row without errors is left out: it isn't one of the build's components.
+ */
+function setAsideCompileOnly(result, network, state, opts = {}) {
+  if (!result || !state.compileOnly.size || state.compilingDependencies) return result;
+  const rows = result.componentsResults || [];
+  const isCompileOnly = (r) => r.component && state.compileOnly.has(bare(r.component.id));
+  const capsules = [...((network && network.graphCapsules) || [])].map((c) => ({ dir: c.path, id: bare(c.component.id), component: c.component }));
+  const seeders = new Set([...((network && network.seedersCapsules) || [])].map((c) => bare(c.component.id)));
+  const owner = (error) => {
+    if (typeof error !== 'string') return undefined;
+    const capsule = capsuleOf(fileOfDiagnostic(error), capsules, opts);
+    return capsule && capsule.id;
+  };
+  let changed = false;
+  const kept = rows.filter((r) => !isCompileOnly(r)).map((r) => {
+    const errors = (r.errors || []).filter((e) => {
+      const id = owner(e);
+      const ownEnv = !opts.envId || !state.dependencyEnvs || state.dependencyEnvs.get(id) === opts.envId;
+      const recorded = ownEnv && recordedCompileOnlyError(state, id, e);
+      if (recorded) changed = true;
+      return !recorded;
+    });
+    return errors.length === (r.errors || []).length ? r : { ...r, errors };
+  });
+  for (const r of rows.filter(isCompileOnly)) {
+    changed = true;
+    const own = [];
+    for (const e of r.errors || []) {
+      const id = owner(e);
+      if (!id || !seeders.has(id)) {
+        if (!recordedCompileOnlyError(state, bare(r.component.id), e)) own.push(e);
+        continue;
+      }
+      let row = kept.find((k) => k.component && bare(k.component.id) === id);
+      if (!row) {
+        row = { component: capsules.find((c) => c.id === id).component, errors: [], startTime: r.startTime, endTime: r.endTime };
+        kept.push(row);
+      }
+      const at = kept.indexOf(row);
+      kept[at] = { ...row, errors: [...(row.errors || []), e] };
+    }
+    if (own.length) kept.push({ ...r, errors: own });
+  }
+  return changed ? { ...result, componentsResults: kept } : result;
+}
+
+/**
+ * A build's compile task's results with the failed compile of a compile-only dependency of the same env and task
+ * (`ran.dependencyFailures`, taken once) on them, before the builder judges the task: the task fails as legacy's
+ * compiler task fails on a dependency capsule of its env - one "has failed" line, the tasks after it skipped. Nothing
+ * while the dependencies themselves compile.
+ */
+function withDependencyFailures(result, task, env) {
+  if (!result || ran.compilingDependencies || !ran.dependencyFailures.length) return result;
+  const mine = ran.dependencyFailures.filter((f) => f.env.id === env.id && f.task.aspectId === task.aspectId && f.task.name === task.name);
+  if (!mine.length) return result;
+  ran.dependencyFailures = ran.dependencyFailures.filter((f) => !mine.includes(f));
+  return { ...result, componentsResults: [...(result.componentsResults || []), ...mine.flatMap((f) => f.rows)] };
 }
 
 /** `BITX_DEBUG_DIAGNOSTICS`: a compile task's capsules, the diagnostics its compiler reported and where each went. */
@@ -885,11 +1209,22 @@ function debugCompileTaskData(stage, task, env, network, watch, result) {
  * components - and each task's results are merged back into one, as the builder records a task: its components'
  * results, its artifacts (none when it failed for any of them, as a failed task has none), its first start and last
  * end. A dependent then finds its dependencies' declarations (`hideSourceTypes`). A component depending on one whose
- * compile failed (which writes no declarations: its dependents would type-check its source) isn't compiled: it
- * fails, saying which dependency failed, as legacy's builder skips what depends on a failed task. Returns the merged
- * results by queue entry. An env compiled in one wave runs as it would have.
+ * compile failed is still compiled, against that dependency's source: its `types` is put back (`showSource`) before
+ * the dependent's wave, as legacy's capsule keeps it (`types: index.ts`). Legacy's builder skips whole tasks, never a
+ * component of a task it runs: a task declaring a dependency on a failed task (`BuildPipe.updateFailedDependencyTask`)
+ * is skipped, but every env's compile task runs, on all its components, and what a compiler makes of a failed
+ * dependency (TypeScript's diagnostics in another capsule are left to that capsule's component) is the result. So
+ * another env's dependent compiles and usually passes, and one in the dependency's own env is its compiler's to judge.
+ * Only a component reaching a failed one through an installed package that wrote no declarations isn't compiled.
+ * Returns the merged results by queue entry. An env compiled in one wave runs as it would have.
+ *
+ * `cache` (the task cache, when it's on): a wave's components whose inputs a compile had before - every compile
+ * task of their env - aren't compiled again. The rest of the wave is, first; then the reused ones get what their
+ * compile wrote into their capsules back (`dist`, declarations, the build info), and their results in the wave as
+ * the builder records a task's (its artifacts from those files, its skip when the builder skips the task), before a
+ * later wave compiles their dependents.
  */
-async function compileInWaves(pipe, run, deps, executeTask, Network, throughPackages = new Map()) {
+async function compileInWaves(pipe, run, deps, executeTask, Network, throughPackages = new Map(), showSource = () => {}, cache = undefined) {
   const contexts = pipe.envsBuildContext;
   const envIds = [...new Set(run.map(({ env }) => env.id))].filter((e) => contexts[e]);
   const componentsOf = (envId) => contexts[envId].capsuleNetwork.seedersCapsules.map((c) => bare(c.component.id));
@@ -898,8 +1233,15 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   // (every pre-build has run: the tsconfigs are written)
   const graphDirs = new Map();
   for (const context of Object.values(contexts)) for (const c of context.capsuleNetwork.graphCapsules) graphDirs.set(bare(c.component.id), c.path);
-  debugDiagnostics('references dropped', dropMissingReferences([...new Set(graphDirs.values())]));
+  debugDiagnostics('references settled', settleReferences([...new Set(graphDirs.values())]));
   const waitsOn = uncoveredDependencies(contexts, deps, singleProgramEnvs);
+  // (the task cache: the components whose compile isn't cached for their project references across envs)
+  const crossEnv = cache ? crossEnvReferences(envIds, componentsOf, run, graphDirs) : new Map();
+  // (the task cache: how many modules were resolved before the compiles, and the envs' code dirs - code loaded since
+  // outside them isn't in a key: `workspaceCodeLoadedSince`)
+  const loadedBefore = loads ? loads.count : 0;
+  const envDirs = cache ? Object.values(contexts).map(envDirOf).filter(Boolean) : [];
+  const codeLoaded = () => workspaceCodeLoadedSince(loadedBefore, envDirs);
   // (components reached through packages are compiled first too; one that fails doesn't stop the dependent - legacy's
   // dependent gets that package from the registry - which reads whatever declarations it wrote. One that wrote none
   // does: the dependent would type-check its source)
@@ -916,20 +1258,41 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   };
   // components whose compile failed, or that weren't compiled for it: by id, the dependency that failed
   const broken = new Map();
+  // capsules whose source `types` is back (`showSource`): every failed component a compile reads, through any chain
+  // of dependencies - a passed one's declarations import a failed one too (one its tsconfig references, which waits
+  // on nothing), and legacy reads that one's source
+  const shown = new Set();
+  const showFailed = (ids) => {
+    const seen = new Set();
+    for (const stack = [...ids]; stack.length; ) {
+      const d = stack.pop();
+      if (seen.has(d)) continue;
+      seen.add(d);
+      if (broken.has(d) && !shown.has(d)) {
+        shown.add(d);
+        if (capsuleDirs.has(d)) showSource(capsuleDirs.get(d));
+      }
+      stack.push(...(deps.get(d) || []));
+    }
+  };
+  // the queue entries a wave executed already
+  const executed = new Set();
   // why a component reaching a failed one through a package isn't compiled
   const reachedFailed = new Map();
   // each component's diagnostics its own compile reported so far, by id: another env's compile type-checking its
   // files (a dependency's TypeScript source, through its package) leaves out only those - the rest are the other
   // compile's failure, and fail it
   const reportedOn = new Map();
+  // (the task cache) each entry's reused components and the components looked up, over its waves
+  const reused = new Map();
   for (const { envId, ids: wave } of compileWaves(envIds, componentsOf, waitsFor)) {
     const context = contexts[envId];
     const { capsuleNetwork, components } = context;
     const entries = run.filter(({ env }) => env.id === envId);
+    // (a failed dependency: compiled against its source, as legacy's capsule has it)
+    showFailed(wave.flatMap((id) => deps.get(id) || []));
     for (const id of wave) {
-      const failedDep = waitsOn(id).find((d) => broken.has(d));
-      if (failedDep) broken.set(id, broken.get(failedDep));
-      const failedReached = !failedDep && (throughPackages.get(id) || []).find((d) => broken.has(d) && !hasDeclarations(d));
+      const failedReached = (throughPackages.get(id) || []).find((d) => broken.has(d) && !hasDeclarations(d));
       if (failedReached) {
         broken.set(id, broken.get(failedReached));
         reachedFailed.set(id, failedReached);
@@ -938,68 +1301,155 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     const skipped = components.filter((c) => wave.includes(bare(c.id)) && broken.has(bare(c.id)));
     if (skipped.length) {
       const now = Date.now();
-      const why = (id) => reachedFailed.has(id)
-        ? `not compiled: it reaches ${reachedFailed.get(id)} through an installed package, and ${reachedFailed.get(id)} failed to compile, so there are no declarations to type-check it with`
-        : `not compiled: its dependency ${broken.get(id)} failed to compile, so there are no declarations to type-check it with`;
+      const why = (id) => `not compiled: it reaches ${reachedFailed.get(id)} through an installed package, and ${reachedFailed.get(id)} failed to compile, so there are no declarations to type-check it with`;
       const componentsResults = skipped.map((c) => ({ component: c, errors: [new Error(why(bare(c.id)))], startTime: now, endTime: now }));
       for (const entry of entries) results.get(entry).push({ task: entry.task, env: entry.env, componentsResults, artifacts: undefined, startTime: now, endTime: now });
     }
     const ids = wave.filter((id) => !broken.has(id));
     if (!ids.length) continue;
-    if (ids.length !== componentsOf(envId).length) {
-      const keep = new Set(ids);
+    // the wave's results by entry, each a builder's executeTask (or a replay of cached results)
+    const parts = new Map(entries.map((entry) => [entry, []]));
+    // the env's build context narrowed to `keepIds` (all of the env's: as it is); returns what puts it back
+    const narrowTo = (keepIds) => {
+      if (keepIds.length === componentsOf(envId).length) return () => {};
+      const keep = new Set(keepIds);
       const network = new Network(capsuleNetwork.graphCapsules, capsuleNetwork.seedersCapsules.filter((c) => keep.has(bare(c.component.id))).map((c) => c.component.id), capsuleNetwork.capsulesRootDir);
       network._originalSeeders = capsuleNetwork._originalSeeders && capsuleNetwork._originalSeeders.filter((id) => keep.has(bare(id)));
       context.capsuleNetwork = network;
       context.components = components.filter((c) => keep.has(bare(c.id)));
+      return () => {
+        context.capsuleNetwork = capsuleNetwork;
+        context.components = components;
+      };
+    };
+    // whether the builder ran an entry's execute in this wave (false: it skipped the task), by entry
+    const called = new Map();
+    // `runIds` compiled by each of the env's compile tasks, in their order; `store`: the cache lookups to keep their
+    // results under (`storeCompiles`)
+    const compile = async (runIds, store) => {
+      const runs = new Map();
+      const back = narrowTo(runIds);
+      try {
+        for (const entry of entries) {
+          // every compile task's compiler is watched (not only the first one's of the run, which the builder's
+          // executeTask hook sees): its diagnostics matched by comparable paths, and each one it reported placed on a
+          // component's results before the builder judges the task (`placeReportedDiagnostics`)
+          const { task } = entry;
+          const watch = watchDiagnostics(task.compilerInstance);
+          if (watch) {
+            watch.reported.length = 0;
+            watch.lookups.length = 0;
+          }
+          const info = { called: false, defs: undefined, reported: 0, result: undefined };
+          const ownExecute = Object.prototype.hasOwnProperty.call(task, 'execute');
+          const execute = task.execute;
+          task.execute = async function (buildContext) {
+            info.called = true;
+            const raw = await execute.call(this, buildContext);
+            info.defs = raw && raw.artifacts;
+            info.reported = watch ? watch.reported.length : 0;
+            const network = (buildContext && buildContext.capsuleNetwork) || context.capsuleNetwork;
+            debugCompileTask('compiled', task, entry.env, network, watch, raw);
+            return withDependencyFailures(setAsideCompileOnly(placeReportedDiagnostics(raw, network, watch && watch.reported, { compileOnly: ran }), network, ran, { envId: entry.env.id }), task, entry.env);
+          };
+          // (an env's compile in a later wave is the same task: the builder's progress counts it once - not `(5/4)`)
+          if (executed.has(entry) && pipe.longProcessLogger && typeof pipe.longProcessLogger.currentItem === 'number') pipe.longProcessLogger.currentItem -= 1;
+          executed.add(entry);
+          try {
+            await executeTask.call(pipe, task, entry.env);
+          } finally {
+            if (ownExecute) task.execute = execute;
+            else delete task.execute;
+          }
+          const result = attributeDiagnostics(pipe.taskResults.pop(), context.capsuleNetwork, { reportedOn, ownEnv: new Set(componentsOf(envId)) });
+          debugCompileTask('attributed', task, entry.env, context.capsuleNetwork, watch, result);
+          parts.get(entry).push(result);
+          info.result = result;
+          runs.set(entry, info);
+          if (!called.has(entry)) called.set(entry, info.called);
+          for (const r of result.componentsResults || []) {
+            if (!r.errors || !r.errors.length) continue;
+            const id = bare(r.component.id);
+            broken.set(id, id);
+            if (!reportedOn.has(id)) reportedOn.set(id, new Set());
+            for (const e of r.errors) if (typeof e === 'string') reportedOn.get(id).add(e);
+          }
+        }
+      } finally {
+        back();
+      }
+      if (store) {
+        const loaded = codeLoaded();
+        if (loaded) await cacheNote(`${envId}: the compile isn't stored: it loaded code outside the envs' dirs that isn't an installed package's (${loaded})`);
+        else await storeCompiles(store, entries, runs, runIds);
+      }
+    };
+    // the task cache: the components whose every compile entry of the env hit (`lookupCompiles`) aren't compiled.
+    // Their dists and declarations go back in their capsules first (as their compile wrote them, all of them or
+    // none), where the wave's other components' compile finds them - TypeScript's build mode takes a referenced
+    // project whose outputs are newer than its inputs as built - and their results are replayed in the wave after
+    // it, as the builder records a task's. A wave whose components read each other's compile output without project
+    // references (in one program, through a package, in a cycle: what one reads depends on what compiled with it)
+    // is reused all together, or not at all
+    const inWave = new Set(wave);
+    let together = singleProgramEnvs.has(envId) || ids.some((id) => waitsFor(id).some((d) => d !== id && inWave.has(d)));
+    // (a TypeScript build of capsules whose automatic types resolve differently: what one's program has depends on the
+    // others built with it - `typeRootsDiverge`)
+    if (cache && !together && ids.length > 1 && entries.some(({ task }) => compilesTypeScript(task.compilerInstance))) {
+      const diverging = typeRootsDiverge(
+        ids.map((id) => graphDirs.get(id)).filter(Boolean),
+        capsuleNetwork.capsulesRootDir
+      );
+      if (diverging) {
+        together = true;
+        await cacheNote(`${envId}: its compile is reused only for all of its ${ids.length} components together: they resolve @types/${diverging} differently, and TypeScript's build shares what one resolves with the others`);
+      }
     }
-    try {
+    // (not the components whose project references cross into another env's emit, nor a wave the builder may skip:
+    // its uncached run writes nothing)
+    const crossing = ids.filter((id) => crossEnv.has(id));
+    for (const id of crossing) if (cache) await cacheNote(`${id}: the compile isn't cached: ${crossEnv.get(id)}`);
+    const lookFor = components.filter((c) => ids.includes(bare(c.id)) && !crossEnv.has(bare(c.id)));
+    const reuse = cache && !(together && crossing.length) && !compileMayBeSkipped(pipe, entries) ? await lookupCompiles(cache, context, entries, lookFor, together, codeLoaded) : undefined;
+    // (a hit reaching a component whose compile failed in this build is compiled: a failed compile is never what a
+    // reused result was made with)
+    const closureBroken = (id) => [...closureOf(cache.graph, id)].some((d) => broken.has(d) || ran.dependencyErrors.has(d));
+    let take = reuse ? reuse.hits.filter((id) => !closureBroken(id)) : [];
+    if (reuse && reuse.together && take.length !== reuse.hits.length) take = [];
+    const partlyRestored = new Map();
+    if (take.length) {
+      const last = entries[entries.length - 1];
+      const answer = await ask({ type: 'cache', op: 'restore', task: reuse.cacheTasks.get(last), components: take.map((id) => ({ id, key: reuse.lookups.get(last)[id].key })) });
+      const restored = (answer && answer.restored) || {};
+      for (const id of take) if (typeof restored[id] === 'string' && restored[id].startsWith('broken')) partlyRestored.set(id, restored[id].replace(/^broken:\s*/, ''));
+      // (a restore that failed part of the way: those not written are compiled - and in a wave reused all
+      // together, those written too)
+      const done = take.filter((id) => restored[id] === 'done');
+      take = reuse.together && done.length !== take.length ? [] : done;
+    }
+    const replayed = new Set([...take, ...partlyRestored.keys()]);
+    const misses = ids.filter((id) => !replayed.has(id));
+    if (misses.length) await compile(misses, reuse);
+    if (replayed.size) await replayCompiles({ pipe, entries, context, take, partlyRestored, reuse, called, parts, narrowTo, executeTask, executed });
+    // (a component whose compile output went back only in part failed: what compiles after it reads its source, as
+    // after a failed compile)
+    for (const id of partlyRestored.keys()) broken.set(id, id);
+    if (reuse) {
       for (const entry of entries) {
-        // every compile task's compiler is watched (not only the first one's of the run, which the builder's
-        // executeTask hook sees): its diagnostics matched by comparable paths, and each one it reported placed on a
-        // component's results before the builder judges the task (`placeReportedDiagnostics`)
-        const { task } = entry;
-        const watch = watchDiagnostics(task.compilerInstance);
-        if (watch) {
-          watch.reported.length = 0;
-          watch.lookups.length = 0;
-        }
-        const ownExecute = Object.prototype.hasOwnProperty.call(task, 'execute');
-        const execute = task.execute;
-        task.execute = async function (buildContext) {
-          const raw = await execute.call(this, buildContext);
-          const network = (buildContext && buildContext.capsuleNetwork) || context.capsuleNetwork;
-          debugCompileTask('compiled', task, entry.env, network, watch, raw);
-          return placeReportedDiagnostics(raw, network, watch && watch.reported);
-        };
-        try {
-          await executeTask.call(pipe, task, entry.env);
-        } finally {
-          if (ownExecute) task.execute = execute;
-          else delete task.execute;
-        }
-        const result = attributeDiagnostics(pipe.taskResults.pop(), context.capsuleNetwork, { reportedOn });
-        debugCompileTask('attributed', task, entry.env, context.capsuleNetwork, watch, result);
-        results.get(entry).push(result);
-        for (const r of result.componentsResults || []) {
-          if (!r.errors || !r.errors.length) continue;
-          const id = bare(r.component.id);
-          broken.set(id, id);
-          if (!reportedOn.has(id)) reportedOn.set(id, new Set());
-          for (const e of r.errors) if (typeof e === 'string') reportedOn.get(id).add(e);
-        }
+        const stats = reused.get(entry) || { context, reused: 0, total: 0 };
+        stats.reused += take.length;
+        stats.total += ids.length;
+        reused.set(entry, stats);
       }
-      // (a component of this wave depending on one that failed in it: its compiler skipped it, or compiled the failed
-      // one's source with it - either way no declarations to build on)
-      for (const id of ids) {
-        const failedDep = !broken.has(id) && waitsOn(id).find((d) => broken.has(d));
-        if (failedDep) broken.set(id, broken.get(failedDep));
-      }
-    } finally {
-      context.capsuleNetwork = capsuleNetwork;
-      context.components = components;
+    }
+    for (const entry of entries) {
+      const ps = parts.get(entry);
+      // (a wave with reused results: one result, its rows in the env's order - as one compile of the wave has them)
+      if (ps.length > 1 && replayed.size) results.get(entry).push(oneResult(ps, componentsOf(envId)));
+      else results.get(entry).push(...ps);
     }
   }
+  for (const [entry, stats] of reused) reportReuse(entry.task, stats.context, stats.reused, stats.total);
   const merged = new Map();
   for (const [entry, parts] of results) {
     if (!parts.length) continue;
@@ -1016,8 +1466,1035 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   return merged;
 }
 
+/** The components `id` reaches in a graph (`graph[id]`: what it depends on), transitively, without itself. */
+function closureOf(graph, id) {
+  const seen = new Set();
+  for (const stack = [...((graph && graph[id]) || [])]; stack.length; ) {
+    const d = stack.pop();
+    if (d === id || seen.has(d)) continue;
+    seen.add(d);
+    stack.push(...((graph && graph[d]) || []));
+  }
+  return seen;
+}
+
+// the compilers whose output for a component is a function of its inputs - its capsule, the capsules it reaches,
+// the compiler's config - and not of a version or of the other components compiled with it (a TypeScript compile
+// in one program is, its whole wave reused together): the ones whose compile the task cache reuses. Another
+// compiler compiles every time
+// (by class, from its own @teambit package - an install's immutable copy: `fromKnownPackage` - not a class of the
+// same name elsewhere, nor a workspace's fork of the package)
+const REUSABLE_COMPILERS = {
+  TypescriptCompiler: ['@teambit/typescript.typescript-compiler', '@teambit/typescript'],
+  BabelCompiler: ['@teambit/compilation.babel-compiler', '@teambit/babel'],
+  MDXCompiler: ['@teambit/mdx.compilers.mdx-compiler', '@teambit/mdx'],
+  MultiCompiler: ['@teambit/multi-compiler', '@teambit/compilation.compilers.multi-compiler'],
+};
+
+const knownClasses = new WeakMap();
+
+/**
+ * Whether the class `ctor` is one a loaded module of one of the packages `names` exports (as its own value, not
+ * through a getter), that module an install's immutable copy (a `.pnpm` store's, or bitx's own runtime's): the
+ * compiler bitx vouches for, not a class of the same name.
+ */
+function fromKnownPackage(ctor, names) {
+  if (typeof ctor !== 'function') return false;
+  if (knownClasses.has(ctor)) return knownClasses.get(ctor);
+  let known = false;
+  for (const m of Object.values(require.cache)) {
+    const file = m && typeof m.filename === 'string' ? m.filename.split(path.sep).join('/') : '';
+    if (!names.some((n) => file.includes(`/node_modules/${n}/`)) || !(file.includes('/node_modules/.pnpm/') || file.includes('/.bitx/'))) continue;
+    const exp = m.exports;
+    const exports = (k) => {
+      const d = Object.getOwnPropertyDescriptor(exp, k);
+      return !!d && 'value' in d && d.value === ctor;
+    };
+    if (exp === ctor || (exp && typeof exp === 'object' && Object.keys(exp).some(exports))) {
+      known = true;
+      break;
+    }
+  }
+  knownClasses.set(ctor, known);
+  return known;
+}
+
+/** A TypeScript compiler without custom transformers (`typescriptTransformers`: none, or every list empty). */
+function withoutTransformers(compiler) {
+  const t = compiler.options && compiler.options.typescriptTransformers;
+  if (!t) return true;
+  if (typeof t !== 'object') return false;
+  return Object.values(t).every((v) => v === undefined || v === null || (Array.isArray(v) && !v.length));
+}
+
+/**
+ * Babel options whose output bitx vouches doesn't depend on the component's version: presets and plugins named by
+ * Babel's own packages only (`@babel/...`, or a path into one) - no function or another package's plugin, which can
+ * read package.json - and nothing that brings other config in (`extends`, `env`, `overrides`, a config file, the
+ * workspace's root config: `rootConfig`).
+ */
+function versionFreeBabel(options, rootConfig) {
+  if (rootConfig) return false;
+  if (!options || typeof options !== 'object') return true;
+  if (options.extends || options.env || options.overrides || (options.configFile !== undefined && options.configFile !== false) || options.babelrc === true) return false;
+  const babels = (p) => {
+    const name = Array.isArray(p) ? p[0] : p;
+    return typeof name === 'string' && (/^@babel\//.test(name) || /[\\/]node_modules[\\/]@babel[\\/]/.test(name));
+  };
+  return [...(options.presets || []), ...(options.plugins || [])].every(babels);
+}
+
+// the root Babel config files Babel looks for in its root dir, in its order
+const BABEL_ROOT_CONFIGS = ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.json', 'babel.config.cts', 'babel.config.ts', 'babel.config.mts'];
+
+/**
+ * The config file a Babel compile's options make it load, undefined when none: Bit's compiler turns config files
+ * off unless the env's options say otherwise (`configFile` undefined is false), a string names one (from the dir
+ * Bit runs in, Babel's cwd), `true` searches the root dir (`root`, else the cwd) - `{ unknown }` when another root
+ * mode could search elsewhere.
+ */
+function babelConfigFile(options) {
+  if (!options || typeof options !== 'object' || options.configFile === undefined || options.configFile === false) return undefined;
+  if (typeof options.configFile === 'string') return { file: path.resolve(process.cwd(), options.configFile) };
+  if (options.rootMode !== undefined && options.rootMode !== 'root') return { unknown: true };
+  const root = path.resolve(process.cwd(), typeof options.root === 'string' ? options.root : '.');
+  const found = BABEL_ROOT_CONFIGS.map((f) => path.join(root, f)).find((f) => fs.existsSync(f));
+  return found ? { file: found } : undefined;
+}
+
+/** Whether a Babel config file is code (which can require anything), not data. */
+function babelConfigIsCode(file) {
+  return /\.([cm]?[jt]s)$/.test(file);
+}
+
+/**
+ * The config file a Babel compile loads when it's data (`babelConfigFile`, not code: one that is isn't cached -
+ * `babelUncacheable`): its name and digest, undefined when there's none.
+ */
+function babelRootConfig(options) {
+  const found = babelConfigFile(options);
+  if (!found || !found.file || babelConfigIsCode(found.file)) return undefined;
+  try {
+    return `${path.basename(found.file)}:${require('crypto').createHash('sha1').update(fs.readFileSync(found.file)).digest('hex')}`;
+  } catch {
+    return `${path.basename(found.file)}:unreadable`;
+  }
+}
+
+const localPackageDirs = new Map();
+
+// the files that pin the workspace install's versions: without one, an npm or yarn install's real dir isn't trusted
+const LOCKFILES = ['pnpm-lock.yaml', 'bit.lock', 'node_modules/.bitx-install.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'];
+let lockedInstall;
+
+/**
+ * Whether `file` (a resolved path) is an install's copy of a package, its code its version's - a `.pnpm` store's
+ * (not a `file:` or `link:` dependency's node, which is a dir's copy), bitx's own runtime's, an npm or yarn install's
+ * real dir under a `node_modules` when a lockfile pins the workspace's versions (they're in the key: the lockfiles,
+ * the resolved packages) - and not workspace code: not a workspace component's link dir in node_modules (its
+ * package.json `_bit_local`: its source files are links into the workspace, its dist the workspace's compile's).
+ */
+function installCopy(file) {
+  const parts = file.split(path.sep);
+  const store = parts.indexOf('.pnpm');
+  if (store >= 0) return !/(^|@)(file|link)\+/.test(parts[store + 1] || '');
+  if (parts.includes('.bitx')) return true;
+  const at = parts.lastIndexOf('node_modules');
+  if (at < 0 || at + 1 >= parts.length) return false;
+  if (lockedInstall === undefined) lockedInstall = LOCKFILES.some((f) => fs.existsSync(path.join(process.cwd(), f)));
+  if (!lockedInstall) return false;
+  const dir = parts.slice(0, at + (parts[at + 1].startsWith('@') ? 3 : 2)).join(path.sep);
+  if (!localPackageDirs.has(dir)) {
+    let local = true;
+    try {
+      local = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'))._bit_local === true;
+    } catch {}
+    localPackageDirs.set(dir, local);
+  }
+  return !localPackageDirs.get(dir);
+}
+
+// (resolveBabelName, the file Babel loads for a plugin or preset name: in deps_cache_guard.js, appended - the env host
+// resolves an old env's names with it too)
+
+/**
+ * Why Babel options (`options`, their dirname `from`) can make a compile's output depend on code its key doesn't
+ * have, undefined when they can't: a plugin or preset named by a string that doesn't resolve into an install's copy
+ * (`installCopy`) - a path into the workspace, a workspace component linked in node_modules: Babel loads it itself,
+ * and its code isn't the env's (whose dir is in the key) - or an `extends` that doesn't. One given as a value is the
+ * env's (`workspaceCodeOutside` follows what the env's modules load).
+ */
+function babelNamesUncacheable(options, from) {
+  if (!options || typeof options !== 'object') return undefined;
+  if (options.extends !== undefined) {
+    const file = typeof options.extends === 'string' ? (() => { try { return fs.realpathSync(path.resolve(from, options.extends)); } catch { return undefined; } })() : undefined;
+    if (!file || !installCopy(file)) return `its Babel options extend ${String(options.extends)}, which isn't an installed package's`;
+  }
+  const named = [...(options.presets || []).map((p) => ['preset', p]), ...(options.plugins || []).map((p) => ['plugin', p])];
+  for (const [type, p] of named) {
+    const name = Array.isArray(p) ? p[0] : p;
+    if (typeof name !== 'string') continue;
+    const file = resolveBabelName(name, type, from);
+    if (!file) return `its Babel ${type} ${name} doesn't resolve`;
+    if (!installCopy(file)) return `its Babel ${type} ${name} isn't an installed package's (${file})`;
+  }
+  // (the options of its `env` sections and `overrides`, too)
+  const nested = [...Object.values(options.env && typeof options.env === 'object' ? options.env : {}), ...(Array.isArray(options.overrides) ? options.overrides : [])];
+  for (const o of nested) {
+    const why = babelNamesUncacheable(o, from);
+    if (why) return why;
+  }
+  return undefined;
+}
+
+/**
+ * Why a Babel compile's output can depend on code its key doesn't have, undefined when it can't: its options'
+ * (`babelNamesUncacheable`), the config file it loads (`babelConfigFile`) being code - which can require anything -
+ * or one bitx can't tell, or the names in a JSON one (whose own content is in the key: `babelRootConfig`).
+ */
+function babelUncacheable(options) {
+  const named = babelNamesUncacheable(options, process.cwd());
+  if (named) return named;
+  // (`.babelrc` files: looked for from each file up to its package's root, wherever that is)
+  if (options && (options.babelrc === true || options.babelrcRoots !== undefined)) return "its Babel options load .babelrc files, which bitx doesn't follow";
+  const config = babelConfigFile(options);
+  if (!config) return undefined;
+  if (config.unknown) return `its Babel options' root mode (${options.rootMode}) can load a config file bitx doesn't know`;
+  if (babelConfigIsCode(config.file)) return `the Babel config file it loads is code (${config.file})`;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(config.file, 'utf8'));
+  } catch {
+    return `the Babel config file it loads isn't JSON bitx can read (${config.file})`;
+  }
+  if (parsed && (parsed.babelrc === true || parsed.babelrcRoots !== undefined)) return `the Babel config file it loads turns on .babelrc files (${config.file})`;
+  const inFile = babelNamesUncacheable(parsed, path.dirname(config.file));
+  return inFile && `${inFile}, in ${config.file}`;
+}
+
+// the files browserslist reads, looked for from a dir up to the filesystem's root (package.json: its `browserslist`)
+const BROWSERSLIST_FILES = ['.browserslistrc', 'browserslist', 'browserslist-stats.json', 'package.json'];
+/**
+ * What a Babel compile's targets can come from besides its options (`babelOptions`: each Babel compiler's, and the
+ * JSON config file it loads): browserslist's config - `.browserslistrc`, `browserslist`, the stats file, a
+ * package.json's `browserslist` - from every dir it can look in up to the filesystem's root (the dir Bit runs in,
+ * Babel's `cwd` and `root`, preset-env's `configPath`, the capsules root `capsulesRoot`, whose capsules' own are
+ * their files), and the files `BROWSERSLIST_CONFIG`, `BROWSERSLIST_STATS` and `browserslistConfigFile` name (the
+ * environment variables are every key's: bitx keys the whole environment). `{ inputs }` for the key, or
+ * `{ uncacheable }`: a config extending another (a shareable config is code, a path another file), one bitx can't
+ * read.
+ */
+function babelEnvironment(babelOptions, capsulesRoot) {
+  if (!babelOptions.length) return { inputs: {} };
+  const all = [];
+  const collect = (o) => {
+    if (!o || typeof o !== 'object') return;
+    all.push(o);
+    for (const n of [...Object.values(o.env && typeof o.env === 'object' ? o.env : {}), ...(Array.isArray(o.overrides) ? o.overrides : [])]) collect(n);
+  };
+  for (const o of babelOptions) {
+    collect(o);
+    const config = babelConfigFile(o);
+    if (config && config.file && !babelConfigIsCode(config.file)) {
+      try {
+        collect(JSON.parse(fs.readFileSync(config.file, 'utf8')));
+      } catch {}
+    }
+  }
+  const starts = new Set([process.cwd()]);
+  if (capsulesRoot) starts.add(path.resolve(capsulesRoot));
+  const named = [];
+  for (const o of all) {
+    for (const k of ['cwd', 'root']) if (typeof o[k] === 'string') starts.add(path.resolve(process.cwd(), o[k]));
+    if (typeof o.browserslistConfigFile === 'string') named.push(path.resolve(process.cwd(), o.browserslistConfigFile));
+    for (const p of o.presets || []) {
+      const opts = Array.isArray(p) ? p[1] : undefined;
+      if (opts && typeof opts === 'object' && typeof opts.configPath === 'string') starts.add(path.resolve(process.cwd(), opts.configPath));
+    }
+  }
+  for (const v of ['BROWSERSLIST_CONFIG', 'BROWSERSLIST_STATS']) if (process.env[v]) named.push(path.resolve(process.cwd(), process.env[v]));
+  const files = new Set(named);
+  for (const start of starts) {
+    for (let dir = start; ; dir = path.dirname(dir)) {
+      for (const f of BROWSERSLIST_FILES) if (fs.existsSync(path.join(dir, f))) files.add(path.join(dir, f));
+      if (path.dirname(dir) === dir) break;
+    }
+  }
+  const inputs = { files: {} };
+  for (const file of [...files].sort()) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      if (named.includes(file)) return { uncacheable: `bitx can't read ${file}, which browserslist reads` };
+      continue;
+    }
+    if (path.basename(file) === 'package.json') {
+      let field;
+      try {
+        field = JSON.parse(text).browserslist;
+      } catch {
+        return { uncacheable: `bitx can't read ${file}'s browserslist` };
+      }
+      if (field === undefined) continue;
+      text = JSON.stringify(field);
+    }
+    if (/\bextends\b/.test(text)) return { uncacheable: `the browserslist config ${file} extends another` };
+    inputs.files[file] = require('crypto').createHash('sha1').update(text).digest('hex');
+  }
+  return { inputs };
+}
+
+// the build's capsules root (its real path), set by `run`: what's under it is the build's own, keyed by the graph
+let capsulesRootReal;
+// whether the build reuses test results (opt-in), set by `run`
+let testCacheOn = false;
+// the most files a dir a config names may have for bitx to hash it: a bigger one isn't cached
+const MAX_NAMED_DIR_FILES = 2000;
+
+/**
+ * The content of the files and dirs a compiler's config (`config`, `kind`: `tsconfig` or `babel`) names outside the
+ * capsules and the installs - which its key would otherwise have only by their paths: an absolute path anywhere in
+ * it, a `./`/`../` one in Babel's options (from the dir Bit runs in), the chain of tsconfigs it `extends` (an absolute
+ * path, or a package the workspace resolves to a non-installed dir - each one read with TypeScript's parser
+ * (`ts`) and named paths in it resolved from its own dir). `{ files }` (path → digest: a file's content, a dir's
+ * files', `missing`), or `{ uncacheable }`: a glob or a relative `include` bitx can't enumerate outside the capsule,
+ * an `extends` that leaves the capsule by a relative path, a dir too big, a tsconfig it can't read.
+ */
+/**
+ * A path a config names as a key input: undefined when its content is keyed already (`skip(real)`: an install's
+ * copy, the capsules root, an env's dir), else its file's content, its dir's files (throws past
+ * `MAX_NAMED_DIR_FILES`), or `missing`.
+ */
+function namedPathDigest(p, skip) {
+  const sha = (b) => require('crypto').createHash('sha1').update(b).digest('hex');
+  let real;
+  try {
+    real = fs.realpathSync(p);
+  } catch {
+    return 'missing';
+  }
+  if (skip(real)) return undefined;
+  if (fs.statSync(real).isFile()) return sha(fs.readFileSync(real));
+  const list = [];
+  const walk = (dir, rel) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (list.length > MAX_NAMED_DIR_FILES) return;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, r);
+      else if (e.isFile()) list.push(`${r}:${sha(fs.readFileSync(full))}`);
+      else if (e.isSymbolicLink()) list.push(`${r}->${fs.readlinkSync(full)}`);
+    }
+  };
+  walk(real, '');
+  if (list.length > MAX_NAMED_DIR_FILES) throw new Error(`${real} has more than ${MAX_NAMED_DIR_FILES} files`);
+  return sha(list.sort().join('\n'));
+}
+
+function configFileInputs(config, kind, ts, capsuleDir) {
+  const files = {};
+  const skip = (real) => installCopy(real) || (capsulesRootReal && inside(real, capsulesRootReal));
+  const glob = (s) => /[*?{}[\]]/.test(s);
+  const add = (p) => {
+    if (p in files) return;
+    const d = namedPathDigest(p, skip);
+    if (d !== undefined) files[p] = d;
+  };
+  const readTsconfig = (file) => {
+    const text = fs.readFileSync(file, 'utf8');
+    const parsed = ts && typeof ts.parseConfigFileTextToJson === 'function' ? ts.parseConfigFileTextToJson(file, text) : { config: JSON.parse(text) };
+    if (parsed.error || !parsed.config) throw new Error(`can't read ${file}`);
+    return parsed.config;
+  };
+  // (`base`: the dir a relative path in it is from - none: the capsule's, which its tree keys)
+  const scan = (value, base, key) => {
+    if (typeof value === 'string') {
+      const s = value;
+      const relative = /^\.\.?([\\/]|$)/.test(s);
+      if (!path.isAbsolute(s) && !(relative && base)) {
+        if (kind === 'tsconfig' && key === 'extends' && /^\.\.([\\/]|$)/.test(s)) throw new Error(`its tsconfig extends ${s}, outside the capsule`);
+        return;
+      }
+      if (glob(s)) throw new Error(`its config names ${s}, a pattern bitx can't follow outside the capsule`);
+      const p = path.isAbsolute(s) ? s : path.resolve(base, s);
+      add(p);
+      return;
+    }
+    if (Array.isArray(value)) value.forEach((v) => scan(v, base, key));
+    else if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) scan(v, base, k);
+  };
+  // a tsconfig's `extends` chain: the named ones read too, their paths from their own dir
+  const followExtends = (cfg, from, seen) => {
+    const ext = cfg && cfg.extends;
+    for (const e of Array.isArray(ext) ? ext : ext ? [ext] : []) {
+      if (typeof e !== 'string') continue;
+      let file;
+      if (path.isAbsolute(e)) file = e;
+      else if (/^\.\.?([\\/]|$)/.test(e)) file = from ? path.resolve(from, e) : undefined;
+      else {
+        // (a package: from the tsconfig's own dir, as TypeScript resolves it - the top one's is the capsule's)
+        const at = from || capsuleDir || process.cwd();
+        try {
+          file = require.resolve(e.endsWith('.json') ? e : `${e}${e.includes('/') ? '' : '/tsconfig.json'}`, { paths: [at] });
+        } catch {
+          try {
+            file = require.resolve(e, { paths: [at] });
+          } catch {}
+        }
+        if (!file) throw new Error(`its tsconfig extends ${e}, which bitx can't resolve`);
+      }
+      if (!file) continue;
+      let real;
+      try {
+        real = fs.realpathSync(file);
+      } catch {
+        add(file);
+        continue;
+      }
+      if (skip(real) || seen.has(real)) continue;
+      seen.add(real);
+      add(real);
+      const inner = readTsconfig(real);
+      const dir = path.dirname(real);
+      // (its own `include`, `files` and `exclude` are from its dir: patterns there aren't followed)
+      for (const k of ['include', 'files']) if (inner[k] !== undefined) throw new Error(`the tsconfig it extends (${real}) has its own ${k}, from outside the capsule`);
+      scan(inner.compilerOptions || {}, dir, 'compilerOptions');
+      followExtends(inner, dir, seen);
+    }
+  };
+  try {
+    if (kind === 'tsconfig') {
+      scan(config, undefined, '');
+      followExtends(config, undefined, new Set());
+    } else {
+      // Babel's options: a plugin's or preset's options' paths, from the dir Bit runs in (Babel's cwd)
+      const all = [];
+      const collect = (o) => {
+        if (!o || typeof o !== 'object') return;
+        all.push(o);
+        for (const n of [...Object.values(o.env && typeof o.env === 'object' ? o.env : {}), ...(Array.isArray(o.overrides) ? o.overrides : [])]) collect(n);
+      };
+      collect(config);
+      for (const o of all) for (const p of [...(o.presets || []), ...(o.plugins || [])]) if (Array.isArray(p) && p.length > 1) scan(p.slice(1), process.cwd(), '');
+    }
+  } catch (e) {
+    return { uncacheable: (e && e.message) || String(e) };
+  }
+  return { files };
+}
+
+/**
+ * Whether a config's string `s` is a regex that Windows' `path.isAbsolute` takes for a path on the current drive (one
+ * leading `\` or `/`, no drive letter, not UNC): a Jest `moduleNameMapper` key such as `\.(jpg|png)$` - Jest's own
+ * base config has one - which read as a pattern bitx can't follow left every Jest env's tests uncached on Windows. Only
+ * when its first segment has a pattern's characters (`special`) and names nothing at the drive's root: a path on the
+ * drive is still one (and every path a config's `require.resolve` gives has its drive). `p`: the path module,
+ * `exists`: whether a path exists (a Windows one in the unit test).
+ */
+function driveRootRegex(s, special, p = path, exists = fs.existsSync) {
+  if (p.sep !== '\\' || !/^[\\/](?![\\/])/.test(s)) return false;
+  const first = s.slice(1).split(/[\\/]/)[0];
+  if (!special.test(first)) return false;
+  try {
+    return !exists(p.resolve(s.slice(0, 1 + first.length)));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The content of the files and dirs a tester's or linter's config names (`tool`: its instance) outside what its key
+ * has already (the installs, the capsules root, the env's dir `envDir`): its config file (`jestConfig`,
+ * `configPath`, a `config`/`mochaConfig`/`vitestConfig` path - required, as the tool does, for its values) or object
+ * (`config`, `options`), every path in it - absolute, `<rootDir>/…` and `./`/`../` from the config file's dir (where
+ * Jest's rootDir is), a module name that resolves to a non-installed file (a `setupFiles` entry, a transform, a
+ * test environment, a `moduleNameMapper` target, ESLint's plugins and `parserOptions.project`). `{ files }`, or
+ * `{ uncacheable }`: a config that's a function (made at run time), a pattern bitx can't enumerate outside the
+ * capsules, a dir too big, a config file bitx can't load. (What a test reads at run time - a fixture by a
+ * cwd-relative path - isn't a config's: not keyed.)
+ */
+async function toolConfigInputs(tool, envDir) {
+  const files = {};
+  const skip = (real) => installCopy(real) || (capsulesRootReal && inside(real, capsulesRootReal)) || (envDir && inside(real, envDir));
+  // (a workspace file by its path in the workspace: a moved workspace's results still hit)
+  const ws = process.cwd();
+  const add = (p) => {
+    const at = inside(p, ws) ? `<workspace>/${path.relative(ws, p).split(path.sep).join('/')}` : p;
+    if (at in files) return;
+    const d = namedPathDigest(p, skip);
+    if (d !== undefined) files[at] = d;
+  };
+  const special = /[*?{}[\]$()|^+]/;
+  const seen = new Set();
+  const scan = (value, base, depth) => {
+    if (depth > 12) return;
+    if (typeof value === 'string') {
+      let s = value;
+      if (s.startsWith('<rootDir>')) s = path.join(base, s.slice('<rootDir>'.length));
+      else if (/^\.\.?([\\/]|$)/.test(s)) s = path.resolve(base, s);
+      else if (driveRootRegex(s, special)) return;
+      else if (!path.isAbsolute(s)) {
+        // (a module name: what it resolves to, when that's a file outside what's keyed)
+        if (!/^(@[\w.-]+\/)?[\w.-]+(\/[\w.-]+)*$/.test(s) || s.length > 200) return;
+        let file;
+        try {
+          file = require.resolve(s, { paths: [base] });
+        } catch {
+          return;
+        }
+        if (path.isAbsolute(file)) add(file);
+        return;
+      }
+      if (special.test(s)) {
+        // (a pattern: fine inside what's keyed - its fixed head - else not followed)
+        const head = s.split(/[\\/]/).reduce((acc, seg) => (acc.done || special.test(seg) ? { done: true, parts: acc.parts } : { done: false, parts: [...acc.parts, seg] }), { done: false, parts: [] }).parts.join(path.sep);
+        let real = head;
+        try {
+          real = fs.realpathSync(head);
+        } catch {}
+        if (head && skip(real)) return;
+        throw new Error(`its config names ${value}, a pattern bitx can't follow outside the capsules`);
+      }
+      add(s);
+      return;
+    }
+    if (typeof value === 'function') return;
+    if (!value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) value.forEach((v) => scan(v, base, depth + 1));
+    else {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return;
+      for (const [k, v] of Object.entries(value)) {
+        scan(k, base, depth + 1);
+        scan(v, base, depth + 1);
+      }
+    }
+  };
+  try {
+    for (const k of ['jestConfig', 'configPath', 'config', 'mochaConfig', 'vitestConfig', 'options']) {
+      const v = tool && tool[k];
+      if (typeof v === 'string' && path.isAbsolute(v)) {
+        add(v);
+        if (/\.(c?js|json|mjs)$/.test(v) && fs.existsSync(v)) {
+          // (an ES module config - Vitest's `vitest.config.mjs` - by import())
+          const loaded = v.endsWith('.mjs') ? await import(require('url').pathToFileURL(v).href) : require(v);
+          const cfg = loaded && (loaded.__esModule || v.endsWith('.mjs')) && loaded.default ? loaded.default : loaded;
+          if (typeof cfg === 'function') throw new Error(`its config ${v} is a function, made at run time`);
+          scan(cfg, path.dirname(v), 0);
+        } else if (/\.(ts|cts|mts)$/.test(v)) {
+          throw new Error(`its config ${v} isn't one bitx can load`);
+        }
+      } else if (v && typeof v === 'object') scan(v, process.cwd(), 0);
+    }
+  } catch (e) {
+    return { uncacheable: (e && e.message) || String(e) };
+  }
+  return { files };
+}
+
+/**
+ * A compile task's Babel compilers (it, or a MultiCompiler's) with the plugin and preset names Babel can't find from
+ * the dir it runs in resolved from their env's package (`withEnvBabelNames`; `context`: the env's build context, whose
+ * env runtime has the env's dir), as an old aspect env's options object needs. Done before the task cache keys the
+ * compiler: its key (the options, `compilerKind`) and `babelNamesUncacheable` see the files Babel loads.
+ */
+function resolveEnvBabelNames(compiler, context) {
+  let envDir;
+  try {
+    envDir = context.envRuntime.envAspectDefinition.aspectPath;
+  } catch {}
+  const walk = (c, depth) => {
+    if (!c || typeof c !== 'object' || depth > 4) return;
+    const kind = c.constructor && c.constructor.name;
+    if (kind === 'MultiCompiler') (Array.isArray(c.compilers) ? c.compilers : []).forEach((child) => walk(child, depth + 1));
+    else if (kind === 'BabelCompiler' && c.transformOptions && typeof c.transformOptions === 'object') {
+      try {
+        c.transformOptions = withEnvBabelNames(c.transformOptions, envDir);
+      } catch {}
+    }
+  };
+  walk(compiler, 0);
+}
+
+/**
+ * A compile task's compiler as the task cache sees it: undefined when it isn't one whose output it reuses
+ * (`REUSABLE_COMPILERS`, or a MultiCompiler of them), else whether it compiles its components in one program,
+ * whether its output can't depend on the component's version (`versionFree`: a TypeScript compile without
+ * transformers, a Babel one with Babel's own presets and plugins only - a custom one could inline package.json's
+ * version), its identity for the key (its class, version, id, dist dir, artifact and config, its compilers'), and
+ * why its output can depend on code the key doesn't have (`uncacheable`: `babelUncacheable`), if it can.
+ */
+function compilerKind(compiler, capsuleDir) {
+  if (!compiler || typeof compiler !== 'object') return undefined;
+  const kind = compiler.constructor && compiler.constructor.name;
+  if (!REUSABLE_COMPILERS[kind] || !fromKnownPackage(compiler.constructor, REUSABLE_COMPILERS[kind])) return undefined;
+  let children = [];
+  if (kind === 'MultiCompiler') {
+    children = (Array.isArray(compiler.compilers) ? compiler.compilers : []).map((c) => compilerKind(c, capsuleDir));
+    if (!children.length || children.some((c) => !c)) return undefined;
+  }
+  let config = null;
+  try {
+    config = typeof compiler.displayConfig === 'function' ? compiler.displayConfig() : null;
+  } catch {}
+  // (Babel's displayConfig is its transform options, which it sets the file it compiles last on: not an input)
+  if (typeof config === 'string') {
+    try {
+      const parsed = JSON.parse(config);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        delete parsed.filename;
+        delete parsed.sourceFileName;
+        config = parsed;
+      }
+    } catch {}
+  }
+  let version = null;
+  try {
+    version = kind === 'TypescriptCompiler' ? (compiler.tsModule && compiler.tsModule.version) || null : typeof compiler.version === 'function' ? compiler.version() : null;
+  } catch {}
+  const rootConfig = kind === 'BabelCompiler' ? babelRootConfig(compiler.transformOptions) : undefined;
+  // (the files its config names outside the capsules: their content, `configFileInputs`)
+  const named =
+    kind === 'TypescriptCompiler'
+      ? configFileInputs(compiler.tsconfig || (config && typeof config === 'object' ? config : {}), 'tsconfig', compiler.tsModule, capsuleDir)
+      : kind === 'BabelCompiler'
+        ? configFileInputs(compiler.transformOptions || {}, 'babel')
+        : { files: {} };
+  const uncacheable = (kind === 'BabelCompiler' ? babelUncacheable(compiler.transformOptions) : children.map((c) => c.uncacheable).find(Boolean)) || named.uncacheable;
+  const versionFree =
+    kind === 'MultiCompiler' ? children.every((c) => c.versionFree) : kind === 'TypescriptCompiler' ? withoutTransformers(compiler) : kind === 'BabelCompiler' ? versionFreeBabel(compiler.transformOptions, rootConfig) : false;
+  const singleProgram = !!(compiler.options && compiler.options.singleProgramCompilation) || children.some((c) => c.singleProgram);
+  const describe = plain({
+    kind,
+    version: version === null ? null : String(version),
+    id: compiler.id || null,
+    displayName: compiler.displayName || null,
+    distDir: compiler.distDir || null,
+    artifactName: compiler.artifactName || null,
+    shouldCopyNonSupportedFiles: compiler.shouldCopyNonSupportedFiles === undefined ? null : !!compiler.shouldCopyNonSupportedFiles,
+    config: typeof config === 'string' ? config : plain(config) || null,
+    babelRootConfig: rootConfig || null,
+    configFiles: named.files || null,
+    compilers: children.map((c) => c.describe),
+  });
+  const babelOptions = kind === 'BabelCompiler' ? [compiler.transformOptions || {}] : children.flatMap((c) => c.babelOptions);
+  return describe === undefined ? undefined : { singleProgram, versionFree, describe, uncacheable, babelOptions };
+}
+
+/**
+ * What an env's TypeScript build emits for a capsule it builds through a project reference, as far as bitx can
+ * tell: its TypeScript compilers' versions and modes, when none has custom transformers (a referenced project is
+ * built with its own tsconfig - the transformers are the building compiler's); undefined when one has, or the env
+ * has no TypeScript compiler. Two envs with the same one build another's capsule as its own env does.
+ */
+function emitIdentity(entries) {
+  const ts = [];
+  const walk = (c) => {
+    if (!c || typeof c !== 'object') return;
+    const kind = c.constructor && c.constructor.name;
+    if (kind === 'MultiCompiler') (Array.isArray(c.compilers) ? c.compilers : []).forEach(walk);
+    else if (kind === 'TypescriptCompiler') ts.push(c);
+  };
+  for (const e of entries) walk(e.task.compilerInstance);
+  if (!ts.length) return undefined;
+  const ids = ts.map((c) => {
+    const m = c.tsModule;
+    if (!withoutTransformers(c) || !m || !m.version) return undefined;
+    return `${m.version}:${typeof m.createProgram === 'function' ? 'api' : 'native'}`;
+  });
+  return ids.some((i) => !i) ? undefined : [...new Set(ids)].sort().join(',');
+}
+
+/** Whether a compile task's compiler is TypeScript's, or a MultiCompiler with one. */
+function compilesTypeScript(compiler) {
+  if (!compiler || typeof compiler !== 'object') return false;
+  const kind = compiler.constructor && compiler.constructor.name;
+  if (kind === 'TypescriptCompiler') return true;
+  return kind === 'MultiCompiler' && Array.isArray(compiler.compilers) && compiler.compilers.some(compilesTypeScript);
+}
+
+/**
+ * Whether the capsules `dirs` (a wave's, compiled by one TypeScript build) resolve an automatic type differently -
+ * a name in a capsule's `node_modules/@types` the others resolve to another package or not at all (each project's
+ * type roots are its capsule's `node_modules/@types`, then the capsules root's and up, the same for all). TypeScript's
+ * build mode resolves a `/// <reference types>` in a package the projects share once, from the type roots of the
+ * first project that reaches it: what a project's program has then depends on the projects compiled with it, so a
+ * component compiled alone can get another program than in a build of them all. Such a wave is reused all together.
+ * Returns the first name that differs.
+ */
+function typeRootsDiverge(dirs, capsulesRootDir) {
+  const typesOf = (dir) => {
+    const at = path.join(dir, 'node_modules', '@types');
+    const out = new Map();
+    let names = [];
+    try {
+      names = fs.readdirSync(at);
+    } catch {
+      return out;
+    }
+    for (const n of names) {
+      if (n.startsWith('.')) continue;
+      let real = path.join(at, n);
+      try {
+        real = fs.realpathSync(real);
+      } catch {}
+      out.set(n, real);
+    }
+    return out;
+  };
+  const root = capsulesRootDir ? typesOf(capsulesRootDir) : new Map();
+  const own = dirs.map(typesOf);
+  const names = new Set(own.flatMap((m) => [...m.keys()]));
+  for (const n of names) {
+    const seen = new Set(own.map((m) => m.get(n) || root.get(n) || ''));
+    if (seen.size > 1) return n;
+  }
+  return undefined;
+}
+
+/**
+ * The components whose compile isn't cached for their project references across envs: a component whose
+ * references (transitively: TypeScript's build mode builds what a referenced project references) reach a capsule
+ * of another env whose emit isn't its own env's (`emitIdentity`), and that capsule. Its env's TypeScript build
+ * writes that capsule's outputs when it compiles first - with its own transformers, its own TypeScript - and a
+ * reused compile wouldn't run it: the other env would compile the capsule itself.
+ */
+function crossEnvReferences(envIds, componentsOf, run, graphDirs) {
+  const envOf = new Map();
+  for (const envId of envIds) for (const id of componentsOf(envId)) envOf.set(id, envId);
+  const emit = new Map(envIds.map((envId) => [envId, emitIdentity(run.filter(({ env }) => env.id === envId))]));
+  const idAt = new Map([...graphDirs].map(([id, dir]) => [dir, id]));
+  const refs = new Map();
+  const refsOf = (id) => {
+    if (!refs.has(id)) refs.set(id, [...tsconfigReferences(graphDirs.get(id) || '')].map((d) => idAt.get(d)).filter(Boolean));
+    return refs.get(id);
+  };
+  const out = new Map();
+  for (const [id, envId] of envOf) {
+    const seen = new Set();
+    for (const stack = [...refsOf(id)]; stack.length; ) {
+      const d = stack.pop();
+      if (d === id || seen.has(d)) continue;
+      seen.add(d);
+      stack.push(...refsOf(d));
+    }
+    const foreign = [...seen].filter((d) => envOf.has(d) && envOf.get(d) !== envId && (!emit.get(envId) || emit.get(envId) !== emit.get(envOf.get(d))));
+    if (!foreign.length) continue;
+    if (!out.has(id)) out.set(id, `its project references reach ${foreign.join(', ')} of another env, which its env's TypeScript build writes`);
+    for (const d of foreign) if (!out.has(d)) out.set(d, `${id} of another env references it: that env's TypeScript build writes it`);
+  }
+  return out;
+}
+
+// (compile reuse) every module the build's process resolved since `recordLoads` - CommonJS and ESM alike, a
+// require, an import(), a require of ESM - by its real path: `edges` (what each file resolved; '' for none's) and
+// `seq` (the order each was first resolved in); null when not recorded (Node without `module.registerHooks`)
+let loads = null;
+
+/**
+ * Records every module resolution from now on (`loads`), through Node's in-thread module hooks
+ * (`module.registerHooks`, Node 22.15/23.5 on): what the task cache's compile guards look at
+ * (`workspaceCodeOutside`, `workspaceCodeLoadedSince`). Without them nothing is recorded - and no compile is cached.
+ */
+function recordLoads() {
+  const Module = require('module');
+  if (typeof Module.registerHooks !== 'function') return;
+  const { fileURLToPath } = require('url');
+  const real = new Map();
+  const toFile = (url) => {
+    if (typeof url !== 'string' || !url.startsWith('file:')) return undefined;
+    if (!real.has(url)) {
+      let f;
+      try {
+        f = fileURLToPath(url);
+        f = fs.realpathSync(f);
+      } catch {}
+      real.set(url, f);
+    }
+    return real.get(url);
+  };
+  const recorded = { edges: new Map(), seq: new Map(), count: 0 };
+  Module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const r = nextResolve(specifier, context);
+      try {
+        const child = toFile(r && r.url);
+        if (child) {
+          if (!recorded.seq.has(child)) recorded.seq.set(child, ++recorded.count);
+          const parent = toFile(context && context.parentURL) || '';
+          if (!recorded.edges.has(parent)) recorded.edges.set(parent, new Set());
+          recorded.edges.get(parent).add(child);
+        }
+      } catch {}
+      return r;
+    },
+  });
+  loads = recorded;
+}
+
+/** Why bitx can't tell what a compile ran (`loads` not recorded), undefined when it can. */
+function loadsUnknown() {
+  return loads ? undefined : "this Node doesn't have module.registerHooks (22.15 or 23.5 on): bitx can't record what the env loads";
+}
+
+/**
+ * Code the env's own modules (those under `envDir`) load outside its dir that isn't an install's copy
+ * (`installCopy`), wherever it is - in the workspace, a sibling dir of a monorepo, a linked package outside it -
+ * directly or through each other, or through an installed package (a loader taking a path): every module resolution
+ * of the process is recorded (`loads`: require, import() and ESM alike). An env importing a Babel plugin or a
+ * TypeScript transformer from another workspace component, extending another workspace env or requiring a file by
+ * its path runs code the key doesn't have: the env's key is its own dir's. What Bit's and bitx's own runtime (a
+ * `.bitx` copy, keyed by its version) loads isn't followed: Bit loads the workspace's aspects through it. The first
+ * such file, undefined when there's none (the reason, when nothing was recorded: `loadsUnknown`).
+ */
+function workspaceCodeOutside(envDir) {
+  if (!loads) return loadsUnknown();
+  const seen = new Set();
+  const stack = [...loads.seq.keys()].filter((f) => inside(f, envDir));
+  while (stack.length) {
+    const f = stack.pop();
+    if (seen.has(f)) continue;
+    seen.add(f);
+    if (!inside(f, envDir)) {
+      if (!installCopy(f)) return f;
+      if (f.split(path.sep).includes('.bitx')) continue;
+    }
+    stack.push(...(loads.edges.get(f) || []));
+  }
+  return undefined;
+}
+
+/** Whether the path `f` is `dir` or under it. */
+function inside(f, dir) {
+  return f === dir || f.startsWith(dir + path.sep);
+}
+
+/**
+ * Code first resolved after `mark` (`loads.count` then) outside the build's env dirs (`envDirs`) that isn't an
+ * install's copy (`installCopy`), wherever it is and whoever loaded it (require, import() alike). A compile that
+ * loads such code - a Babel plugin Babel loads itself, what a config file requires - ran code its key doesn't have:
+ * its output isn't stored. The first such file, undefined when there's none. (Since the build's compiles began: the
+ * workspace's aspects Bit loaded first run in every build, and aren't what a compile loads - what the env loads at
+ * any time is `workspaceCodeOutside`'s.)
+ */
+function workspaceCodeLoadedSince(mark, envDirs) {
+  if (!loads) return loadsUnknown();
+  for (const [file, n] of loads.seq) {
+    if (n <= mark || installCopy(file) || envDirs.some((d) => inside(file, d))) continue;
+    return file;
+  }
+  return undefined;
+}
+
+/** The env's code dir (its aspect's, resolved), undefined when it can't be found. */
+function envDirOf(context) {
+  try {
+    return fs.realpathSync(context.envRuntime.envAspectDefinition.aspectPath);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the builder can skip a wave's compile tasks (`entries`): a task they depend on failed, or the first failure
+ * stops the rest - then or after one of them fails (more than one compile task, one depending on another). A
+ * reused compile's files go back before the misses compile: never when the builder may skip the task, whose
+ * uncached run writes nothing.
+ */
+function compileMayBeSkipped(pipe, entries) {
+  try {
+    if (pipe.failedDependencyTask) return true;
+    if (pipe.options && pipe.options.exitOnFirstFailedTask && (pipe.failedTasks.length || entries.length > 1)) return true;
+    return entries.some(({ task }) => Array.isArray(task.dependencies) && task.dependencies.length > 0);
+  } catch {
+    return true;
+  }
+}
+
+/** A note for bitx's log (`task cache: …`): why a compile isn't cached. */
+async function cacheNote(text) {
+  await ask({ type: 'cache', op: 'note', text });
+}
+
+/**
+ * A wave's lookup of its components (`components`, none of them failed) for each of its env's compile tasks
+ * (`entries`): undefined when one of them isn't cached (`compilerKind`), when the env's code isn't all in its dir
+ * (`workspaceCodeOutside`: the key has the dir's) or can't be found, or the cache is off. A component is a hit when
+ * every entry's lookup is: its files (kept with the last entry's) written later, by `replayCompiles`. The key has
+ * the capsule's dir (a compile's output names it: `dist/tsconfig.json`'s references), and the versions in
+ * package.json unless every compiler is `versionFree`. `together`: an env compiling its capsules in one program -
+ * its components' results reused all together.
+ */
+async function lookupCompiles(cache, context, entries, components, together, codeLoaded = () => undefined) {
+  // (a capsule of the env's, where a tsconfig's package `extends` resolves from)
+  const capsuleDir = context.capsuleNetwork && context.capsuleNetwork.seedersCapsules && context.capsuleNetwork.seedersCapsules[0] && context.capsuleNetwork.seedersCapsules[0].path;
+  const kinds = entries.map((e) => compilerKind(e.task.compilerInstance, capsuleDir));
+  if (!components.length) return undefined;
+  const envId = String((context.envRuntime && context.envRuntime.id) || context.id || '');
+  if (kinds.some((k) => !k)) {
+    await cacheNote(`${envId}: the compile isn't cached: its compiler isn't one bitx reuses the output of (${entries.map((e) => e.task.name).join(', ')})`);
+    return undefined;
+  }
+  const uncacheable = kinds.map((k) => k.uncacheable).find(Boolean) || loadsUnknown() || (codeLoaded() && `an earlier compile loaded code outside the envs' dirs that isn't an installed package's (${codeLoaded()})`);
+  if (uncacheable) {
+    await cacheNote(`${envId}: the compile isn't cached: ${uncacheable}`);
+    return undefined;
+  }
+  // (the env's code is its dir's: one bitx can't find, or that runs code outside it, isn't all of it)
+  const envDir = envDirOf(context);
+  const outside = envDir && workspaceCodeOutside(envDir);
+  if (!envDir || outside) {
+    await cacheNote(`${envId}: the compile isn't cached: ${envDir ? `code outside the env's dir that isn't an installed package's is loaded (${outside})` : "the env's code dir is unknown"}`);
+    return undefined;
+  }
+  const oneProgram = !!together || kinds.some((k) => k.singleProgram);
+  const versionIndependent = kinds.every((k) => k.versionFree);
+  // (two compile tasks of an env with one name: each its own entries)
+  const named = (entry, i) => (entries.filter((e) => e.task.aspectId === entry.task.aspectId && e.task.name === entry.task.name).length > 1 ? `${entry.task.name}#${i}` : entry.task.name);
+  const cacheTasks = new Map(entries.map((entry, i) => [entry, { aspectId: entry.task.aspectId, name: named(entry, i) }]));
+  // (what a Babel compile reads besides its options: browserslist's config files, the environment variables - BABEL_ENV
+  // and NODE_ENV pick `env` sections, browserslist's the targets)
+  const environment = babelEnvironment(
+    kinds.flatMap((k) => k.babelOptions),
+    context.capsuleNetwork && context.capsuleNetwork.capsulesRootDir
+  );
+  if (environment.uncacheable) {
+    await cacheNote(`${envId}: the compile isn't cached: ${environment.uncacheable}`);
+    return undefined;
+  }
+  const lookups = new Map();
+  for (const [i, entry] of entries.entries()) {
+    const last = i === entries.length - 1;
+    const found = await cacheLookup(cacheTasks.get(entry), context, components, cache, last, { compiler: kinds[i].describe, environment: environment.inputs }, { together: oneProgram, versionIndependent, deferRestore: true });
+    if (!found) return undefined;
+    lookups.set(entry, found);
+  }
+  const hit = (entry, id) => {
+    const e = lookups.get(entry)[id];
+    return !!(e && e.hit && e.result && Array.isArray(e.result.rows));
+  };
+  const ids = components.map((c) => bare(c.id));
+  let hits = ids.filter((id) => entries.every((entry) => hit(entry, id)));
+  if (oneProgram && hits.length !== ids.length) hits = [];
+  return { hits, lookups, together: oneProgram, cacheTasks };
+}
+
+/**
+ * The results of a wave's compile of `runIds` (`runs`: each entry's - the builder ran its execute, the artifact
+ * definitions the compiler gave, the diagnostics it reported, the result recorded), kept under the components'
+ * keys (`reuse.lookups`): each entry's rows, its artifact definitions, and with the env's last entry the files the
+ * compile wrote into the capsules (bitx reads them from the capsules). Only a compile that passed for every
+ * component and every entry, reporting no diagnostic (one it printed without failing a row isn't replayed), is kept.
+ */
+async function storeCompiles(reuse, entries, runs, runIds) {
+  const passed = (info) => !!(info && info.called && !info.reported && info.result && info.result.artifacts && (info.result.componentsResults || []).every((r) => !(r.errors && r.errors.length)));
+  if (!entries.every((entry) => passed(runs.get(entry)))) return;
+  for (const [i, entry] of entries.entries()) {
+    const { result, defs } = runs.get(entry);
+    const lookup = reuse.lookups.get(entry);
+    const store = [];
+    for (const id of runIds) {
+      if (!lookup[id] || lookup[id].hit) continue;
+      const rows = (result.componentsResults || []).filter((r) => r.component && bare(r.component.id) === id).map((r) => plain({ ...r, component: undefined, startTime: undefined, endTime: undefined }));
+      const value = plain({ rows, artifacts: defs || [] });
+      if (value === undefined || rows.some((r) => r === undefined)) continue;
+      store.push({ id, key: lookup[id].key, result: value });
+    }
+    if (store.length) await ask({ type: 'cache', op: 'store', files: i === entries.length - 1, task: reuse.cacheTasks.get(entry), components: store });
+  }
+}
+
+/**
+ * The wave's reused components' results (`take`: their files back in their capsules), each entry's, as the builder
+ * records a task's: their cached rows, the artifacts of their cached definitions generated from their capsules, the
+ * compiler task's links of the dists into the capsules (`_hardLinkBuildArtifactsOnCapsules`, as its execute does).
+ * Where the wave compiled other components, the builder ran the task already - judged it, or skipped it (`called`
+ * false: the reused ones are skipped too, as one run of the wave would be); where it didn't, the builder runs it on
+ * them now, its execute giving the cached results. A component whose files went back only in part
+ * (`partlyRestored`) fails the task, saying so.
+ */
+async function replayCompiles({ pipe, entries, context, take, partlyRestored, reuse, called, parts, narrowTo, executeTask, executed }) {
+  const back = narrowTo([...take, ...partlyRestored.keys()]);
+  try {
+    for (const entry of entries) {
+      const { task, env } = entry;
+      const lookup = reuse.lookups.get(entry);
+      const now = Date.now();
+      const rowsOf = (c) => {
+        const id = bare(c.id);
+        if (partlyRestored.has(id)) return [{ component: c, errors: [`bitx: the task cache couldn't put this component's compile output back in its capsule (${partlyRestored.get(id)}) - build again with --no-cache`], startTime: now, endTime: now }];
+        return lookup[id].result.rows.map((r) => ({ ...r, component: c, startTime: now, endTime: now }));
+      };
+      const componentsResults = context.components.flatMap(rowsOf);
+      const defs = take.length ? lookup[take[0]].result.artifacts || [] : [];
+      const hardLink = async (ctx) => {
+        if (take.length && typeof task._hardLinkBuildArtifactsOnCapsules === 'function') await task._hardLinkBuildArtifactsOnCapsules(ctx);
+      };
+      if (called.get(entry) === false) {
+        parts.get(entry).push({ task, env, componentsResults: context.components.map((c) => ({ component: c, status: 'pending' })), artifacts: undefined, startTime: now, endTime: now });
+      } else if (called.get(entry) === true && !partlyRestored.size) {
+        await hardLink(context);
+        parts.get(entry).push({ task, env, componentsResults, artifacts: pipe.artifactFactory.generate(context, defs, task), startTime: now, endTime: now });
+      } else {
+        const ownExecute = Object.prototype.hasOwnProperty.call(task, 'execute');
+        const execute = task.execute;
+        task.execute = async function (buildContext) {
+          await hardLink(buildContext);
+          return { componentsResults, artifacts: defs };
+        };
+        if (executed.has(entry) && pipe.longProcessLogger && typeof pipe.longProcessLogger.currentItem === 'number') pipe.longProcessLogger.currentItem -= 1;
+        executed.add(entry);
+        try {
+          await executeTask.call(pipe, task, env);
+        } finally {
+          if (ownExecute) task.execute = execute;
+          else delete task.execute;
+        }
+        parts.get(entry).push(pipe.taskResults.pop());
+      }
+    }
+  } finally {
+    back();
+  }
+}
+
+/**
+ * A wave's results of one entry (`parts`: a compile's, a replay's) as one: their rows in the env's order
+ * (`order`: its components' ids; another component's row after them, in its place), their artifacts (none when any
+ * part has none, as a failed task has none), their first start and last end.
+ */
+function oneResult(parts, order) {
+  const at = new Map(order.map((id, i) => [id, i]));
+  const position = (r) => (r.component && at.has(bare(r.component.id)) ? at.get(bare(r.component.id)) : order.length);
+  const rows = parts.flatMap((p) => p.componentsResults || []).map((r, i) => [r, i]);
+  rows.sort((a, b) => position(a[0]) - position(b[0]) || a[1] - b[1]);
+  const failed = parts.some((p) => !p.artifacts);
+  const maps = parts.map((p) => p.artifacts).filter(Boolean);
+  return {
+    ...parts[0],
+    componentsResults: rows.map(([r]) => r),
+    artifacts: failed ? undefined : maps.length === 1 ? maps[0] : new maps[0].constructor(new Map(maps.flatMap((m) => [...m.hashMap]))),
+    startTime: Math.min(...parts.map((p) => p.startTime)),
+    endTime: Math.max(...parts.map((p) => p.endTime)),
+  };
+}
+
 async function run(job) {
+  // (deps_cache_guard.js is appended: a sandbox running as root that may not chown keeps writing Bit's objects and
+  // capsules - before Bit's loader below loads fs-extra)
+  tolerateChownRefusal();
   process.chdir(job.workspaceDir);
+  // (test reuse is opt-in: `job.testCache`)
+  testCacheOn = !!job.testCache;
+  // (compile reuse: every module loaded from here on recorded, before Bit loads the envs)
+  if (job.taskCache && job.compileCache) recordLoads();
+  if (job.taskCache) {
+    try {
+      capsulesRootReal = fs.realpathSync(job.capsulesRootDir);
+    } catch {}
+  }
   const bitDir = fs.realpathSync(job.bitDir);
   // the process is Bit's, as under legacy's CLI: code that runs Bit again by the process's own script (the e2e
   // helper's getBitBin, `${process.argv[0]} ${process.argv[1]}`, behind Bit's own specs' `bit init`) runs Bit, not
@@ -1041,7 +2518,9 @@ async function run(job) {
     // for bitx's build-output log; bitx shows only the builder's own of them (build_pipeline.rs `builder_line`)
     const persist = (symbol) => (text) => {
       const t = typeof text === 'string' ? text : text && typeof text.text === 'string' ? text.text : '';
-      if (t.trim()) process.stderr.write(`BITX_LOG ${symbol}${t.replace(/\r?\n/g, ' ')}\n`);
+      // (the compile of the dependencies outside the build: its lines in the output, as legacy's `[dependency]` tasks,
+      // but not the build's own - bitx shows only those)
+      if (t.trim()) process.stderr.write(`${ran.compilingDependencies ? '[dependency] ' : 'BITX_LOG '}${symbol}${t.replace(/\r?\n/g, ' ')}\n`);
       return loader;
     };
     loader.succeed = persist('✔ ');
@@ -1052,6 +2531,12 @@ async function run(job) {
   } catch {}
   // (deps_cache_guard.js is appended: Bit's dependencies cache as this runtime would write it)
   guardDependenciesCache(bitDir);
+  // (a local Version's missing files: fetched as Bit loads it, not a failed load)
+  fetchMissingSources(bitDir);
+  // (old aspect envs' `babelCompiler.createTask()`: they load, and build with their own compiler task)
+  shimBabelCreateTask();
+  // (why an env didn't load, when one doesn't: said before the pipeline runs - see unloadedEnvs)
+  recordAspectLoadFailures(fromBit);
   const { loadBit } = require(path.join(bitDir, 'dist', 'load-bit.js'));
   const harmony = await loadBit(job.workspaceDir);
   const workspace = harmony.get('teambit.workspace/workspace');
@@ -1066,9 +2551,16 @@ async function run(job) {
 
   const ids = await workspace.resolveMultipleComponentIds(job.ids);
   const loaded = await workspace.getMany(ids);
+  // (a sign: the components' own aspects, as legacy's sign loads them before it builds - the workspace's getMany
+  // doesn't, and a sign's workspace configures none: an app type one of them registers would be unknown, and
+  // build_application would build nothing. One that can't be loaded fails the build: Bit's loader only logs a
+  // failure (throwOnError or not), so each is checked loaded after. The env isn't checked here: an env that didn't
+  // load is reported as always, warnUnloadedEnvs)
+  if (job.loadComponentsAspects) await loadComponentsAspects(harmony, workspace, envs, loaded);
   // dependencies first: the envs (their first-seen order) and each env's capsules follow it - a TypeScript compile
   // without project references (an env whose capsules have a cycle) builds them in this order
-  const deps = buildDependencies(harmony.get('teambit.dependencies/dependency-resolver'), loaded);
+  const depResolver = harmony.get('teambit.dependencies/dependency-resolver');
+  const deps = buildDependencies(depResolver, loaded);
   const throughPackages = reachedThroughPackages(job.capsules, deps);
   const byId = new Map(loaded.map((c) => [bare(c.id), c]));
   const components = dependenciesFirst([...byId.keys()], (id) => deps.get(id) || []).flat().map((id) => byId.get(id));
@@ -1078,18 +2570,51 @@ async function run(job) {
     const container = new FsContainer(dir);
     return new Capsule(container, container.fs, new Console(), new State(), c);
   });
-  warnUnloadedEnvs(envs, components, job.envs);
+  // the workspace components outside the build that the build reaches as workspace copies (bitx's root has no
+  // published package for them): legacy's isolator keeps them capsules of the build's graph, and its compiler task
+  // compiles them with their own envs - so they're compiled, only that, before the build (`compileDependencies`)
+  const compileOnly = job.compileOnly && Object.keys(job.compileOnly).length ? await withTheirEnvs(workspace, envs, await reachedCompileOnly(workspace, depResolver, loaded, job.compileOnly), job.envs) : [];
+  const compileOnlyDeps = buildDependencies(depResolver, compileOnly);
+  const compileOnlyById = new Map(compileOnly.map((c) => [bare(c.id), c]));
+  const compileOnlyCapsules = dependenciesFirst([...compileOnlyById.keys()], (id) => compileOnlyDeps.get(id) || []).flat().map((id) => {
+    const container = new FsContainer(job.compileOnly[id]);
+    return new Capsule(container, container.fs, new Console(), new State(), compileOnlyById.get(id));
+  });
+  for (const c of compileOnlyCapsules) ran.compileOnly.add(bare(c.component.id));
+  // the task cache's graph (bitx keys each component on the capsules it reaches): each component's dependencies of
+  // the build and the compile-only ones (runtime, dev and peer), and those it reaches through installed packages - a
+  // compile-only dependency's change is a change of what its dependents' tasks read, as a build component's is
+  // (only with the cache on: off, none of its work runs)
+  let taskCache;
+  if (job.taskCache) {
+    const keyDeps = buildDependencies(depResolver, [...loaded, ...compileOnly]);
+    const keyThrough = reachedThroughPackages({ ...(job.compileOnly || {}), ...job.capsules }, keyDeps);
+    const keyGraph = {};
+    for (const [id, ds] of keyDeps) keyGraph[id] = [...new Set([...ds, ...(keyThrough.get(id) || [])])];
+    taskCache = { graph: keyGraph, Network, bitDir };
+  }
+  const unloaded = unloadedEnvs(envs, [...components, ...compileOnly], job.envs);
+  if (unloaded.length && process.env.BITX_BUILD_ENV_FALLBACK === '1') unloadedEnvsWarning(unloaded);
+  else if (unloaded.length) throw unloadedEnvsError(unloaded);
   linkMissingDependencies(harmony, components, job, bitDir);
-  // the isolator's capsules are bitx's: the network of the components asked for, from what bitx prepared. An
-  // isolation of none of them is Bit's own (an env or aspect loaded from the scope's aspect capsules while the
-  // pipeline runs, like an env that isn't in the workspace): the isolator's
+  if (compileOnly.length) linkMissingDependencies(harmony, compileOnly, { ...job, capsules: job.compileOnly }, bitDir);
+  // the isolator's capsules are bitx's: the network of the components asked for, from what bitx prepared (its graph
+  // with the compile-only ones). An isolation of none of them is Bit's own (an env or aspect loaded from the scope's
+  // aspect capsules while the pipeline runs, like an env that isn't in the workspace): the isolator's
   const isolate = isolator.isolateComponents.bind(isolator);
   isolator.isolateComponents = async (seeders, ...rest) => {
-    const graph = CapsuleList.fromArray(capsules);
+    const graph = CapsuleList.fromArray([...capsules, ...compileOnlyCapsules]);
     const found = seeders.filter((s) => graph.getCapsuleIgnoreVersion(s));
     if (!found.length) return isolate(seeders, ...rest);
     return new Network(graph, found.map((s) => graph.getCapsuleIgnoreVersion(s).component.id), job.capsulesRootDir);
   };
+
+  // the builder creates an env for every component of the graph: the compile-only ones' while they compile, the
+  // build's otherwise - a compile-only component is never one of the build's (no task of the build runs on it)
+  if (compileOnly.length) {
+    const createEnvironment = envs.createEnvironment.bind(envs);
+    envs.createEnvironment = (list, ...rest) => createEnvironment((list || []).filter((c) => ran.compileOnly.has(bare(c.id)) === ran.compilingDependencies), ...rest);
+  }
 
   // per task of the queue: native (bitx runs it) or the task's own code
   const planned = ran.planned;
@@ -1110,6 +2635,8 @@ async function run(job) {
       })),
     });
     this.tasksQueue.forEach(({ task, env }, i) => {
+      // (before anything keys or runs it)
+      if (task.aspectId === COMPILER) resolveEnvBabelNames(task.compilerInstance, envOf(env));
       const native = answer.native && answer.native[i];
       planned.set(task, !!native);
       if (!native) return copyNonSupportedFiles(task);
@@ -1122,19 +2649,61 @@ async function run(job) {
   };
   const origExecuteTask = BuildPipe.prototype.executeTask;
   const compiled = new WeakMap();
+  // a compile entry → the dependencies' failed compile tasks recorded after its result (`failDependencies`)
+  const extraResults = new Map();
   BuildPipe.prototype.executeTask = async function (task, env) {
+    // (the compile-only dependencies: their compile, nothing else - an older builder without the tasks filter)
+    if (ran.compilingDependencies && task.aspectId !== COMPILER) return undefined;
     try {
       if (task.aspectId === COMPILER) {
         watchDiagnostics(task.compilerInstance);
         return await executeCompileTask(this, task, env);
       }
-      if (job.taskCache) withTaskCache(task, { deps, throughPackages });
+      if (taskCache) withTaskCache(task, taskCache);
+      if (task.aspectId === TESTER) return await withoutScriptTested(this, task, env, () => judged(this, task, env, () => origExecuteTask.call(this, task, env)));
       return await judged(this, task, env, () => origExecuteTask.call(this, task, env));
     } catch (e) {
       if (!ran.threw) ran.threw = { aspectId: task.aspectId, name: task.name, env: env.id };
       throw e;
     }
   };
+
+  // the components whose package's own test script runs instead (`job.scriptTested`, bare ids - bitx's rule, as
+  // `bitx test` runs them): the tester task tests the env's other components, on a network without them
+  const scriptTested = new Set(job.scriptTested || []);
+  async function withoutScriptTested(pipe, task, env, run) {
+    const context = pipe.envsBuildContext[env.id];
+    const network = context && context.capsuleNetwork;
+    if (!scriptTested.size || !network || !network.seedersCapsules.some((c) => scriptTested.has(bare(c.component.id)))) return run();
+    const keep = (id) => !scriptTested.has(bare(id));
+    // (every component of the env tested by its own script: the tester doesn't run for it - not a run on no original
+    // seeders, which the builder logs as a dependency's task completed - but is reported not run, with why)
+    if (!network.getOriginalSeeders().some(keep)) {
+      // (a skip of the builder's own comes first - a task it depends on failed, or the first failure stops the rest:
+      // its executeTask skips it and says why; and a failed compile it depends on still skips what comes after it)
+      pipe.updateFailedDependencyTask(task);
+      if (pipe.failedDependencyTask || (pipe.options && pipe.options.exitOnFirstFailedTask && pipe.failedTasks.length)) return run();
+      const why = SCRIPT_TESTED;
+      const taskId = `${task.aspectId}:${task.name}`;
+      if (pipe.longProcessLogger) pipe.longProcessLogger.logProgress(`[Tester: ${task.name}] ${task.description || ''}`.trim(), false);
+      if (pipe.logger) pipe.logger.consoleWarning(`env: ${env.id}, task "${taskId}" has skipped: ${why}`);
+      const now = Date.now();
+      const componentsResults = network.seedersCapsules.map((c) => ({ component: c.component, status: 'pending' }));
+      pipe.taskResults.push({ task, env, componentsResults, artifacts: undefined, startTime: now, endTime: now, notRun: why });
+      return undefined;
+    }
+    const filtered = new Network(network.graphCapsules, network.seedersCapsules.filter((c) => keep(c.component.id)).map((c) => c.component.id), network.capsulesRootDir);
+    filtered._originalSeeders = network.getOriginalSeeders().filter(keep);
+    const components = context.components;
+    context.capsuleNetwork = filtered;
+    context.components = components && components.filter((c) => keep(c.id));
+    try {
+      return await run();
+    } finally {
+      context.capsuleNetwork = network;
+      context.components = components;
+    }
+  }
 
   // a compile task: the first of its run of compile tasks runs them all in waves (`compileInWaves`); each records its
   // merged results when the builder reaches it
@@ -1157,11 +2726,32 @@ async function run(job) {
         }
       };
       debugDiagnostics('compile run', { first: `${env.id}:${task.name}`, queue: queue.slice(at, end).map((e) => `${e.env.id}:${e.task.name}`) });
-      const merged = await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages);
+      // (a failed component's source `types` back for what compiles after it: a capsule of the build's, or of a
+      // compile-only dependency - each of those hidden on its own)
+      const showSource = (dir) => {
+        if (restoreTypes.showSource) restoreTypes.showSource(dir);
+        for (const c of compileOnlyCapsules) {
+          if (c.path !== dir) continue;
+          const id = bare(c.component.id);
+          const restore = restoreCompileOnlyTypes.get(id);
+          restoreCompileOnlyTypes.delete(id);
+          if (restore) restore();
+        }
+      };
+      // (the task cache: not for the compile-only dependencies' own compile - each build compiles them - nor after
+      // one of theirs failed, whose rows the build's compile tasks take on)
+      // (compile reuse is opt-in: `job.compileCache`)
+      const compileCache = taskCache && job.compileCache && !ran.compilingDependencies && !ran.dependencyErrors.size && !ran.dependencyFailures.length ? taskCache : undefined;
+      const merged = ran.compilingDependencies
+        ? await compileInWaves(pipe, queue.slice(at, end), compileOnlyDeps, execute, Network, new Map(), showSource)
+        : await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages, showSource, compileCache);
       for (const [entry, result] of merged) done.set(entry, result);
+      // (the compile-only dependencies' failed compiles: the build's, from its first compile on)
+      if (!ran.compilingDependencies) extraResults.set(queue[at], failDependencies(pipe, queue.slice(at, end), done));
     }
     const result = done.get(queue[at]);
     if (result) pipe.taskResults.push(result);
+    for (const r of extraResults.get(queue[at]) || []) pipe.taskResults.push(r);
   }
 
   function noExtractor(component) {
@@ -1201,6 +2791,72 @@ async function run(job) {
     };
   }
 
+  /**
+   * The compile-only dependencies compiled, each with its own env's compiler, dependencies first (`compileInWaves`):
+   * Bit's builder on them with only the compile tasks (an env used by none of the build's components loaded for its
+   * compiler alone). Legacy's compiler task compiles its dependency capsules in the build, among its own; here it's a
+   * run of its own before the build, whose failures the build's compile then reports (`failDependencies`). A failed
+   * one's dependents compile against its source (its `types` put back), as against legacy's capsule of it. A compile
+   * that throws ends the build, as in legacy. The runtime's record of the run (`ran`) is the build's again after it.
+   */
+  async function compileDependencies(restoreTypesOf) {
+    const saved = { pipes: ran.pipes.length, failed: new Map([...ran.failed].map(([t, envIds]) => [t, new Set(envIds)])) };
+    const n = compileOnly.length;
+    process.stderr.write(`BITX_STATUS compiling ${n} ${n === 1 ? 'dependency' : 'dependencies'} outside the build for ${n === 1 ? 'its' : 'their'} declarations\n`);
+    ran.compilingDependencies = true;
+    let results;
+    try {
+      results = await builder.build(compileOnly, { seedersOnly: true }, { tasks: [COMPILER], skipTests: true }, { ignoreIssues: '*' });
+    } finally {
+      ran.compilingDependencies = false;
+      ran.pipes.length = saved.pipes;
+      ran.failed = saved.failed;
+    }
+    for (const t of (results && results.tasksResults) || []) {
+      const rows = (t.componentsResults || []).filter((r) => r.component && r.errors && r.errors.length);
+      if (!rows.length) continue;
+      for (const r of rows) {
+        ran.dependencyEnvs.set(bare(r.component.id), t.env.id);
+        for (const e of r.errors) recordCompileOnlyError(ran, bare(r.component.id), e);
+      }
+      ran.dependencyFailures.push({ task: t.task, env: t.env, rows: rows.map((r) => ({ ...r, errors: r.errors.map(errorText) })), startTime: t.startTime, endTime: t.endTime });
+    }
+    for (const id of ran.dependencyErrors.keys()) {
+      const restore = restoreTypesOf.get(id);
+      restoreTypesOf.delete(id);
+      if (restore) restore();
+    }
+  }
+
+  /**
+   * The compile-only dependencies' failed compiles, failed in the build's run of compile tasks (`run`: its queue
+   * entries; `done`: their merged results), as legacy's compiler task fails on a dependency capsule's error: on the
+   * build's compile task of the dependency's env, when the build has one (its row added), else as that env's own
+   * compile task (legacy's `[dependency]` env). Either way the builder has the task failed: the tasks depending on the
+   * compiler are skipped, and the build fails.
+   */
+  function failDependencies(pipe, run, done) {
+    const failures = ran.dependencyFailures.splice(0);
+    const extra = [];
+    for (const f of failures) {
+      const entry = run.find((e) => e.env.id === f.env.id && e.task.aspectId === f.task.aspectId && e.task.name === f.task.name);
+      const task = entry ? entry.task : f.task;
+      const id = `${task.aspectId}:${task.name}`;
+      // (legacy's `[dependency]` mark: an env with no component of the build)
+      process.stderr.write(`BITX_LOG ✖ ${entry ? '' : '[dependency] '}env: ${f.env.id}, task "${id}" has failed\n`);
+      if (entry && done.has(entry)) {
+        const r = done.get(entry);
+        done.set(entry, { ...r, componentsResults: [...(r.componentsResults || []), ...f.rows], artifacts: undefined });
+      } else {
+        extra.push({ task: f.task, env: f.env, componentsResults: f.rows, artifacts: undefined, startTime: f.startTime, endTime: f.endTime });
+      }
+      if (!(pipe.failedTasks || []).includes(task)) (pipe.failedTasks = pipe.failedTasks || []).push(task);
+      if (!ran.failed.has(task)) ran.failed.set(task, new Set());
+      ran.failed.get(task).add(f.env.id);
+    }
+    return extra;
+  }
+
   // legacy's tagListener: the build pipeline, then (when it passed, `--loose` leaving tests and lint out) the
   // snap or tag pipeline with the build's results
   const builderOptions = { skipTests: !!job.skipTests, skipTasks: job.skipTasks || [], tasks: job.tasks && job.tasks.length ? job.tasks : undefined, loose: !!job.loose };
@@ -1213,11 +2869,22 @@ async function run(job) {
   const aspectLoader = harmony.get('teambit.harmony/aspect-loader');
   const authorsCoreAspects = components.some((c) => aspectLoader.isCoreAspect(bare(c.id)));
   const restoreTypes = authorsCoreAspects ? () => {} : hideSourceTypes(capsules, envs);
+  // (each compile-only dependency's on its own: one whose compile failed is put back right after it, its dependents
+  // compiling against its source, as legacy's capsule of it has `types` at its source)
+  const restoreCompileOnlyTypes = new Map(authorsCoreAspects ? [] : compileOnlyCapsules.map((c) => [bare(c.component.id), hideSourceTypes([c], envs)]));
   let buildResults;
   try {
+    if (compileOnly.length) await compileDependencies(restoreCompileOnlyTypes);
     buildResults = await builder.build(components, { seedersOnly: true }, builderOptions, { ignoreIssues: '*', deployPipeline: job.deploy || undefined });
+    // (a build running no compile task - `--tasks` leaving it out - still fails on a dependency's failed compile)
+    for (const f of ran.dependencyFailures.splice(0)) {
+      buildResults.tasksResults.push({ task: f.task, env: f.env, componentsResults: f.rows, artifacts: undefined, startTime: f.startTime, endTime: f.endTime });
+      if (!ran.failed.has(f.task)) ran.failed.set(f.task, new Set());
+      ran.failed.get(f.task).add(f.env.id);
+    }
   } finally {
     restoreTypes();
+    for (const restore of restoreCompileOnlyTypes.values()) restore();
   }
   allTasksResults.push(...buildResults.tasksResults);
   let deployed = false;
@@ -1257,11 +2924,12 @@ async function run(job) {
   return { type: 'result', tasks: allTasksResults.map(taskRow), components: out, deployed };
 }
 
-// the task cache (bitx's crate::task_cache): the preview bundles and the env's linter keep their results between
-// builds. bitx keys each component on its capsule, the capsules it reaches, its config, the env, the install and
-// Bit's runtime; the task's own code runs on what changed (the linter: those components, its totals recomputed over
-// all of them; the preview: the env's components, whose bundles depend on each other), the rest gets the result the
-// task gave for the same inputs - and for the preview the files it wrote into the capsules, which bitx puts back.
+// the task cache (bitx's crate::task_cache): the preview bundles, the env's linter and its tester keep their results
+// between builds. bitx keys each component on its capsule, the capsules it reaches, its config, the env, the install
+// and Bit's runtime; the task's own code runs on what changed (the linter and the tester: those components, the
+// linter's totals recomputed over all of them; the preview: the env's components, whose bundles depend on each
+// other), the rest gets the result the task gave for the same inputs - and for the preview the files it wrote into
+// the capsules, which bitx puts back.
 const cachedTasks = new WeakSet();
 
 function withTaskCache(task, cache) {
@@ -1269,12 +2937,20 @@ function withTaskCache(task, cache) {
   cachedTasks.add(task);
   if (task.aspectId === 'teambit.preview/preview' && task.name === 'GeneratePreview') cachePreview(task, cache);
   else if (task.aspectId === 'teambit.defender/linter') cacheLinter(task, cache);
+  else if (task.aspectId === TESTER && testCacheOn) cacheTester(task, cache);
 }
 
-/** a component's aspects and their config, as a key part (by id: the order aspects load in varies) */
+/**
+ * a component's aspects and their config, as a key part (by id: the order aspects load in varies). The builder's
+ * entry without config isn't: a tag adds it (the build's data, recorded in the Version), nothing a task reads.
+ */
 function aspectsConfig(component) {
+  const recordedOnly = (e) => e.id.toStringWithoutVersion() === 'teambit.pipelines/builder' && !(e.config && Object.keys(e.config).length);
   try {
-    return component.state.aspects.entries.map((e) => [e.id.toString(), e.config || null]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return component.state.aspects.entries
+      .filter((e) => !recordedOnly(e))
+      .map((e) => [e.id.toString(), e.config || null])
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   } catch {
     return null;
   }
@@ -1289,10 +2965,14 @@ function plain(value) {
   }
 }
 
-/** each component's cache entry ({key, hit, result}, by bare id); undefined: no cache */
-async function cacheLookup(task, context, components, cache, files, extra, together) {
-  const graph = {};
-  for (const [id, ds] of cache.deps) graph[id] = [...ds, ...(cache.throughPackages.get(id) || [])];
+/**
+ * each component's cache entry ({key, hit, result}, by bare id); undefined: no cache. `mode`: `together` (reused
+ * only all together), `versionIndependent` (the task's output doesn't depend on the versions in package.json: a
+ * version bump still hits), `pathIndependent` (nor on the capsule's absolute dir: bitx puts this build's capsules
+ * root in the result's paths), `deferRestore` (a hit's files aren't written yet: a `restore` op writes them)
+ */
+async function cacheLookup(task, context, components, cache, files, extra, mode = {}) {
+  const graph = cache.graph;
   let envDir;
   try {
     envDir = fs.realpathSync(context.envRuntime.envAspectDefinition.aspectPath);
@@ -1304,8 +2984,12 @@ async function cacheLookup(task, context, components, cache, files, extra, toget
     env: String((context.envRuntime && context.envRuntime.id) || context.id || ''),
     envDir,
     files,
-    together: !!together,
-    extra: extra || null,
+    together: !!mode.together,
+    versionIndependent: !!mode.versionIndependent,
+    pathIndependent: !!mode.pathIndependent,
+    deferRestore: !!mode.deferRestore,
+    // (the Node running the task: its version, not only its binary's path)
+    extra: { ...(extra || {}), node: process.version },
     graph,
     components: components.map((c) => ({ id: bare(c.id), config: aspectsConfig(c) })),
   });
@@ -1331,7 +3015,8 @@ function cachePreview(task, cache) {
     } catch {}
     const components = [...context.capsuleNetwork.originalSeedersCapsules].map((c) => c.component);
     if (!strategy || strategy.name !== 'component' || !components.length || !context.env.getBundler) return execute.call(this, context);
-    const entries = await cacheLookup(this, context, components, cache, true, null, true);
+    // (a bundle embeds its component's id with the version, and its capsule's paths)
+    const entries = await cacheLookup(this, context, components, cache, true, null, { together: true });
     if (!entries) return execute.call(this, context);
     if (components.every((c) => entries[bare(c.id)] && entries[bare(c.id)].hit)) {
       const now = Date.now();
@@ -1409,7 +3094,15 @@ function cachedLinter(linter, task, buildContext, cache) {
       // (as an object: bitx sorts its keys)
       if (typeof identity === 'string') identity = JSON.parse(identity);
     } catch {}
-    const entries = await cacheLookup(task, buildContext, all, cache, false, { linter: linter.id || linter.name || null, config: identity });
+    // (a lint result doesn't depend on a version: package.json is a config input of the linter, its version isn't
+    // config; the paths it reports are in the capsules root, which bitx swaps for this build's)
+    // (the files its config names: their content - one bitx can't follow isn't cached)
+    const named = await toolConfigInputs(linter, envDirOf(buildContext));
+    if (named.uncacheable) {
+      await cacheNote(`${String(buildContext.id || '')}: ${task.name} isn't cached: ${named.uncacheable}`);
+      return linter.lint(lc, bc);
+    }
+    const entries = await cacheLookup(task, buildContext, all, cache, false, { linter: linter.id || linter.name || null, config: identity, files: named.files }, { versionIndependent: true, pathIndependent: true });
     if (!entries) return linter.lint(lc, bc);
     const hit = (c) => !!(entries[bare(c.id)] && entries[bare(c.id)].hit);
     const misses = all.filter((c) => !hit(c));
@@ -1444,6 +3137,147 @@ function cachedLinter(linter, task, buildContext, cache) {
     const merged = { ...(fresh || {}), ...lintTotals(results, keys), results, errors };
     if (!fresh || 'isClean' in fresh) merged.isClean = lintClean(results, errors);
     return merged;
+  };
+  return wrapped;
+}
+
+/**
+ * the tester a teambit.defender/tester task tests with testing only the components missed: the task's own (the
+ * defender.tester-task's `this.tester`, which an env's `TesterTask.from` gives it) or the env's (`env.getTester()`);
+ * the task then writes each component's junit report and row from what `test` gives it
+ */
+function cacheTester(task, cache) {
+  const execute = task.execute;
+  task.execute = async function (context) {
+    const env = context.env;
+    const own = this.tester;
+    const orig = env && env.getTester;
+    const hadOwn = !!env && Object.prototype.hasOwnProperty.call(env, 'getTester');
+    try {
+      if (own) this.tester = cachedTester(own, this, context, cache);
+      else if (typeof orig === 'function') env.getTester = (...args) => cachedTester(orig.apply(env, args), this, context, cache);
+    } catch {}
+    try {
+      return await execute.call(this, context);
+    } finally {
+      try {
+        if (own) this.tester = own;
+        else if (typeof orig === 'function') {
+          if (hadOwn) env.getTester = orig;
+          else delete env.getTester;
+        }
+      } catch {}
+    }
+  };
+}
+
+/** legacy's tests-results classes (TestsResult, TestsFiles, TestResult), from the tester's copy ({}: not found) */
+function testsResultsClasses(bitDir) {
+  for (const from of ['@teambit/defender.jest-tester', '@teambit/tester', null]) {
+    try {
+      const base = from ? path.dirname(require.resolve(`${from}/package.json`, { paths: [bitDir] })) : bitDir;
+      return require(require.resolve('@teambit/tests-results', { paths: [base] }));
+    } catch {}
+  }
+  return {};
+}
+
+/** a component's cached tests result, as the tester's own: its classes, its component id this build's */
+function rehydrateTests(entry, componentId, classes) {
+  const { TestsResult, TestsFiles, TestResult } = classes;
+  const r = entry.results || {};
+  const testFiles = (r.testFiles || []).map((f) => {
+    const tests = (f.tests || []).map((t) => (TestResult ? Object.assign(new TestResult(t.ancestor, t.name, t.status, t.duration, t.error, t.failureErrOrStr), t) : t));
+    return TestsFiles ? Object.assign(new TestsFiles(f.file, tests, f.pass, f.failed, f.pending, f.duration, f.slow), f, { tests }) : { ...f, tests };
+  });
+  const results = TestsResult ? Object.assign(new TestsResult(testFiles, r.success, r.start), r, { testFiles }) : { ...r, testFiles };
+  return { ...entry, componentId, results };
+}
+
+/** a component's tests all passed (only such a result is kept) */
+function testsPassed(row) {
+  if (!row || (row.errors && row.errors.length) || !row.results) return false;
+  return (row.results.testFiles || []).every((f) => !f.error && !f.failed && (f.tests || []).every((t) => t.status !== 'failed' && !t.error));
+}
+
+/**
+ * the env's tester testing only the components whose tests' inputs changed; the others get the result it gave them
+ * before. A component without spec files isn't tested and has no result (as the tester gives none for it). The run's
+ * `success` (Jest's is the whole run's, on every component's result) is recomputed over all of them. Not cached: a
+ * failed test, a tester reporting coverage (which another component's tests add to), watch, debug and snapshot
+ * updates.
+ */
+function cachedTester(tester, task, buildContext, cache) {
+  if (!tester || typeof tester.test !== 'function') return tester;
+  const wrapped = Object.create(tester);
+  wrapped.test = async (tc) => {
+    const patterns = tc && tc.patterns;
+    if (!patterns || !patterns.hashMap || typeof patterns.toArray !== 'function' || tc.watch || tc.debug || tc.updateSnapshot) return tester.test(tc);
+    const specs = (c) => {
+      const entry = patterns.get(c);
+      return (entry && entry[1] && entry[1].paths && entry[1].paths.length) || 0;
+    };
+    const order = Array.isArray(tc.components) ? tc.components : patterns.toArray().map(([c]) => c);
+    const tested = order.filter(specs);
+    if (!tested.length) return tester.test(tc);
+    let identity = null;
+    try {
+      identity = typeof tester.displayConfig === 'function' ? tester.displayConfig() : null;
+      if (typeof identity === 'string') identity = JSON.parse(identity);
+    } catch {}
+    // (the files its config names: their content - one bitx can't follow isn't cached)
+    const named = await toolConfigInputs(tester, envDirOf(buildContext));
+    if (named.uncacheable) {
+      await cacheNote(`${String(buildContext.id || '')}: ${task.name} isn't cached: ${named.uncacheable}`);
+      return tester.test(tc);
+    }
+    const entries = await cacheLookup(task, buildContext, tested, cache, true, { tester: tester.id || tester.displayName || null, config: identity, files: named.files }, { versionIndependent: true, pathIndependent: true });
+    if (!entries) return tester.test(tc);
+    const hit = (c) => !!(entries[bare(c.id)] && entries[bare(c.id)].hit);
+    const misses = tested.filter((c) => !hit(c));
+    let fresh;
+    let rows = [];
+    if (misses.length) {
+      // (the components without spec files go with the misses, as in a run of them all: the tester gives them nothing)
+      const keep = new Set(order.filter((c) => !hit(c)).map((c) => c.id.toString()));
+      const only = (map) => (map && map.hashMap ? new map.constructor(new Map([...map.hashMap].filter(([, [c]]) => keep.has(c.id.toString())))) : map);
+      // (the spec files as the compiled dist and as the sources - the defender.tester-task gives both)
+      const sub = Object.assign(Object.create(Object.getPrototypeOf(tc)), tc, { patterns: only(tc.patterns), specFiles: only(tc.specFiles), sourcePatterns: only(tc.sourcePatterns), sourceSpecFiles: only(tc.sourceSpecFiles) });
+      if (Array.isArray(tc.components)) sub.components = tc.components.filter((c) => keep.has(c.id.toString()));
+      const network = tc.capsuleNetwork;
+      if (network && cache.Network) {
+        const filtered = new cache.Network(network.graphCapsules, network.seedersCapsules.filter((c) => keep.has(c.component.id.toString())).map((c) => c.component.id), network.capsulesRootDir);
+        filtered._originalSeeders = (network.getOriginalSeeders ? network.getOriginalSeeders() : network._originalSeeders || []).filter((id) => keep.has(id.toString()));
+        sub.capsuleNetwork = filtered;
+      }
+      fresh = await tester.test(sub);
+      rows = (fresh && fresh.components) || [];
+      const coverage = rows.some((r) => r.results && r.results.coverage && r.results.coverage.files && r.results.coverage.files.length);
+      const untested = rows.some((r) => !order.some((c) => c.id.toString() === String(r.componentId) && specs(c)));
+      // another component's tests count in a component's coverage, and a tester giving a component without spec files
+      // a result can't be served from the cache: the whole run, uncached
+      if (coverage || untested) return misses.length === tested.length ? fresh : tester.test(tc);
+      const store = rows
+        .filter((r) => testsPassed(r) && entries[bare(r.componentId)])
+        .map((r) => ({ id: bare(r.componentId), key: entries[bare(r.componentId)].key, result: plain({ entry: { ...r, componentId: undefined } }) }))
+        .filter((r) => r.result !== undefined);
+      // (a passed component's own `success`: a run's that another component failed says false)
+      for (const r of store) if (r.result.entry.results) r.result.entry.results.success = true;
+      if (store.length) await ask({ type: 'cache', op: 'store', files: true, task: { aspectId: task.aspectId, name: task.name }, components: store });
+    }
+    if (!cache.testsResults) cache.testsResults = testsResultsClasses(cache.bitDir);
+    const byId = new Map(rows.map((r) => [String(r.componentId), r]));
+    const components = order.map((c) => (hit(c) ? rehydrateTests(entries[bare(c.id)].result.entry, c.id, cache.testsResults) : byId.get(c.id.toString()))).filter(Boolean);
+    // (Jest's `success` is the run's: on every component's result alike - a tester's own per component is kept)
+    const successes = new Set(rows.map((r) => r.results && r.results.success));
+    if (rows.length && successes.size === 1) {
+      const success = rows[0].results && rows[0].results.success;
+      for (const r of components) if (r.results) r.results.success = success;
+    }
+    reportReuse(task, buildContext, tested.length - misses.length, tested.length);
+    const out = fresh ? Object.assign(Object.create(Object.getPrototypeOf(fresh)), fresh) : { errors: [] };
+    out.components = components;
+    return out;
   };
   return wrapped;
 }

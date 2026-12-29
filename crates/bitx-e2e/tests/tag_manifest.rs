@@ -299,3 +299,62 @@ fn an_unchanged_subpath_export_is_no_api_change_against_the_released_version() {
         assert_eq!(pj(&h, "packages/m")["version"], next, "{out}");
     }
 }
+
+/// A single package at the repository's root, its source in `source/` and its `types` (and `exports`) naming its own
+/// build's declarations in `distribution/` (gitignored: built in the working tree, absent from the release's tag),
+/// released as `v1.0.0`; then a change to a body only, committed. With `typescript`, TypeScript linked in.
+fn built_declarations_package(typescript: Option<&std::path::Path>) -> Helper {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("package.json", &pretty(&json!({ "name": "fetchy", "version": "1.0.0", "type": "module", "exports": { "types": "./distribution/index.d.ts", "default": "./distribution/index.js" }, "main": "./distribution/index.js", "types": "./distribution/index.d.ts" })));
+    h.write("tsconfig.json", &pretty(&json!({ "compilerOptions": { "strict": true, "declaration": true, "module": "nodenext", "outDir": "distribution", "rootDir": "source" }, "include": ["source"] })));
+    h.write(".gitignore", "node_modules\ndistribution\n.bit/\n");
+    // a class with a private field deep inside the options (compared by identity across two versions): the hooks
+    h.write("source/errors.ts", "export class HTTPError extends Error {\n\t#status = 0;\n\tget status(): number {\n\t\treturn this.#status;\n\t}\n}\n");
+    h.write("source/types/hooks.ts", "import type {HTTPError} from '../errors.js';\n\nexport type BeforeErrorHook = (error: HTTPError) => HTTPError | Promise<HTTPError>;\nexport type Hooks = {\n\tbeforeError?: BeforeErrorHook[];\n};\n");
+    h.write("source/types/options.ts", "import type {Hooks} from './hooks.js';\n\nexport type Options = {\n\tretries?: number;\n\thooks?: Hooks;\n};\n");
+    let index = |input: &str| format!("import type {{Options}} from './types/options.js';\n\nexport type {{Options}} from './types/options.js';\nexport type {{Hooks, BeforeErrorHook}} from './types/hooks.js';\nexport {{HTTPError}} from './errors.js';\n\nconst create = (defaults?: Options) => (input: string, options?: Options) => ({{input: {input}, options: {{...defaults, ...options}}}});\n\nconst fetchy = create();\n\nexport default fetchy;\n");
+    h.write("source/index.ts", &index("input"));
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    git(&h, &["tag", "v1.0.0"]);
+    // what tsc emits for it (the inferred types written out, the hooks named by their declarations' path)
+    h.write("distribution/errors.d.ts", "export declare class HTTPError extends Error {\n    #private;\n    get status(): number;\n}\n");
+    h.write("distribution/types/hooks.d.ts", "import type { HTTPError } from '../errors.js';\nexport type BeforeErrorHook = (error: HTTPError) => HTTPError | Promise<HTTPError>;\nexport type Hooks = {\n    beforeError?: BeforeErrorHook[];\n};\n");
+    h.write("distribution/types/options.d.ts", "import type { Hooks } from './hooks.js';\nexport type Options = {\n    retries?: number;\n    hooks?: Hooks;\n};\n");
+    h.write("distribution/index.d.ts", "import type { Options } from './types/options.js';\nexport type { Options } from './types/options.js';\nexport type { Hooks, BeforeErrorHook } from './types/hooks.js';\nexport { HTTPError } from './errors.js';\ndeclare const fetchy: (input: string, options?: Options) => {\n    input: string;\n    options: {\n        retries?: number;\n        hooks?: import(\"./types/hooks.js\").Hooks;\n    };\n};\nexport default fetchy;\n");
+    if let Some(ts) = typescript {
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        common::symlink(ts, h.ws.join("node_modules").join("typescript")).unwrap();
+    }
+    h.write("source/index.ts", &index("input.trim()"));
+    git(&h, &["commit", "-qam", "trim the input"]);
+    h
+}
+
+/// Its API unchanged since the release: both versions read from the source (not the working tree's built
+/// declarations against the tag's source) - a patch, not "type now written out" (a minor)
+#[test]
+fn a_package_whose_types_name_its_build_is_compared_source_to_source() {
+    let h = built_declarations_package(None);
+    let out = h.bit("tag -m trim");
+    assert!(out.contains("1.0.0 → 1.0.1"), "{out}");
+    assert_eq!(pj(&h, ".")["version"], "1.0.1");
+}
+
+/// The same with TypeScript judging: the class inside the options' hooks is compared by identity across the two
+/// versions - not "`options`: Options | undefined no longer accepted (now Options | undefined)", a major
+#[test]
+fn an_unchanged_type_naming_a_class_deep_inside_is_no_break() {
+    let Some(ts) = common::typescript_package() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let h = built_declarations_package(Some(&ts));
+    let diff = h.bit("api --diff --base v1.0.0");
+    assert!(diff.contains("no api changes"), "{diff}");
+    let out = h.bit("tag -m trim");
+    assert!(out.contains("1.0.0 → 1.0.1"), "{out}");
+    assert_eq!(pj(&h, ".")["version"], "1.0.1");
+}

@@ -529,16 +529,20 @@ fn items_of(out: Out, file_rel: &str) -> Vec<ApiItem> {
             .members
             .iter()
             .zip(ks)
-            .map(|(m, key)| ApiMember { signature: signature(&key, m), name: key, kind: m.kind.into(), is_static: m.is_static, internal: false, from: None, release: None })
+            .map(|(m, key)| ApiMember { signature: signature(&key, m), name: key, kind: m.kind.into(), is_static: m.is_static, internal: false, protected: false, from: None, release: None, doc: None, value: None, reference: Default::default() })
             .collect();
         items.push(ApiItem { name: d.name, kind: d.kind.into(), signature: d.header.clone(), file: file_rel.into(), summary: d.header, members, consumer_implemented: d.kind == "interface", ..Default::default() });
     }
     items
 }
 
-/// The module's Kotlin API: every `.kt` file under its `src/main`.
+/// The module's Kotlin API: every `.kt` file of its main source sets (`src/main`, Multiplatform's `src/*Main`); a
+/// declaration in several of them (`expect` in commonMain, `actual` in jvmMain) once.
 pub fn module_api(dir: &Path, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-    let mut files: Vec<std::path::PathBuf> = ignore::WalkBuilder::new(dir.join("src/main")).build().flatten().map(|e| e.into_path()).filter(|p| p.extension().is_some_and(|x| x == "kt")).collect();
+    let mut files: Vec<std::path::PathBuf> = crate::java::main_source_dirs(dir)
+        .into_iter()
+        .flat_map(|d| ignore::WalkBuilder::new(d).build().flatten().map(|e| e.into_path()).filter(|p| p.extension().is_some_and(|x| x == "kt")).collect::<Vec<_>>())
+        .collect();
     files.sort();
     let mut items = Vec::new();
     for f in files {
@@ -548,6 +552,9 @@ pub fn module_api(dir: &Path, problems: &mut Vec<(String, String)>) -> Vec<ApiIt
             Err(e) => problems.push((rel, e.to_string())),
         }
     }
+    // (one per declaration across source sets: commonMain's sorts first)
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|i| seen.insert((i.name.clone(), i.kind.clone(), crate::java::source_package_dir(&i.file))));
     crate::api_java::distinct_names(&mut items);
     items
 }

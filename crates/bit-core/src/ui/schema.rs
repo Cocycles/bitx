@@ -393,8 +393,17 @@ impl Obj for CompObj {
                 Out::obj(JsonObj { ty: "ComponentServer", v, nested: &[] })
             }
             "env" => {
+                // what the version records about its env; a core env's descriptor for what it doesn't (a version
+                // snapped before the descriptor had a badge), and Bit's default icon for an env with none
                 let d = c.data(ENVS);
-                Out::obj(JsonObj { ty: "ExtensionDescriptor", v: json!({ "id": self.env_id(), "icon": d["icon"], "name": d["name"], "type": d["type"] }), nested: &[] })
+                let env = self.env_id();
+                let core = env.as_deref().and_then(crate::core_envs::descriptor_of).map(crate::env_aspects::core_envs_aspect_data).unwrap_or(Value::Null);
+                let pick = |k: &str| if d[k].is_null() { core[k].clone() } else { d[k].clone() };
+                let icon = match pick("icon") {
+                    Value::Null => DEFAULT_ICON.into(),
+                    icon => icon,
+                };
+                Out::obj(JsonObj { ty: "ExtensionDescriptor", v: json!({ "id": env, "icon": icon, "name": pick("name"), "type": pick("type") }), nested: &[] })
             }
             "fs" => Out::Json(c.report.files.iter().map(|f| Value::String(f.clone())).collect()),
             "getFile" => {
@@ -488,7 +497,7 @@ impl Obj for Wrapper {
 
 /// A component's history from `start` (a version or hash) through its parents: Bit's `logs` - oldest first by
 /// date, filtered to tags or snaps, newest first unless `sort: "asc"`, then paged
-fn logs(ui: &Ui, c: &Comp, start: Option<String>, args: &Args) -> Vec<Value> {
+pub(crate) fn logs(ui: &Ui, c: &Comp, start: Option<String>, args: &Args) -> Vec<Value> {
     let (Some(m), Some(start)) = (c.model.as_ref(), start) else { return vec![] };
     let Ok(repo) = crate::repo::Repository::open(&ui.model.ws.scope_path) else { return vec![] };
     let Some(head) = m.resolve(&start).or(Some(start)) else { return vec![] };

@@ -150,7 +150,17 @@ pub struct InstalledGraph {
     attrs: Mutex<HashMap<String, Value>>,
     /// `.pnpm` directory → (node id, dependency directories): nodes the installed graph doesn't list, read once
     dirs: Mutex<HashMap<String, (Option<String>, Vec<String>)>>,
+    /// package id → the tarball URL bit.lock records for it (one off the registry's standard path)
+    tarballs: HashMap<String, String>,
+    /// the registry's published `dist.integrity` of `name@version` (None: unknown), for the entries recorded with a
+    /// tarball on a private host (see [`portable_resolution`])
+    published: Option<PublishedIntegrity>,
+    /// package id → why its graph entries are recorded without their source ([`InstalledGraph::unportable`])
+    unportable: Mutex<BTreeMap<String, String>>,
 }
+
+/// The registry's published integrity of `(name, version)`, when it can say.
+pub type PublishedIntegrity = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 /// A workspace component as an injected package: its node and what it depends on.
 #[derive(Debug, Clone)]
@@ -274,6 +284,7 @@ impl InstalledGraph {
         for (id, i) in strings(&packages["integrity"]) {
             integrity.entry(id).or_insert(i);
         }
+        let tarballs = packages["resolved"].as_object().into_iter().flatten().filter_map(|(id, p)| Some((pkg_id(id).to_string(), p["tarball"].as_str()?.to_string()))).collect();
         Some(InstalledGraph {
             root: root.to_path_buf(),
             by_dir,
@@ -287,7 +298,23 @@ impl InstalledGraph {
             lock,
             attrs: Mutex::new(HashMap::new()),
             dirs: Mutex::new(HashMap::new()),
+            tarballs,
+            published: None,
+            unportable: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Where the registry's published integrity comes from (the workspace's configured registry), to check the entries
+    /// recorded with a tarball on a private host against: without it they're checked against nothing.
+    pub fn check_integrity_with(&mut self, published: PublishedIntegrity) {
+        self.published = Some(published);
+    }
+
+    /// The packages the snap's graphs record without their source (`name@version (why)`, sorted): a machine-local or
+    /// unstable one - a git or tarball URL, a private registry mirror's `_external` copy, bytes the registry doesn't
+    /// publish under the name and version. Importers resolve them from their own registry.
+    pub fn unportable(&self) -> Vec<String> {
+        self.unportable.lock().unwrap().iter().map(|(k, why)| format!("{k} ({why})")).collect()
     }
 
     /// Whether some installed package has no integrity on record (an install before bitx kept them with the graph).
@@ -451,6 +478,7 @@ impl InstalledGraph {
             if self.requires_build.contains(&pkg_id) {
                 a["requiresBuild"] = json!(true);
             }
+            self.make_portable(&pkg_id, &mut a);
             self.attrs.lock().unwrap().insert(pkg_id, a.clone());
             return a;
         }
@@ -458,9 +486,27 @@ impl InstalledGraph {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(Value::Null);
-        let a = package_attributes(&pj, self.integrity.get(&pkg_id).map(String::as_str));
+        let mut a = package_attributes(&pj, self.integrity.get(&pkg_id).map(String::as_str));
+        // (the tarball bit.lock pinned it to: judged like a lockfile's)
+        if let (Some(t), Some(r)) = (self.tarballs.get(&pkg_id), a.get_mut("resolution").and_then(|r| r.as_object_mut())) {
+            r.insert("tarball".into(), json!(t));
+        }
+        self.make_portable(&pkg_id, &mut a);
         self.attrs.lock().unwrap().insert(pkg_id, a.clone());
         a
+    }
+
+    /// A package's resolution as another machine can use it ([`portable_resolution`]); why not, recorded.
+    fn make_portable(&self, pkg_id: &str, a: &mut Value) {
+        let Some((name, version)) = crate::install::parse_node_id(pkg_id) else { return };
+        // (a git or tarball URL's package, or a directory's, isn't recorded at all: see `Composer::graph`)
+        if unrecorded_version(&version) {
+            return;
+        }
+        let published = |n: &str, v: &str| self.published.as_ref().and_then(|p| p(n, v));
+        if let Some(why) = portable_resolution(&name, &version, a, &published) {
+            self.unportable.lock().unwrap().insert(pkg_id.to_string(), why);
+        }
     }
 
     /// A package's peer names (optional ones too).
@@ -870,6 +916,18 @@ impl Composer<'_> {
         }
         edges.push(json!({ "id": ".", "neighbours": root_neighbours }));
         let mut graph = json!({ "schemaVersion": "2.0", "packages": packages, "edges": edges });
+        // a git repository's or a tarball URL's package, a directory's: not recorded (machine-local, or what it points
+        // to moves). The component's own dependency on one goes from the root edge too - the importer resolves the
+        // spec the component declares; another package's keeps naming it, for the importer to resolve
+        let version_of = |id: &str| crate::install::parse_node_id(pkg_id(id)).map(|(_, v)| v).unwrap_or_default();
+        for k in graph["packages"].as_object().into_iter().flatten().map(|(k, _)| k).filter(|k| crate::install::remote::is_remote_version(&version_of(k))) {
+            g.unportable.lock().unwrap().insert(k.clone(), "a git or tarball URL: importers resolve the spec declared for it".into());
+        }
+        crate::install::drop_local_entries(&mut graph);
+        crate::install::drop_graph_entries(&mut graph, &|id| crate::install::remote::is_remote_version(&version_of(id)), false);
+        if let Some(root) = graph["edges"].as_array_mut().and_then(|e| e.iter_mut().find(|e| e["id"] == ".")).and_then(|e| e["neighbours"].as_array_mut()) {
+            root.retain(|n| !n["id"].as_str().is_some_and(|id| crate::install::remote::is_remote_version(&version_of(id))));
+        }
         if g.lock.is_null() {
             // bitx's own resolution: the settings and overrides legacy's lockfile has for it
             graph["lockfileSettings"] = json!({ "autoInstallPeers": true, "dedupePeers": true, "excludeLinksFromLockfile": true, "injectWorkspacePackages": true });
@@ -948,6 +1006,76 @@ fn lockfile_key_order(mut p: Value) -> Value {
     p
 }
 
+/// A version a stored graph doesn't record: a git repository's or a tarball URL's (what it points to moves, or is
+/// another machine's to reach), a workspace directory's (`file:`, `link:`).
+fn unrecorded_version(version: &str) -> bool {
+    crate::install::remote::is_remote_version(version) || crate::install::is_local_version(version)
+}
+
+/// Hosts whose tarball URLs every machine can download from: npm's public registry (or what stands in for it) and
+/// Bit's.
+fn portable_host(host: &str) -> bool {
+    let of = |u: &str| crate::install::npm_config::host_of(u);
+    let npm = crate::install::registry::npm_registry();
+    let bit = crate::install::registry::bit_registry();
+    Some(host.to_string()) == of(&npm) || Some(host.to_string()) == of(&bit) || host == "registry.npmjs.org" || host == "registry.yarnpkg.com"
+}
+
+/// Why a recorded tarball URL is no source another machine can install from by name and version, if it isn't: a git
+/// host's archive, or a private registry mirror's copy of something outside npm (its `_external` path).
+fn unstable_tarball(url: &str) -> Option<&'static str> {
+    let host = crate::install::npm_config::host_of(url).unwrap_or_default();
+    let path = url.split_once("://").map_or(url, |(_, r)| r);
+    if host == "codeload.github.com" || ((host == "github.com" || host == "gitlab.com" || host == "bitbucket.org") && ["/tarball/", "/archive/", "/-/archive/", "/get/"].iter().any(|p| path.contains(p))) {
+        return Some("its tarball is a git host's archive");
+    }
+    if path.contains("/_external/") {
+        return Some("its tarball is a private registry mirror's `_external` copy, not the published package");
+    }
+    None
+}
+
+/// A registry package's recorded `resolution` made portable - what an install on another machine, through another
+/// registry, can use (a graph is stored with the component's version, and installed wherever it's imported):
+/// - a tarball URL only on a public registry's host (npm's, Bit's); one on a private host is left out (the importer
+///   downloads from the registry it's configured with), its integrity kept - when the configured registry publishes
+///   that integrity for the name and version (asked through `published`, only for such entries: bitx's install checked
+///   every other against the registry it came from);
+/// - no resolution at all for a source that's machine-local or unstable (a git host's archive, a private registry
+///   mirror's `_external` copy) or bytes the registry doesn't publish under the name and version: the importer resolves
+///   `name@version` from its registry, as legacy does an entry without a resolution (`getPkgsToResolve`), and bitx one
+///   without an integrity.
+///
+/// Why the resolution went, when it did.
+fn portable_resolution(name: &str, version: &str, a: &mut Value, published: &dyn Fn(&str, &str) -> Option<String>) -> Option<String> {
+    let r = a.get_mut("resolution")?.as_object_mut()?;
+    let tarball = r.get("tarball").and_then(Value::as_str)?.to_string();
+    if let Some(why) = unstable_tarball(&tarball) {
+        a.as_object_mut()?.shift_remove("resolution");
+        return Some(why.to_string());
+    }
+    let host = crate::install::npm_config::host_of(&tarball).unwrap_or_default();
+    if portable_host(&host) {
+        return None;
+    }
+    let recorded = r.get("integrity").and_then(Value::as_str).map(String::from);
+    let why = match (&recorded, recorded.as_ref().and(published(name, version))) {
+        (None, _) => Some(format!("recorded as a tarball on {host} without an integrity")),
+        (Some(i), Some(p)) if *i != p => Some(format!("its integrity isn't the one the registry publishes ({p}): {host}'s copy")),
+        _ => None,
+    };
+    match why {
+        Some(why) => {
+            a.as_object_mut()?.shift_remove("resolution");
+            Some(why)
+        }
+        None => {
+            r.shift_remove("tarball");
+            None
+        }
+    }
+}
+
 /// A package.json's lockfile attributes in legacy's order, with its integrity as the resolution.
 fn package_attributes(pj: &Value, integrity: Option<&str>) -> Value {
     let mut a = Map::new();
@@ -989,6 +1117,45 @@ mod key_order_tests {
         assert_eq!(keys(&out["resolution"]), ["tarball", "integrity"]);
         assert_eq!(keys(&out), ["peerDependencies", "peerDependenciesMeta", "resolution"]);
         assert_eq!(keys(&lockfile_key_order(json!({ "resolution": { "integrity": "sha512-abc" } }))["resolution"]), ["integrity"]);
+    }
+
+    /// What a stored graph keeps of a recorded resolution: a public registry's tarball as is; a private host's tarball
+    /// left out, its integrity kept while the registry publishes it; no resolution for a git archive, a mirror's
+    /// `_external` copy, a private host's copy of other bytes, or a private tarball without an integrity.
+    #[test]
+    fn a_resolution_is_recorded_portable() {
+        let published = |_: &str, v: &str| (v == "1.0.0").then(|| "sha512-npm".to_string());
+        let run = |res: Value, version: &str| {
+            let mut a = json!({ "engines": { "node": ">=8" }, "resolution": res });
+            let why = portable_resolution("pkg", version, &mut a, &published);
+            (a, why)
+        };
+        // (no tarball: as recorded)
+        assert_eq!(run(json!({ "integrity": "sha512-npm" }), "1.0.0"), (json!({ "engines": { "node": ">=8" }, "resolution": { "integrity": "sha512-npm" } }), None));
+        // a public registry's tarball: kept (an odd file name the standard path wouldn't find)
+        let npm = json!({ "tarball": "https://registry.npmjs.org/pkg/-/pkg-1.0.0-x.tgz", "integrity": "sha512-npm" });
+        assert_eq!(run(npm.clone(), "1.0.0").0["resolution"], npm);
+        // a private host's tarball of the published bytes: the integrity alone
+        let (a, why) = run(json!({ "tarball": "https://mirror.example.com/api/npm/pkg/-/pkg-1.0.0.tgz", "integrity": "sha512-npm" }), "1.0.0");
+        assert_eq!((a["resolution"].clone(), why), (json!({ "integrity": "sha512-npm" }), None));
+        // ...the registry can't say (offline, or it doesn't have the package): the integrity alone too
+        let (a, why) = run(json!({ "tarball": "https://mirror.example.com/api/npm/pkg/-/pkg-2.0.0.tgz", "integrity": "sha512-other" }), "2.0.0");
+        assert_eq!((a["resolution"].clone(), why), (json!({ "integrity": "sha512-other" }), None));
+        // ...of other bytes than the registry publishes: no resolution
+        let (a, why) = run(json!({ "tarball": "https://mirror.example.com/api/npm/pkg/-/pkg-1.0.0.tgz", "integrity": "sha512-mirror" }), "1.0.0");
+        assert!(a.get("resolution").is_none() && a["engines"].is_object(), "{a}");
+        assert!(why.unwrap().contains("sha512-npm"));
+        // a mirror's `_external` copy, whatever its integrity: no resolution
+        let (a, why) = run(json!({ "tarball": "https://mirror.example.com/api/npm/repo/_external/owner-pkg-master.tar.gz", "integrity": "sha512-npm" }), "1.0.0");
+        assert!(a.get("resolution").is_none() && why.unwrap().contains("_external"), "{a}");
+        // a git host's archive
+        let (a, why) = run(json!({ "tarball": "https://codeload.github.com/owner/pkg/tar.gz/0123abc", "integrity": "sha512-npm" }), "1.0.0");
+        assert!(a.get("resolution").is_none() && why.unwrap().contains("git host"), "{a}");
+        let (a, _) = run(json!({ "tarball": "https://github.com/owner/pkg/archive/refs/heads/master.tar.gz" }), "1.0.0");
+        assert!(a.get("resolution").is_none(), "{a}");
+        // a private tarball without an integrity
+        let (a, why) = run(json!({ "tarball": "https://mirror.example.com/pkg-1.0.0.tgz" }), "1.0.0");
+        assert!(a.get("resolution").is_none() && why.is_some(), "{a}");
     }
 }
 
@@ -1279,6 +1446,62 @@ snapshots:
         // the lockfile's settings, no overrides of its own
         assert_eq!(graph["lockfileSettings"], json!({ "autoInstallPeers": true, "dedupePeers": true }));
         assert!(graph.get("overrides").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A lockfile entry a private registry mirror served (its `_external` copy of a repository, under a published
+    /// name and version) is recorded without a resolution, and said; one on the mirror's own path loses its tarball
+    /// and keeps the integrity the registry publishes; their edges stay, for importers to install them by version.
+    #[test]
+    fn a_graph_records_no_private_mirror_source() {
+        let root = std::env::temp_dir().join(format!("bitx-deps-graph-mirror-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("node_modules/.pnpm")).unwrap();
+        let lock = r#"lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      dep:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+  card:
+    dependencies:
+      dep:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+
+  dep@1.0.0:
+    resolution: {integrity: sha512-mirror, tarball: 'https://mirror.example.com/api/npm/repo/_external/owner-dep-master.tar.gz'}
+
+  sub@2.0.0:
+    resolution: {integrity: sha512-sub, tarball: 'https://mirror.example.com/api/npm/repo/sub/-/sub-2.0.0.tgz'}
+
+snapshots:
+
+  dep@1.0.0:
+    dependencies:
+      sub: 2.0.0
+
+  sub@2.0.0: {}
+"#;
+        std::fs::write(root.join("pnpm-lock.yaml"), lock).unwrap();
+        let mut g = InstalledGraph::load(&root).unwrap();
+        g.check_integrity_with(Box::new(|name, _| (name == "sub").then(|| "sha512-sub".to_string())));
+        let mut card = manifest("card", "1.0.0");
+        card.runtime = vec![("dep".into(), "^1.0.0".into())];
+        let c = g.composer(vec![card]);
+        let graph: Value = serde_json::from_slice(&c.graph("@acme/ui.card").unwrap()).unwrap();
+        assert_eq!(graph["packages"]["dep@1.0.0"], json!({}), "{graph}");
+        assert_eq!(graph["packages"]["sub@2.0.0"], json!({ "resolution": { "integrity": "sha512-sub" } }), "{graph}");
+        assert_eq!(edge(&graph, "dep@")["neighbours"], json!([{ "id": "sub@2.0.0", "optional": false }]));
+        assert!(!String::from_utf8(serde_json::to_vec(&graph).unwrap()).unwrap().contains("mirror.example.com"), "{graph}");
+        let unportable = g.unportable();
+        assert_eq!(unportable.len(), 1, "{unportable:?}");
+        assert!(unportable[0].starts_with("dep@1.0.0 (") && unportable[0].contains("_external"), "{unportable:?}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

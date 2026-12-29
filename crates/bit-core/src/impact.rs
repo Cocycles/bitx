@@ -542,12 +542,25 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     let before_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&tmp, &bitmap.entries));
     // the changed components as they were at base, as packages of the base tree (`<tree>/node_modules/<name>`): one
     // importing another resolves it there, not to the workspace's edited files
+    let mut copied: HashMap<String, std::path::PathBuf> = HashMap::new();
     for (name, dir) in &before_packages.dirs {
         let Some(e) = bitmap.entries.iter().find(|e| seed_ids.contains(&e.id()) && tmp.join(e.root_dir()) == *dir) else { continue };
         let to = tmp.join("node_modules").join(name);
         if copy_tree(dir, &to).is_ok() {
             let pj = read_package_json(dir);
             crate::api::before_package_json(&to, name, &crate::api::entry_file_at(dir, e.main_file(), &pj));
+            copied.insert(name.clone(), to);
+        }
+    }
+    // a package with node_modules of its own (pnpm's isolated layout): its base gets the same links, the changed
+    // packages' base versions in their place - else its imports don't resolve there, and its types read as `any`
+    if modules.is_dir() {
+        for (name, dir) in &before_packages.dirs {
+            let Some(own) = dir.strip_prefix(&tmp).ok().map(|rel| ws.root.join(rel).join("node_modules")).filter(|d| d.is_dir()) else { continue };
+            let others: HashMap<String, std::path::PathBuf> = copied.iter().filter(|(n, _)| *n != name).map(|(n, d)| (n.clone(), d.clone())).collect();
+            for to in std::iter::once(dir).chain(copied.get(name)) {
+                crate::api::mirror_node_modules(&own, &to.join("node_modules"), &others);
+            }
         }
     }
     let now_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&ws.root, &bitmap.entries));
@@ -563,6 +576,10 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
         if !now_dir.is_dir() {
             if before_dir.is_dir() {
                 let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_package_json(&before_dir)), &before_packages);
+                if let Some(why) = crate::api::unread_reason(&before) {
+                    partial.insert(id.to_string(), why);
+                    continue;
+                }
                 let empty = crate::api::PackageApi { id: id.to_string(), ..Default::default() };
                 let changes = crate::api::package_diff(&before, &empty);
                 if !changes.is_empty() {
@@ -575,8 +592,17 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
         if let Some(why) = crate::api::partial_reason(&now) {
             partial.insert(id.to_string(), why);
         }
+        // a reader stopped (a Python project's past its time limit): couldn't be compared - said, no changes
+        if let Some(why) = crate::api::unread_reason(&now) {
+            partial.insert(id.to_string(), why);
+            continue;
+        }
         let changes = if before_dir.is_dir() {
             let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_package_json(&before_dir)), &before_packages);
+            if let Some(why) = crate::api::unread_reason(&before) {
+                partial.insert(id.to_string(), why);
+                continue;
+            }
             if let Some(why) = crate::api::partial_reason(&before) {
                 partial.entry(id.to_string()).or_insert(why);
             }
@@ -772,6 +798,11 @@ pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> Re
         match impact_base(ws, &tag, Some(&pattern), true) {
             Ok(i) => {
                 for id in ids {
+                    // (its API not read on a side - its reader stopped: not compared, never "no change")
+                    if let Some(why) = i.types.as_ref().and_then(|t| t.partial.get(&id.to_string())).filter(|w| w.starts_with(crate::api_python::NOT_READ)) {
+                        out.insert(id, Err(format!("comparing with {tag}: {why}")));
+                        continue;
+                    }
                     let changes = i.api_changes.get(&id.to_string()).cloned().unwrap_or_default();
                     out.insert(id, Ok((tag.clone(), changes)));
                 }

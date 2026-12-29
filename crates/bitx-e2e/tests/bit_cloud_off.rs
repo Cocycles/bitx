@@ -69,6 +69,8 @@ fn proxy_env(port: u16) -> Vec<(String, String)> {
 #[test]
 fn everyday_commands_never_ask_bit_cloud_when_it_is_off() {
     let h = Helper::new();
+    // (the hosts bitx asks are watched: the real registries, not the suite's caching proxy)
+    h.real_registry();
     let (port, seen) = recording_proxy();
     let env = proxy_env(port);
     let log = h.root.join("home/.bitx/logs/bitx.log");
@@ -101,6 +103,8 @@ fn everyday_commands_never_ask_bit_cloud_when_it_is_off() {
 #[test]
 fn the_proxy_sees_a_bit_cloud_request_when_it_is_on() {
     let h = Helper::new();
+    // (the hosts bitx asks are watched: the real registries, not the suite's caching proxy)
+    h.real_registry();
     let (port, seen) = recording_proxy();
     h.write("comp1/index.js", "module.exports = 1;\n");
     let out = h.command("add comp1").env_remove("BITX_BIT_CLOUD").envs(proxy_env(port)).output().unwrap();
@@ -114,6 +118,8 @@ fn the_proxy_sees_a_bit_cloud_request_when_it_is_on() {
 #[test]
 fn a_registry_route_to_bit_cloud_is_refused_when_it_is_off() {
     let h = Helper::new();
+    // (the hosts bitx asks are watched: the real registries, not the suite's caching proxy)
+    h.real_registry();
     let (port, seen) = recording_proxy();
     h.write(".npmrc", "@teambit:registry=https://node-registry.bit.cloud/\n");
     h.write("comp1/index.js", "const x = require('@teambit/legacy-bit-id');\nmodule.exports = x;\n");
@@ -131,6 +137,8 @@ fn a_registry_route_to_bit_cloud_is_refused_when_it_is_off() {
 #[test]
 fn a_company_registry_bit_is_set_to_isnt_refused_when_bit_cloud_is_off() {
     let h = Helper::new();
+    // (the hosts bitx asks are watched: the real registries, not the suite's caching proxy)
+    h.real_registry();
     let (port, seen) = recording_proxy();
     h.bit("config set registry https://npm.corp.example.test");
     h.write(".npmrc", "registry=https://npm.corp.example.test/\n");
@@ -151,6 +159,8 @@ fn a_company_registry_bit_is_set_to_isnt_refused_when_bit_cloud_is_off() {
 #[test]
 fn bits_registry_set_to_a_company_host_stays_the_default_when_bit_cloud_is_off() {
     let h = Helper::new();
+    // (the hosts bitx asks are watched: the real registries, not the suite's caching proxy)
+    h.real_registry();
     let (port, seen) = recording_proxy();
     h.bit("config set registry https://npm.corp.example.test");
     h.write("comp1/index.js", "module.exports = require('is-positive');\n");

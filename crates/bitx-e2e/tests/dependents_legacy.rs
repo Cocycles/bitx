@@ -1,7 +1,7 @@
 //! `bit dependents <id>` (legacy scopes/dependencies/dependencies/dependents-cmd.ts and dependents.ts). Legacy has no
 //! e2e spec for the command, so these cases assert the behaviour its source defines:
-//! - a new component (no scope in .bitmap, i.e. never exported) throws "<id> is a new component, there is no data
-//!   about it in the scope";
+//! - a new component (no scope in .bitmap, i.e. never exported): legacy throws "<id> is a new component, there is no
+//!   data about it in the scope"; bitx answers from the workspace graph (a local-first agent's new components);
 //! - the dependents come from two graphs: the scope's (every tag's recorded dependencies) and the workspace's (a
 //!   workspace component's current dependencies), each `{ id, depth, parent, dependencyType }`, by depth;
 //! - nothing depends on it: "no dependents found for <id>." and the cat-component hint.
@@ -40,13 +40,21 @@ fn chain_rows() -> Vec<(String, u64, String, String)> {
     ]
 }
 
-/// dependents of a new component: legacy throwForNewComponent.
+/// dependents of a new component (legacy throwForNewComponent refused it): the workspace components that use it,
+/// from the workspace graph - nothing in the scope's.
 #[test]
-fn a_new_component_has_no_data_in_the_scope() {
+fn a_new_component_s_dependents_come_from_the_workspace() {
     let h = Helper::with_remote(R);
     h.populate_in(R, 2);
-    let out = h.fails("dependents comp2");
-    assert!(out.contains("comp2 is a new component, there is no data about it in the scope"), "{out}");
+    let v = h.json("dependents comp2");
+    assert_eq!(v["id"], format!("{R}/comp2"), "{v}");
+    assert_eq!(rows(&v["workspaceDependents"]), vec![(format!("{R}/comp1"), 1, format!("{R}/comp2"), "prod".to_string())], "{v}");
+    assert_eq!(v["scopeDependents"], json!([]), "{v}");
+    let out = h.bit("dependents comp2");
+    assert!(out.contains("Dependents originated from workspace") && out.contains(&format!("{R}/comp1")), "{out}");
+    // nothing uses comp1
+    let out = h.bit("dependents comp1");
+    assert!(out.contains(&format!("no dependents found for {R}/comp1: no workspace component uses it")), "{out}");
 }
 
 /// dependents of an exported component: the direct and the indirect dependents, from both graphs, by depth.

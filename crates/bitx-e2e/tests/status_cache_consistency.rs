@@ -19,7 +19,7 @@ const UTIL: &str = "export function helper(a: string): string { return a; }\n";
 
 /// The command's stdout and whether it succeeded.
 fn out(h: &Helper, line: &str, env: &[(&str, &str)]) -> (bool, String) {
-    let o = h.command(line).envs(env.iter().copied()).output().unwrap();
+    let o = h.command_with(line, env).output().unwrap();
     (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string())
 }
 

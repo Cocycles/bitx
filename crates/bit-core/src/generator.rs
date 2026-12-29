@@ -146,6 +146,14 @@ fn run_host_once(mut job: Value, bit_runtime: Option<PathBuf>) -> Result<Value> 
         job["bitRuntime"] = json!(nm.parent().unwrap_or(nm));
     }
     let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("node wasn't found: templates are the envs' JavaScript and need Node.js"))?;
+    crate::progress::log_file(&format!("generator host: {} (sources: {})", job["mode"].as_str().unwrap_or_default(), job["sources"]));
+    // (each start of the host, a line in `BITX_GENERATOR_HOST_SPAWNS`'s file: how the tests tell a cached list)
+    if let Some(log) = std::env::var_os("BITX_GENERATOR_HOST_SPAWNS").filter(|v| !v.is_empty()) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = writeln!(f, "{}", job["mode"].as_str().unwrap_or_default());
+        }
+    }
     let script = std::env::temp_dir().join(format!("bitx-generator-{}.cjs", std::process::id()));
     std::fs::write(&script, HOST)?;
     let mut cmd = crate::env_host::node_command(node);
@@ -229,22 +237,50 @@ pub fn templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<Tem
 }
 
 fn js_templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<TemplateInfo>> {
-    let runtime = crate::ui::runtime::generators()?;
     let Some(ws) = ws else {
         // (legacy lists every starter here, `--aspect` or not: outside a workspace it has no host to load an env's)
-        let v = run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core-starters" }] }))?;
+        let v = list_cached(None, json!([{ "kind": "core-starters" }]))?;
         return Ok(infos(&v));
     };
     let from_envs = sources(ws)?;
     if !from_envs.is_empty() {
-        let found = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": from_envs }))?);
+        let found = infos(&list_cached(Some(ws), Value::Array(from_envs))?);
         let found: Vec<TemplateInfo> = found.into_iter().filter(|t| aspect.is_none_or(|a| aspect_matches(&t.aspect_id, a))).collect();
         if !found.is_empty() {
             return Ok(found);
         }
     }
-    let core = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core" }] }))?);
+    let core = infos(&list_cached(Some(ws), json!([{ "kind": "core" }]))?);
     Ok(core.into_iter().filter(|t| aspect.is_none_or(|a| aspect_matches(&t.aspect_id, a))).collect())
+}
+
+/// The host's template list from `sources` (unfiltered: `--aspect` is applied to it after), kept across runs - a
+/// repeat `templates` reads it without starting Node (see generator_cache for what the key covers). A miss, or
+/// `BITX_NO_TEMPLATES_CACHE=1`, runs the host as before; only a list with templates is kept.
+fn list_cached(ws: Option<&Workspace>, sources: Value) -> Result<Value> {
+    use crate::generator_cache as cache;
+    let host = |sources: Value| -> Result<Value> { run_host(json!({ "mode": "list", "runtime": crate::ui::runtime::generators()?, "sources": sources })) };
+    if cache::disabled() {
+        return host(sources);
+    }
+    let root = ws.map(|w| w.root.as_path());
+    let envs: Vec<String> = match root {
+        Some(r) => sources.as_array().into_iter().flatten().filter_map(|s| s["envMain"].as_str()).map(|m| cache::env_stamp(r, std::path::Path::new(m))).collect(),
+        None => Vec::new(),
+    };
+    let generator_config = ws.and_then(|w| w.config().ok().flatten()).map(|c| c["teambit.generator/generator"].clone()).unwrap_or(Value::Null);
+    let install = root.map(cache::install_stamp).unwrap_or_default();
+    let runtime = format!("{}|bit-{}", crate::ui::runtime::generators_project(), crate::install::bit_runtime_version());
+    let bitx = cache::bitx_identity(&format!("{HOST}\0{WORKSPACE_TEMPLATE}"));
+    let key = cache::key(&bitx, &runtime, &json!({ "mode": "list", "sources": sources }), &envs, &generator_config, &install, root);
+    let dir = cache::dir(root);
+    if let Some(v) = cache::read(&dir, &key) {
+        crate::progress::log_file(&format!("templates: the list from the cache ({})", dir.join(format!("templates-{key}.json")).display()));
+        return Ok(v);
+    }
+    let v = host(sources)?;
+    cache::write(&dir, &key, &v);
+    Ok(v)
 }
 
 /// legacy findTemplateByAspectIdAndName: a template's aspect (an env's id, listed without its version) is the one asked
@@ -549,13 +585,7 @@ fn create_core(ws: &Workspace, t: &crate::core_templates::CoreTemplate, names: &
         bail!("a {} component's env is {env}: --env doesn't apply to it", t.toolchain.language());
     }
     // the workspace takes the language (Python and Java are opt-in: `languages` in workspace.jsonc)
-    if !crate::toolchain::enabled(&ws.root, t.toolchain) {
-        let file = ws.root.join(crate::workspace::WORKSPACE_JSONC);
-        let src = std::fs::read_to_string(&file)?;
-        let mut langs = crate::toolchain::languages(&ws.root).unwrap_or_default();
-        langs.push(t.toolchain.name().to_string());
-        std::fs::write(&file, crate::workspace::jsonc::set_value(&src, &["teambit.workspace/workspace", "languages"], &json!(langs))?)?;
-    }
+    crate::toolchain::enable(&ws.root, t.toolchain)?;
     let mut created = Vec::new();
     for raw in names {
         let (scope, name) = split_scope(raw);

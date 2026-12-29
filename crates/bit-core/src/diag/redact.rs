@@ -394,6 +394,20 @@ fn ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
+/// Whether `s[start..end]`, a secret-named word before `sep`, is a setting's name rather than a word of a name or a
+/// path: not the end of a component id or a path (`acme.ui/password-input: …`), and before a `:` (prose's
+/// separator too) its last part a secret's name (`proxy.password: …`, `x-api-key: …` - not `password-input: …`).
+fn setting_name(s: &str, start: usize, end: usize, sep: u8) -> bool {
+    if start > 0 && matches!(s.as_bytes()[start - 1], b'/' | b'@' | b'\\') {
+        return false;
+    }
+    if sep != b':' {
+        return true;
+    }
+    let last = s[start..end].rsplit(['-', '.']).next().unwrap_or("");
+    secret_key(last) || last.eq_ignore_ascii_case("key")
+}
+
 /// `<secret-named key>=<value>` and `<secret-named key>: <value>` (quoted or not, in JSON too) → the value masked.
 fn key_values(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -421,7 +435,7 @@ fn key_values(s: &str) -> String {
         while j > 0 && ident(bytes[j - 1]) {
             j -= 1;
         }
-        if j == key_end || !secret_key(&s[j..key_end]) {
+        if j == key_end || !secret_key(&s[j..key_end]) || !setting_name(s, j, key_end, b) {
             i += 1;
             continue;
         }
@@ -543,6 +557,18 @@ mod tests {
         // prose stays
         assert_eq!(text("uses Basic auth"), "uses Basic auth");
         assert_eq!(text("error: the author: ran"), "error: the author: ran");
+    }
+
+    /// a component or a path whose name has a secret's word in it isn't a setting: what follows it stays
+    #[test]
+    fn a_component_named_for_a_secret_isnt_a_setting() {
+        assert_eq!(text("acme.ui/password-input: the compile isn't cached"), "acme.ui/password-input: the compile isn't cached");
+        assert_eq!(text("password-input: the compile isn't cached"), "password-input: the compile isn't cached");
+        assert_eq!(text("src/token: 3 files"), "src/token: 3 files");
+        assert_eq!(text("proxy.password: hunter2"), "proxy.password: ***");
+        assert_eq!(text("x-api-key: abcdef"), "x-api-key: ***");
+        assert_eq!(text("GITHUB_TOKEN: abcdef"), "GITHUB_TOKEN: ***");
+        assert_eq!(text("password-input=hunter2"), "password-input=***");
     }
 
     #[test]

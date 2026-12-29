@@ -310,7 +310,10 @@ pub(super) fn env_roots_intact(ws: &Workspace, comps: &[WsComponent], status: &S
 /// components using it. No injected copies, no per-root peers (that's `--legacy-roots`), so it costs a few links per
 /// env. Nothing is removed: roots another install wrote stay, and an entry already there that isn't a link (an injected
 /// copy) is left as it is. Returns how many env roots there are.
-pub(super) fn link_env_roots(l: &Layout, base: &Path) -> Result<usize> {
+/// `env_peers`: each env's peers at their env.jsonc `version`, by the env's package (name, version) - linked in its root
+/// too, at the planned version that range allows (the root's when it does), as legacy's env root installs them
+/// (`_getEnvDependencies`): the env loads with its own react 18 beside a workspace root's 19.
+pub(super) fn link_env_roots(l: &Layout, base: &Path, env_peers: &HashMap<(String, String), Vec<(String, String)>>) -> Result<usize> {
     let graph_of: HashMap<&ComponentId, &Value> = l.graphs.iter().map(|(id, g)| (id, g)).collect();
     let pnpm = l.nm.join(".pnpm");
     let is_copy = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink());
@@ -330,6 +333,27 @@ pub(super) fn link_env_roots(l: &Layout, base: &Path) -> Result<usize> {
             if !is_copy(&rnm.join(&c.package_name)) {
                 symlink_relative(&l.nm.join(&c.package_name), &rnm.join(&c.package_name))?;
             }
+        }
+        for (name, raw) in env_peers.get(&(pkg.clone(), ver.clone())).into_iter().flatten() {
+            let Some(r) = range::Range::parse(raw) else { continue };
+            let version = |n: &str| parse_node_id(peers::split_node_id(n).0).filter(|(n2, _)| n2 == name).and_then(|(_, v)| crate::semver::Semver::parse(&v));
+            let at_root = l.root_choice.get(name.as_str()).filter(|n| version(n).is_some_and(|v| r.satisfies(&v))).map(|n| n.to_string());
+            // (hoisted: one copy per name, the root's)
+            let node = if l.hoisted {
+                at_root
+            } else {
+                at_root.or_else(|| {
+                    l.nodes
+                        .iter()
+                        .filter(|n| !l.foreign.contains(peers::split_node_id(n).0))
+                        .filter_map(|n| version(n).filter(|v| r.satisfies(v)).map(|v| (v, n)))
+                        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.len().cmp(&a.1.len())))
+                        .map(|(_, n)| n.clone())
+                })
+            };
+            let (Some(node), false) = (node, is_copy(&rnm.join(name))) else { continue };
+            let target = if l.hoisted { l.nm.join(name) } else { pnpm.join(node_dir(&node)).join("node_modules").join(name) };
+            symlink_relative(&target, &rnm.join(name))?;
         }
         made += 1;
     }

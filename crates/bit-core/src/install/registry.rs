@@ -100,11 +100,24 @@ pub struct Registries {
     /// instead: a lockfile's record of where it is is rewritten (see `Registries::tarball_moved`)
     moved: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `name@version` → the URL recorded on another host that couldn't serve its tarball, the registry's standing in
-    /// (see `Downloader::fetch_into_store`): only the recorded integrity is accepted from the registry
-    stood_in: std::sync::Mutex<HashMap<String, String>>,
+    /// (see `Downloader::fetch_into_store`), and how that host failed: only the recorded integrity is accepted from the
+    /// registry
+    stood_in: std::sync::Mutex<HashMap<String, (String, String)>>,
+    /// `name@version`s this install takes from another machine's stored dependency graph, not from the workspace's own
+    /// lock (see [`Registries::mark_seeded`])
+    seeded: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// seeded `name@version`s whose recorded tarball couldn't be fetched and that the registry serves other bytes for:
+    /// resolved again by the install (`name@version` → why), never installed against the recorded pin
+    reresolve: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// `name@version` → the tarball pin bit.lock (or a dependency graph) recorded that this install replaced with the
     /// registry's, and why: reported, so a dropped pin is reviewed in bit.lock's diff, never silent
     pins_dropped: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// each package's tarball fetch this install made (see `Downloader::fetch_into_store`): shared by the install's
+    /// passes, so a package is fetched once - not again by the next step that wants it
+    fetched: FetchedTarballs,
+    /// each packument this install fetched, by URL and accept header (see [`Packuments`]): shared by its resolve
+    /// passes, the metadata a trimmed copy has to be read whole again for, and the integrity and tarball lookups
+    packuments: Packuments,
     /// an install bitx runs for itself in ~/.bitx/runtime (Bit's runtime): its messages don't suggest the workspace's
     /// remedies
     bitx_tool: bool,
@@ -206,7 +219,11 @@ impl Registries {
             tarballs: Default::default(),
             moved: Default::default(),
             stood_in: Default::default(),
+            seeded: Default::default(),
+            reresolve: Default::default(),
             pins_dropped: Default::default(),
+            fetched: current_install_fetches(),
+            packuments: current_install_packuments(),
             bitx_tool: super::is_bitx_tool_install(workspace_root),
         }
     }
@@ -239,6 +256,11 @@ impl Registries {
         let mut s: Vec<String> = self.scoped.keys().cloned().collect();
         s.sort();
         s
+    }
+
+    /// The packuments this install fetched ([`Packuments`]).
+    pub fn packuments(&self) -> &Packuments {
+        &self.packuments
     }
 
     /// npm's configuration as read for this install.
@@ -392,6 +414,7 @@ impl Registries {
     /// `{registry}/{name}/-/{unscoped-name}-{version}.tgz`
     pub fn tarball_url(&self, name: &str, version: &str) -> String {
         let unscoped = name.rsplit('/').next().unwrap_or(name);
+        let version = super::package_version(version);
         format!("{}/{name}/-/{unscoped}-{version}.tgz", self.registry_for(name))
     }
 
@@ -421,6 +444,19 @@ impl Registries {
     /// The tarball pins this install replaced with the registry's (`name@version: <pin> (<why>)`), sorted.
     pub fn pins_dropped(&self) -> Vec<String> {
         self.pins_dropped.lock().unwrap().iter().map(|(k, v)| format!("{k}: {v}")).collect()
+    }
+
+    /// The `name@version`s this install takes from another machine's stored dependency graph alone (nothing of the
+    /// workspace's own - bit.lock, pnpm-lock.yaml - records them): one whose recorded tarball can't be fetched and that
+    /// the registry serves other bytes for is resolved again (see [`Registries::reresolve`]), where one from the
+    /// workspace's own lock fails.
+    pub fn mark_seeded(&self, keys: impl IntoIterator<Item = String>) {
+        self.seeded.lock().unwrap().extend(keys);
+    }
+
+    /// The seeded `name@version`s to resolve again from the registry, each with why.
+    pub fn reresolve(&self) -> std::collections::BTreeMap<String, String> {
+        self.reresolve.lock().unwrap().clone()
     }
 
     /// `name@version`'s integrity came from the registry (none was recorded with its pin): a tarball pinned on another
@@ -569,6 +605,257 @@ pub fn stalled_after(in_flight: usize) -> u32 {
 /// How long a host that answered earlier must have answered nothing before it can be cut off.
 pub const HOST_STALLED_FOR: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// What an install's tarball fetches came to, by `name@version integrity`: the aspects' planning, the planned
+/// packages' download before the plan reads them and the install's own download each want a package, and a package
+/// another step fetched (or failed to) isn't fetched again - a private package the registry answers 404 for was asked
+/// three times, each with its retries. A failure below HTTP isn't kept (no answer this time: the install's slower
+/// pass tries those again), nor a success whose package left the store.
+#[derive(Clone, Default)]
+pub struct FetchedTarballs(std::sync::Arc<std::sync::Mutex<HashMap<String, Fetched>>>);
+
+#[derive(Clone)]
+struct Fetched {
+    /// fetched accepting the registry's published integrity (`--accept-registry-integrity`)
+    accept_published: bool,
+    /// a failure: its message, and what a [`Decided`] failure settled about it (not found or not), kept as it was
+    result: std::result::Result<(usize, Option<String>), (String, Option<bool>)>,
+}
+
+impl FetchedTarballs {
+    /// The fetch of `key` this install already made, as it came - unless it can come out otherwise now: a success whose
+    /// package is gone from the store, or an integrity failure without accepting the registry's integrity, asked now
+    /// accepting it.
+    fn replay(&self, key: &str, store: &Store, accept_published: bool) -> Option<Result<(usize, Option<String>)>> {
+        let f = self.0.lock().unwrap().get(key).cloned()?;
+        match f.result {
+            // (a success that accepted the registry's integrity isn't one for a fetch that doesn't: that fetch fails
+            // as it would have, and `--accept-registry-integrity` decides it)
+            Ok((_, Some(_))) if !accept_published && f.accept_published => None,
+            Ok((n, published)) => {
+                let stored = published.clone().unwrap_or_else(|| key.rsplit(' ').next().unwrap_or_default().to_string());
+                store.has(&stored).then_some(Ok((n, published)))
+            }
+            Err((e, _)) if accept_published && !f.accept_published && e.contains("integrity check failed") => None,
+            // (what a [`Decided`] failure settled stays settled: a private package bit.cloud answers 400 for, its
+            // metadata 404, is left out by every step that asks - not failed by the second for its first status)
+            Err((e, Some(true))) => Some(Err(Decided::not_found(e))),
+            Err((e, Some(false))) => Some(Err(Decided::failure(e))),
+            Err((e, None)) => Some(Err(anyhow!(e))),
+        }
+    }
+
+    fn record(&self, key: String, accept_published: bool, r: &Result<(usize, Option<String>)>) {
+        let result = match r {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if connection_level(&msg) || e.chain().any(|c| c.is::<Unsettled>()) {
+                    return;
+                }
+                Err((msg, e.chain().find_map(|c| c.downcast_ref::<Decided>()).map(|d| d.not_found)))
+            }
+        };
+        self.0.lock().unwrap().insert(key, Fetched { accept_published, result });
+    }
+}
+
+thread_local! {
+    /// The fetches of the install running on this thread (see [`install_fetches`]).
+    static INSTALL_FETCHES: std::cell::RefCell<Option<FetchedTarballs>> = const { std::cell::RefCell::new(None) };
+    /// The packuments of the install running on this thread (see [`install_fetches`]).
+    static INSTALL_PACKUMENTS: std::cell::RefCell<Option<Packuments>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One install's tarball fetches and packuments, shared by every `Registries` loaded on this thread until the guard
+/// drops: an install's passes each load their own.
+pub fn install_fetches() -> InstallFetchesGuard {
+    let previous = INSTALL_FETCHES.with(|c| c.borrow().clone());
+    INSTALL_FETCHES.with(|c| *c.borrow_mut() = Some(previous.clone().unwrap_or_default()));
+    let previous_packuments = INSTALL_PACKUMENTS.with(|c| c.borrow().clone());
+    INSTALL_PACKUMENTS.with(|c| *c.borrow_mut() = Some(previous_packuments.clone().unwrap_or_default()));
+    InstallFetchesGuard(previous, previous_packuments)
+}
+
+/// Ends what [`install_fetches`] began (an install inside another's keeps the outer one's).
+pub struct InstallFetchesGuard(Option<FetchedTarballs>, Option<Packuments>);
+
+impl Drop for InstallFetchesGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        INSTALL_FETCHES.with(|c| *c.borrow_mut() = previous);
+        let previous = self.1.take();
+        INSTALL_PACKUMENTS.with(|c| *c.borrow_mut() = previous);
+    }
+}
+
+fn current_install_fetches() -> FetchedTarballs {
+    INSTALL_FETCHES.with(|c| c.borrow().clone()).unwrap_or_default()
+}
+
+fn current_install_packuments() -> Packuments {
+    INSTALL_PACKUMENTS.with(|c| c.borrow().clone()).unwrap_or_default()
+}
+
+/// The packuments an install fetched, by URL and accept header: each comes from the registry once per install - not
+/// again by its next resolve pass, nor when metadata trimmed to the versions one level asked for has to be read whole
+/// for a later range (ansi-styles ^4, then ^3), nor by the integrity and tarball lookups. A request for one being
+/// fetched waits for it (single flight).
+///
+/// The documents (the slim form an install reads: `SlimPackument`) are kept on disk, not in memory - one file each in
+/// a directory of the install's own under the system's temp directory, removed when the install ends: whole documents
+/// held for thousands of packages took a cold install to 9.6 GB, and each resolve pass keeps only its trimmed copy.
+/// A failure is kept only when it's the registry's answer for good ([`definitive`]: not found, not allowed); no answer,
+/// a rate limit or a server error is asked again by the next lookup, as [`FetchedTarballs`] does.
+#[derive(Clone, Default)]
+pub struct Packuments(std::sync::Arc<PackumentsInner>);
+
+#[derive(Default)]
+struct PackumentsInner {
+    entries: std::sync::Mutex<HashMap<String, Packument>>,
+    done: std::sync::Condvar,
+    /// the directory the documents are written to (made on first use)
+    dir: std::sync::OnceLock<Option<PathBuf>>,
+    written: std::sync::atomic::AtomicUsize,
+}
+
+enum Packument {
+    /// being fetched: wait for it
+    InFlight,
+    /// the slim document, as JSON
+    OnDisk(PathBuf),
+    /// the registry's answer for good: the error's text
+    Failed(String),
+}
+
+impl Drop for PackumentsInner {
+    fn drop(&mut self) {
+        if let Some(Some(dir)) = self.dir.get() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Takes a key's in-flight mark away if its fetch never recorded an outcome (a panic): the waiters fetch themselves.
+struct InFlight<'a>(&'a PackumentsInner, &'a str, bool);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if !self.2 {
+            let mut m = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(m.get(self.1), Some(Packument::InFlight)) {
+                m.remove(self.1);
+            }
+            self.0.done.notify_all();
+        }
+    }
+}
+
+impl Packuments {
+    /// The packument `key` (URL and accept header) as this install fetched it, else `fetch`ed now and kept; and whether
+    /// it was kept already.
+    pub fn get_or_fetch(&self, key: &str, fetch: impl FnOnce() -> Result<serde_json::Value>) -> (Result<serde_json::Value>, bool) {
+        let inner = &*self.0;
+        {
+            let mut m = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match m.get(key) {
+                    Some(Packument::InFlight) => m = inner.done.wait(m).unwrap_or_else(|e| e.into_inner()),
+                    Some(Packument::Failed(e)) => return (Err(anyhow!("{e}")), true),
+                    Some(Packument::OnDisk(path)) => {
+                        let path = path.clone();
+                        drop(m);
+                        match read_packument(&path) {
+                            Ok(v) => return (Ok(v), true),
+                            // (its file gone - a temp directory cleaned under the install: fetched again)
+                            Err(_) => {
+                                m = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+                                if matches!(m.get(key), Some(Packument::OnDisk(p)) if *p == path) {
+                                    m.remove(key);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        m.insert(key.to_string(), Packument::InFlight);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut flight = InFlight(inner, key, false);
+        let r = fetch();
+        let kept = match &r {
+            Ok(v) => self.write(v).map(Packument::OnDisk),
+            Err(e) => Some(format!("{e:#}")).filter(|m| definitive(m)).map(Packument::Failed),
+        };
+        let mut m = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match kept {
+            Some(p) => m.insert(key.to_string(), p),
+            None => m.remove(key),
+        };
+        flight.2 = true;
+        drop(m);
+        inner.done.notify_all();
+        (r, false)
+    }
+
+    /// Forget `key`: the next lookup fetches it again (a document kept from before a version was published).
+    pub fn forget(&self, key: &str) {
+        let mut m = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Packument::OnDisk(p)) = m.get(key) {
+            let _ = fs::remove_file(p);
+        }
+        if !matches!(m.get(key), Some(Packument::InFlight)) {
+            m.remove(key);
+        }
+    }
+
+    /// `doc` written to the install's directory (None: it couldn't be - not kept then)
+    fn write(&self, doc: &serde_json::Value) -> Option<PathBuf> {
+        let inner = &*self.0;
+        let dir = inner
+            .dir
+            .get_or_init(|| {
+                sweep_packument_dirs(&std::env::temp_dir());
+                let d = std::env::temp_dir().join(format!("bitx-packuments-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+                fs::create_dir_all(&d).ok().map(|_| d)
+            })
+            .as_ref()?;
+        let path = dir.join(format!("{}.json", inner.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let file = fs::File::create(&path).ok()?;
+        let mut w = std::io::BufWriter::new(file);
+        if serde_json::to_writer(&mut w, doc).is_err() || std::io::Write::flush(&mut w).is_err() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(path)
+    }
+
+    /// How many packuments are kept (tests)
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.entries.lock().unwrap().values().filter(|p| !matches!(p, Packument::InFlight)).count()
+    }
+}
+
+/// Removes what an install that didn't end (Ctrl-C, killed, out of memory: its [`Packuments`] never dropped) left in
+/// `tmp`: each `bitx-packuments-<pid>-<id>` whose process is gone.
+fn sweep_packument_dirs(tmp: &Path) {
+    let Ok(entries) = fs::read_dir(tmp) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("bitx-packuments-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        // (a pid that isn't one - 0, past i32 - is left: kill(2) would read it as a process group)
+        if pid > 0 && pid <= i32::MAX as u32 && pid != std::process::id() && !super::process_alive(pid) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+fn read_packument(path: &Path) -> Result<serde_json::Value> {
+    Ok(serde_json::from_reader(std::io::BufReader::new(fs::File::open(path)?))?)
+}
+
 /// Whether a request's failure happened below HTTP: no connection, a connection cut or refused, no answer in time,
 /// a TLS handshake that failed - what a network that blocks a host gives (not a status the registry answered with,
 /// nor an integrity mismatch).
@@ -580,6 +867,30 @@ pub fn connection_level(err: &str) -> bool {
     ["os error", "io:", "io error", "connection", "timed out", "timeout", "no complete response", "broke off", "reset", "refused", "broken pipe", "unexpected eof", "dns", "lookup", "tls", "certificate", "not attempted", "network"]
         .iter()
         .any(|m| e.contains(m))
+}
+
+/// Whether reading a response's body failed for its connection: closed before the body's length came, reset or
+/// aborted, stalled past a timeout - not a body over the size limit, nor one that isn't JSON.
+fn body_cut(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(kind, UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut)
+}
+
+/// A JSON body cut off part-way ([`body_cut`]): "broke off", which [`transient`] tries again and [`connection_level`]
+/// counts as no answer - as a tarball's download that broke off is. (ureq says "Peer disconnected" for a connection
+/// closed or reset before the body's length came, which neither recognized: a packument cut once failed the install.)
+fn broke_off(url: &str, e: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow!("{url}: the response broke off: {e}")
+}
+
+/// A JSON response's body (at most 256 MB), a cut one "broke off" ([`broke_off`]).
+fn json_body(resp: &mut ureq::http::Response<ureq::Body>, url: &str) -> Result<serde_json::Value> {
+    resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json().map_err(|e| match e {
+        ureq::Error::Io(io) if body_cut(io.kind()) => broke_off(url, &io),
+        // a body without a Content-Length (chunked) is parsed as it streams: a cut there is the parser's I/O error
+        ureq::Error::Json(j) if j.io_error_kind().is_some_and(body_cut) => broke_off(url, &j),
+        e => anyhow!(e),
+    })
 }
 
 /// Whether a request's failure is its host's name not resolving (no DNS record, no DNS server answering) - the
@@ -632,6 +943,84 @@ pub fn definitive(err: &str) -> bool {
     }
 }
 
+/// A package fetch's failure whose not-found question was settled where it was put together, from the status of the
+/// request that decides it - not from the first status its text quotes. The registry's answer that the package isn't
+/// there though not a 404 for the request itself (bit.cloud's 400 for the tarball of a private package the token can't
+/// read, its metadata answered 404; the registry standing in for a pinned host answering 404 or 410); or a failure
+/// joining several requests' answers, decided by the one that counts (the alternate tarball's, not the first URL's 404).
+#[derive(Debug)]
+pub struct Decided {
+    message: String,
+    not_found: bool,
+}
+
+impl Decided {
+    /// The registry's answer that the package isn't there: left out of the install and listed ([`not_found`]).
+    pub fn not_found(message: String) -> anyhow::Error {
+        anyhow::Error::new(Decided { message, not_found: true })
+    }
+
+    /// A failure that isn't the package not being there, whatever statuses its text quotes: it fails the install.
+    pub fn failure(message: String) -> anyhow::Error {
+        anyhow::Error::new(Decided { message, not_found: false })
+    }
+}
+
+impl std::fmt::Display for Decided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Decided {}
+
+/// A fetch's failure that isn't settled for the install: the tarball's failure when its metadata didn't answer. Reported
+/// as it is (the same text), but not kept for the install's later steps ([`FetchedTarballs`]).
+#[derive(Debug)]
+struct Unsettled(String);
+
+impl std::fmt::Display for Unsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsettled {}
+
+/// Whether a package's fetch failed with the registry saying it isn't there: what a [`Decided`] failure says, else the
+/// request's HTTP status 404 - not a mismatched integrity (whose fallback lookups may answer 404 too: that one stays an
+/// error, `--accept-registry-integrity` decides it), nor another status, nor no answer.
+pub fn not_found(e: &anyhow::Error) -> bool {
+    if let Some(d) = e.chain().find_map(|c| c.downcast_ref::<Decided>()) {
+        return d.not_found;
+    }
+    let msg = format!("{e:#}");
+    !msg.contains("integrity check failed") && http_status(&msg) == Some(404)
+}
+
+/// Whether a request's failure is bit.cloud's registry answering HTTP 400 for a tarball - a private package the token
+/// can't read when its metadata answers 404 too (`Downloader::get_bytes` asks before it retries one).
+fn bit_registry_tarball_400(err: &str) -> bool {
+    let Some((head, _)) = err.split_once(" responded with HTTP ") else { return false };
+    let url = head.rsplit(char::is_whitespace).next().unwrap_or(head);
+    http_status(err) == Some(400) && on_bit_registry(url) && url.contains("/-/")
+}
+
+/// The packument URL of a tarball on `registry` (`{registry}/@scope/name/-/name-1.0.0.tgz` → `{registry}/@scope%2Fname`).
+fn packument_of_tarball(registry: &str, url: &str) -> Option<String> {
+    let rest = url.strip_prefix(registry.trim_end_matches('/'))?.strip_prefix('/')?;
+    let (name, _) = rest.split_once("/-/")?;
+    (!name.is_empty()).then(|| format!("{}/{}", registry.trim_end_matches('/'), name.replacen('/', "%2F", 1)))
+}
+
+/// Whether a tarball's failure (`err`, for `url`) is bit.cloud's registry saying the package is private and not for
+/// this install: HTTP 400 for the tarball, on bit.cloud's registry, with the package's metadata answered 404 (`meta`,
+/// what bit.cloud answers for metadata the token can't read - or no package at all). Not another registry's 400, nor
+/// a 400 for a package whose metadata comes (or fails otherwise).
+pub fn private_on_bit_registry(url: &str, err: &str, meta: &str) -> bool {
+    on_bit_registry(url) && http_status(err) == Some(400) && http_status(meta) == Some(404)
+}
+
 /// The wait before retry `attempt` (1 = the first retry) of a request that failed with `err`: doubling from half a
 /// second (a rate limit from two seconds), with up to half of it again at random so concurrent requests don't retry in
 /// step, never past 30 s - or the registry's own `Retry-After` when it sent one (at most 60 s).
@@ -659,6 +1048,12 @@ fn not_logged_in_hint() -> String {
     format!("not logged in to bit.cloud: its private packages answer 404 - run \"{BIT} login\", or set BIT_CLOUD_TOKEN")
 }
 
+/// Whether `url` is bit.cloud's own registry: node-registry.bit.cloud, or its loopback stand-in
+/// (`BITX_BIT_REGISTRY_URL`) - not a company registry Bit's `registry` setting names.
+pub fn is_bit_cloud_registry(url: &str) -> bool {
+    std::iter::once(BIT_REGISTRY.to_string()).chain(url_override("BITX_BIT_REGISTRY_URL")).any(|b| super::npm_config::under(url, &b))
+}
+
 /// Whether `url` is on bit.cloud's registry (node-registry.bit.cloud, or the configured bit registry).
 fn on_bit_registry(url: &str) -> bool {
     [bit_registry(), BIT_REGISTRY.to_string()].iter().any(|b| url.strip_prefix(b.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
@@ -679,7 +1074,13 @@ fn hint_once(e: anyhow::Error) -> anyhow::Error {
     if msg.matches(hint.as_str()).count() < 2 {
         return e;
     }
-    anyhow!("{}{hint}", msg.replace(hint.as_str(), ""))
+    let message = format!("{}{hint}", msg.replace(hint.as_str(), ""));
+    // (what a [`Decided`] failure settled stays settled)
+    match e.chain().find_map(|c| c.downcast_ref::<Decided>()) {
+        Some(d) if d.not_found => Decided::not_found(message),
+        Some(_) => Decided::failure(message),
+        None => anyhow!(message),
+    }
 }
 
 /// One message for an install whose failures are (nearly) all connections to one host that failed below HTTP - a
@@ -827,11 +1228,18 @@ impl Downloader {
         integrity: &str,
         accept_published: bool,
     ) -> Result<(usize, Option<String>)> {
-        // a tarball's URL, a git repository's commit (see `remote`)
-        if super::remote::is_remote_version(version) {
-            return self.fetch_remote(regs, store, version, integrity).map(|n| (n, None)).with_context(|| format!("fetching {name}@{version}"));
+        let key = format!("{name}@{version} {integrity}");
+        if let Some(r) = regs.fetched.replay(&key, store, accept_published) {
+            return r;
         }
-        self.fetch_into_store_from_any(regs, store, name, version, integrity, accept_published).map_err(hint_once)
+        // a tarball's URL, a git repository's commit (see `remote`)
+        let r = if super::remote::is_remote_version(version) {
+            self.fetch_remote(regs, store, version, integrity).map(|n| (n, None)).with_context(|| format!("fetching {name}@{version}"))
+        } else {
+            self.fetch_into_store_from_any(regs, store, name, version, integrity, accept_published).map_err(hint_once)
+        };
+        regs.fetched.record(key, accept_published, &r);
+        r
     }
 
     /// [`Self::fetch_into_store`]'s download, each fallback registry's failure joined to the first's.
@@ -912,16 +1320,31 @@ impl Downloader {
             }
             // (not after a failure below HTTP: the registry's host - the packument's too - isn't answering, and asking
             // it again only adds to what a resetting registry is sent)
-            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
-                Some(alt) => {
+            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.packument_tarball(regs, &registry, name, version) {
+                Ok(Some(alt)) if alt != url => {
                     regs.remember_tarball(name, version, &alt);
-                    let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
+                    // (not found or not by the alternate's own answer: the first URL's 404 says nothing once the
+                    // packument names another - a 5xx from the alternate fails the install with its error)
+                    let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| {
+                        let message = format!("{e:#}; {alt}: {t:#}");
+                        if not_found(&t) { Decided::not_found(message) } else { Decided::failure(message) }
+                    });
                     if r.is_ok() {
                         regs.moved.lock().unwrap().insert(format!("{name}@{version}"));
                     }
                     r
                 }
-                None => Err(e),
+                // bit.cloud's registry answers 400 for the tarball of a private package the token can't read, and 404
+                // for its metadata: not there for this install, as a 404 for the tarball would say - left out and
+                // listed, like any version the registry doesn't have. Only there: another registry's 400, or a 400
+                // for a package whose metadata it serves, is no answer about the package and still fails the install
+                Err(m) if private_on_bit_registry(&url, &format!("{e:#}"), &format!("{m:#}")) => {
+                    Err(Decided::not_found(format!("{e:#}; its metadata: {m:#} (bit.cloud's registry answers so for a private package this token can't read)")))
+                }
+                // (the metadata didn't answer: the tarball's failure - a 404 leaves the package out - holds for this
+                // step only; a later step asks again, and may find the tarball the metadata names)
+                Err(m) if !not_found(&m) => Err(anyhow::Error::new(Unsettled(format!("{e:#}")))),
+                _ => Err(e),
             },
             r => r,
         };
@@ -937,9 +1360,16 @@ impl Downloader {
                 // (the registry standing in for a tarball recorded on another host: only the recorded integrity will do
                 // - other bytes under the name and version are another package, a private one's public namesake as
                 // like as not, never accepted in its place)
-                let pinned = regs.stood_in.lock().unwrap().get(&format!("{name}@{version}")).cloned();
-                if let Some(pinned) = pinned {
+                let key = format!("{name}@{version}");
+                let pinned = regs.stood_in.lock().unwrap().get(&key).cloned();
+                if let Some((pinned, why)) = pinned {
                     let host = super::npm_config::host_of(&pinned).unwrap_or_default();
+                    // (an entry another machine's stored graph recorded - nothing of this workspace's vouches for it: not
+                    // installed against its pin either, but resolved again from the registry, as a fresh install
+                    // resolves it - see `install::install_passes`. The workspace's own lock stays strict)
+                    if regs.seeded.lock().unwrap().contains(&key) {
+                        regs.reresolve.lock().unwrap().insert(key, format!("{why}, and {registry} serves another tarball under its name and version"));
+                    }
                     return Err(anyhow!(
                         "{e:#}: the recorded tarball's host ({host}) didn't serve it, and {registry} serves another tarball under its name and version ({published}) - not installed in its place"
                     ));
@@ -952,10 +1382,7 @@ impl Downloader {
                     ));
                 }
                 if !accept_published {
-                    return Err(anyhow!(
-                        "{e:#}: the recorded integrity matches no tarball the registry serves; the registry publishes {published}. \
-                         {BIT} install --accept-registry-integrity accepts it and records it in bit.lock"
-                    ));
+                    return Err(anyhow!("{}", integrity_mismatch_message(&format!("{e:#}"), &published)));
                 }
                 let n = self
                     .fetch_from(regs, store, &registry, &regs.tarball_for(name, version).0, &published)
@@ -975,7 +1402,7 @@ impl Downloader {
     fn stand_in(&self, regs: &Registries, store: &Store, registry: &str, name: &str, version: &str, integrity: &str, pinned: &str, why: &str, e: anyhow::Error, below_http: bool) -> Result<usize> {
         let key = format!("{name}@{version}");
         // (only the recorded integrity is accepted from the registry from now on: see the integrity branch)
-        regs.stood_in.lock().unwrap().entry(key.clone()).or_insert_with(|| pinned.to_string());
+        regs.stood_in.lock().unwrap().entry(key.clone()).or_insert_with(|| (pinned.to_string(), why.to_string()));
         let alt = self
             .dist_tarball(regs, registry, name, version)
             .filter(|u| u != pinned)
@@ -996,13 +1423,15 @@ impl Downloader {
                 Err(anyhow!("{e:#} (the configured registry {registry} doesn't serve {name}@{version} either: it answered {status})"))
             }
             Err(t) if below_http => Err(anyhow!("{e:#}; {alt}: {t:#}")),
-            // the pinned host answered 404/410, and so did the registry: not found on either - left out as such, with
-            // a word on the credentials an Artifactory-style registry answers 404 without
-            Err(t) if matches!(http_status(&format!("{t:#}")), Some(404 | 410)) => {
+            // the pinned host answered 404/410, and so did the registry: not found on either - left out as such (by the
+            // registry's own status: the pinned host's 410 first in the text is no reason to fail), with a word on the
+            // credentials an Artifactory-style registry answers 404 without. Only the recorded integrity was accepted
+            // from the registry: a private package is never replaced by another under its name
+            Err(t) if !format!("{t:#}").contains("integrity check failed") && matches!(http_status(&format!("{t:#}")), Some(404 | 410)) => {
                 let host = super::npm_config::host_of(pinned).unwrap_or_default();
-                Err(anyhow!(
+                Err(Decided::not_found(format!(
                     "{e:#}; {alt}: {t:#} (an Artifactory-style registry answers 404 to a request it isn't authorised for: this may be missing credentials for {host})"
-                ))
+                )))
             }
             // the pinned host answered 404/410 and the registry failed otherwise (5xx after its retries, a refused
             // token): the registry's failure, without the pinned host's status - not a package the registries "couldn't
@@ -1014,11 +1443,25 @@ impl Downloader {
         }
     }
 
+    /// Whether the packument of the tarball at `url` (on `registry`) answers HTTP 404.
+    fn packument_404(&self, regs: &Registries, registry: &str, url: &str) -> bool {
+        let Some(packument) = packument_of_tarball(registry, url).or_else(|| packument_of_tarball(&bit_registry(), url)) else { return false };
+        match self.packument_within(regs, registry, &packument, ABBREVIATED_METADATA, Duration::from_secs(120)) {
+            Err(m) => http_status(&format!("{m:#}")) == Some(404),
+            Ok(_) => false,
+        }
+    }
+
     /// A version's `dist.tarball` from its packument (resolved against the registry when relative), on any host
     fn dist_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Option<String> {
+        self.packument_tarball(regs, registry, name, version).ok().flatten()
+    }
+
+    /// [`Downloader::dist_tarball`], or why the packument didn't come.
+    fn packument_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Result<Option<String>> {
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.get_json_deadline(regs, registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8").ok()?;
-        resolve_url(v["versions"][version]["dist"]["tarball"].as_str()?, registry)
+        let v = self.packument_with_version(regs, registry, &url, version, Duration::from_secs(120))?;
+        Ok(v["versions"][version]["dist"]["tarball"].as_str().and_then(|t| resolve_url(t, registry)))
     }
 
     fn fetch_from(&self, regs: &Registries, store: &Store, registry: &str, url: &str, integrity: &str) -> Result<usize> {
@@ -1091,7 +1534,14 @@ impl Downloader {
                         regs.note_answered(&url);
                     }
                     // (a 404, a refused token: the same answer next time)
-                    if !transient(&format!("{e:#}")) {
+                    let msg = format!("{e:#}");
+                    if !transient(&msg) {
+                        return Err(e);
+                    }
+                    // bit.cloud's 400 for a tarball whose metadata it answers 404: a private package the token can't
+                    // read, the same answer every time - not retried. A 400 for a package whose metadata it serves (or
+                    // that fails otherwise) gets the retries any 400 does
+                    if attempt == 1 && bit_registry_tarball_400(&msg) && self.packument_404(regs, &registry, &url) {
                         return Err(e);
                     }
                     last = Some(e);
@@ -1135,6 +1585,26 @@ impl Downloader {
         self.fetch_within(regs, registry, url, accept, limit, true)
     }
 
+    /// A packument (`url`, asked with `accept`) as this install fetched it ([`Packuments`]), else one request for it
+    /// of at most `limit`: the slim document an install reads (`get_packument_within`).
+    pub fn packument_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration) -> Result<serde_json::Value> {
+        regs.packuments().get_or_fetch(&format!("{url} {accept}"), || self.get_packument_within(regs, registry, url, accept, limit)).0
+    }
+
+    /// [`Downloader::packument_within`] (abbreviated) for a lookup of `version`: a document kept from before the version
+    /// was published (a component's package published during the install) is fetched again once when it lacks it.
+    pub fn packument_with_version(&self, regs: &Registries, registry: &str, url: &str, version: &str, limit: Duration) -> Result<serde_json::Value> {
+        let key = format!("{url} {ABBREVIATED_METADATA}");
+        let (r, kept) = regs.packuments().get_or_fetch(&key, || self.get_packument_within(regs, registry, url, ABBREVIATED_METADATA, limit));
+        match r {
+            Ok(v) if kept && v["versions"][version].is_null() => {
+                regs.packuments().forget(&key);
+                regs.packuments().get_or_fetch(&key, || self.get_packument_within(regs, registry, url, ABBREVIATED_METADATA, limit)).0
+            }
+            r => r,
+        }
+    }
+
     fn fetch_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration, slim: bool) -> Result<serde_json::Value> {
         let agent = self.agent(url).clone();
         let auth = regs.auth_header(url, registry);
@@ -1160,7 +1630,10 @@ impl Downloader {
             return Err(status_error(url, &resp, auth.is_some()));
         }
         let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(256 * 1024 * 1024).reader());
-        let slim: SlimPackument = serde_json::from_reader(reader).with_context(|| format!("reading {url}"))?;
+        let slim: SlimPackument = serde_json::from_reader(reader).map_err(|e| match e.io_error_kind() {
+            Some(kind) if body_cut(kind) => broke_off(url, &e),
+            _ => anyhow!(e).context(format!("reading {url}")),
+        })?;
         Ok(serde_json::to_value(slim)?)
     }
 
@@ -1173,7 +1646,7 @@ impl Downloader {
         if !resp.status().is_success() {
             return Err(status_error(url, &resp, auth.is_some()));
         }
-        Ok(resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json()?)
+        json_body(&mut resp, url)
     }
 
     pub fn get_json(&self, regs: &Registries, registry: &str, url: &str) -> Result<serde_json::Value> {
@@ -1191,11 +1664,15 @@ impl Downloader {
         if !resp.status().is_success() {
             return Err(status_error(url, &resp, auth.is_some()));
         }
-        Ok(resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json()?)
+        json_body(&mut resp, url)
     }
 
     /// The registry's `dist.integrity` for `name@version` (for graph entries recorded without one).
     pub fn dist_integrity(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
+        // a workspace directory (`file:<dir>`, `link:<dir>`) isn't a version any registry has
+        if super::is_local_version(version) {
+            bail!("{name}@{version} is a local directory, not a published version: it's linked from the workspace, never fetched from a registry");
+        }
         if let Some(i) = regs.scope_packages().integrity(name, version)? {
             return Ok(i);
         }
@@ -1215,11 +1692,15 @@ impl Downloader {
     fn dist_integrity_uncached(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.get_json(regs, &registry, &url).with_context(|| format!("fetching metadata of {name}"))?;
-        let dist = &v["versions"][version]["dist"];
+        // (a component's snap is asked for as its package version, `0.0.0-<hash>`; its tarball remembered for the
+        // version as the plan has it)
+        let asked = super::package_version(version);
+        let v = self.packument_with_version(regs, &registry, &url, &asked, Duration::from_secs(120)).with_context(|| format!("fetching metadata of {name}"))?;
+        let dist = &v["versions"][asked.as_ref()]["dist"];
         if let Some(t) = dist["tarball"].as_str() {
             regs.remember_tarball(name, version, t);
         }
+        let version = asked.as_ref();
         dist["integrity"]
             .as_str()
             .map(String::from)
@@ -1239,6 +1720,36 @@ impl Default for Downloader {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Where an install failure's message turns to the detail behind it (URLs, digests): `bitx install --verbose` prints
+/// it, the summary prints what's before it ([`failure_brief`]).
+pub const FAILURE_DETAIL: &str = " · detail: ";
+
+/// An install failure's message without its detail (see [`FAILURE_DETAIL`]).
+pub fn failure_brief(failure: &str) -> &str {
+    failure.split(FAILURE_DETAIL).next().unwrap_or(failure)
+}
+
+/// A recorded integrity no tarball the registry serves matches, said plainly: the locked tarball gone (404/410) with
+/// the registry's copy verifying against its `published` integrity, or else the registry serving another tarball - and
+/// the flag that accepts it. `failed`: the fetch's failure (URLs and digest prefixes), kept as the detail.
+fn integrity_mismatch_message(failed: &str, published: &str) -> String {
+    let (algo, hex) = integrity_digest(published).unwrap_or(("sha512", String::new()));
+    let prefix = &hex[..12.min(hex.len())];
+    // (`verify` says the digest of the bytes it got: the registry's copy is its published tarball when they agree)
+    let registry_copy_verifies = !prefix.is_empty() && failed.contains(&format!("got {prefix}…"));
+    // (the locked tarball's own answer is the first of the attempts: a 404 from another registry asked after it - the
+    // workspace's default one - says nothing about the locked tarball, which may have been served and not verified)
+    let locked = failed.split("; ").next().unwrap_or(failed);
+    let what = match (http_status(locked), registry_copy_verifies) {
+        (Some(s @ (404 | 410)), true) => format!("the locked tarball is gone ({s}); the registry's copy verifies against its published integrity"),
+        (_, true) => "the locked tarball isn't the registry's; the registry's copy verifies against its published integrity".to_string(),
+        _ => "the locked integrity matches no tarball the registry serves".to_string(),
+    };
+    format!(
+        "integrity check failed: {what}; run `{BIT} install --accept-registry-integrity` to use the registry's (recorded in bit.lock){FAILURE_DETAIL}{failed}; the registry publishes {algo} {prefix}…"
+    )
 }
 
 pub(crate) fn verify(bytes: &[u8], integrity: &str) -> Result<()> {
@@ -1450,6 +1961,186 @@ mod slim_tests {
 mod retry_tests {
     use super::*;
 
+    /// An install's fetches, kept for its later steps: a failure answered over HTTP comes back as it was, a failure below
+    /// HTTP isn't kept (the slower pass tries again), an integrity failure is tried again when the registry's integrity
+    /// is accepted now, and a success only while its package is in the store.
+    #[test]
+    fn an_install_fetches_each_tarball_once() {
+        let dir = std::env::temp_dir().join(format!("bitx-fetched-{}", uuid::Uuid::new_v4().simple()));
+        let store = Store { root: dir.clone() };
+        let integrity = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode([7u8; 64]));
+        let key = |n: &str| format!("{n}@1.0.0 {integrity}");
+        let fetched = FetchedTarballs::default();
+        let missing = "https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found";
+        fetched.record(key("x"), false, &Err(anyhow!(missing)));
+        let again = fetched.replay(&key("x"), &store, false).expect("kept").unwrap_err();
+        assert_eq!(format!("{again:#}"), missing);
+        assert!(fetched.replay(&key("x"), &store, true).is_some(), "a 404 doesn't depend on accepting the integrity");
+        // a failure whose not-found was settled comes back settled: bit.cloud's 400 for a private package (its
+        // metadata 404) is still not found, and an alternate's 5xx after a first 404 still isn't
+        let private = "https://r/x/-/p-1.0.0.tgz responded with HTTP 400 Bad Request; its metadata: https://r/p responded with HTTP 404 Not Found";
+        fetched.record(key("p"), false, &Err(Decided::not_found(private.into())));
+        let again = fetched.replay(&key("p"), &store, false).expect("kept").unwrap_err();
+        assert!(not_found(&again) && format!("{again:#}") == private, "{again:#}");
+        let moved = "https://r/m/-/m-1.0.0.tgz responded with HTTP 404 Not Found; https://cdn/m.tgz: https://cdn/m.tgz responded with HTTP 503";
+        fetched.record(key("m"), false, &Err(Decided::failure(moved.into())));
+        assert!(!not_found(&fetched.replay(&key("m"), &store, false).expect("kept").unwrap_err()));
+        fetched.record(key("cut"), false, &Err(anyhow!("https://r/cut/-/cut-1.0.0.tgz: io: Connection reset by peer")));
+        assert!(fetched.replay(&key("cut"), &store, false).is_none());
+        fetched.record(key("mirror"), false, &Err(anyhow!("integrity check failed (expected sha512-…)")));
+        assert!(fetched.replay(&key("mirror"), &store, false).is_some());
+        assert!(fetched.replay(&key("mirror"), &store, true).is_none());
+        // a success: replayed while the store has the package
+        fetched.record(key("ok"), false, &Ok((10, None)));
+        assert!(fetched.replay(&key("ok"), &store, false).is_none(), "not in the store");
+        let entry = store.path_for(&integrity).unwrap();
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join(".complete"), "").unwrap();
+        assert_eq!(fetched.replay(&key("ok"), &store, false).unwrap().unwrap(), (10, None));
+        // a success that accepted the registry's integrity: replayed for a fetch that accepts it too, not for one that
+        // doesn't (that one fails, unless `--accept-registry-integrity`)
+        let published = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode([9u8; 64]));
+        let entry = store.path_for(&published).unwrap();
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join(".complete"), "").unwrap();
+        fetched.record(key("acc"), true, &Ok((10, Some(published.clone()))));
+        assert!(fetched.replay(&key("acc"), &store, true).is_some());
+        assert!(fetched.replay(&key("acc"), &store, false).is_none());
+        // a 404 whose metadata didn't answer: not kept, a later step asks again
+        fetched.record(key("u"), false, &Err(anyhow::Error::new(Unsettled(missing.into()))));
+        assert!(fetched.replay(&key("u"), &store, false).is_none());
+        // shared by the install's passes: each `Registries` loaded under the guard gets the same record
+        {
+            let _install = install_fetches();
+            current_install_fetches().record(key("y"), false, &Err(anyhow!(missing)));
+            assert!(current_install_fetches().replay(&key("y"), &store, false).is_some());
+        }
+        assert!(current_install_fetches().replay(&key("y"), &store, false).is_none(), "the install ended");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An install's packuments: each fetched once, kept on disk (removed when the install's last `Registries` goes),
+    /// the registry's answers for good kept, no answer asked again; shared by the `Registries` loaded under the guard.
+    #[test]
+    fn packuments_are_fetched_once_per_install() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let memo = Packuments::default();
+        let asked = AtomicUsize::new(0);
+        let doc = serde_json::json!({ "name": "ansi-styles", "versions": { "3.2.1": {}, "4.3.0": {}, "5.2.0": {} } });
+        let fetch = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok(doc.clone())
+        };
+        let (first, kept) = memo.get_or_fetch("https://r/ansi-styles a", fetch);
+        assert!(!kept);
+        assert_eq!(first.unwrap(), doc);
+        // the whole document again, from the install's file: no second request
+        let (again, kept) = memo.get_or_fetch("https://r/ansi-styles a", fetch);
+        assert!(kept);
+        assert_eq!(again.unwrap(), doc);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // another accept header is another document
+        memo.get_or_fetch("https://r/ansi-styles b", fetch).0.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let dir = memo.0.dir.get().cloned().flatten().expect("written to disk");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        // a 404 is the registry's answer: kept, its text as it was
+        let not_found = || -> Result<serde_json::Value> {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow!("https://r/missing responded with HTTP 404 Not Found"))
+        };
+        let before = asked.load(Ordering::SeqCst);
+        let (e, _) = memo.get_or_fetch("https://r/missing a", not_found);
+        let (again, kept) = memo.get_or_fetch("https://r/missing a", not_found);
+        assert!(kept && definitive(&format!("{:#}", again.unwrap_err())));
+        assert_eq!(http_status(&format!("{:#}", e.unwrap_err())), Some(404));
+        assert_eq!(asked.load(Ordering::SeqCst), before + 1);
+        // no answer, a rate limit, a server error: asked again
+        for err in ["https://r/x: io: Connection refused", "https://r/x responded with HTTP 429", "https://r/x responded with HTTP 503", "https://r/x: no complete response within 120 s"] {
+            let n = AtomicUsize::new(0);
+            let failing = || -> Result<serde_json::Value> {
+                n.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("{err}"))
+            };
+            let key = format!("{err} a");
+            assert!(memo.get_or_fetch(&key, failing).0.is_err());
+            assert!(!memo.get_or_fetch(&key, failing).1, "{err}");
+            assert_eq!(n.load(Ordering::SeqCst), 2, "{err}");
+        }
+        // forgotten: fetched again
+        memo.forget("https://r/ansi-styles a");
+        assert!(!memo.get_or_fetch("https://r/ansi-styles a", fetch).1);
+        assert_eq!(memo.len(), 3);
+
+        // shared by every `Registries` loaded under the install's guard, and its files gone once they all are
+        let dir = {
+            let _install = install_fetches();
+            let a = current_install_packuments();
+            a.get_or_fetch("https://r/shared a", fetch).0.unwrap();
+            assert!(current_install_packuments().get_or_fetch("https://r/shared a", || bail!("asked again")).1);
+            a.0.dir.get().cloned().flatten().unwrap()
+        };
+        assert!(!current_install_packuments().get_or_fetch("https://r/shared a", fetch).1, "the install ended");
+        assert!(!dir.exists(), "{} stays", dir.display());
+        let kept_dir = memo.0.dir.get().cloned().flatten().unwrap();
+        drop(memo);
+        assert!(!kept_dir.exists(), "{} stays", kept_dir.display());
+    }
+
+    /// Requests for a packument being fetched wait for it (single flight): one request however many ask at once - and
+    /// when it fails with no answer, each asks again itself.
+    #[test]
+    fn an_ended_installs_packuments_are_swept() {
+        let tmp = std::env::temp_dir().join(format!("bitx-sweep-{}", uuid::Uuid::new_v4().simple()));
+        // a pid no process has (beyond any pid_max), and this process's own
+        let dead = tmp.join("bitx-packuments-2147483000-abc");
+        let mine = tmp.join(format!("bitx-packuments-{}-def", std::process::id()));
+        let other = tmp.join("bitx-other-1-x");
+        for d in [&dead, &mine, &other] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("0.json"), "{}").unwrap();
+        }
+        sweep_packument_dirs(&tmp);
+        assert!(!dead.exists(), "a gone process's dir is removed");
+        assert!(mine.exists() && other.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn packuments_are_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let memo = Packuments::default();
+        let asked = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let (r, _) = memo.get_or_fetch("https://r/react a", || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        Ok(serde_json::json!({ "versions": { "18.0.0": {} } }))
+                    });
+                    assert!(r.unwrap()["versions"]["18.0.0"].is_object());
+                });
+            }
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let failed = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let (r, _) = memo.get_or_fetch("https://r/down a", || {
+                        failed.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        Err(anyhow!("https://r/down: io: Connection refused"))
+                    });
+                    assert!(r.is_err());
+                });
+            }
+        });
+        assert_eq!(failed.load(Ordering::SeqCst), 4);
+    }
+
     /// What a registry request is tried again for: no answer, a cut-off download, a rate limit, a server error - not
     /// a 404 or a refused token.
     #[test]
@@ -1488,6 +2179,88 @@ mod retry_tests {
         assert!(definitive(&format!("https://node-registry.bit.cloud/x responded with HTTP 400 Bad Request; {}", not_logged_in_hint())));
     }
 
+    /// bit.cloud's 400 for a tarball whose metadata it answers 404: its private package, not there for this token.
+    /// Only there: another registry's 400, a 400 with the metadata served or failing otherwise, are no such answer.
+    #[test]
+    fn a_bit_registry_400_with_its_metadata_404_is_a_private_package() {
+        let bit = format!("{}/@acme/utils/-/utils-1.0.0.tgz", bit_registry());
+        let tgz_400 = format!("{bit} responded with HTTP 400 Bad Request");
+        let meta_404 = format!("{}/@acme%2Futils responded with HTTP 404 Not Found", bit_registry());
+        assert!(private_on_bit_registry(&bit, &tgz_400, &meta_404));
+        assert!(!private_on_bit_registry("https://registry.example.com/@acme/utils/-/utils-1.0.0.tgz", "https://registry.example.com/@acme/utils/-/utils-1.0.0.tgz responded with HTTP 400 Bad Request", "https://registry.example.com/@acme%2Futils responded with HTTP 404 Not Found"));
+        assert!(!private_on_bit_registry(&bit, &tgz_400, &format!("{}/@acme%2Futils responded with HTTP 503 Service Unavailable", bit_registry())));
+        assert!(!private_on_bit_registry(&bit, &tgz_400, "timeout: global"));
+        assert!(!private_on_bit_registry(&bit, &format!("{bit} responded with HTTP 500 Internal Server Error"), &meta_404));
+        // a 400 is retried as any is - bit.cloud's tarball 400 is held back only once its packument answered 404
+        // (`get_bytes` asks it): the packument's URL is the tarball's package on the same registry
+        assert!(transient(&tgz_400) && bit_registry_tarball_400(&tgz_400));
+        assert!(transient("https://registry.example.com/@acme/utils/-/utils-1.0.0.tgz responded with HTTP 400 Bad Request"));
+        assert!(!bit_registry_tarball_400("https://registry.example.com/@acme/utils/-/utils-1.0.0.tgz responded with HTTP 400 Bad Request"));
+        assert!(!bit_registry_tarball_400(&format!("{}/@acme%2Futils responded with HTTP 400 Bad Request", bit_registry())), "not a tarball");
+        assert_eq!(packument_of_tarball(&bit_registry(), &bit).as_deref(), Some(format!("{}/@acme%2Futils", bit_registry()).as_str()));
+        assert_eq!(packument_of_tarball("https://r/npm/", "https://r/npm/left-pad/-/left-pad-1.3.0.tgz").as_deref(), Some("https://r/npm/left-pad"));
+        assert_eq!(packument_of_tarball("https://r/npm", "https://other/npm/left-pad/-/left-pad-1.3.0.tgz"), None);
+    }
+
+    /// A recorded integrity no tarball matches: said plainly (the locked tarball gone, the registry's copy verifying
+    /// against its published integrity), with the flag; the URLs and digests after the detail marker only. Still an
+    /// integrity failure, never "not found".
+    #[test]
+    fn an_integrity_mismatch_is_said_plainly_with_the_detail_after_it() {
+        use base64::Engine;
+        let digest: Vec<u8> = (0u8..64).collect();
+        let published = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(&digest));
+        let prefix: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        let gone = format!("https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found; https://cdn/x.tgz: integrity check failed (expected sha512 aaaaaaaaaaaa…, got {prefix}…, 10 bytes)");
+        let m = integrity_mismatch_message(&gone, &published);
+        let brief = failure_brief(&m);
+        assert_eq!(
+            brief,
+            format!("integrity check failed: the locked tarball is gone (404); the registry's copy verifies against its published integrity; run `{BIT} install --accept-registry-integrity` to use the registry's (recorded in bit.lock)")
+        );
+        assert!(!brief.contains("https://") && !brief.contains(&prefix), "{brief}");
+        assert!(m.contains("https://cdn/x.tgz") && m.contains(&format!("the registry publishes sha512 {prefix}…")), "{m}");
+        assert!(!not_found(&anyhow!("{m}")));
+        // the locked tarball served (and not verified), then another registry's 404: not "gone"
+        let served = format!("integrity check failed (expected sha512 aaaaaaaaaaaa…, got {prefix}…, 10 bytes) (from http://r/npm); http://d/npm: http://d/npm/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found");
+        assert!(failure_brief(&integrity_mismatch_message(&served, &published)).starts_with("integrity check failed: the locked tarball isn't the registry's; "));
+        // another tarball, not the registry's published one either: no claim about the registry's copy
+        let other = "https://r/x/-/x-1.0.0.tgz: integrity check failed (expected sha512 aaaaaaaaaaaa…, got bbbbbbbbbbbb…, 10 bytes)";
+        assert!(failure_brief(&integrity_mismatch_message(other, &published)).starts_with("integrity check failed: the locked integrity matches no tarball the registry serves; run "));
+        // a failure without detail is its own brief
+        assert_eq!(failure_brief("x@1.0.0: https://r/x responded with HTTP 404 Not Found"), "x@1.0.0: https://r/x responded with HTTP 404 Not Found");
+    }
+
+    /// Left out as not found: the registry's 404 for the request, or what a [`Decided`] failure settled - decided by the
+    /// status of the request that counts, not by a "404" anywhere in the text.
+    #[test]
+    fn not_found_is_the_status_or_the_answer() {
+        assert!(not_found(&anyhow!("https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found")));
+        assert!(not_found(&Decided::not_found("https://r/x/-/x-1.0.0.tgz responded with HTTP 400 Bad Request; its metadata: …".into())));
+        assert!(not_found(&Decided::not_found("x".into()).context("fetching x@1.0.0")));
+        // the registry standing in for a pin that answered 410, itself answering 404: not found (the 410 comes first)
+        assert!(not_found(&Decided::not_found("https://pinned/x-1.0.0.tgz responded with HTTP 410 Gone; https://r/x/-/x-1.0.0.tgz: https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found".into())));
+        // the first URL's 404, then the packument's alternate failing with a 5xx: the alternate's failure, not "not found"
+        assert!(!not_found(&Decided::failure("https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found; https://cdn/x.tgz: https://cdn/x.tgz responded with HTTP 503 Service Unavailable".into())));
+        // what was settled survives `hint_once` joining the hint
+        let hint = not_logged_in_hint();
+        for settled in [true, false] {
+            // (each message's first status says the opposite of what was settled)
+            let m = if settled { format!("a responded with HTTP 400; {hint}; b responded with HTTP 404; {hint}") } else { format!("a responded with HTTP 404; {hint}; b responded with HTTP 503; {hint}") };
+            let e = hint_once(if settled { Decided::not_found(m) } else { Decided::failure(m) });
+            assert_eq!(format!("{e:#}").matches(hint.as_str()).count(), 1);
+            assert_eq!(not_found(&e), settled);
+        }
+        for e in [
+            "https://r/x/-/x-1.0.0.tgz responded with HTTP 400 Bad Request; not 404",
+            "https://r/x/-/x-1.0.0.tgz responded with HTTP 503 Service Unavailable (the registry stood in for a pin; it answered 404)",
+            "integrity check failed (expected sha512 …); npm: https://registry.npmjs.org/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found",
+            "https://r/x/-/x-1.0.0.tgz: timeout: global",
+        ] {
+            assert!(!not_found(&anyhow!("{e}")), "{e}");
+        }
+    }
+
     /// A rate limit (429, a 503 that says when to come back) is waited out for up to RATE_LIMIT_BUDGET; anything else
     /// gets ATTEMPTS tries.
     #[test]
@@ -1517,6 +2290,58 @@ mod retry_tests {
         let r = Downloader::new().get_packument_within(&regs, "http://127.0.0.1", &url, ABBREVIATED_METADATA, Duration::from_millis(300));
         assert!(r.is_err());
         assert_eq!(regs.gates.lock().unwrap()[&host].in_flight, 1, "the request is still running");
+    }
+
+    /// A packument whose body the connection cut part-way (a registry that promised more than it sent) is a transient
+    /// failure, tried again - not the install's end, as it was while ureq's "Peer disconnected" matched no retry rule;
+    /// a body that isn't JSON stays an answer.
+    #[test]
+    fn a_packument_cut_part_way_is_tried_again() {
+        use std::io::{Read, Write};
+        // the whole request read and the client's side drained before closing: Windows resets a connection closed with
+        // unread bytes, which would fail the request before its body
+        let serve_raw = |response: String| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/x", l.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = s.write_all(response.as_bytes());
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+                }
+            });
+            url
+        };
+        let serve = |body: &'static str, length: usize| {
+            serve_raw(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"))
+        };
+        let (regs, _dir) = regs_with("http://127.0.0.1", false, &[]);
+        let d = Downloader::new();
+        let cut = serve(r#"{"name":"x","versions":{"1.0.0":{"#, 4096);
+        for e in [d.get_packument_within(&regs, "http://127.0.0.1", &cut, ABBREVIATED_METADATA, Duration::from_secs(30)), d.get_json_within(&regs, "http://127.0.0.1", &cut, ABBREVIATED_METADATA, Duration::from_secs(30))] {
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains("broke off") && transient(&e) && connection_level(&e), "{e}");
+        }
+        // chunked, cut inside a chunk: the body is parsed as it streams
+        let body = r#"{"name":"x","versions":{"1.0.0":{"#;
+        let chunked = serve_raw(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1000\r\n{body}"));
+        for e in [d.get_packument_within(&regs, "http://127.0.0.1", &chunked, ABBREVIATED_METADATA, Duration::from_secs(30)), d.get_json_within(&regs, "http://127.0.0.1", &chunked, ABBREVIATED_METADATA, Duration::from_secs(30))] {
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains("broke off") && transient(&e) && connection_level(&e), "{e}");
+        }
+        let not_json = "<html>maintenance</html>";
+        let bad = serve(not_json, not_json.len());
+        let e = format!("{:#}", d.get_packument_within(&regs, "http://127.0.0.1", &bad, ABBREVIATED_METADATA, Duration::from_secs(30)).unwrap_err());
+        assert!(!transient(&e), "{e}");
     }
 
     /// A stalled host is cut after two rounds of the asking pool's requests: downloads' 16 at once, metadata's 32.
@@ -1576,7 +2401,11 @@ mod retry_tests {
             tarballs: Default::default(),
             moved: Default::default(),
             stood_in: Default::default(),
+            seeded: Default::default(),
+            reresolve: Default::default(),
             pins_dropped: Default::default(),
+            fetched: Default::default(),
+            packuments: Default::default(),
             bitx_tool: false,
         };
         (regs, dir)

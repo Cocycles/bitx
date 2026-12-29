@@ -75,7 +75,7 @@ pub struct Resolution {
     pub picked: Vec<(String, String, String)>,
     /// specs this resolver doesn't handle yet (git, file:, …)
     pub skipped: Vec<String>,
-    /// (package, the version npm would pick, the older one picked instead) under the release-age policy
+    /// (package, the version npm would pick, the older one picked instead) under the release-age policy, each once
     pub held_back: Vec<(String, String, String)>,
     /// packages the registry couldn't answer for (not published, an invalid name): reported, the rest installed
     pub failed: Vec<String>,
@@ -312,7 +312,7 @@ pub fn resolve(
                         // held back by the release-age policy (a kept version isn't)
                         if preferred.is_none() {
                             if let Some(newest) = pick(meta, &range, None).filter(|n| *n != v) {
-                                res.held_back.push((name.clone(), newest, v.clone()));
+                                note_held_back(&mut res.held_back, (name.clone(), newest, v.clone()));
                             }
                         }
                         v
@@ -775,6 +775,14 @@ impl Downloader {
         }
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
+        let accept = if full { "application/json" } else { super::registry::ABBREVIATED_METADATA };
+        // (once per install: its resolve passes, and a trimmed copy read whole again, share what came - see `Packuments`)
+        regs.packuments().get_or_fetch(&format!("{url} {accept}"), || self.metadata_uncached(regs, &registry, &url, accept, tries, limit)).0
+    }
+
+    /// [`Downloader::metadata_tries`]'s requests: up to `tries`, a rate limit waited out.
+    fn metadata_uncached(&self, regs: &Registries, registry: &str, url: &str, accept: &str, tries: u32, limit: std::time::Duration) -> Result<Value> {
+        let (registry, url) = (registry.to_string(), url.to_string());
         let mut last: Option<anyhow::Error> = None;
         let mut waited = std::time::Duration::ZERO;
         let mut attempt: u32 = 0;
@@ -801,7 +809,7 @@ impl Downloader {
                 bail!("{url}: connection not attempted: {n} connections to its host in a row failed ({})", why.rsplit(": ").next().unwrap_or(&why));
             }
             // (its host turn is taken by fetch_within, held until the request's thread ends)
-            let r = self.get_packument_within(regs, &registry, &url, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA }, limit);
+            let r = self.get_packument_within(regs, &registry, &url, accept, limit);
             if r.as_ref().err().is_none_or(|e| { let e = format!("{e:#}"); !super::registry::rate_limited(&e) && !super::registry::connection_level(&e) }) {
                 regs.note_answered(&url);
             }
@@ -823,9 +831,31 @@ impl Downloader {
     }
 }
 
+/// A version the release-age policy held back (package, the newest, the one picked): once per package and versions -
+/// many ranges and dependents resolve the same way, and the install's summary lists each once.
+fn note_held_back(held_back: &mut Vec<(String, String, String)>, held: (String, String, String)) {
+    if !held_back.contains(&held) {
+        held_back.push(held);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_back_version_is_noted_once() {
+        let mut held = Vec::new();
+        let h = |n: &str, newest: &str, picked: &str| (n.to_string(), newest.to_string(), picked.to_string());
+        for _ in 0..3 {
+            note_held_back(&mut held, h("lru-cache", "11.6.6", "11.6.4"));
+        }
+        note_held_back(&mut held, h("minimatch", "11.0.21", "11.0.20"));
+        // (another range of the same package held back to another version: its own line)
+        note_held_back(&mut held, h("lru-cache", "10.4.4", "10.4.3"));
+        note_held_back(&mut held, h("minimatch", "11.0.21", "11.0.20"));
+        assert_eq!(held, vec![h("lru-cache", "11.6.6", "11.6.4"), h("minimatch", "11.0.21", "11.0.20"), h("lru-cache", "10.4.4", "10.4.3")]);
+    }
 
     #[test]
     fn npm_aliases() {

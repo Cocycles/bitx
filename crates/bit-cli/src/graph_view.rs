@@ -37,6 +37,10 @@ pub fn dependents(id: &str, json_out: bool) -> Result<()> {
         return Ok(());
     }
     if r.scope_dependents.is_empty() && r.workspace_dependents.is_empty() {
+        if r.new_component {
+            println!("no dependents found for {}: no workspace component uses it (a new component, never exported: the workspace is all there is to ask)", r.id);
+            return Ok(());
+        }
         let bare = r.id.split('@').next().unwrap_or(&r.id);
         println!("no dependents found for {}.\ntry running \"bit cat-component {bare}\" to see whether the component/version exists locally", r.id);
         return Ok(());
@@ -311,7 +315,7 @@ fn nodes_and_edges(ws: &Workspace, include_dependencies: bool) -> Result<(Vec<St
     Ok((nodes, edges))
 }
 
-/// The graph as an SVG image (`id` filled red, and what it uses); `cycles`: only the cycles, one cluster each. (The
+/// The graph as an SVG image (`id` highlighted, and what it uses); `cycles`: only the cycles, one cluster each. (The
 /// IDE's `getGraphIdsAsSVG`.)
 pub(crate) fn svg(ws: &Workspace, id: Option<&str>, include_dependencies: bool, cycles: bool) -> Result<String> {
     let opts = GraphOpts { svg: true, include_dependencies, cycles, ..Default::default() };
@@ -319,7 +323,7 @@ pub(crate) fn svg(ws: &Workspace, id: Option<&str>, include_dependencies: bool, 
     Ok(svg_of(&m, &seeds.unwrap_or_default(), cycles))
 }
 
-/// legacy's image of a graph: `marked` filled red (its markIds); `cycles`: each cycle (with a marked component, when
+/// legacy's image of a graph: `marked` highlighted (its markIds); `cycles`: each cycle (with a marked component, when
 /// there are any) in its own cluster, with its edges inside it (getVisualCyclesFromGraph).
 fn svg_of(m: &Model, marked: &BTreeSet<String>, cycles: bool) -> String {
     use bit_core::graph_image::{self, Subgraph};
@@ -338,7 +342,7 @@ fn svg_of(m: &Model, marked: &BTreeSet<String>, cycles: bool) -> String {
     } else {
         vec![Subgraph { label: None, nodes, edges: m.edges.clone() }]
     };
-    graph_image::render_svg(&graphs, &marked)
+    graph_image::render_svg(&graphs, &marked, cycles)
 }
 
 /// A graph read from bit.cloud (or the configured remotes) instead of the workspace.

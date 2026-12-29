@@ -15,7 +15,9 @@ const R: &str = "remote-scope";
 /// `@ci/maker`'s `make()` returns `@ci/shape`'s `Shape`; the component imports only `@ci/maker`, so its inferred
 /// `made` is named through `@ci/shape`. `@ci/maker` doesn't declare `@ci/shape`: it finds it at the top of
 /// node_modules, as the packages using Bit's own aspects find those (Bit links them there, they're left out of the
-/// packages' installs). Through the workspace's install, that top is outside the build root: not portable.
+/// packages' installs). The component depends on `@ci/shape` (its policy), so the build root has it at its top, as
+/// legacy's capsules root has the components' dependencies. Through the workspace's install, that top is outside the
+/// build root: not portable.
 fn workspace_with_a_transitive_type() -> Helper {
     let h = Helper::new_with_scope(R);
     let reg = h.npm_registry(&["@ci"]);
@@ -36,6 +38,8 @@ fn workspace_with_a_transitive_type() -> Helper {
     h.write("comp1/index.ts", "import { make } from '@ci/maker';\n\nexport const made = make();\n");
     h.bit("add comp1");
     h.bit("install @ci/maker @ci/shape");
+    h.bit("deps set comp1 @ci/shape@1.0.0");
+    h.bit("install");
     h
 }
 
@@ -135,11 +139,13 @@ fn set_bitmap_config(h: &Helper, name: &str, config: Value) {
     h.write(".bitmap", &serde_json::to_string_pretty(&bitmap).unwrap());
 }
 
-/// an env bitx resolves for a component that Bit's runtime can't load (here its code throws, as a package out of
-/// date with its dependencies does; Bit then builds the component with its default env, teambit.harmony/node) is
-/// named in a warning that says to run `bitx install`
+/// an env bitx resolves for a component that Bit's runtime can't load (here a workspace env whose code throws, as a
+/// package out of date with its dependencies does) stops the build before any task runs: Bit would leave the
+/// component on its default env, teambit.harmony/node, and run that env's pipeline on it (its TypeScript compile and
+/// type check, where the env has its own compiler) - hundreds of errors from the wrong env, or a wrong build that
+/// passes. The error names the env, its components and Bit's reason, and says to run `bitx install`.
 #[test]
-fn build_warns_about_an_env_bit_cannot_load() {
+fn build_fails_on_an_env_bit_cannot_load_naming_it_and_why() {
     let h = Helper::new_with_scope(R);
     h.populate_in(R, 1);
     h.write("node-env/index.ts", NODE_ENV_INDEX);
@@ -149,7 +155,200 @@ fn build_warns_about_an_env_bit_cannot_load() {
     h.bit(&format!("env set comp1 {R}/node-env"));
     h.bit("install");
     let out = h.run("build --dir build");
-    assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("bitx install"), "{}", out.out);
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains(&format!("{R}/comp1")), "{}", out.out);
+    assert!(out.out.contains("a dependency of the env is missing") && out.out.contains("bitx install"), "{}", out.out);
+    // nothing ran on comp1 with the default env's pipeline
+    assert!(!out.out.contains("of env teambit.harmony/node") && !out.out.contains("TSCompiler"), "{}", out.out);
+}
+
+/// An env with its own pipeline and no TypeScript compile or type check in it (as a babel-only env has), a workspace
+/// component, builds its components with that pipeline: Bit's runtime loads the env from the workspace (its compiled
+/// package), as legacy's build does - never with teambit.harmony/node's, whose TSCompiler type-checks them with
+/// another env's tsconfig and types.
+#[test]
+fn a_workspace_env_builds_its_components_with_its_own_pipeline() {
+    let h = Helper::new_with_scope(R);
+    h.populate_in(R, 1);
+    h.write("own-env/index.ts", "export { OwnPipelineEnv } from './own-env.bit-env';\n");
+    h.write("own-env/own-env.bit-env.ts", OWN_PIPELINE_ENV);
+    h.bit("add own-env");
+    h.bit("env set own-env teambit.envs/env");
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set comp1 {R}/own-env"));
+    h.bit("install");
+    let out = h.run("build --dir build comp1");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains(&format!("of env {R}/own-env")) && !out.out.contains("of env teambit.harmony/node"), "{}", out.out);
+    // the build's tasks are the env's (and Bit's own): no TypeScript compile. (The env's own compile, as a dependency
+    // of the build's, runs before it with the env's env, teambit.envs/env: its lines say `[dependency]`.)
+    let tasks: Vec<&str> = out.out.lines().filter(|l| l.starts_with("✔ (") || l.starts_with("✖ (")).collect();
+    assert!(tasks.iter().any(|l| l.contains("[Own Env: Transpile]")) && !tasks.iter().any(|l| l.contains("TSCompiler")), "{}", out.out);
+}
+
+/// A harmony-style env whose pipeline is one task of its own (no compiler task).
+const OWN_PIPELINE_ENV: &str = r#"import * as fs from 'fs';
+import * as path from 'path';
+
+class Transpile {
+  readonly aspectId = 'remote-scope/own-env';
+  readonly name = 'Transpile';
+  readonly description = 'stands in for a babel compile';
+  async execute(context: any) {
+    const componentsResults = context.capsuleNetwork.seedersCapsules.map((c: any) => {
+      fs.mkdirSync(path.join(c.path, 'dist'), { recursive: true });
+      fs.copyFileSync(path.join(c.path, 'index.js'), path.join(c.path, 'dist', 'index.js'));
+      return { component: c.component };
+    });
+    return { componentsResults };
+  }
+}
+
+export class OwnPipelineEnv {
+  name = 'own-pipeline';
+  build() {
+    return { compute: () => [new Transpile()] };
+  }
+}
+
+export default new OwnPipelineEnv();
+"#;
+
+/// A package the workspace's root holds at another version than the components declare - here a deprecated, empty
+/// stub of an `@types` package the workspace's policy pins at the root, while the env gives its components the real
+/// one - is at the components' version in the build root, as legacy's isolator installs its capsules root (the
+/// components' dependencies and the workspace's peers, not the workspace's own policy). The workspace's install keeps
+/// one version of an `@types` package (the pin), so the build root takes the env's from the registry. With the root's
+/// stub, every capsule's TypeScript compile took it as an implicit type library - comp2's too, which doesn't depend on
+/// it - and failed on TS2688 ("Cannot find type definition file").
+#[test]
+fn the_build_root_holds_the_envs_version_of_a_package_not_the_workspace_roots() {
+    let h = Helper::new_with_scope(R);
+    let reg = h.npm_registry(&["@types"]);
+    reg.publish_default_env_types(&h);
+    reg.publish(&h, &Package::new("@types/ci-matchers", "5.9.5").manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", "declare const ciMatchers: number;\n"));
+    reg.publish(&h, &Package::new("@types/ci-matchers", "6.0.0").manifest(json!({ "deprecated": "a stub: ci-matchers has its own types now" })).file("README.md", "stub\n"));
+    h.write("node-env/index.ts", NODE_ENV_INDEX);
+    h.write("node-env/node-env.extension.ts", NODE_ENV_EXT);
+    h.write("node-env/env.jsonc", &serde_json::to_string_pretty(&json!({ "policy": { "dev": [{ "name": "@types/ci-matchers", "version": "5.9.5", "hidden": true, "force": true }] } })).unwrap());
+    h.bit("add node-env");
+    set_bitmap_config(&h, "node-env", json!({ "teambit.envs/env": {} }));
+    h.write("comp1/index.ts", "export const one = 1;\n");
+    h.write("comp2/index.ts", "export const two = 2;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit(&format!("env set comp1 {R}/node-env"));
+    // the workspace's policy pins the stub at its root
+    h.bit("install @types/ci-matchers@6.0.0");
+    assert_eq!(package_version(&h.path("node_modules/@types/ci-matchers")), "6.0.0");
+    let out = h.run("build --dir build");
+    assert!(out.ok && !out.out.contains("TS2688"), "{}", out.out);
+    assert_eq!(package_version(&capsules_root(&h).join("node_modules/@types/ci-matchers")), "5.9.5");
+}
+
+/// The capsules root as legacy's isolator lays it out (the version most of the components' ranges agree on, legacy's
+/// dedupeDependencies), and each capsule its own declared version: eight components declare `@types/ci-matchers` as
+/// 6.0.0 (three), ^6.0.0, 5.9.5, ^5.9.5 (two) and ~5.9.5, and the workspace's policy pins 6.0.0. Legacy's root takes
+/// 5.9.5 - the four 5.x ranges intersect there and outcount the most common exact version (6.0.0, three) - though the
+/// workspace's install has only 6.0.0 (one `@types` version per workspace): the build root fetches 5.9.5. The
+/// components on 6.x get 6.0.0 in their own capsule.
+#[test]
+fn the_build_root_dedupes_the_components_ranges_as_legacy() {
+    let h = Helper::new_with_scope(R);
+    let reg = h.npm_registry(&["@types"]);
+    reg.publish_default_env_types(&h);
+    for (v, name) in [("5.9.5", "ciMatchersFive"), ("6.0.0", "ciMatchersSix")] {
+        reg.publish(&h, &Package::new("@types/ci-matchers", v).manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", &format!("declare const {name}: number;\n")));
+    }
+    let specs = ["6.0.0", "6.0.0", "6.0.0", "^6.0.0", "5.9.5", "^5.9.5", "^5.9.5", "~5.9.5"];
+    for (i, _) in specs.iter().enumerate() {
+        h.write(&format!("c{}/index.ts", i + 1), &format!("export const n{} = {};\n", i + 1, i + 1));
+        h.bit(&format!("add c{}", i + 1));
+    }
+    h.bit("install @types/ci-matchers@6.0.0");
+    for (i, spec) in specs.iter().enumerate() {
+        h.bit(&format!("deps set c{} @types/ci-matchers@{spec}", i + 1));
+    }
+    h.bit("install");
+    let out = h.run("build --dir build");
+    assert!(out.ok, "{}", out.out);
+    let root = capsules_root(&h);
+    assert_eq!(package_version(&root.join("node_modules/@types/ci-matchers")), "5.9.5");
+    // a capsule on 6.x: its own 6.0.0; one on 5.x: the root's
+    assert_eq!(package_version(&root.join("c1/node_modules/@types/ci-matchers")), "6.0.0");
+    assert_eq!(package_version(&root.join("c4/node_modules/@types/ci-matchers")), "6.0.0");
+    assert!(!root.join("c6/node_modules/@types/ci-matchers").exists());
+}
+
+/// Components' dependencies on components outside the workspace are packages of the capsules root, as legacy's
+/// isolator installs them: a workspace env whose code imports an external env package (`@ci/envs.base`, a component's
+/// package: its package.json names its componentId) and a component importing an exported component it doesn't have
+/// in the workspace (`@ci/ui.button`). Without them every capsule's TypeScript compile fails on TS2307. The versions'
+/// pipeline (`snap --build`, as CI's merge builds) lays out its capsules root the same way.
+/// (comp1 stays on the default env: the env can't load here - `an_env_whose_component_dependency_bit_cannot_fetch_fails_the_build`)
+#[test]
+fn the_build_root_has_the_components_external_component_packages() {
+    let h = workspace_with_external_component_packages(false);
+    let out = h.run("build --dir build");
+    assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
+    let root = capsules_root(&h);
+    for p in ["@ci/envs.base", "@ci/ui.button"] {
+        assert_eq!(package_version(&root.join("node_modules").join(p)), "1.0.0", "{p}");
+    }
+    let out = h.run("snap --build -m first");
+    assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
+}
+
+/// A workspace env importing `@ci/envs.base` (a component package) and comp1 importing `@ci/ui.button`, both
+/// installed from the registry; the scopes of their components don't exist. `env_on_comp1`: comp1 on the env.
+fn workspace_with_external_component_packages(env_on_comp1: bool) -> Helper {
+    let h = Helper::new_with_scope(R);
+    let reg = h.npm_registry(&["@ci", "@types"]);
+    reg.publish_default_env_types(&h);
+    let component = |name: &str, scope: &str, comp: &str, js: &str, dts: &str| {
+        Package::new(name, "1.0.0").manifest(json!({ "types": "index.d.ts", "componentId": { "scope": scope, "name": comp, "version": "1.0.0" } })).file("index.js", js).file("index.d.ts", dts)
+    };
+    reg.publish(&h, &component("@ci/envs.base", "ci.envs", "base", "exports.baseName = 'base';\n", "export declare const baseName: string;\n"));
+    reg.publish(&h, &component("@ci/ui.button", "ci.ui", "button", "exports.button = () => 'button';\n", "export declare function button(): string;\n"));
+    h.write("node-env/index.ts", NODE_ENV_INDEX);
+    h.write("node-env/node-env.extension.ts", NODE_ENV_EXT);
+    h.write("node-env/base.ts", "import { baseName } from '@ci/envs.base';\n\nexport const envBase: string = baseName;\n");
+    h.bit("add node-env");
+    set_bitmap_config(&h, "node-env", json!({ "teambit.envs/env": {} }));
+    h.write("comp1/index.ts", "import { button } from '@ci/ui.button';\n\nexport const label: string = button();\n");
+    h.bit("add comp1");
+    if env_on_comp1 {
+        h.bit(&format!("env set comp1 {R}/node-env"));
+    }
+    h.bit("install @ci/envs.base@1.0.0 @ci/ui.button@1.0.0");
+    h
+}
+
+/// A workspace env that imports a component package whose component Bit's runtime can't fetch (here its scope
+/// doesn't exist; a scope it can't reach, or a version that was never exported, alike): Bit loads a workspace env
+/// after building its graph, which imports the objects of the components it depends on, and the failed import left
+/// the env unloaded without a word - its components built with teambit.harmony/node's pipeline. The build stops,
+/// naming the env and the import that failed.
+#[test]
+fn an_env_whose_component_dependency_bit_cannot_fetch_fails_the_build() {
+    let h = workspace_with_external_component_packages(true);
+    let out = h.run("build --dir build");
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("ci.envs/base"), "{}", out.out);
+    assert!(!out.out.contains("of env teambit.harmony/node"), "{}", out.out);
+}
+
+/// The workspace's capsules root (not the preview bundle's dir beside it).
+fn capsules_root(h: &Helper) -> std::path::PathBuf {
+    let capsules = ["home/Library/Caches", "home/AppData/Local"].iter().map(|b| h.root.join(b).join("bitx/capsules")).find(|d| d.is_dir()).expect("no capsules root");
+    fs::read_dir(&capsules).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir() && !p.file_name().unwrap().to_string_lossy().contains('.')).unwrap()
+}
+
+/// A package dir's version (its package.json's), through links.
+fn package_version(dir: &std::path::Path) -> String {
+    let pj = dir.join("package.json");
+    serde_json::from_str::<Value>(&fs::read_to_string(&pj).unwrap_or_else(|e| panic!("{}: {e}", pj.display()))).unwrap()["version"].as_str().unwrap().to_string()
 }
 
 /// An exported, unmodified dependency the build doesn't cover is its published package in the build root, as legacy's
@@ -200,4 +399,106 @@ fn a_published_dependency_reaching_a_workspace_copy_stays_a_workspace_copy() {
     assert!(out.ok, "{}", out.out);
     assert!(out.out.contains("@remote-scope/comp3 depends on a component the build builds or takes from the workspace"), "{}", out.out);
     assert!(!out.out.contains("@remote-scope/comp2@0.0.1 as its published package"), "{}", out.out);
+}
+
+/// comp2, never exported, with a type-only export comp1 uses and a test that leaves a marker when it runs. Its
+/// workspace copy as an env pointing `types` at its dist leaves it: declarations from the workspace compile that lack
+/// the type-only export, which a dependent reading that copy misses (TS2724). Returns the marker's path.
+fn an_unexported_dependency_with_dist_types(h: &Helper, shape: &str, env: Option<&str>) -> std::path::PathBuf {
+    let marker = h.root.join("comp2-tests-ran");
+    h.write("comp2/src/shape.ts", shape);
+    h.write("comp2/src/index.ts", "export type { Shape } from './shape';\nexport { SHAPES } from './shape';\n");
+    h.write(
+        "comp2/src/shape.spec.ts",
+        &format!("import {{ writeFileSync }} from 'fs';\n\nit('runs only when comp2 is built', () => {{\n  writeFileSync({:?}, 'ran');\n}});\n", marker.to_string_lossy()),
+    );
+    h.bit("add comp2 --main src/index.ts");
+    set_bitmap_config(h, "comp2", json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/src/index.d.ts", "exports": { ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" } } } } }));
+    if let Some(env) = env {
+        h.bit(&format!("env set comp2 {env}"));
+    }
+    h.write("comp1/index.ts", "import type { Shape } from '@remote-scope/comp2';\nimport { SHAPES } from '@remote-scope/comp2';\n\nexport const first: Shape = SHAPES[0];\n");
+    h.bit("add comp1");
+    h.bit("install");
+    h.bit("compile");
+    let link = "node_modules/@remote-scope/comp2";
+    let mut pj: Value = serde_json::from_str(&fs::read_to_string(h.path(&format!("{link}/package.json"))).unwrap()).unwrap();
+    pj["types"] = json!("dist/src/index.d.ts");
+    h.write(&format!("{link}/package.json"), &serde_json::to_string_pretty(&pj).unwrap());
+    h.write(&format!("{link}/dist/src/index.d.ts"), "export { SHAPES } from './shape';\n");
+    h.write(&format!("{link}/dist/src/shape.d.ts"), "export declare const SHAPES: readonly string[];\n");
+    marker
+}
+
+/// A dependency outside a partial build that has no published package (never exported; the same for a registry the
+/// build can't reach) is compiled with its own env's compiler before the build's compile, as legacy's compiler task
+/// compiles its dependency capsules: its declarations exist when comp1 type-checks against them (before, its
+/// workspace copy had none: TS2305 on the type-only export). Only its compile runs - not its tests, nor any other
+/// task - and it isn't one of the build's components.
+#[test]
+fn an_unexported_dependency_outside_the_build_is_compiled_for_its_declarations() {
+    let h = Helper::with_remote(R);
+    let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n", None);
+    let out = h.run("build comp1");
+    assert!(out.ok && !out.out.contains("TS2305") && !out.out.contains("TS2724"), "{}", out.out);
+    assert!(out.out.contains("✓ 1 component ·"), "{}", out.out);
+    assert!(!out.out.contains("note:"), "{}", out.out);
+    assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
+    // (its compile, as legacy's `[dependency]` task, and nothing else)
+    let dependency: Vec<&str> = out.out.lines().filter(|l| l.starts_with("[dependency]") && l.contains("] ") && l.contains(": ")).collect();
+    assert!(dependency.iter().any(|l| l.contains("Compiler")), "{}", out.out);
+    assert!(!dependency.iter().any(|l| ["Tester", "Linter", "Preview", "Pkg", "Schema"].iter().any(|t| l.contains(&format!("[{t}")))), "{}", out.out);
+    // its declarations written in the build root's copy, never into the workspace's
+    assert!(!fs::read_to_string(h.path("node_modules/@remote-scope/comp2/dist/src/index.d.ts")).unwrap().contains("Shape"));
+    // a full build is the same as ever: both components built, nothing compiled on the side
+    let full = h.run("build");
+    assert!(full.ok && full.out.contains("✓ 2 components ·") && !full.out.contains("[dependency]"), "{}", full.out);
+}
+
+/// The dependency's own compile fails: as legacy's compiler task on its dependency capsule, the build's compile task
+/// fails with the error on the dependency, the tasks after it are skipped and the build fails. comp1 is still compiled
+/// (against what the dependency has), and the dependency's tests never run.
+#[test]
+fn a_dependency_outside_the_build_that_fails_to_compile_fails_the_build() {
+    let h = Helper::with_remote(R);
+    let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n\nexport const size: number = 'large';\n", None);
+    let out = h.run("build comp1");
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains("TS2322") && out.out.contains("remote-scope/comp2"), "{}", out.out);
+    // (one failure line, as legacy's: the build's compile task of comp2's env failed - no `[dependency]` mark, no success)
+    assert!(out.out.contains("env: teambit.harmony/node, task \"teambit.compilation/compiler:TSCompiler\" has failed"), "{}", out.out);
+    assert!(!out.out.contains("✖ [dependency]") && !out.out.contains("[Compiler: TSCompiler] Completed successfully"), "{}", out.out);
+    assert!(out.out.contains("has skipped due to \"teambit.compilation/compiler:TSCompiler\" failure"), "{}", out.out);
+    assert!(!out.out.contains("TS2724") && !out.out.contains("TS2305"), "{}", out.out);
+    assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
+}
+
+/// `--log` takes a log level only, as legacy's logger reads it: `bitx build --log comp1` builds comp1 alone, with the
+/// log on (legacy's argument parser takes comp1 for the level and builds the default selection).
+#[test]
+fn build_log_before_an_id_builds_only_that_id() {
+    let h = Helper::new_with_scope(R);
+    h.write("comp1/index.ts", "export const one = 1;\n");
+    h.write("comp2/index.ts", "export const two = 2;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("install");
+    let out = h.run("build --log comp1 --tasks teambit.compilation/compiler");
+    assert!(out.ok && out.out.contains("build ·  1 component,") && out.out.contains("started a new command"), "{}", out.out);
+    let level = h.run("build --log error comp2 --tasks teambit.compilation/compiler");
+    assert!(level.ok && level.out.contains("build ·  1 component,"), "{}", level.out);
+}
+
+/// The dependency's env has no component in the build (legacy's `[dependency]` env): its failed compile is that env's
+/// compile task in the build, marked `[dependency]`, and the build fails as legacy's does - the tasks after it skipped.
+#[test]
+fn a_dependency_of_another_env_that_fails_to_compile_fails_the_build() {
+    let h = Helper::with_remote(R);
+    let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n\nexport const size: number = 'large';\n", Some("teambit.harmony/aspect"));
+    let out = h.run("build comp1");
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains("TS2322") && out.out.contains("remote-scope/comp2"), "{}", out.out);
+    assert!(out.out.contains("✖ [dependency] env: teambit.harmony/aspect, task \"teambit.compilation/compiler:"), "{}", out.out);
+    assert!(out.out.contains("has skipped due to \"teambit.compilation/compiler:"), "{}", out.out);
+    assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
 }
