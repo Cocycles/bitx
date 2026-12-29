@@ -132,7 +132,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
   `strictFunctionTypes`, so widening what it receives is breaking. A class or enum the package doesn't export, reached
   only through an export's type (`make(): Ctx`, an interface's property), counts as part of that export: a method
-  narrowed or removed, an enum member removed or revalued is a major, no longer a patch.
+  narrowed or removed, an enum member removed or revalued is a major, no longer a patch. A generic class's member
+  naming its type parameter (`get(): T` → `get(): T | undefined`) is compared with the parameter matched by
+  position, renamed or not, so a change that breaks callers is a major (it was a review). The `protected` members of
+  such a class are ignored when consumers can't subclass it, like its statics. An enum member removed from such an
+  enum that consumers only ever read (it's returned) is a feature. If an export takes it, or the enum is exported,
+  the removal stays a major.
 
 ## [0.1.0-beta.6] - 2026-12-27
 

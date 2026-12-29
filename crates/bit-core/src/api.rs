@@ -76,6 +76,9 @@ pub struct ApiMember {
     /// `_name`: internal by convention (or marked `@internal`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub internal: bool,
+    /// a class's `protected` member: API to subclasses only
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     /// the base class or interface it's inherited from (none: declared in the item's own body)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -1918,7 +1921,7 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
                         };
                         let name = b.id.sym.to_string();
                         let ty = b.type_ann.as_ref().map(|t| format!(": {}", one_line(&code(&*t.type_ann)))).unwrap_or_default();
-                        out.push(member(name.clone(), "property", format!("{}{name}{}{ty}", if tp.readonly { "readonly " } else { "" }, if optional { "?" } else { "" }), false));
+                        out.push(ApiMember { protected: tp.accessibility == Some(Accessibility::Protected), ..member(name.clone(), "property", format!("{}{name}{}{ty}", if tp.readonly { "readonly " } else { "" }, if optional { "?" } else { "" }), false) });
                     }
                 }
                 let params: Vec<String> = k
@@ -1941,7 +1944,7 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
                     MethodKind::Setter => ("setter", "set "),
                     MethodKind::Method => ("method", ""),
                 };
-                out.push(member(name.clone(), kind, format!("{prefix}{}", fn_summary(&name, &m.function)), m.is_static));
+                out.push(ApiMember { protected: m.accessibility == Some(Accessibility::Protected), ..member(name.clone(), kind, format!("{prefix}{}", fn_summary(&name, &m.function)), m.is_static) });
             }
             ClassMember::ClassProp(p) => {
                 let name = prop_name(&p.key);
@@ -1951,7 +1954,7 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
                     (None, Some(v @ (Expr::Arrow(_) | Expr::Fn(_)))) => one_line(&var_init_signature(v)),
                     _ => String::new(),
                 };
-                out.push(member(name.clone(), "property", format!("{}{name}{}{ty}", if p.readonly { "readonly " } else { "" }, if p.is_optional { "?" } else { "" }), p.is_static));
+                out.push(ApiMember { protected: p.accessibility == Some(Accessibility::Protected), ..member(name.clone(), "property", format!("{}{name}{}{ty}", if p.readonly { "readonly " } else { "" }, if p.is_optional { "?" } else { "" }), p.is_static) });
             }
             ClassMember::TsIndexSignature(i) => out.push(member("[index]".into(), "index", one_line(&code(i)), i.is_static)),
             // `accessor x: T`: a property to its users
@@ -1959,7 +1962,7 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
                 if let Key::Public(k) = &a.key {
                     let name = prop_name(k);
                     let ty = a.type_ann.as_ref().map(|t| format!(": {}", one_line(&code(&*t.type_ann)))).unwrap_or_default();
-                    out.push(member(name.clone(), "property", format!("{name}{ty}"), a.is_static));
+                    out.push(ApiMember { protected: a.accessibility == Some(Accessibility::Protected), ..member(name.clone(), "property", format!("{name}{ty}"), a.is_static) });
                 }
             }
             _ => {}
@@ -3191,6 +3194,43 @@ mod tests {
         assert_eq!(const_call_signatures("const f: { new (a: A): B }"), None);
         assert_eq!(const_call_signatures("const f: (A | B)[]"), None);
         assert_eq!(const_call_signatures("function f(a: A): B"), None);
+    }
+
+    /// A local class's `protected` member, a class consumers can't subclass: no API (extended by an export, or its
+    /// constructor handed out, it is). A local enum only returned losing a member: a feature (taken, a break).
+    #[test]
+    fn protected_members_of_sealed_local_classes_and_enums_only_read() {
+        let changes = |files0: &[(&str, &str)], files1: &[(&str, &str)]| {
+            let dir = std::env::temp_dir().join(format!("bitx-api-sealed-{}", uuid::Uuid::new_v4().simple()));
+            let write = |side: &str, files: &[(&str, &str)]| {
+                for (rel, src) in files {
+                    let p = dir.join(side).join(rel);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(p, src).unwrap();
+                }
+            };
+            write("old", files0);
+            write("new", files1);
+            let (old, new) = (package_api("x", &dir.join("old"), "index.ts"), package_api("x", &dir.join("new"), "index.ts"));
+            std::fs::remove_dir_all(&dir).ok();
+            package_diff(&old, &new).into_iter().map(|c| (c.name, c.verdict)).collect::<Vec<_>>()
+        };
+        let ctx = |m: &str| format!("export class Ctx {{ name(): string {{ return ''; }} {m} }}\n");
+        let make = "import { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n";
+        assert_eq!(changes(&[("index.ts", make), ("ctx.ts", &ctx("protected run(): void {}"))], &[("index.ts", make), ("ctx.ts", &ctx(""))]), vec![]);
+        let extended = "import { Ctx } from './ctx';\nexport class Sub extends Ctx {}\nexport function make(): Ctx { return new Ctx(); }\n";
+        let d = changes(&[("index.ts", extended), ("ctx.ts", &ctx("protected run(): void {}"))], &[("index.ts", extended), ("ctx.ts", &ctx(""))]);
+        assert!(d.iter().any(|(n, v)| n == "make" && v == BREAKING), "{d:?}");
+        let handed = "import { Ctx } from './ctx';\nexport function kind(): typeof Ctx { return Ctx; }\n";
+        let d = changes(&[("index.ts", handed), ("ctx.ts", &ctx("protected run(): void {}"))], &[("index.ts", handed), ("ctx.ts", &ctx(""))]);
+        assert!(d.iter().any(|(n, v)| n == "kind" && v == BREAKING), "{d:?}");
+        let unit = |m: &str| format!("export enum Unit {{ A = 'a'{m} }}\n");
+        let returned = "import { Unit } from './unit';\nexport function g(): Unit { return Unit.A; }\n";
+        assert_eq!(changes(&[("index.ts", returned), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", returned), ("unit.ts", &unit(""))]), vec![("g".to_string(), FEATURE.to_string())]);
+        let taken = "import { Unit } from './unit';\nexport function g(u: Unit): Unit { return u; }\n";
+        assert_eq!(changes(&[("index.ts", taken), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", taken), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
+        let callback = "import { Unit } from './unit';\nexport function g(): (u: Unit) => void { return () => {}; }\n";
+        assert_eq!(changes(&[("index.ts", callback), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", callback), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
     }
 
     /// an export moved into a sibling package the package now re-exports (`export * from '@scope/core'`) is still
@@ -6573,6 +6613,8 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
     };
     let local_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), words(l))).collect();
+    let sealed = sealed_local_classes(before, now);
+    let local_member = |local: &str, member: &str| now.locals.iter().chain(before.locals.iter()).filter(|l| l.name == local).flat_map(|l| l.members.iter()).filter(|m| m.name == member).collect::<Vec<_>>();
     let mut out: Vec<ApiChange> = Vec::new();
     for n in new {
         let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
@@ -6600,19 +6642,109 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
             // (a member of a type alias or interface it builds on is one of its own; a class's or an enum's isn't - the
             // export changed as a whole, judged through it)
             let local_kind = now.locals.iter().chain(before.locals.iter()).find(|l| l.name == local).map(|l| l.kind.as_str()).unwrap_or("");
+            // a `protected` member of a class consumers can't import, extend or get the constructor of: no subclass of
+            // it can be written outside the package - no more API than its statics or its constructor
+            if let Some(m) = member {
+                if local_kind == "class" && sealed.contains(local) && local_member(local, m).iter().any(|x| x.protected) {
+                    continue;
+                }
+            }
             let shape = (n.kind == "interface" || n.kind == "type") && !matches!(local_kind, "class" | "enum");
-            let why = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
+            let mut why = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
+            let mut verdict = c.verdict.clone();
+            // an enum member removed from an enum consumers can't import and only ever read (returned, a constant's
+            // type): nobody can name the one gone, and code reading it has fewer values to handle - as a same-name
+            // enum with fewer members swapped in. Taken anywhere, or exported, its removal stays a break.
+            if local_kind == "enum" && member.is_some() && c.change == "removed" && verdict == BREAKING && enum_only_read(local, before, now) {
+                verdict = FEATURE.into();
+                why = format!("{why}: only ever read, by code that can't name it - fewer values to handle");
+            }
             let reason = Some(format!("{why} (in `{local}`, which `{}` includes and isn't exported)", n.name));
             let change = match member {
-                Some(m) if shape => ApiChange { name: format!("{prefix}{}.{m}", n.name), reason, ..c.clone() },
-                _ => ApiChange { name: format!("{prefix}{}", n.name), kind: n.kind.clone(), change: "changed".into(), before: c.before.clone(), after: c.after.clone(), verdict: c.verdict.clone(), reason, probe: false },
+                Some(m) if shape => ApiChange { name: format!("{prefix}{}.{m}", n.name), reason, verdict, ..c.clone() },
+                _ => ApiChange { name: format!("{prefix}{}", n.name), kind: n.kind.clone(), change: "changed".into(), before: c.before.clone(), after: c.after.clone(), verdict, reason, probe: false },
             };
-            if !out.iter().any(|x| x.name == change.name) {
-                out.push(change);
+            // (one line per export: the most severe of the local changes it reaches - a class's type parameters
+            // renamed, compatible on their own, don't hide a member narrowed with them)
+            match out.iter_mut().find(|x| x.name == change.name) {
+                Some(x) if verdict_rank(&change.verdict) > verdict_rank(&x.verdict) => *x = change,
+                Some(_) => {}
+                None => out.push(change),
             }
         }
     }
     out
+}
+
+/// Every declaration of a package's API in both versions: each entry point's exports and the locals they reach.
+fn all_declarations<'a>(before: &'a PackageApi, now: &'a PackageApi) -> impl Iterator<Item = &'a ApiItem> {
+    [before, now].into_iter().flat_map(|a| a.items.iter().chain(a.entries.iter().flat_map(|e| e.items.iter())).chain(a.locals.iter()))
+}
+
+/// An item's text, its members' included, as words.
+fn item_words(i: &ApiItem) -> HashSet<String> {
+    let mut t = i.signature.clone();
+    for m in &i.members {
+        t.push('\n');
+        t.push_str(&m.signature);
+    }
+    t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// The local classes (`PackageApi::locals`) consumers can't subclass, in either version: none of the package's
+/// declarations extends or implements one, hands out its constructor (`typeof Ctx`), or is a constant set from it
+/// (`const C = Ctx`) - they only ever get its instances.
+pub fn sealed_local_classes(before: &PackageApi, now: &PackageApi) -> HashSet<String> {
+    let mut out: HashSet<String> = before.locals.iter().chain(now.locals.iter()).filter(|l| l.kind == "class").map(|l| l.name.clone()).collect();
+    for i in all_declarations(before, now) {
+        let w = item_words(i);
+        let text = std::iter::once(i.signature.as_str()).chain(i.members.iter().map(|m| m.signature.as_str())).collect::<Vec<_>>().join("\n");
+        let head = one_line(&i.signature);
+        out.retain(|l| {
+            if !w.contains(l) {
+                return true;
+            }
+            let own = i.name == *l && i.kind == "class";
+            let heritage = !own && (head.contains(" extends ") || head.contains(" implements "));
+            let constructor = text.contains(&format!("typeof {l}"));
+            let set_from = i.kind == "variable" && !head.contains(':');
+            !(heritage || constructor || set_from)
+        });
+    }
+    out
+}
+
+/// Whether a local enum is only ever read by consumers, in both versions: every declaration naming it, in every entry
+/// point, is an exported function returning it (no parameter, type parameter or function or object type naming it)
+/// or a constant of its type - no local type, interface or class passes it on.
+fn enum_only_read(local: &str, before: &PackageApi, now: &PackageApi) -> bool {
+    let plain = |t: &str| !t.contains("=>") && !t.contains('{') && !t.contains('(');
+    let named = |t: &str| t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == local);
+    let mut seen = false;
+    for i in all_declarations(before, now) {
+        if i.name == local && i.kind == "enum" {
+            continue;
+        }
+        if !item_words(i).contains(local) {
+            continue;
+        }
+        let ok = match i.kind.as_str() {
+            "function" => {
+                let sigs: Vec<&str> = std::iter::once(i.signature.as_str()).chain(i.members.iter().filter(|m| m.kind == "overload").map(|m| m.signature.as_str())).collect();
+                sigs.iter().all(|s| match callable(s) {
+                    Some((generics, params, ret)) => !named(&generics) && params.iter().all(|p| !named(&p.ty)) && plain(&ret),
+                    None => false,
+                })
+            }
+            "variable" => one_line(&i.signature).split_once(':').is_some_and(|(_, t)| plain(t)),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        seen = true;
+    }
+    seen
 }
 
 /// An entry point named internal (`./internal`, `./utilities/internal`): not consumer API.
@@ -7431,6 +7563,9 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
             entries.push((Some(n.subpath.as_str()), b.main_file.clone(), n.main_file.clone(), &n.items));
         }
     }
+    // (the classes consumers can't subclass: their `protected` members aren't compared)
+    let mut sealed: Vec<String> = sealed_local_classes(before, now).into_iter().collect();
+    sealed.sort();
     let mut out = Vec::new();
     for (sub, old_file, new_file, items) in entries {
         let kinds: HashMap<&str, &str> = items.iter().map(|i| (i.name.as_str(), i.kind.as_str())).collect();
@@ -7456,7 +7591,7 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
             // by its file's path - the entry files and the roots in one form, the real one TypeScript resolves the
             // rest to: on Windows a long name, not the temp dir's 8.3 short one, and without the verbatim prefix)
             let real = |p: &Path| crate::platform::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            out.push(serde_json::json!({ "id": id, "project": project, "oldMain": real(&before_dir.join(&old_file)), "newMain": real(&now_dir.join(&new_file)), "oldRoot": real(before_root), "newRoot": real(ws_root), "changes": review }));
+            out.push(serde_json::json!({ "id": id, "project": project, "oldMain": real(&before_dir.join(&old_file)), "newMain": real(&now_dir.join(&new_file)), "oldRoot": real(before_root), "newRoot": real(ws_root), "sealedLocals": sealed, "changes": review }));
         }
     }
     out

@@ -770,8 +770,8 @@ fn a_class_or_enum_reached_only_through_an_export_is_compared() {
         ("an enum member's value", "import { Unit } from './ctx';\nexport function g(): Unit { return Unit.A; }\n", unit2, "export enum Unit { A = 'x', B = 'b' }\n", "3.0.0"),
         ("a class in an interface's property", "import { Ctx } from './ctx';\nexport interface Opts { ctx: Ctx }\nexport function read(): Opts { return { ctx: new Ctx() }; }\n", CTX_NAME_STRING, CTX_NAME_NUMBER, "3.0.0"),
         ("an enum member added to what's returned", "import { Unit } from './ctx';\nexport function g(): Unit { return Unit.A; }\n", "export enum Unit { A = 'a' }\n", unit2, "2.1.0"),
-        // (a generic class's member naming its type parameter: review, not judged across the two declarations)
-        ("a generic class's method widened", "import { Box } from './ctx';\nexport function make(): Box<string> { return new Box(''); }\n", "export class Box<T> { private k = 1; constructor(public v: T) {} get(): T { return this.v; } }\n", "export class Box<T> { private k = 1; constructor(public v: T) {} get(): T | undefined { return this.v; } }\n", "2.1.0"),
+        // (a generic class's member naming its type parameter: compared structurally, the parameter the same by position)
+        ("a generic class's method's return widened", "import { Box } from './ctx';\nexport function make(): Box<string> { return new Box(''); }\n", "export class Box<T> { private k = 1; constructor(public v: T) {} get(): T { return this.v; } }\n", "export class Box<T> { private k = 1; constructor(public v: T) {} get(): T | undefined { return this.v; } }\n", "3.0.0"),
         ("only a comment changed", "import { Ctx } from './ctx';\nexport function make(x: string | number): Ctx { return new Ctx(); }\n", "export class Ctx { private k = 1; name(): string { return ''; } }\n// a comment\n", "export class Ctx { private k = 1; name(): string { return ''; } }\n// another comment\n", "2.0.1"),
     ];
     for (what, index, before, after, want) in cases {
@@ -810,6 +810,76 @@ fn a_class_swapped_for_another_of_its_name_is_compared() {
     ];
     for (what, index0, index1, want) in cases {
         let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", both), ("ctx2.ts", other), ("index.ts", index0)], &[("index.ts", index1)]) else { return };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
+
+/// A generic class reached through an export (`make(): Box<string>`), its members naming its type parameter: compared
+/// structurally, the type parameter one symbol across the two versions by its position (renamed or not). What a
+/// consumer reading or calling it would no longer compile with is a major; a rename alone or a wider parameter is a
+/// patch, a narrower return to review (not a major).
+#[test]
+fn a_generic_class_member_naming_its_type_parameter_is_compared() {
+    let index = "import { Box } from './ctx';\nexport function make(): Box<string> { return new Box(''); }\n";
+    let index2 = "import { Pair } from './ctx';\nexport function make(): Pair<string, number> { return new Pair('', 1); }\n";
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        ("return widened, the parameter renamed", index, "export class Box<T> { private k = 1; constructor(public v: T) {} get(): T { return this.v; } }\n", "export class Box<U> { private k = 1; constructor(public v: U) {} get(): U | undefined { return this.v; } }\n", "3.0.0"),
+        ("a property's type now an array of it", index, "export class Box<T> { private k = 1; v!: T; }\n", "export class Box<T> { private k = 1; v!: T[]; }\n", "3.0.0"),
+        ("a method's parameter narrowed", index, "export class Box<T> { private k = 1; set(v: T | number): void {} }\n", "export class Box<T> { private k = 1; set(v: T): void {} }\n", "3.0.0"),
+        ("a callback's parameter now of the type parameter's array", index, "export class Box<T> { private k = 1; each(f: (v: T) => void): void {} }\n", "export class Box<T> { private k = 1; each(f: (v: T[]) => void): void {} }\n", "3.0.0"),
+        ("two type parameters swapped", index2, "export class Pair<A, B> { private k = 1; constructor(public a: A, public b: B) {} first(): A { return this.a; } }\n", "export class Pair<A, B> { private k = 1; constructor(public a: A, public b: B) {} first(): B { return this.b; } }\n", "3.0.0"),
+        ("both renamed, same positions", index2, "export class Pair<A, B> { private k = 1; constructor(public a: A, public b: B) {} first(): A { return this.a; } }\n", "export class Pair<X, Y> { private k = 1; constructor(public a: X, public b: Y) {} first(): X { return this.a; } }\n", "2.0.1"),
+        ("only renamed", index, "export class Box<T> { private k = 1; constructor(public v: T) {} get(): T { return this.v; } }\n", "export class Box<U> { private k = 1; constructor(public v: U) {} get(): U { return this.v; } }\n", "2.0.1"),
+        ("a method's parameter widened", index, "export class Box<T> { private k = 1; set(v: T): void {} }\n", "export class Box<T> { private k = 1; set(v: T | undefined): void {} }\n", "2.0.1"),
+        ("a method's return narrowed", index, "export class Box<T> { private k = 1; get(): T | undefined { return undefined; } }\n", "export class Box<T> { private k = 1; get(): T { return null as any; } }\n", "2.1.0"),
+    ];
+    for (what, index, before, after, want) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", before), ("index.ts", index)], &[("ctx.ts", after)]) else { return };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
+
+/// A protected member of a class consumers can't import (reached only as `make(): Ctx`): no subclass of it can be
+/// written outside, so it's no more API than its statics or its constructor. Exported, or re-exported, it stays a major.
+#[test]
+fn a_protected_member_of_a_class_consumers_cant_import_is_not_api() {
+    let ctx0 = "export class Ctx { private k = 1; name(): string { return ''; } protected run(a: string | number): void {} }\n";
+    let ctx1 = "export class Ctx { private k = 1; name(): string { return ''; } protected run(a: string): void {} }\n";
+    let removed = "export class Ctx { private k = 1; name(): string { return ''; } }\n";
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("returned only, narrowed", "import { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n", ctx1, "2.0.1"),
+        ("returned only, removed", "import { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n", removed, "2.0.1"),
+        ("re-exported", "import { Ctx } from './ctx';\nexport { Ctx };\nexport function make(): Ctx { return new Ctx(); }\n", ctx1, "3.0.0"),
+        ("re-exported under another name", "import { Ctx } from './ctx';\nexport { Ctx as Context };\nexport function make(): Ctx { return new Ctx(); }\n", ctx1, "3.0.0"),
+        ("re-exported with export *", "import { Ctx } from './ctx';\nexport * from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n", ctx1, "3.0.0"),
+    ];
+    for (what, index, after, want) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", ctx0), ("index.ts", index)], &[("ctx.ts", after)]) else { return };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+    // (beside it, in the entry: the class declared there and not exported)
+    let entry = |m: &str| format!("class Ctx {{ private k = 1; name(): string {{ return ''; }} {m} }}\nexport function make(): Ctx {{ return new Ctx(); }}\n");
+    let Some((v, out)) = bump_files_with_typescript(&[("index.ts", &entry("protected run(a: string | number): void {}"))], &[("index.ts", &entry("protected run(a: string): void {}"))]) else { return };
+    assert_eq!(v, "2.0.1", "declared in the entry: {out}");
+}
+
+/// An enum consumers can't import, only returned: a member removed leaves readers fewer values to handle and nobody
+/// can name the one gone - a feature, as a same-name enum with fewer members swapped in is. Taken as a parameter, or
+/// exported, its removal stays a major.
+#[test]
+fn an_enum_member_removed_from_an_enum_only_returned_is_a_feature() {
+    let unit2 = "export enum Unit { A = 'a', B = 'b' }\n";
+    let unit1 = "export enum Unit { A = 'a' }\n";
+    let cases: &[(&str, &str, &str)] = &[
+        ("returned only", "import { Unit } from './ctx';\nexport function g(): Unit { return Unit.A; }\n", "2.1.0"),
+        ("in a returned interface's property", "import { Unit } from './ctx';\nexport interface Out { u: Unit }\nexport function g(): Out { return { u: Unit.A }; }\n", "3.0.0"),
+        ("taken", "import { Unit } from './ctx';\nexport function g(u: Unit): void {}\n", "3.0.0"),
+        ("taken and returned", "import { Unit } from './ctx';\nexport function g(u: Unit): Unit { return u; }\n", "3.0.0"),
+        ("exported", "import { Unit } from './ctx';\nexport { Unit };\nexport function g(): Unit { return Unit.A; }\n", "3.0.0"),
+        ("exported with export *", "import { Unit } from './ctx';\nexport * from './ctx';\nexport function g(): Unit { return Unit.A; }\n", "3.0.0"),
+    ];
+    for (what, index, want) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", unit2), ("index.ts", index)], &[("ctx.ts", unit1)]) else { return };
         assert_eq!(v, *want, "{what}: {out}");
     }
 }
