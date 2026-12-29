@@ -345,11 +345,18 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                     api.items.len() + api.entries.iter().map(|x| x.items.len()).sum::<usize>()
                 });
                 let version = crate::workspace::manifest_version::read(&ws.root, e.root_dir());
+                // (a tag later than its manifest's: one the tag couldn't write - a Maven module taking its parent's
+                // version, a crate taking its workspace's - shows the version it was tagged at)
+                let tagged = crate::semver::Semver::parse(e.version());
+                let version = match (&version, tagged) {
+                    (Some(v), Some(t)) if crate::semver::Semver::parse(v).is_some_and(|m| t > m) => Some(e.version().to_string()),
+                    _ => version,
+                };
                 let custom_package = custom.get(&id).cloned();
                 // (deleted: the version it had, as bit.lock recorded it)
                 let deleted = e.is_soft_removed();
                 let version = if deleted { Some(e.version().to_string()).filter(|v| !v.is_empty()) } else { version };
-                let restored = dir.is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
+                let restored = dir.is_dir() && e.is_recovery_pending();
                 Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package, deleted, restored, dependencies_changed: false }
             })
             .collect();

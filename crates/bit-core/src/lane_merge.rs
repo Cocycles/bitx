@@ -6,7 +6,7 @@
 
 use std::fs;
 use crate::program::BIT;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
@@ -545,6 +545,25 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         }
         lane_moves.push((id.clone(), on_lane.clone()));
     }
+    // manifest mode: every file this merge writes or deletes, as it was (merge-abort puts back exactly those - and
+    // never touches a file the merge didn't write); files of the user's that aren't Bit's (a package that isn't
+    // versioned yet) it would overwrite stop it first
+    if ws.is_manifest_mode() {
+        let mut removed_dirs: Vec<String> = update_main_deletions.iter().filter_map(|id| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string())).collect();
+        if !(opts.no_snap || opts.no_auto_snap) {
+            removed_dirs.extend(deletions.iter().map(|(_, d)| d.clone()));
+        }
+        let writes: Vec<(String, Option<&[u8]>)> = co_plans
+            .iter()
+            .flat_map(|p| p.writes.iter().map(move |(rel, c)| (join_rel(&p.root_dir, rel), c.as_deref())))
+            .chain(plans.iter().flat_map(|p| p.writes.iter().map(move |(rel, c)| (join_rel(&p.root_dir, rel), c.as_deref()))))
+            .collect();
+        if let Err(e) = refuse_untracked_overwrites(ws, &repo, &bitmap, &co_plans) {
+            let _ = std::fs::remove_dir_all(repo.path.join("last-merged"));
+            return Err(e);
+        }
+        record_merge_writes(ws, &repo, &writes, &removed_dirs)?;
+    }
     crate::checkout::write_plans(ws, &co_plans, &mut bitmap, &mut co_report)?;
     // on main, the merged components are main's now; on a lane, the lane's (available here)
     for e in bitmap.entries.iter_mut().filter(|e| main_moves.iter().any(|(id, _)| *id == e.id())) {
@@ -780,12 +799,21 @@ pub(crate) fn squash_version(
 }
 
 /// `<scope>/last-merged` (legacy LastMerged): .bitmap, workspace.jsonc, the current lane object, staged-snaps
-/// and the lane's staged config before the merge - either tool's merge-abort restores it.
+/// and the lane's staged config before the merge - either tool's merge-abort restores it. A manifest-mode workspace
+/// has no .bitmap: what stands for it is bit.lock (saved below) and the scope's local lane state; the manifests
+/// are component files, which merge-abort's checkout puts back.
 fn save_last_merged(ws: &Workspace, repo: &Repository, lane: Option<&Lane>) -> Result<()> {
     let dir = repo.path.join("last-merged");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
-    std::fs::copy(ws.root.join(crate::workspace::BITMAP), dir.join("bitmap"))?;
+    if ws.is_manifest_mode() {
+        let state = crate::workspace::manifest::state_path(&ws.scope_path);
+        if state.exists() {
+            std::fs::copy(&state, dir.join(MANIFEST_STATE))?;
+        }
+    } else {
+        std::fs::copy(ws.root.join(crate::workspace::BITMAP), dir.join("bitmap"))?;
+    }
     if ws.root.join(crate::workspace::WORKSPACE_JSONC).exists() {
         std::fs::copy(ws.root.join(crate::workspace::WORKSPACE_JSONC), dir.join("workspace.jsonc"))?;
     }
@@ -814,6 +842,189 @@ fn save_last_merged(ws: &Workspace, repo: &Repository, lane: Option<&Lane>) -> R
             if let Some(bytes) = repo.read_compressed(&hash)? {
                 std::fs::write(comps.join(&hash), bytes)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// last-merged's copy of a manifest-mode workspace's local lane state
+const MANIFEST_STATE: &str = "workspace-state.json";
+/// last-merged's record of a manifest-mode merge's writes: each file it writes or deletes (`files/<n>`: the file as
+/// it was), and the directories it creates
+const WRITES: &str = "writes.json";
+
+fn join_rel(root_dir: &str, rel: &str) -> String {
+    if root_dir.is_empty() || root_dir == crate::workspace::files::WORKSPACE_ROOT_DIR { rel.to_string() } else { format!("{root_dir}/{rel}") }
+}
+
+/// A merge into a package Bit doesn't version here (new in this workspace, only on another lane, or a directory the
+/// merge would create a package in that has files) stops before overwriting or deleting its files when they differ from the merge's: they
+/// are the user's, and nothing could bring them back (as checkout stops on conflicts).
+fn refuse_untracked_overwrites(ws: &Workspace, repo: &Repository, bitmap: &crate::workspace::bitmap::BitMap, plans: &[crate::checkout::Plan]) -> Result<()> {
+    let mut clashes: Vec<String> = Vec::new();
+    for p in plans {
+        let entry = bitmap.entries.iter().find(|e| e.id() == p.id);
+        // (not versioned here: new, or only on another lane - its files kept on this one)
+        let unversioned = p.new_entry || entry.is_some_and(|e| e.version().is_empty() || !e.is_available_on_current_lane());
+        if !unversioned {
+            continue;
+        }
+        // a lane-only one's kept files are Bit's own when they're the version it was checked out at
+        let checked_out: HashMap<String, Vec<u8>> = entry
+            .filter(|e| !p.new_entry && !e.version().is_empty())
+            .and_then(|e| {
+                let model = ModelComponent::load(repo, &p.id).ok().flatten()?;
+                let hash = model.resolve(e.version()).unwrap_or_else(|| e.version().to_string());
+                Version::load(repo, &hash).ok().flatten()
+            })
+            .map(|v| v.files().into_iter().filter_map(|f| Some((f.relative_path.clone(), repo.load_required(&f.hash).ok()?.body))).collect())
+            .unwrap_or_default();
+        for (rel, content) in &p.writes {
+            let path = join_rel(&p.root_dir, rel);
+            let Ok(existing) = std::fs::read(ws.root.join(&path)) else { continue };
+            if content.as_deref() != Some(existing.as_slice()) && checked_out.get(rel) != Some(&existing) {
+                clashes.push(path);
+            }
+        }
+    }
+    if clashes.is_empty() {
+        return Ok(());
+    }
+    clashes.sort();
+    let shown = if clashes.len() > 8 { format!("{}\n  … +{} more", clashes[..8].join("\n  "), clashes.len() - 8) } else { clashes.join("\n  ") };
+    bail!("the merge would overwrite files of packages Bit doesn't version here, which differ from the merged ones and from the versions they were checked out at:\n  {shown}\nnothing was written. move them away (or snap them first), then merge again")
+}
+
+/// Into last-merged ([`WRITES`]): each file the merge writes (`writes`: workspace-relative path → its new content,
+/// None to delete) or removes with a directory (`removed_dirs`), as it is now, with a hash of what the merge writes;
+/// and the directories the merge creates.
+fn record_merge_writes(ws: &Workspace, repo: &Repository, writes: &[(String, Option<&[u8]>)], removed_dirs: &[String]) -> Result<()> {
+    let dir = repo.path.join("last-merged");
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let files_dir = dir.join("files");
+    std::fs::create_dir_all(&files_dir)?;
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut created_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut add = |rel: String, wrote: Option<&[u8]>, entries: &mut Vec<serde_json::Value>| -> Result<()> {
+        if rel.contains("..") || !seen.insert(rel.clone()) {
+            return Ok(());
+        }
+        let abs = ws.root.join(&rel);
+        let backup = match std::fs::read(&abs) {
+            Ok(bytes) => {
+                let name = entries.len().to_string();
+                std::fs::write(files_dir.join(&name), bytes)?;
+                Some(name)
+            }
+            Err(_) => None,
+        };
+        // the directories it creates for a new file
+        if backup.is_none() && wrote.is_some() {
+            let mut at = std::path::Path::new(&rel).parent();
+            while let Some(d) = at.filter(|d| !d.as_os_str().is_empty()) {
+                if ws.root.join(d).exists() {
+                    break;
+                }
+                created_dirs.insert(d.to_string_lossy().replace('\\', "/"));
+                at = d.parent();
+            }
+        }
+        entries.push(serde_json::json!({ "path": rel, "backup": backup, "wrote": wrote.map(crate::hash::sha1_hex) }));
+        Ok(())
+    };
+    for (rel, content) in writes {
+        add(rel.clone(), *content, &mut entries)?;
+    }
+    for d in removed_dirs.iter().filter(|d| !d.is_empty() && d.as_str() != "." && !d.contains("..")) {
+        for f in walk_files(&ws.root.join(d)) {
+            let rel = f.strip_prefix(&ws.root).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+            add(rel, None, &mut entries)?;
+        }
+    }
+    let record = serde_json::json!({ "files": entries, "createdDirs": created_dirs.into_iter().collect::<Vec<_>>() });
+    std::fs::write(dir.join(WRITES), crate::json::stringify_indent(&record, 2)?)?;
+    Ok(())
+}
+
+/// The files under `dir` (not node_modules)
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && e.file_name() != "node_modules" => stack.push(p),
+                Ok(t) if t.is_file() => out.push(p),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// What `lane merge-abort` did with the merge's files.
+#[derive(Debug, Default)]
+pub struct MergeAbort {
+    /// directories removed (the merge created them, and they held only its files)
+    pub removed: Vec<String>,
+    /// files and directories of the merge's left as they are: (path, why)
+    pub kept: Vec<(String, String)>,
+}
+
+/// Manifest mode: each file the merge wrote or deleted back as it was - one changed since the merge stays, and says
+/// so - and each directory it created removed once empty (one holding anything else stays, and says so). Nothing
+/// else in the workspace is touched.
+fn restore_merge_writes(ws: &Workspace, dir: &std::path::Path, out: &mut MergeAbort) -> Result<()> {
+    let Some(record) = crate::repo::read_json_opt(&dir.join(WRITES))? else { return Ok(()) };
+    for f in record["files"].as_array().into_iter().flatten() {
+        let Some(rel) = f["path"].as_str().filter(|r| !r.contains("..")) else { continue };
+        let abs = ws.root.join(rel);
+        let now = std::fs::read(&abs).ok();
+        let wrote = f["wrote"].as_str();
+        // still as the merge left it: written with that content, or deleted
+        let as_merged = match (wrote, &now) {
+            (Some(h), Some(b)) => crate::hash::sha1_hex(b) == h,
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        match f["backup"].as_str() {
+            Some(name) => {
+                let before = std::fs::read(dir.join("files").join(name))?;
+                if now.as_deref() == Some(before.as_slice()) {
+                    continue;
+                }
+                if as_merged || now.is_none() {
+                    if let Some(parent) = abs.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&abs, before)?;
+                } else {
+                    out.kept.push((rel.to_string(), "changed since the merge".into()));
+                }
+            }
+            None => match now {
+                None => {}
+                Some(_) if as_merged => std::fs::remove_file(&abs)?,
+                Some(_) => out.kept.push((rel.to_string(), "the merge created it, and it changed since".into())),
+            },
+        }
+    }
+    // the directories it created, deepest first: gone once empty
+    let mut dirs: Vec<&str> = record["createdDirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str()).filter(|d| !d.contains("..")).collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.len()));
+    let tops: Vec<&str> = dirs.iter().copied().filter(|d| !dirs.iter().any(|o| o != d && d.starts_with(&format!("{o}/")))).collect();
+    for d in &dirs {
+        let _ = std::fs::remove_dir(ws.root.join(d));
+    }
+    for d in tops {
+        if ws.root.join(d).exists() {
+            out.kept.push((d.to_string(), "it has files the merge didn't write".into()));
+        } else {
+            out.removed.push(d.to_string());
         }
     }
     Ok(())
@@ -857,14 +1068,19 @@ pub fn merge_move(ws: &Workspace, new_name: &str, scope: Option<&str>) -> Result
     Ok(created)
 }
 
-pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec<String>> {
+pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<MergeAbort> {
     let repo = Repository::open(&ws.scope_path)?;
     let dir = repo.path.join("last-merged");
     if !dir.is_dir() {
         bail!("unable to abort the last lane-merge: there's no lane-merge to abort (or {BIT} export ran since)");
     }
-    if !dir.join("bitmap").exists() {
+    // (manifest mode: bit.lock stands for .bitmap)
+    let manifest_mode = ws.is_manifest_mode();
+    if !manifest_mode && !dir.join("bitmap").exists() {
         bail!("unable to abort the last lane-merge: the bitmap is missing from {}", dir.display());
+    }
+    if manifest_mode && !dir.join("bit.lock").exists() {
+        bail!("unable to abort the last lane-merge: bit.lock is missing from {}", dir.display());
     }
     let current = ws.bitmap()?;
     let lane_id = current.lane_id().and_then(|l| LaneId::parse(&l));
@@ -885,14 +1101,19 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     }
     restore_or_remove(&dir, "staged-config.json", &staged_config_path(&repo, lane_id.as_ref()))?;
     // components the merge added: their directories go
-    let old_dirs: HashSet<String> = {
+    let mut out = MergeAbort::default();
+    if manifest_mode {
+        // (only what the merge itself created goes: discovery also finds the packages the user added)
+        std::fs::copy(dir.join("bit.lock"), ws.root.join(crate::workspace::manifest::LOCK))?;
+        restore_or_remove(&dir, MANIFEST_STATE, &crate::workspace::manifest::state_path(&ws.scope_path))?;
+        restore_merge_writes(ws, &dir, &mut out)?;
+    } else {
         std::fs::copy(dir.join("bitmap"), ws.root.join(crate::workspace::BITMAP))?;
-        ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect()
-    };
-    let mut removed = Vec::new();
-    for e in current.entries.iter().filter(|e| e.root_dir() != "." && !old_dirs.contains(e.root_dir())) {
-        let _ = std::fs::remove_dir_all(ws.root.join(e.root_dir()));
-        removed.push(e.root_dir().to_string());
+        let old_dirs: HashSet<String> = ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect();
+        for e in current.entries.iter().filter(|e| e.root_dir() != "." && !old_dirs.contains(e.root_dir())) {
+            let _ = std::fs::remove_dir_all(ws.root.join(e.root_dir()));
+            out.removed.push(e.root_dir().to_string());
+        }
     }
     if dir.join("workspace.jsonc").exists() {
         std::fs::copy(dir.join("workspace.jsonc"), ws.root.join(crate::workspace::WORKSPACE_JSONC))?;
@@ -906,9 +1127,11 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     unmerged.write(&repo)?;
     let _ = std::fs::remove_file(ws.root.join("merge-conflict"));
     std::fs::remove_dir_all(&dir)?;
-    // the files back to the restored versions
-    let _ = crate::checkout::checkout(ws, remote, &crate::checkout::Options { to: crate::checkout::To::Reset, patterns: vec![], all: true, strategy: crate::checkout::Strategy::None, workspace_only: false });
-    Ok(removed)
+    // the files back to the restored versions (manifest mode: done above, file by file)
+    if !manifest_mode {
+        let _ = crate::checkout::checkout(ws, remote, &crate::checkout::Options { to: crate::checkout::To::Reset, patterns: vec![], all: true, strategy: crate::checkout::Strategy::None, workspace_only: false });
+    }
+    Ok(out)
 }
 
 /// A workspace component main has snaps for that the current lane doesn't (legacy's pending updates from main)

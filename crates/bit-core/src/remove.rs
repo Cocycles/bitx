@@ -480,9 +480,10 @@ pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, patt
                 c.insert("teambit.component/remove".into(), json!({ "removed": false }));
             }
         };
-        // a local deletion marker (`bitx delete`); a recovery already marked (`removed: false`) is checked again
-        // below, not undone
-        let marked = e.value["config"]["teambit.component/remove"].is_object() && e.value["config"]["teambit.component/remove"]["removed"] != false;
+        // a local deletion marker (`bitx delete`, a range or snaps too - `removed: false` with them); a recovery
+        // already marked (`removed: false` alone) is checked again below, not undone
+        let remove = &e.value["config"]["teambit.component/remove"];
+        let marked = remove.is_object() && !crate::workspace::bitmap::is_recovery_marker(remove);
         if marked {
             let stored = model.as_ref().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten());
             if let Some(o) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
@@ -525,17 +526,35 @@ pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, patt
 /// a package.json isn't one of them), made from what its Version records: the package name, its tag as the version,
 /// the manifest fields a tag carries into `teambit.pkg/pkg`'s `packageJson` (paths as recorded - a package whose
 /// own build has a tsconfig `outDir` recorded them in the env's layout), `private`, and its dependencies with the
-/// ranges its dependency policy recorded (else the version it resolved). Nothing when there's one already, or out of manifest
-/// mode. Returns what the Version doesn't record, for the command to say.
+/// ranges its dependency policy recorded (else the version it resolved). When there's one already (the Version
+/// recorded it, or its files were there), only its `version` is set: the deleted head's (on a lane, the lane's), as
+/// bit.lock records it. Nothing out of manifest mode. Returns what the Version doesn't record, for the command to say.
 pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Result<Vec<String>> {
     let path = ws.root.join(dir).join("package.json");
-    if !ws.is_manifest_mode() || path.exists() {
+    if !ws.is_manifest_mode() {
         return Ok(Vec::new());
     }
     let cid = ComponentId::parse_scoped(id).0;
     let repo = Repository::open(&ws.scope_path)?;
     let Some(model) = ModelComponent::load(&repo, &cid)? else { return Ok(Vec::new()) };
     let version = ws.bitmap()?.entries.iter().find(|e| e.id() == cid).map(|e| e.version().to_string()).unwrap_or_default();
+    if path.exists() {
+        // its own package.json (the version recorded it, or its files were there): its version is the one bit.lock
+        // records - the deleted head the recovery sits on - as a release writes it
+        // (on a lane, the lane's head)
+        let bitmap = ws.bitmap()?;
+        let lane_head = bitmap.lane_id().and_then(|l| crate::heads::LaneId::parse(&l)).and_then(|l| crate::heads::Lane::load(&repo, &l).ok().flatten()).and_then(|l| l.head_of(&cid).cloned());
+        let head = lane_head.or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)).filter(|h| crate::import::head_is_deleted(&repo, h)).map(|h| model.display_version(&h));
+        let recorded_version = head.filter(|v| crate::semver::Semver::parse(v).is_some()).unwrap_or_else(|| version.clone());
+        if crate::semver::Semver::parse(&recorded_version).is_some() {
+            let tagged = [(cid.clone(), recorded_version)];
+            let written = crate::workspace::manifest_version::write(&ws.root, &ws.bitmap()?, &tagged)?;
+            for (p, content) in written.files.iter().filter(|(p, _)| p.ends_with(std::path::Path::new(dir).join("package.json"))) {
+                std::fs::write(p, content)?;
+            }
+        }
+        return Ok(Vec::new());
+    }
     let Some(v) = model.resolve(&version).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten()) else { return Ok(Vec::new()) };
     let ext = |aspect: &str| v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(aspect)).cloned().unwrap_or(Value::Null);
     let pkg = ext("teambit.pkg/pkg");

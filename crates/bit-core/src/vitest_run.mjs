@@ -24,11 +24,47 @@ const [viteMajor, viteMinor] = JSON.parse(fs.readFileSync(path.join(viteDir, 'pa
 // deprecated, please use `envDir: false` instead", every run): `envDir: false` where Vite reads it (6.3 on)
 const noEnvFiles = viteMajor > 6 || (viteMajor === 6 && viteMinor >= 3) ? { envDir: false } : { envFile: false };
 
+// a workspace component's package resolves to the one bitx links and compiles - node_modules/<package> at the
+// workspace root, its dist there - from wherever it's imported. In a pnpm workspace a package's own node_modules
+// links its workspace dependencies to their source folders (`workspace:^`), and Vite follows the link to the real
+// folder: its package.json's main or exports name a dist/ nothing compiled there ("Failed to resolve entry for
+// package"). Only bitx's linked packages (`_bit_local`, a folder, not a link) are resolved again, from the root.
+const rootNm = path.join(wsRoot, 'node_modules');
+const rootImporter = path.join(wsRoot, '__bitx_workspace_root__.js');
+const bitLinked = new Map();
+function isBitLinked(name) {
+  if (!bitLinked.has(name)) {
+    let linked = false;
+    try {
+      const dir = path.join(rootNm, name);
+      linked = !fs.lstatSync(dir).isSymbolicLink() && JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'))._bit_local === true;
+    } catch {}
+    bitLinked.set(name, linked);
+  }
+  return bitLinked.get(name);
+}
+// a bare import's package name (`@scope/name/sub` → `@scope/name`); null for a path, a URL or a builtin (`node:fs`)
+function packageName(id) {
+  if (!id || /^[./\\\0]/.test(id) || id.includes(':')) return null;
+  const parts = id.split('/');
+  if (id.startsWith('@')) return parts.length >= 2 && parts[1] ? `${parts[0]}/${parts[1]}` : null;
+  return parts[0];
+}
+const workspaceLinks = {
+  name: 'bitx:workspace-links',
+  enforce: 'pre',
+  async resolveId(source, importer, options) {
+    const name = packageName(source);
+    if (!name || importer === rootImporter || !isBitLinked(name)) return null;
+    return this.resolve(source, rootImporter, { ...options, skipSelf: true });
+  },
+};
+
 const base = {
   root: wsRoot,
   configFile: false,
   ...noEnvFiles,
-  plugins: [],
+  plugins: [workspaceLinks],
   server: { fs: { strict: false } },
   cacheDir: path.resolve(wsRoot, 'node_modules', '.vitest'),
   test: {

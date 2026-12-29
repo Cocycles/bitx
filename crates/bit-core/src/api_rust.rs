@@ -15,12 +15,12 @@ use std::path::{Path, PathBuf};
 use quote::ToTokens;
 use syn::{Attribute, Fields, ImplItem, Item, TraitItem, UseTree, Visibility};
 
-use crate::api::{ApiItem, ApiMember};
+use crate::api::{ApiItem, ApiMember, ApiParam, ApiReference};
 
 /// The public API of the crate whose root is `main_file` in `dir`; files that couldn't be read or parsed go to
 /// `problems`.
 pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-    let mut x = Walk { dir: dir.to_path_buf(), defs: Vec::new(), uses: Vec::new(), impls: Vec::new(), imports: Vec::new(), exporting_wrappers: HashMap::new(), exporting: false, problems: Vec::new(), generated: Vec::new(), hidden: false, mods: Vec::new() };
+    let mut x = Walk { dir: dir.to_path_buf(), defs: Vec::new(), uses: Vec::new(), impls: Vec::new(), imports: Vec::new(), exporting_wrappers: HashMap::new(), exporting: false, problems: Vec::new(), generated: Vec::new(), hidden: false, mods: Vec::new(), next_ref: ApiReference::default(), next_doc: None };
     x.file(&dir.join(main_file), "", true, true);
     // the type names a macro call is handed (`define!(signed => I256, …)`), where no item of that name is declared:
     // likely what the call defines - recorded as generated, so a type moved into a macro isn't read as removed
@@ -209,6 +209,10 @@ struct Walk {
     /// every module the crate declares, by full path (`a::b`): a glob of one is the crate's own, even when nothing
     /// in it can be read (items a macro generates)
     mods: Vec<String>,
+    /// the API reference of the item being read (its doc comment, a function's parameters): the next `push`'s
+    next_ref: ApiReference,
+    /// its doc comment
+    next_doc: Option<String>,
 }
 
 /// `pub use target as name;` in `module`; `name` is `*` for a glob.
@@ -257,7 +261,9 @@ impl Walk {
     fn push(&mut self, name: String, kind: &str, signature: String, file: &str, members: Vec<ApiMember>, public: bool) {
         if !self.defs.iter().any(|(i, _)| i.name == name) {
             let release = self.hidden.then(|| "internal".to_string());
-            self.defs.push((ApiItem { summary: signature.clone(), name, kind: kind.into(), signature, file: file.to_string(), type_only: false, members, release, ..Default::default() }, public));
+            let reference = std::mem::take(&mut self.next_ref);
+            let doc = self.next_doc.take();
+            self.defs.push((ApiItem { summary: signature.clone(), name, kind: kind.into(), signature, file: file.to_string(), type_only: false, members, release, doc, reference, ..Default::default() }, public));
         }
     }
 
@@ -268,7 +274,11 @@ impl Walk {
         if public_mod && doc_hidden(item_attrs(item)) {
             self.hidden = true;
         }
+        self.next_ref = ApiReference::default();
+        self.next_doc = doc_text(item_attrs(item));
         self.item_inner(item, prefix, public_mod, sub_dir, file);
+        self.next_ref = ApiReference::default();
+        self.next_doc = None;
         self.hidden = was;
     }
 
@@ -277,14 +287,15 @@ impl Walk {
         match item {
             Item::Fn(f) if public(&f.vis) => {
                 let sig = tidy(&f.sig.to_token_stream().to_string());
+                self.next_ref = sig_reference(&f.sig);
                 self.push(named(&f.sig.ident), "function", sig, file, Vec::new(), public_mod);
             }
             Item::Struct(s) if public(&s.vis) => {
                 let sealed = non_exhaustive(&s.attrs) || s.fields.iter().any(|f| !public(&f.vis));
                 let kind = if sealed { "property" } else { "field" };
                 let members = match &s.fields {
-                    Fields::Named(f) => f.named.iter().filter(|x| public(&x.vis)).map(|x| member(x.ident.as_ref().map(|i| i.to_string()).unwrap_or_default(), kind, tidy(&format!("{}: {}", x.ident.as_ref().map(|i| i.to_string()).unwrap_or_default(), x.ty.to_token_stream())))).collect(),
-                    Fields::Unnamed(f) => f.unnamed.iter().enumerate().filter(|(_, x)| public(&x.vis)).map(|(n, x)| member(n.to_string(), kind, tidy(&format!("{n}: {}", x.ty.to_token_stream())))).collect(),
+                    Fields::Named(f) => f.named.iter().filter(|x| public(&x.vis)).map(|x| with_ref(member(x.ident.as_ref().map(|i| i.to_string()).unwrap_or_default(), kind, tidy(&format!("{}: {}", x.ident.as_ref().map(|i| i.to_string()).unwrap_or_default(), x.ty.to_token_stream()))), doc_text(&x.attrs), field_reference(x))).collect(),
+                    Fields::Unnamed(f) => f.unnamed.iter().enumerate().filter(|(_, x)| public(&x.vis)).map(|(n, x)| with_ref(member(n.to_string(), kind, tidy(&format!("{n}: {}", x.ty.to_token_stream()))), doc_text(&x.attrs), field_reference(x))).collect(),
                     Fields::Unit => Vec::new(),
                 };
                 // ` { .. }`: it has private fields, so code elsewhere can't build it with a literal or match all of it
@@ -327,7 +338,7 @@ impl Walk {
                                 tidy(&strip_attrs(&v.to_token_stream().to_string()))
                             }
                         };
-                        member(v.ident.to_string(), kind, sig)
+                        with_ref(member(v.ident.to_string(), kind, sig), doc_text(&v.attrs), ApiReference::default())
                     })
                     .collect();
                 let mut members: Vec<ApiMember> = members;
@@ -340,9 +351,9 @@ impl Walk {
                     .items
                     .iter()
                     .filter_map(|ti| match ti {
-                        TraitItem::Fn(f) => Some(member(f.sig.ident.to_string(), if f.default.is_some() { "method" } else { "required" }, tidy(&f.sig.to_token_stream().to_string()))),
-                        TraitItem::Type(ty) => Some(member(ty.ident.to_string(), if ty.default.is_some() { "type" } else { "required" }, tidy(&format!("type {}", ty.ident)))),
-                        TraitItem::Const(c) => Some(member(c.ident.to_string(), if c.default.is_some() { "const" } else { "required" }, tidy(&format!("const {}: {}", c.ident, c.ty.to_token_stream())))),
+                        TraitItem::Fn(f) => Some(with_ref(member(f.sig.ident.to_string(), if f.default.is_some() { "method" } else { "required" }, tidy(&f.sig.to_token_stream().to_string())), doc_text(&f.attrs), sig_reference(&f.sig))),
+                        TraitItem::Type(ty) => Some(with_ref(member(ty.ident.to_string(), if ty.default.is_some() { "type" } else { "required" }, tidy(&format!("type {}", ty.ident))), doc_text(&ty.attrs), ApiReference::default())),
+                        TraitItem::Const(c) => Some(with_ref(member(c.ident.to_string(), if c.default.is_some() { "const" } else { "required" }, tidy(&format!("const {}: {}", c.ident, c.ty.to_token_stream()))), doc_text(&c.attrs), ApiReference { ty: Some(tidy(&c.ty.to_token_stream().to_string())), ..Default::default() })),
                         _ => None,
                     })
                     .collect();
@@ -350,14 +361,17 @@ impl Walk {
                 self.push(named(&t.ident), "trait", sig, file, members, public_mod);
             }
             Item::Type(t) if public(&t.vis) => {
+                self.next_ref.ty = Some(tidy(&t.ty.to_token_stream().to_string()));
                 let sig = tidy(&format!("type {}{} = {}", t.ident, t.generics.to_token_stream(), t.ty.to_token_stream()));
                 self.push(named(&t.ident), "type", sig, file, Vec::new(), public_mod);
             }
             Item::Const(c) if public(&c.vis) => {
+                self.next_ref.ty = Some(tidy(&c.ty.to_token_stream().to_string()));
                 let sig = tidy(&format!("const {}: {}", c.ident, c.ty.to_token_stream()));
                 self.push(named(&c.ident), "variable", sig, file, Vec::new(), public_mod);
             }
             Item::Static(s) if public(&s.vis) => {
+                self.next_ref.ty = Some(tidy(&s.ty.to_token_stream().to_string()));
                 let sig = tidy(&format!("static {}: {}", s.ident, s.ty.to_token_stream()));
                 self.push(named(&s.ident), "variable", sig, file, Vec::new(), public_mod);
             }
@@ -501,7 +515,7 @@ impl Walk {
                         for ii in &imp.items {
                             if let ImplItem::Fn(f) = ii {
                                 if public(&f.vis) {
-                                    self.impls.push((module.clone(), ty.clone(), member(f.sig.ident.to_string(), "method", tidy(&f.sig.to_token_stream().to_string()))));
+                                    self.impls.push((module.clone(), ty.clone(), with_ref(member(f.sig.ident.to_string(), "method", tidy(&f.sig.to_token_stream().to_string())), doc_text(&f.attrs), sig_reference(&f.sig))));
                                 }
                             }
                         }
@@ -539,6 +553,52 @@ fn item_attrs(item: &Item) -> &[Attribute] {
 
 fn non_exhaustive(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("non_exhaustive"))
+}
+
+/// The doc comment (`///`, `//!`, `#[doc = "…"]`) as text: its lines, the space after `///` dropped.
+fn doc_text(attrs: &[Attribute]) -> Option<String> {
+    let lines: Vec<String> = attrs
+        .iter()
+        .filter(|a| a.path().is_ident("doc"))
+        .filter_map(|a| match &a.meta {
+            syn::Meta::NameValue(nv) => match &nv.value {
+                syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => Some(s.value()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flat_map(|s| s.lines().map(|l| l.strip_prefix(' ').unwrap_or(l).trim_end().to_string()).collect::<Vec<_>>())
+        .collect();
+    let text = lines.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// A function's API reference: its parameters (the receiver is the method's, not one), its return type.
+fn sig_reference(sig: &syn::Signature) -> ApiReference {
+    let params = sig
+        .inputs
+        .iter()
+        .filter_map(|i| match i {
+            syn::FnArg::Typed(t) => Some(ApiParam { name: tidy(&t.pat.to_token_stream().to_string()), ty: Some(tidy(&t.ty.to_token_stream().to_string())), ..Default::default() }),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect();
+    let ty = match &sig.output {
+        syn::ReturnType::Type(_, t) => Some(tidy(&t.to_token_stream().to_string())),
+        // (none written: the unit type)
+        syn::ReturnType::Default => Some("()".to_string()),
+    };
+    ApiReference { params, ty, ..Default::default() }
+}
+
+fn field_reference(f: &syn::Field) -> ApiReference {
+    ApiReference { ty: Some(tidy(&f.ty.to_token_stream().to_string())), ..Default::default() }
+}
+
+fn with_ref(mut m: ApiMember, doc: Option<String>, reference: ApiReference) -> ApiMember {
+    m.doc = doc;
+    m.reference = reference;
+    m
 }
 
 fn member(name: String, kind: &str, signature: String) -> ApiMember {

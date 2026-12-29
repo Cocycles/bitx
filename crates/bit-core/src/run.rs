@@ -185,7 +185,7 @@ fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>)
                 bail!("{} is a Gradle project without the application plugin: apply it (`plugins {{ application }}`, `application {{ mainClass = \"…\" }}`) to run it", app.id);
             }
             let mut cmd = crate::java::command(&root, BuildTool::Gradle)?;
-            cmd.args(crate::java::tasks(&[rel], "run"));
+            cmd.args(crate::java::tasks(&root, &[rel], "run"));
             if let Some(p) = port {
                 cmd.env("PORT", p.to_string());
             }

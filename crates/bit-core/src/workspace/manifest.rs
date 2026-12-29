@@ -1315,6 +1315,9 @@ fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, 
     let implied_core = if new && core_t.is_some() && !elsewhere { Some(crate::core_envs::implied_env_config(root, &root.join(&d.path), true)).filter(|c| !c.is_empty()) } else { None };
     let core = core_t.filter(|t| *t != crate::toolchain::Toolchain::Cargo && !elsewhere).map(crate::core_envs::env_id);
     let env = if implied_core.is_some() { None } else { core.or_else(|| pj["bit"]["env"].as_str().map(String::from)) };
+    // one of bitx's env crates (an env isn't its own env): Bit's empty env, which adds nothing to it - not the Node env
+    // a crate fell back to, whose dev packages (`@types/jest`, `@types/node`) legacy adds to every component on it
+    let env = if crate::core_envs::is_env_component(id) && core_t.is_some() && !elsewhere { env.or_else(|| Some(crate::env_policy::EMPTY_ENV.to_string())) } else { env };
     out.extend(implied_core.unwrap_or_default());
     let env = env.or_else(|| {
         if out.iter().any(|(k, _)| k == ENVS_ASPECT) {
@@ -1329,6 +1332,10 @@ fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, 
         let bare = env.split('@').next().unwrap_or(&env).to_string();
         if !crate::env_policy::is_core_env(&bare) {
             out.push((env.clone(), json!({ "__env": true })));
+        } else if bare == crate::env_policy::EMPTY_ENV {
+            // the empty env's own entry, as the Java root records it: a core env only from legacy 2.2.164 - before
+            // it (Ripple's), an env with no entry of its own isn't configured for the component (EnvNotConfiguredForComponent)
+            out.push((bare.clone(), json!({})));
         }
         out.push((ENVS_ASPECT.to_string(), json!({ "env": bare })));
     }
@@ -1482,14 +1489,17 @@ fn package_at(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, p
 
 fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
     let version = l["version"].as_str().filter(|v| !v.is_empty())?;
-    if l["exported"].as_bool() != Some(true) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
+    // (an exported one, or one `bitx delete` marked - tagged here, not exported yet: its deletion is snapped and
+    // exported with its versions, as in a .bitmap workspace; one git alone shows gone, never exported, is forgotten)
+    let marked = l["config"]["teambit.component/remove"]["removed"] == true;
+    if (l["exported"].as_bool() != Some(true) && !marked) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
         return None;
     }
     let id = l["id"].as_str()?;
     let (scope, name) = id.split_once('/')?;
     let mut value = Map::new();
     value.insert("name".into(), json!(name));
-    value.insert("scope".into(), json!(scope));
+    value.insert(if l["exported"].as_bool() == Some(true) { "scope" } else { "defaultScope" }.into(), json!(scope));
     value.insert("version".into(), json!(version));
     value.insert("mainFile".into(), json!(l["mainFile"].as_str().unwrap_or("index.ts")));
     value.insert("rootDir".into(), json!(path));
@@ -1564,7 +1574,7 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<
         // (the lane's head; a package the lane doesn't have is on main's version - bit.lock's: a recovery of a
         // deletion released on main, which the lane snaps - when `bitx recover` marked it so (`removed: false`),
         // not an old entry checked out with its directory)
-        let marked = l["config"]["teambit.component/remove"]["removed"] == false;
+        let marked = crate::workspace::bitmap::is_recovery_marker(&l["config"]["teambit.component/remove"]);
         let at = lane.head_of(&cid).cloned().or_else(|| {
             let v = l["version"].as_str().filter(|v| !v.is_empty() && marked)?;
             crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
@@ -1903,6 +1913,11 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
 pub fn current_lane(scope_path: &Path) -> Option<String> {
     let id = read_state(scope_path).ok()?["lane"]["id"].clone();
     Some(format!("{}/{}", id["scope"].as_str()?, id["name"].as_str()?))
+}
+
+/// Where a manifest-mode workspace keeps its local state (the current lane) in its scope.
+pub fn state_path(scope_path: &Path) -> PathBuf {
+    scope_path.join(STATE)
 }
 
 fn read_state(scope_path: &Path) -> Result<Value> {
