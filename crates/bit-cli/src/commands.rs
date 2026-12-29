@@ -1053,6 +1053,14 @@ enum Cmd {
         /// its tarball from the registry
         #[arg(long, value_name = "NAME")]
         package: Vec<String>,
+        /// exit 1 on: breaking, review (plus unchecked consumers), or never (the default)
+        ///
+        /// breaking: a breaking API change or a consumer that breaks. review: those, a change or consumer to
+        /// review, or a consumer TypeScript checked none of (not-checked) or couldn't read (unknown). An API that
+        /// couldn't be worked out fails either. The report is the same; a final line says what failed (on stderr
+        /// after --json or --markdown).
+        #[arg(long, default_value = "never", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
+        fail_on: crate::ci_cmds::FailOn,
     },
     /// Lint components with their env's linter (ESLint and its config)
     ///
@@ -3730,11 +3738,11 @@ impl Cli {
                 crate::remote_cmds::fetch_pending_objects();
                 crate::component_cmds::api(pattern.as_deref(), unmodified, full, diff, syntax, base.as_deref(), json)
             }
-            Cmd::Impact { pattern, offline, details, json, markdown, base, repo, package } => {
+            Cmd::Impact { pattern, offline, details, json, markdown, base, repo, package, fail_on } => {
                 if !offline {
                     crate::remote_cmds::fetch_pending_objects();
                 }
-                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, markdown, base.as_deref(), &repo, &package)
+                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, markdown, base.as_deref(), &repo, &package, fail_on)
             }
             Cmd::Lint { pattern, changed, fix, fix_type, json } => warn_dangling_global_bit_links().and_then(|_| crate::component_cmds::defender(true, pattern.as_deref(), changed, fix, fix_type.as_deref(), false, json)),
             Cmd::Format { pattern, changed, check, json } => crate::component_cmds::defender(false, pattern.as_deref(), changed, false, None, check, json),
@@ -4339,7 +4347,8 @@ pub enum CiCmd {
         #[arg(long)]
         simulate: bool,
         /// the API change that fails the pull request's check run: breaking (the default), review (a type
-        /// change TypeScript couldn't judge too), or never; the run itself doesn't fail on it
+        /// change TypeScript couldn't judge, or an --impact-repo consumer to review or not checked, too), or never;
+        /// a consumer that breaks is breaking; the run itself doesn't fail on it
         #[arg(long, default_value = "breaking", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
         fail_on: crate::ci_cmds::FailOn,
         /// a repository that uses the workspace's packages (a path or a git URL; repeatable): the pull request's
@@ -4405,7 +4414,8 @@ pub enum CiCmd {
         #[arg(long)]
         simulate: bool,
         /// the API change that fails the pull request's check run: breaking (the default), review (a type
-        /// change TypeScript couldn't judge too), or never; the run itself doesn't fail on it
+        /// change TypeScript couldn't judge, or an --impact-repo consumer to review or not checked, too), or never;
+        /// a consumer that breaks is breaking; the run itself doesn't fail on it
         #[arg(long, default_value = "breaking", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
         fail_on: crate::ci_cmds::FailOn,
         /// a repository that uses the workspace's packages (a path or a git URL; repeatable): the pull request's
