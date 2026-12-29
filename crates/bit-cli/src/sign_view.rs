@@ -132,7 +132,10 @@ pub fn print_nextgen(r: &SignReport, st: &Style, total_ms: u128, pushed: bool) {
             let failed: Vec<&&(ComponentId, Vec<String>)> = mine.iter().filter(|(_, e)| !e.is_empty()).collect();
             let ms = t.end.saturating_sub(t.start) as u128;
             let step = step_name(t);
-            if let Some((_, why)) = not_native.iter().find(|(s, _)| *s == step) {
+            if let Some(why) = &t.skipped {
+                // didn't run (`--tasks` left it out, nothing for it to run on)
+                println!("   {} {:<9} {}", st.dim("○"), step, st.dim(&format!("skipped · {why}")));
+            } else if let Some((_, why)) = not_native.iter().find(|(s, _)| *s == step) {
                 // ran, but its output isn't legacy's yet: the build doesn't count it
                 let detail = format!("ran · {}", if why.is_empty() { "not legacy's output yet".to_string() } else { why.clone() });
                 println!("   {} {:<9} {:<56} {}", st.yellow("◐"), step, st.dim(&detail), st.dim(&duration(ms)));
