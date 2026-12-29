@@ -1849,11 +1849,10 @@ fn on_ci_runner() -> bool {
 
 /// Copies the build host's output to [`output_log`], its status lines (Bit's logger: "building …", "running tasks …",
 /// "testing components …") to the live line; every line to the terminal when `echo`. Each line is activity for the
-/// idle watchdog ([`HostActivity`]).
+/// idle watchdog ([`HostActivity`]). (The log is the command's: a native build before it in the same command - a sign's
+/// - keeps its lines in it, `build_output::open_log`.)
 fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
-    let path = output_log();
-    let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
-    let mut file = std::fs::File::create(&path).ok();
+    let mut file = crate::build_output::open_log();
     let mut ci = echo.then(crate::ci_format::format).flatten().map(|_| CiStream::default());
     // whether a task of the running pipeline failed or threw: legacy's builder ends every pipeline with "Succeeded"
     let mut pipeline_failed = false;

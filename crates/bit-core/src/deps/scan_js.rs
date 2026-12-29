@@ -83,6 +83,8 @@ pub fn scan_js(src: &str) -> Vec<String> {
                                     }
                                 }
                             }
+                            // a word in JSX text (`<code>run bit import "<V k="id" />"</code>`), not a statement
+                            _ if !starts_statement(src, start) => {}
                             // import 'x'
                             Some(b'\'') | Some(b'"') => {
                                 if let Some((s, end)) = string_at(b, j) {
@@ -99,7 +101,7 @@ pub fn scan_js(src: &str) -> Vec<String> {
                             }
                         }
                     }
-                    "export" => {
+                    "export" if starts_statement(src, start) => {
                         let j = skip_ws(b, i);
                         // export * from 'x' / export { a } from 'x' / export type { A } from 'x'
                         if matches!(b.get(j), Some(b'*') | Some(b'{')) || src[j..].starts_with("type ") {
@@ -180,6 +182,14 @@ pub fn scan_css(src: &str) -> Vec<String> {
     out
 }
 
+/// Whether a statement can start at `i`: first on its line, or after `;`, a brace or a comment. A static import or
+/// export can't be anywhere else, so one that follows other words is text (the lexer doesn't track JSX).
+fn starts_statement(src: &str, i: usize) -> bool {
+    let line = src[..i].rfind(['\n', '\r']).map_or(0, |p| p + 1);
+    let before = src[line..i].trim_start_matches('\u{feff}').trim();
+    before.is_empty() || before.ends_with([';', '{', '}']) || before.ends_with("*/")
+}
+
 /// Scans forward from `j` to the `from '<spec>'` that ends an import/export clause.
 /// Stops at `;` or a newline that can't continue the clause.
 fn from_clause(src: &str, mut j: usize) -> Option<(String, usize)> {
@@ -232,6 +242,10 @@ fn string_at(b: &[u8], j: usize) -> Option<(String, usize)> {
         return None;
     }
     let end = skip_string(b, j);
+    // an unclosed quote isn't a module specifier (an apostrophe in JSX text)
+    if end < j + 2 || b.get(end - 1) != Some(&q) {
+        return None;
+    }
     let s = String::from_utf8_lossy(&b[j + 1..end.saturating_sub(1).max(j + 1)]).to_string();
     Some((s, end))
 }
@@ -384,6 +398,24 @@ const app = import.meta.resolve('@acme/app');
     fn multiline_imports() {
         let src = "import {\n  a,\n  b, // comment\n} from '@acme/ui';\nexport {\n c\n} from './c'";
         assert_eq!(scan_js(src), vec!["@acme/ui", "./c"]);
+    }
+
+    #[test]
+    fn jsx_text_is_not_an_import() {
+        let src = r#"import { V } from './parts';
+const a = <code>bit import "<V k="scopeId" />{'/**"'}</code>;
+const b = <p>then run acme import 'ui/button' or export * from 'nowhere'</p>;
+const c = <p>
+  import 'tis not closed
+</p>;
+"#;
+        assert_eq!(scan_js(src), vec!["./parts"]);
+    }
+
+    #[test]
+    fn imports_that_share_a_line() {
+        let src = "\u{feff}import a from 'a';import 'b';/* c */ import c from 'c'\r\nif (x) {}export * from 'd'; declare module 'm' { import e from 'e' }";
+        assert_eq!(scan_js(src), vec!["a", "b", "c", "d", "e"]);
     }
 
     #[test]

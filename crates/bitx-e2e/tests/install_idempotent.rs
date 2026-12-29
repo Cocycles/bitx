@@ -99,6 +99,35 @@ fn installing_twice_is_a_no_op() {
     assert_idempotent(&h);
 }
 
+/// The packages an install summary counts: the installed count, and what its packages line adds up to (each part's
+/// leading number), with the bit.lock line's registry count.
+fn summary_counts(out: &str) -> (u64, u64, Option<u64>) {
+    let num = |s: &str| s.trim().split(' ').next().unwrap_or("").replace(',', "").parse::<u64>().ok();
+    let installed = out.lines().find_map(|l| l.split("installed ").nth(1)).and_then(num).unwrap_or_else(|| panic!("no installed count:\n{out}"));
+    let parts: u64 = out.lines().find_map(|l| l.trim().strip_prefix("packages")).map(|l| l.split(" · ").filter_map(num).sum()).unwrap_or_else(|| panic!("no packages line:\n{out}"));
+    let resolved = out.lines().find(|l| l.contains("resolved from the registry")).and_then(|l| l.trim().strip_prefix("bit.lock")).and_then(num);
+    (installed, parts, resolved)
+}
+
+/// The summary's numbers mean what they say and add up: downloaded and from the store, then all from the store, and
+/// the versions resolved from the registry on bit.lock's line - only when something was resolved.
+#[test]
+fn the_install_summary_adds_up() {
+    let h = Helper::new();
+    registry(&h, &[pkg("@acme/sum-a", "1.0.0", json!({ "@acme/sum-b": "^1.0.0" })), pkg("@acme/sum-b", "1.0.0", json!({}))]);
+    h.write("comp1/index.js", "module.exports = require('@acme/sum-a');\n");
+    h.bit("add comp1");
+    let first = h.bit("install @acme/sum-a@1.0.0");
+    let (installed, parts, resolved) = summary_counts(&first);
+    assert_eq!(installed, parts, "{first}");
+    assert!(first.contains(" downloaded (") && resolved.is_some_and(|n| n > 0), "{first}");
+    assert!(!first.contains("from the cache") && !first.contains("new from the registry"), "{first}");
+    let again = h.bit("install --force");
+    let (installed, parts, resolved) = summary_counts(&again);
+    assert_eq!(installed, parts, "{again}");
+    assert!(again.contains(&format!("{installed} from the store")) && resolved.is_none(), "{again}");
+}
+
 /// A lock root with no `resolved` entry that the component's stored graph names only as a neighbour of another package
 /// (is-number, a leaf, under to-regex-range): the install that resolves it records it, and the next has nothing to do.
 #[test]
@@ -216,6 +245,51 @@ fn a_workspace_with_pinned_aspects_installs_once() {
     h.bit("deps set my-app @acme/aspect-x@1.0.0");
     h.bit("install");
     h.bit("install");
+    assert_idempotent(&h);
+}
+
+/// A Harmony app pinning an aspect another version of which the other components depend on, the app first in the
+/// workspace: the app's version, the root's after the first install, stays the root's - it was dropped from bit.lock on
+/// every install (the root's version checked against the other components' only) and resolved from the registry again.
+#[test]
+fn an_app_pinning_an_aspect_first_installs_once() {
+    let h = Helper::new();
+    registry(&h, &[aspect_pkg("@acme/aspect-x", "1.0.0"), aspect_pkg("@acme/aspect-x", "2.0.0")]);
+    // ("a-app": before the components that depend on the other version)
+    h.write("a-app/a-app.bit-app.ts", "import { XAspect } from '@acme/aspect-x';\n\nexport default { name: 'a-app', aspects: [XAspect] };\n");
+    h.write("a-app/index.ts", "export {};\n");
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/index.ts"), "export { XAspect } from '@acme/aspect-x';\n");
+    }
+    h.bit("add a-app comp1 comp2");
+    h.bit("deps set a-app @acme/aspect-x@2.0.0");
+    h.bit("deps set comp1 @acme/aspect-x@1.0.0");
+    h.bit("deps set comp2 @acme/aspect-x@1.0.0");
+    h.bit("install");
+    // (planned once more: the first install read the aspect's package as a component only once it was installed)
+    h.bit("install --force");
+    assert_idempotent(&h);
+}
+
+/// An aspect the components pin at older versions than its one copy (aspects.rs: the highest referenced - here a
+/// package's dependency): the copy stays the root's. Dropped from bit.lock on every install (no pin fits it), the pins
+/// were resolved from the registry again, with their packages, and replaced by the same copy.
+#[test]
+fn aspect_pins_below_its_one_copy_install_once() {
+    let h = Helper::new();
+    registry(&h, &[aspect_pkg("@acme/aspect-x", "1.0.0"), aspect_pkg("@acme/aspect-x", "2.0.0"), pkg("user-2", "1.0.0", json!({ "@acme/aspect-x": "2.0.0" }))]);
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/index.ts"), "export { XAspect } from '@acme/aspect-x';\n");
+    }
+    h.write("comp3/index.ts", "export * from 'user-2';\n");
+    h.bit("add comp1 comp2 comp3");
+    h.bit("deps set comp1 @acme/aspect-x@1.0.0");
+    h.bit("deps set comp2 @acme/aspect-x@1.0.0");
+    h.bit("deps set comp3 user-2@1.0.0");
+    h.bit("install");
+    assert_eq!(read_lock(&h).1["packages"]["roots"]["@acme/aspect-x"], "@acme/aspect-x@2.0.0", "the aspect's one copy");
+    // (planned once more: the first install read the aspect's package as a component only once it was installed)
+    h.bit("install --force");
     assert_idempotent(&h);
 }
 
