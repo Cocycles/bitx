@@ -477,9 +477,10 @@ pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, patt
                 c.insert("teambit.component/remove".into(), json!({ "removed": false }));
             }
         };
-        // a local deletion marker (`bitx delete`); a recovery already marked (`removed: false`) is checked again
-        // below, not undone
-        let marked = e.value["config"]["teambit.component/remove"].is_object() && e.value["config"]["teambit.component/remove"]["removed"] != false;
+        // a local deletion marker (`bitx delete`, a range or snaps too - `removed: false` with them); a recovery
+        // already marked (`removed: false` alone) is checked again below, not undone
+        let remove = &e.value["config"]["teambit.component/remove"];
+        let marked = remove.is_object() && !crate::workspace::bitmap::is_recovery_marker(remove);
         if marked {
             let stored = model.as_ref().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten());
             if let Some(o) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {

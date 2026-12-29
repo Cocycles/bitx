@@ -51,6 +51,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `delete` in a bit.lock workspace: `delete --range` is recorded by the next snap or tag. Before, its pending
+  deletion was taken for a recovery and cleared, leaving nothing to snap. `delete` of a package that was tagged but
+  not exported yet is recorded too, as in a .bitmap workspace. Before, the package was dropped along with its
+  directory. `recover` undoes a pending `delete --range` too. Before, it said the component "wasn't deleted".
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,
