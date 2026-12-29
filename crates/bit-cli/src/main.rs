@@ -372,6 +372,7 @@ mod tests {
         assert_eq!(parsed("bit --log build comp1"), "bit --log=info build comp1");
         assert_eq!(parsed("bit --token t0k build --log comp1"), "bit --token t0k build --log=info comp1");
         assert_eq!(parsed("bit lane list --log x"), "bit lane list --log=info x");
+        assert_eq!(parsed("bit env update --log x"), "bit env update --log=info x");
         assert_eq!(parsed("bit run app -- --log x"), "bit run app -- --log x");
     }
 
@@ -379,7 +380,7 @@ mod tests {
     /// aspect's own command) - their `--log` and the value after it are theirs.
     #[test]
     fn a_command_passed_on_keeps_its_log() {
-        for line in ["bit git merge --log", "bit git rev-parse --sq-quote --log 5 foo", "bit aspect my-command --log 5 foo", "bit env update --log x", "bit lane other-cmd --log x"] {
+        for line in ["bit git merge --log", "bit git rev-parse --sq-quote --log 5 foo", "bit aspect my-command --log 5 foo", "bit lane other-cmd --log x"] {
             assert_eq!(parsed(line), line);
         }
     }
