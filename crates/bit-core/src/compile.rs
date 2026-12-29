@@ -159,11 +159,8 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let env_of: HashMap<String, String> = targets.iter().map(|t| (t.id.to_string(), t.env.as_ref().map(|(e, v)| format!("{e}@{v}")).unwrap_or_else(|| "no env".into()))).collect();
     // manifest mode: a package with its own build script builds itself (bitx build runs it) - its output is its
     // own dist/, linked as it is; compiling it here would put an env's output in its place
-    let (targets, own_build): (Vec<Target>, Vec<Target>) = if ws.is_manifest_mode() {
-        targets.into_iter().partition(|t| crate::package_script::script(&ws.root.join(&t.root_dir), "build").is_none())
-    } else {
-        (targets, Vec::new())
-    };
+    // (a .bitmap component imported from a manifest-mode repository with its own package.json too)
+    let (targets, own_build): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| !crate::package_script::builds_itself(&ws.root, &t.root_dir));
     report.components -= own_build.len();
     // crates, Python projects, Java modules: built by their core env's toolchain, once per env, not by the JS
     // pipeline (a missing toolchain fails its components, not the rest of the workspace)
