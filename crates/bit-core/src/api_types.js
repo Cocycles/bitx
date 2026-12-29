@@ -53,7 +53,8 @@ process.stdin.on('end', () => {
     const started = Date.now();
     try {
       const opts = options(ts, project || null);
-      program = ts.createProgram(group.flatMap((i) => [i.oldMain, i.newMain]), opts, cachingHost(ts, opts));
+      const trees = [...new Set(group.flatMap((i) => [i.oldRoot, i.newRoot]).filter(Boolean))];
+      program = ts.createProgram(group.flatMap((i) => [i.oldMain, i.newMain]), opts, cachingHost(ts, opts, trees));
     } catch (e) {
       for (const item of group) errors.push({ id: item.id, error: String((e && e.stack) || e) });
       continue;
@@ -74,7 +75,7 @@ process.stdin.on('end', () => {
 
 // TypeScript's own compiler host, its lookups of what's on disk answered once each: resolving every file's imports
 // asks about the same files and directories many times over (nothing changes on disk while the worker runs)
-function cachingHost(ts, opts) {
+function cachingHost(ts, opts, trees) {
   const host = ts.createCompilerHost(opts);
   const once = (f) => {
     const answers = new Map();
@@ -86,7 +87,77 @@ function cachingHost(ts, opts) {
   host.fileExists = once(host.fileExists.bind(host));
   host.directoryExists = host.directoryExists && once(host.directoryExists.bind(host));
   host.realpath = host.realpath && once(host.realpath.bind(host));
+  // the two versions' unique symbols made one: each read as a string literal type naming where it's declared (its
+  // package and file, its name) - the same in both versions
+  const getSourceFile = host.getSourceFile.bind(host);
+  const roots = (trees || []).map((r) => r.replace(/\\/g, '/').replace(/\/$/, ''));
+  host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+    const sf = getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    const f = fileName.replace(/\\/g, '/');
+    // (a file of either version: under a tree, not one of its installed packages - the old one is itself under the
+    // workspace's node_modules)
+    const inTree = roots.some((r) => f.startsWith(`${r}/`) && !f.slice(r.length).includes('/node_modules/')) || roots.some((r) => f.startsWith(`${r}/`) && f.includes('/.cache/'));
+    if (!sf || !inTree || !/unique symbol|Symbol(\.for)?\(/.test(sf.text)) return sf;
+    const text = unifyUniqueSymbols(ts, sf, declaredAt(f));
+    return text === sf.text ? sf : ts.createSourceFile(fileName, text, languageVersion, true);
+  };
   return host;
+}
+
+// a file's place by its package - its name and the path in it - the same in both versions, wherever each is
+const packageNames = new Map();
+function declaredAt(file) {
+  let dir = path.dirname(file);
+  for (let i = 0; i < 12; i++) {
+    if (!packageNames.has(dir)) {
+      let name = null;
+      try {
+        name = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).name || null;
+      } catch {}
+      packageNames.set(dir, name);
+    }
+    const name = packageNames.get(dir);
+    if (name) return `${name}/${path.relative(dir, file).split(path.sep).join('/')}`;
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return path.basename(file);
+}
+
+// The source with each unique symbol it declares - `const TypeId: unique symbol`, `const TypeId = Symbol.for(…)`, a
+// readonly property's - typed as a string literal naming it (`"@@bitx-unique:<package>/<file>#TypeId"`): TypeScript
+// compares unique symbols by identity, so a type with a member keyed by one is never assignable to its copy in the
+// other version, unchanged or not. As literals, the two versions' keys are equal where they're declared in the same
+// place, and their types are compared by shape.
+function unifyUniqueSymbols(ts, sf, at) {
+  const edits = [];
+  const symbolCall = (e) => e && ts.isCallExpression(e) && (ts.isIdentifier(e.expression) ? e.expression.text === 'Symbol' : ts.isPropertyAccessExpression(e.expression) && ts.isIdentifier(e.expression.expression) && e.expression.expression.text === 'Symbol' && e.expression.name.text === 'for');
+  // (read off the nodes themselves: the host's source files have no parent pointers)
+  const readonly = (n) => (n.modifiers || []).some((m) => m.kind === ts.SyntaxKind.ReadonlyKeyword);
+  const visit = (n, constList) => {
+    if ((ts.isVariableDeclaration(n) || ts.isPropertyDeclaration(n) || ts.isPropertySignature(n)) && ts.isIdentifier(n.name)) {
+      const lit = JSON.stringify(`${UNIQUE}${at}#${n.name.text}`);
+      if (n.type && ts.isTypeOperatorNode(n.type) && n.type.operator === ts.SyntaxKind.UniqueKeyword) {
+        edits.push([n.type.getStart(sf), n.type.end, lit]);
+      } else if (!n.type && symbolCall(n.initializer) && (ts.isVariableDeclaration(n) ? constList : readonly(n))) {
+        edits.push([n.name.end, n.name.end, `: ${lit}`]);
+      }
+    }
+    const isConst = ts.isVariableDeclarationList(n) ? (n.flags & ts.NodeFlags.Const) !== 0 : constList;
+    ts.forEachChild(n, (c) => visit(c, isConst));
+  };
+  visit(sf, false);
+  let text = sf.text;
+  for (const [from, to, s] of edits.sort((a, b) => b[0] - a[0])) text = text.slice(0, from) + s + text.slice(to);
+  return text;
+}
+
+const UNIQUE = '@@bitx-unique:';
+// a type's text with the unique symbols `unifyUniqueSymbols` made literals as they're written: a key `[TypeId]`,
+// elsewhere `typeof TypeId`
+function unliteral(t) {
+  return t.includes(UNIQUE) ? t.replace(/"@@bitx-unique:[^"#]*#([\w$]+)"(\??:)/g, '[$1]$2').replace(/\["@@bitx-unique:[^"#]*#([\w$]+)"\]/g, '[$1]').replace(/"@@bitx-unique:[^"#]*#([\w$]+)"/g, 'typeof $1') : t;
 }
 
 // whether a type names a declaration of the two trees compared by identity (`namesTreeTypes`), by the trees: a type is
@@ -96,6 +167,9 @@ function treeTypesMemo(trees) {
   if (!treeTypesMemos.has(trees)) treeTypesMemos.set(trees, new WeakMap());
   return treeTypesMemos.get(trees);
 }
+
+// whether two types of the two versions that read the same have the same shape (`equivalent` in `judge`), by type
+const equivalents = new WeakMap();
 
 function options(ts, project) {
   let opts = { strict: true };
@@ -165,7 +239,7 @@ function judge(ts, item, program) {
   // a type's text with its unions' members in one order: `("*" | keyof T)[]` and `(keyof T | "*")[]` are one type
   const canon = (t) => canonType(t);
   // (an alias written out, not named: `Status` is `Status` in both versions, whatever its union became)
-  const text = (t) => checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType | ts.TypeFormatFlags.InTypeAlias);
+  const text = (t) => unliteral(checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType | ts.TypeFormatFlags.InTypeAlias));
   // both versions are whole trees: their paths mean nothing to a comparison (`import("<old tree>/x").A` is `A` there)
   const roots = [item.oldRoot, item.newRoot].filter(Boolean).map((r) => r.replace(/\\/g, '/'));
   const norm = (t) => roots.reduce((acc, r) => acc.split(`import("${r}/`).join('import("<root>/'), t);
@@ -221,7 +295,7 @@ function judge(ts, item, program) {
     return parts.some((x) => walkTreeTypes(x, seen, depth + 1));
   };
   // a type as its reasons show it: by the names it's written with, no paths
-  const shown = (t) => checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation);
+  const shown = (t) => unliteral(checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation));
   // What assignability can't see. `{ a?: X; b?: Y }` and `{ a?: X }` are assignable both ways, yet code reading `b`
   // stops compiling, and an object literal (JSX props included) that sets `b` fails the excess-property check - so
   // members are compared by name too, and each member's type in the position it's used in.
@@ -237,6 +311,110 @@ function judge(ts, item, program) {
   // any name fits (`[key: string]: T`): no member is gone by name
   const openEnded = (t) => membersOf(t).some((x) => !!checker.getIndexInfoOfType(x, ts.IndexKind.String));
   const internalName = (name) => name.startsWith('__') || name.startsWith('#');
+  // Assignability across the two versions, where TypeScript's own can't be trusted: what it compares by identity - a
+  // unique symbol the trees' files don't declare plainly enough for `unifyUniqueSymbols`, a class's private member -
+  // makes a type holding it anywhere inside never assignable to its other version's copy, unchanged or not
+  // (`SpanOptions | undefined no longer accepted (now SpanOptions | undefined)`). Two types that read the same are
+  // then walked side by side, each unique symbol's key by its name: only a real difference in their shapes says they
+  // don't fit.
+  const assignable = (a, b) => a === b || checker.isTypeAssignableTo(a, b) || equivalent(a, b);
+  const equivalent = (a, b) => {
+    if (!a || !b || norm(text(a)) !== norm(text(b))) return false;
+    let byB = equivalents.get(a);
+    if (!byB) equivalents.set(a, (byB = new WeakMap()));
+    let r = byB.get(b);
+    if (r === undefined) {
+      r = !shapesDiffer(a, b, 0, new Set(), { left: 4000 });
+      byB.set(b, r);
+    }
+    return r;
+  };
+  // (a member's name, a unique symbol's key without the symbol's id: `__@TypeId@123` is `__@TypeId` in both versions;
+  // a private name's too)
+  const keyName = (p) => String(p.escapedName).replace(/^(__@.+)@\d+$/, '$1').replace(/^__#\d+@/, '__#@');
+  const plain = (t) => norm(text(t));
+  const isReference = (t) => !!(t.target && t.objectFlags & ts.ObjectFlags.Reference);
+  // what a type is called (its alias's or declaration's name, its type arguments' count), else how it reads - a
+  // literal, a primitive, an anonymous type: cheaper than printing a large type at every step of a walk
+  const memberKey = (t) => {
+    const sym = t.aliasSymbol || t.symbol;
+    if (!sym || t.flags & (ts.TypeFlags.Literal | ts.TypeFlags.EnumLiteral) || String(sym.escapedName).startsWith('__')) return plain(t);
+    const args = t.aliasSymbol ? (t.aliasTypeArguments || []).length : isReference(t) ? checker.getTypeArguments(t).length : 0;
+    return `${String(sym.escapedName)}<${args}>`;
+  };
+  const isOptionalParam = (p) => !!(p.valueDeclaration && ts.isParameter(p.valueDeclaration) && checker.isOptionalParameter(p.valueDeclaration));
+  // Whether two types differ in shape: their union members (paired by how they read), type arguments, members (by
+  // name, with their `?`), signatures and index signatures, each compared in turn. A type parameter is its name (its
+  // constraint is compared on its own); what reads the same and has no members to walk (a literal, a conditional or
+  // indexed type) is the same. Types met again (recursive ones), and past the depth or the budget, count as the same:
+  // they read the same so far.
+  const shapesDiffer = (a, b, depth, seen, budget) => {
+    if (a === b || depth > 8 || --budget.left < 0) return false;
+    const key = `${a.id}:${b.id}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    const F = ts.TypeFlags;
+    const walk = (x, y) => shapesDiffer(x, y, depth + 1, seen, budget);
+    for (const set of [F.Union, F.Intersection]) {
+      if (!(a.flags & set) && !(b.flags & set)) continue;
+      if (!(a.flags & set && b.flags & set) || a.types.length !== b.types.length) return true;
+      // (paired by their names - a literal, a primitive by how it reads; by how the whole member reads when names
+      // repeat)
+      const named = (ts0) => ts0.map(memberKey);
+      let [ka, kb] = [named(a.types), named(b.types)];
+      if (new Set(kb).size !== kb.length || new Set(ka).size !== ka.length) [ka, kb] = [a.types.map(plain), b.types.map(plain)];
+      const others = new Map(kb.map((k, i) => [k, b.types[i]]));
+      return a.types.some((x, i) => {
+        const y = others.get(ka[i]);
+        return !y || walk(x, y);
+      });
+    }
+    if (a.flags & F.TypeParameter || b.flags & F.TypeParameter) {
+      return !(a.flags & F.TypeParameter && b.flags & F.TypeParameter) || String(a.symbol && a.symbol.escapedName) !== String(b.symbol && b.symbol.escapedName);
+    }
+    // (an enum member's literal reads by its name: its value decides)
+    if (a.flags & F.EnumLiteral && b.flags & F.EnumLiteral && 'value' in a && 'value' in b && a.value !== b.value) return true;
+    if (!(a.flags & F.Object && b.flags & F.Object)) return plain(a) !== plain(b);
+    // a generic's instance (`Option<AnySpan>`, `ReadonlyArray<SpanLink>`): its type arguments, then - the generic
+    // declared in each version - the generic itself
+    if (isReference(a) && isReference(b)) {
+      const [xa, xb] = [checker.getTypeArguments(a), checker.getTypeArguments(b)];
+      if (xa.length !== xb.length) return true;
+      for (let i = 0; i < xa.length; i++) if (walk(xa[i], xb[i])) return true;
+      if (a.target === b.target) return false;
+      if (a.target !== a && b.target !== b) return walk(a.target, b.target);
+    }
+    if (memberKey(a) !== memberKey(b)) return true;
+    const [pa, pb] = [checker.getPropertiesOfType(a), checker.getPropertiesOfType(b)];
+    if (pa.length !== pb.length) return true;
+    const props = new Map(pb.map((q) => [keyName(q), q]));
+    for (const p of pa) {
+      const q = props.get(keyName(p));
+      if (!q || !!(p.flags & ts.SymbolFlags.Optional) !== !!(q.flags & ts.SymbolFlags.Optional)) return true;
+      if (walk(typeOfProp(p), typeOfProp(q))) return true;
+    }
+    for (const kind of [ts.SignatureKind.Call, ts.SignatureKind.Construct]) {
+      const [sa, sb] = [checker.getSignaturesOfType(a, kind), checker.getSignaturesOfType(b, kind)];
+      if (sa.length !== sb.length) return true;
+      for (let s = 0; s < sa.length; s++) {
+        const [x, y] = [sa[s], sb[s]];
+        if (x.parameters.length !== y.parameters.length || (x.typeParameters || []).length !== (y.typeParameters || []).length) return true;
+        for (let i = 0; i < x.parameters.length; i++) {
+          const [p, q] = [x.parameters[i], y.parameters[i]];
+          if (isOptionalParam(p) !== isOptionalParam(q) || walk(typeOfProp(p), typeOfProp(q))) return true;
+        }
+        if (walk(checker.getReturnTypeOfSignature(x), checker.getReturnTypeOfSignature(y))) return true;
+      }
+    }
+    if (checker.getIndexInfosOfType) {
+      const [ia, ib] = [checker.getIndexInfosOfType(a), checker.getIndexInfosOfType(b)];
+      if (ia.length !== ib.length) return true;
+      for (let i = 0; i < ia.length; i++) {
+        if (plain(ia[i].keyType) !== plain(ib[i].keyType) || walk(ia[i].type, ib[i].type)) return true;
+      }
+    }
+    return false;
+  };
   // (types written in both trees that TypeScript compares by identity can't be compared member by member)
   const comparable = (a, b) => !namesTreeTypes(a) && !namesTreeTypes(b);
   // Output: what code reading a value of the old type read that it can't on the new one - a member gone (a union's:
@@ -296,7 +474,7 @@ function judge(ts, item, program) {
         // type's members) is taken by one of the new type's
         for (const v of membersOf(t)) {
           if (v.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Never)) continue;
-          if (!newTypes.some((u) => u === v || checker.isTypeAssignableTo(v, u))) {
+          if (!newTypes.some((u) => assignable(v, u))) {
             return `\`${path}${name}\`: ${short(shown(v))} no longer accepted`;
           }
         }
@@ -318,39 +496,70 @@ function judge(ts, item, program) {
     const callable = oc.length > 0 && nc.length > 0 && !objectLike(nonNull(o)) && !objectLike(nonNull(n));
     if (!callable && shape) return (readOnly ? null : acceptLoss(o, n)) || readLoss(o, n);
     if (!callable) return objectLike(nonNull(o)) ? readLoss(o, n) : null;
-    // (overloads: compared signature by signature when they pair up one to one)
-    if (oc.length !== nc.length) return null;
+    if (oc.length === 1 && nc.length === 1) return signatureLoss(oc[0], nc[0]);
+    // overloads (a dual API's data-first and data-last forms, in any order): each old signature's calls must still
+    // match some new one - an overload added, or the overloads reordered, takes nothing away
     for (let s = 0; s < oc.length; s++) {
-      const [os, ns] = [oc[s], nc[s]];
-      // a type parameter's constraint narrowed: a type argument (given or inferred) the old one took no longer
-      // satisfies it (`K extends keyof any` → `K extends string`)
-      const [otp, ntp] = [os.typeParameters || [], ns.typeParameters || []];
-      if (otp.length === ntp.length) {
-        for (let i = 0; i < otp.length; i++) {
-          const [oc0, nc0] = [checker.getBaseConstraintOfType(otp[i]), checker.getBaseConstraintOfType(ntp[i])];
-          if (!oc0 || !nc0 || namesTreeTypes(oc0) || namesTreeTypes(nc0)) continue;
-          if (!checker.isTypeAssignableTo(oc0, nc0)) return `type parameter \`${String(ntp[i].symbol ? ntp[i].symbol.escapedName : i + 1)}\`: its constraint narrowed: ${pair(shown(oc0), shown(nc0))}`;
-        }
-      }
-      const count = Math.min(os.parameters.length, ns.parameters.length);
-      for (let i = 0; i < count; i++) {
-        const [op, np] = [os.parameters[i], ns.parameters[i]];
-        // (a destructured one has no name: `__0`)
-        const pname = String(np.escapedName);
-        const label = pname.startsWith('__') ? `parameter ${i + 1}` : `parameter \`${pname}\``;
-        const [opt, npt] = [typeOfProp(op), typeOfProp(np)];
-        // each parameter compared contravariantly here: TypeScript compares a method's parameters both ways (method
-        // bivariance), so `forHeat(heat: Heat)` → `forHeat(heat: Heat.Low)` passes its assignability
-        if (opt !== npt && !namesTreeTypes(opt) && !namesTreeTypes(npt) && !checker.isTypeAssignableTo(opt, npt)) {
-          return `${label}: ${short(shown(opt))} no longer accepted (now ${short(shown(npt))})`;
-        }
-        const loss = acceptLoss(opt, npt);
-        if (loss) return `${label}: ${loss}`;
-      }
-      const ret = [checker.getReturnTypeOfSignature(os), checker.getReturnTypeOfSignature(ns)];
-      const loss = readLoss(ret[0], ret[1]);
-      if (loss) return `return type: ${loss}`;
+      const os = oc[s];
+      if (nc.some((ns) => takesCalls(os, ns) && !signatureLoss(os, ns))) continue;
+      // (why, from the new signature in its place when it takes the same calls, else the overload is gone)
+      const ns = nc[s] && takesCalls(os, nc[s]) ? nc[s] : null;
+      const loss = ns && signatureLoss(os, ns);
+      return `overload ${s + 1} of ${oc.length} (\`${short(unliteral(checker.signatureToString(os)))}\`): ${loss || 'removed: its calls match no remaining overload'}`;
     }
+    return null;
+  };
+  // whether a call that matched `os` passes an argument count `ns` takes: no more required parameters than `os`
+  // had, and room for every parameter `os` took (a rest parameter takes any number)
+  const isRest = (p) => (p.valueDeclaration && ts.isParameter(p.valueDeclaration) && !!p.valueDeclaration.dotDotDotToken);
+  const optionalParam = (p) => !!(p.valueDeclaration && ts.isParameter(p.valueDeclaration) && checker.isOptionalParameter(p.valueDeclaration)) || isRest(p);
+  const requiredCount = (sig) => {
+    let n = 0;
+    for (const p of sig.parameters) {
+      if (optionalParam(p)) break;
+      n++;
+    }
+    return n;
+  };
+  const takesCalls = (os, ns) => {
+    const rest = ns.parameters.length > 0 && isRest(ns.parameters[ns.parameters.length - 1]);
+    const oldMax = os.parameters.length > 0 && isRest(os.parameters[os.parameters.length - 1]) ? Infinity : os.parameters.length;
+    return requiredCount(ns) <= requiredCount(os) && (rest || oldMax <= ns.parameters.length);
+  };
+  // what calls matching `os` lose against `ns`: a type parameter's constraint narrowed, a parameter's type no longer
+  // taking what it took, the return no longer having what it had. `null` when nothing is.
+  const signatureLoss = (os, ns) => {
+    // a type parameter's constraint narrowed: a type argument (given or inferred) the old one took no longer
+    // satisfies it (`K extends keyof any` → `K extends string`)
+    const [otp, ntp] = [os.typeParameters || [], ns.typeParameters || []];
+    if (otp.length === ntp.length) {
+      for (let i = 0; i < otp.length; i++) {
+        const [oc0, nc0] = [checker.getBaseConstraintOfType(otp[i]), checker.getBaseConstraintOfType(ntp[i])];
+        if (!oc0 || !nc0 || namesTreeTypes(oc0) || namesTreeTypes(nc0)) continue;
+        if (!assignable(oc0, nc0)) return `type parameter \`${String(ntp[i].symbol ? ntp[i].symbol.escapedName : i + 1)}\`: its constraint narrowed: ${pair(shown(oc0), shown(nc0))}`;
+      }
+    }
+    const count = Math.min(os.parameters.length, ns.parameters.length);
+    for (let i = 0; i < count; i++) {
+      const [op, np] = [os.parameters[i], ns.parameters[i]];
+      // (a destructured one has no name: `__0`)
+      const pname = String(np.escapedName);
+      const label = pname.startsWith('__') ? `parameter ${i + 1}` : `parameter \`${pname}\``;
+      const [opt, npt] = [typeOfProp(op), typeOfProp(np)];
+      // each parameter compared contravariantly here: TypeScript compares a method's parameters both ways (method
+      // bivariance), so `forHeat(heat: Heat)` → `forHeat(heat: Heat.Low)` passes its assignability
+      // (a type parameter of each signature in the same place, by the same name, is the same: compared through its
+      // constraint, above)
+      const sameParameter = opt.flags & ts.TypeFlags.TypeParameter && npt.flags & ts.TypeFlags.TypeParameter && otp.indexOf(opt) >= 0 && otp.indexOf(opt) === ntp.indexOf(npt) && String(opt.symbol && opt.symbol.escapedName) === String(npt.symbol && npt.symbol.escapedName);
+      if (!sameParameter && !namesTreeTypes(opt) && !namesTreeTypes(npt) && !assignable(opt, npt)) {
+        return `${label}: ${short(shown(opt))} no longer accepted (now ${short(shown(npt))})`;
+      }
+      const loss = acceptLoss(opt, npt);
+      if (loss) return `${label}: ${loss}`;
+    }
+    const ret = [checker.getReturnTypeOfSignature(os), checker.getReturnTypeOfSignature(ns)];
+    const loss = readLoss(ret[0], ret[1]);
+    if (loss) return `return type: ${loss}`;
     return null;
   };
   const out = [];
@@ -415,9 +624,15 @@ function judge(ts, item, program) {
       out.push({ id: item.id, name: change.orig || change.name, verdict, reason });
       continue;
     }
-    const fits = checker.isTypeAssignableTo(n, o); // the new type where the old one was used
-    const takes = checker.isTypeAssignableTo(o, n); // an old value where the new type is expected
     const [ot, nt] = [canon(norm(text(o))), canon(norm(text(n)))];
+    // (a type naming declarations compared by identity: the same type, below, when it reads the same; left to review
+    // when it doesn't and it's large - not asked, as relating two copies of a large type (a schema's) takes TypeScript
+    // seconds each)
+    const named = namesTreeTypes(o) || namesTreeTypes(n);
+    const sameNamed = ot === nt && named;
+    const unasked = !sameNamed && named && Math.max(ot.length, nt.length) > 2000;
+    const fits = sameNamed || (!unasked && assignable(n, o)); // the new type where the old one was used
+    const takes = sameNamed || (!unasked && assignable(o, n)); // an old value where the new type is expected
     // an unresolved type is `any`, which fits everything: nothing can be concluded from it
     // - but the two read differently, so the type did change: left to review with both types, not dropped (an
     // inferred type with `any` in it would otherwise never be compared at all)
@@ -471,7 +686,7 @@ function judge(ts, item, program) {
       const [oc, nc] = [calls(o), calls(n)];
       if (oc.length && nc.length) {
         const [oRet, nRet] = [checker.getReturnTypeOfSignature(oc[0]), checker.getReturnTypeOfSignature(nc[0])];
-        if (nRet.flags & ts.TypeFlags.Void || checker.isTypeAssignableTo(oRet, nRet)) {
+        if (nRet.flags & ts.TypeFlags.Void || assignable(oRet, nRet)) {
           out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: `what implementations of \`${owner}\` receive changed, what they return still fits (TypeScript)`, before: short(ot), after: short(nt) });
         } else {
           out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: what it returns must now be narrower (TypeScript): ${pair(text(oRet), text(nRet))}`, before: short(ot), after: short(nt) });
@@ -489,7 +704,7 @@ function judge(ts, item, program) {
     // (not one that now may be missing - an optional field, `undefined`, `null`: code reading it stops compiling)
     const nullish = (t) => (t.match(/\?:|\bundefined\b|\bnull\b/g) || []).length;
     const addsNullish = nullish(nt) > nullish(ot);
-    const loosely = !addsNullish && nonVoid(o).length > 0 && nonVoid(o).every((x) => checker.isTypeAssignableTo(x, n));
+    const loosely = !addsNullish && nonVoid(o).length > 0 && nonVoid(o).every((x) => assignable(x, n));
     const widened = takes || loosely;
     // (an interface's or object type's members - properties and methods: consumers both create its values, or
     // implement it, and read them)

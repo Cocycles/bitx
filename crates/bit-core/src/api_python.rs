@@ -38,6 +38,23 @@ const SKIP_AFTER_STOP: Duration = Duration::from_secs(300);
 /// isn't an API with nothing in it
 pub const NOT_READ: &str = "its API wasn't read";
 
+std::thread_local! {
+    static ON_ITS_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, each Python API read in it given its own limit: one that ran past it doesn't skip the next ones (a build's
+/// schema of each component: one slow project doesn't blank the others' API reference).
+pub fn each_read_on_its_own<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ON_ITS_OWN.with(|o| o.set(self.0));
+        }
+    }
+    let _restore = Restore(ON_ITS_OWN.with(|o| o.replace(true)));
+    f()
+}
+
 /// When a read last ran past its limit in this process
 static STOPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -60,7 +77,10 @@ fn run_reader(python: &Path, script: &Path, dir: &Path, main_file: &str, (limit,
             None
         }
         Ok((None, _, _)) => {
-            *stopped_at.lock().unwrap() = Some(Instant::now());
+            // (a read on its own - a build's - doesn't skip the reads after it, the build's or a later command's)
+            if !ON_ITS_OWN.with(|o| o.get()) {
+                *stopped_at.lock().unwrap() = Some(Instant::now());
+            }
             problems.push((main_file.to_string(), format!("{NOT_READ}: reading it took over {}s, and was stopped", limit.as_secs())));
             None
         }
@@ -85,7 +105,8 @@ pub fn project_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, Stri
             return Vec::new();
         }
     }
-    let Some(stdout) = run_reader(&python, &script, dir, main_file, (read_limit(), SKIP_AFTER_STOP), &STOPPED_AT, problems) else {
+    let skip = if ON_ITS_OWN.with(|o| o.get()) { Duration::ZERO } else { SKIP_AFTER_STOP };
+    let Some(stdout) = run_reader(&python, &script, dir, main_file, (read_limit(), skip), &STOPPED_AT, problems) else {
         return Vec::new();
     };
     let v: serde_json::Value = match serde_json::from_slice(&stdout) {
@@ -248,5 +269,51 @@ mod tests {
                 ("src/money/__init__.py".to_string(), "its API wasn't read: reading a Python API took over 1s just before".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_builds_reads_each_have_their_own_limit() {
+        let Some(python) = interpreter(&std::env::temp_dir()) else {
+            eprintln!("skipped: no Python on this machine");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("bitx-api-py-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fast = dir.join("fast.py");
+        std::fs::write(&fast, "print('{}')\n").unwrap();
+        // a read that ran past its limit just before
+        let stopped_at = Mutex::new(Some(Instant::now()));
+        let skip = || if ON_ITS_OWN.with(|o| o.get()) { Duration::ZERO } else { SKIP_AFTER_STOP };
+        let mut problems = Vec::new();
+        assert!(run_reader(&python, &fast, &dir, "m/__init__.py", (Duration::from_secs(10), skip()), &stopped_at, &mut problems).is_none(), "skipped outside");
+        let mut inside = Vec::new();
+        let read = each_read_on_its_own(|| run_reader(&python, &fast, &dir, "m/__init__.py", (Duration::from_secs(10), skip()), &stopped_at, &mut inside));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.map(|o| String::from_utf8_lossy(&o).trim().to_string()), Some("{}".to_string()), "{inside:?}");
+        assert!(!ON_ITS_OWN.with(|o| o.get()), "restored");
+    }
+
+    #[test]
+    fn a_builds_stopped_read_doesnt_skip_later_reads() {
+        let Some(python) = interpreter(&std::env::temp_dir()) else {
+            eprintln!("skipped: no Python on this machine");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("bitx-api-py-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (slow, fast) = (dir.join("slow.py"), dir.join("fast.py"));
+        std::fs::write(&slow, "import time\ntime.sleep(30)\n").unwrap();
+        std::fs::write(&fast, "print('{}')\n").unwrap();
+        let stopped_at = Mutex::new(None);
+        let mut problems = Vec::new();
+        // a build's read past its limit
+        let slow_read = each_read_on_its_own(|| run_reader(&python, &slow, &dir, "m/__init__.py", (Duration::from_secs(1), Duration::ZERO), &stopped_at, &mut problems));
+        assert!(slow_read.is_none() && problems.iter().any(|(_, w)| w.contains("was stopped")), "{problems:?}");
+        assert!(stopped_at.lock().unwrap().is_none(), "a build's stopped read leaves no skip behind");
+        // a normal read right after, with the regular skip window: run
+        let mut later = Vec::new();
+        let read = run_reader(&python, &fast, &dir, "m/__init__.py", (Duration::from_secs(10), SKIP_AFTER_STOP), &stopped_at, &mut later);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.map(|o| String::from_utf8_lossy(&o).trim().to_string()), Some("{}".to_string()), "{later:?}");
     }
 }
