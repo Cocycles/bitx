@@ -1085,11 +1085,27 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         let mut notes = Vec::new();
         if ws.is_manifest_mode() {
             let planned: Vec<(ComponentId, String)> = soft.iter().filter_map(|x| Some((x.id.clone(), x.tag.clone()?))).filter(|(_, v)| Semver::parse(v).is_some()).collect();
+            // (each one's manifest version before, for `bitx reset --soft`)
+            let tagged: Vec<crate::workspace::tag_manifests::Tagged> = planned
+                .iter()
+                .filter_map(|(id, v)| {
+                    let dir = bitmap.entries.iter().find(|e| e.id() == *id)?.root_dir().to_string();
+                    Some(crate::workspace::tag_manifests::Tagged { id: id.clone(), hash: String::new(), from: crate::workspace::manifest_version::read(&ws.root, &dir), to: v.clone() })
+                })
+                .collect();
             let written = crate::workspace::manifest_version::write(&ws.root, &bitmap, &planned)?;
+            // the manifests and their record in one transaction, under the records' lock
+            let _records_lock = crate::workspace::tag_manifests::lock(&ws.scope_path);
+            let staged = crate::workspace::tag_manifests::staged_versions(&repo, &bitmap);
+            let mut txn = Transaction::new();
+            if let Some((path, content)) = crate::workspace::tag_manifests::record(&ws.scope_path, &ws.root, &bitmap, &written, &tagged, staged.as_ref(), true)? {
+                txn.file(path, content);
+            }
             for (path, content) in &written.files {
-                std::fs::write(path, content)?;
+                txn.file(path.clone(), content.clone());
                 manifests.push(path.strip_prefix(&ws.root).unwrap_or(path).to_string_lossy().replace('\\', "/"));
             }
+            txn.commit(&repo)?;
             notes = written.notes;
         }
         return Ok(SnapReport { snapped: soft, lane: lane_id, skipped, manifests, notes });
@@ -1220,8 +1236,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // manifest mode: the tags go into the package.json / Cargo.toml versions (and the ranges on them). Computed
     // before the files are read for the versions: a version holds its manifest with its own version in it (else
     // every package tagged would read as modified right after)
+    // (and each one's manifest version before: what `bitx reset` puts back)
+    let mut manifest_before: HashMap<ComponentId, Option<String>> = HashMap::new();
+    // (and what a reset can still undo, before these versions: the records of exported ones go)
+    let mut staged_before: Option<std::collections::HashSet<String>> = None;
     let manifest_edits = if tagging.is_some() && ws.is_manifest_mode() {
+        staged_before = crate::workspace::tag_manifests::staged_versions(&repo, &bitmap);
         let tagged: Vec<(ComponentId, String)> = preps.iter().filter_map(|p| Some((p.s.id.clone(), p.tag.clone()?))).collect();
+        for p in preps.iter().filter(|p| p.tag.is_some()) {
+            manifest_before.insert(p.s.id.clone(), crate::workspace::manifest_version::read(&ws.root, p.entry.root_dir()));
+        }
         crate::workspace::manifest_version::write(&ws.root, &bitmap, &tagged)?
     } else {
         Default::default()
@@ -2561,6 +2585,17 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         txn.file(path.clone(), content.clone());
     }
     manifests.sort();
+    let tagged_manifests: Vec<crate::workspace::tag_manifests::Tagged> = snapped
+        .iter()
+        .filter_map(|sn| Some(crate::workspace::tag_manifests::Tagged { id: sn.id.clone(), hash: sn.hash.clone(), from: manifest_before.get(&sn.id)?.clone(), to: sn.tag.clone()? }))
+        .collect();
+    // (under the records' lock until the transaction commits)
+    let _records_lock = (!tagged_manifests.is_empty()).then(|| crate::workspace::tag_manifests::lock(&ws.scope_path));
+    if !tagged_manifests.is_empty() {
+        if let Some((path, content)) = crate::workspace::tag_manifests::record(&ws.scope_path, &ws.root, &bitmap, &manifest_edits, &tagged_manifests, staged_before.as_ref(), false)? {
+            txn.file(path, content);
+        }
+    }
     let manifest_notes = manifest_edits.notes.clone();
     let t_commit = std::time::Instant::now();
     txn.commit(&repo)?;
