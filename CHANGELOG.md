@@ -340,6 +340,12 @@ upgrades, and `export` checks that env is on its scope.
 
 ### Added
 
+- `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
+  (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
+  pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or
+  component.json), also when variants set its env, and the env is always written with its version. The version is
+  fetched with its files, so status and build work right after. Core envs are skipped without an env; bitx's own,
+  named (`env update cocycles.envs/python`), move to the version given, else this bitx's, as `env set` records it.
 - `bitx start --next` serves a new workspace UI, built into the binary: nothing more to install. It has a home page
   with every unit and what changed, unit pages (docs and previews that update as you edit, API, code with images,
   dependencies, changes, history including versions only on the remote), the dependency graph, and Review: what
