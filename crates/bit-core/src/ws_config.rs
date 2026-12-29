@@ -44,6 +44,8 @@ pub struct WsConfigReport {
     pub envs_failed: Vec<(String, String)>,
     /// nothing changed since the last write
     pub up_to_date: bool,
+    /// every file this write generated (changed or already up to date; with `dry_run`, would have)
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -143,9 +145,14 @@ fn load(ws: &Workspace) -> Result<Context> {
         let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(env_id).0);
         let dir = crate::compile::find_package_version(&nm, &pkg, ver).or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
         let Some(main) = dir.as_deref().and_then(crate::compile::env_main_file) else {
-            // installed but without its build: a workspace env not compiled yet
-            let why = if dir.is_some() { crate::cmds!("not built yet (run {BIT} compile)") } else { crate::cmds!("not installed (run {BIT} install)") };
-            envs_failed.push((env_id.clone(), why.into()));
+            // installed and built with no env file: an older aspect-based env (no command helps); installed without its
+            // build: a workspace env not compiled yet
+            let why = match dir.as_deref() {
+                Some(d) if crate::compile::built_without_env_file(d) => crate::compile::NO_ENV_FILE_NOTE.to_string(),
+                Some(_) => crate::cmds!("not built yet (run {BIT} compile)").to_string(),
+                None => crate::cmds!("not installed (run {BIT} install)").to_string(),
+            };
+            envs_failed.push((env_id.clone(), why));
             continue;
         };
         let r = match host.call(json!({ "type": "ws-writers", "envId": env_id, "envMain": main })) {
@@ -275,6 +282,7 @@ pub fn write(ws: &Workspace, opts: &WsConfigOptions) -> Result<WsConfigReport> {
         let fingerprint = if failed.is_empty() { Value::from(ctx.fingerprint.as_str()) } else { Value::Null };
         fs::write(state_path(ws), serde_json::to_vec_pretty(&json!({ "fingerprint": fingerprint, "files": files, "envsFailed": failed }))?)?;
     }
+    report.files = written.into_iter().map(|(p, _)| p).collect();
     Ok(report)
 }
 

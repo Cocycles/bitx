@@ -272,6 +272,12 @@ impl Version {
         self.value["mainFile"].as_str()
     }
 
+    /// The objects holding its dependency graph (`flattenedEdgesRef`, `dependenciesGraphRef`): Bit's runtime reads
+    /// them to know the version is complete locally, and imports the version from its scope when they're missing.
+    pub fn graph_refs(&self) -> Vec<String> {
+        ["flattenedEdgesRef", "dependenciesGraphRef"].iter().filter_map(|k| self.value[*k].as_str().map(String::from)).collect()
+    }
+
     pub fn parents(&self) -> Vec<String> {
         str_array(&self.value["parents"])
     }
@@ -335,6 +341,32 @@ pub fn ext_id(ext: &Value) -> Option<String> {
     })
 }
 
+/// The component ids a Version records without a version where Bit requires one (legacy's validateVersionInstance,
+/// which bit.cloud runs when it persists an export): its dependencies and dev dependencies, its inline flattened
+/// dependencies and every component aspect (`extensionId`, e.g. a custom env). Each as `<field> <id>`; empty when the
+/// Version is valid in this respect. bit.cloud fails such a Version only after it queued the export - holding the
+/// scope's export queue - so a snap never writes one and an export never sends one.
+pub fn unversioned_component_ids(v: &Value) -> Vec<String> {
+    let id_of = |id: &Value| match id["scope"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) => format!("{s}/{}", id["name"].as_str().unwrap_or_default()),
+        None => id["name"].as_str().unwrap_or_default().to_string(),
+    };
+    let lacks = |id: &Value| id["version"].as_str().is_none_or(str::is_empty);
+    let mut out = Vec::new();
+    for (key, field) in [("dependencies", "dependency"), ("devDependencies", "dev dependency")] {
+        for d in v[key].as_array().into_iter().flatten().filter(|d| lacks(&d["id"])) {
+            out.push(format!("{field} {}", id_of(&d["id"])));
+        }
+    }
+    for d in v["flattenedDependencies"].as_array().into_iter().flatten().filter(|d| lacks(d)) {
+        out.push(format!("flattened dependency {}", id_of(d)));
+    }
+    for x in v["extensions"].as_array().into_iter().flatten().filter_map(|e| e.get("extensionId").filter(|x| x.is_object())).filter(|x| lacks(x)) {
+        out.push(format!("aspect {}", id_of(x)));
+    }
+    out
+}
+
 fn dep_ids(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
@@ -359,24 +391,12 @@ fn str_array(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
-/// Bit's component patterns: `teambit.hope/*` (one level), `teambit.hope/**` (any depth), a name or a
-/// full id; matched against `scope/name` and the name alone. A `@version` suffix is ignored.
+/// Bit's component patterns (`crate::pattern`): ids, names and globs (`teambit.hope/*` one level,
+/// `teambit.hope/**` any depth) matched against `scope/name` and the name alone, a `@version` suffix ignored;
+/// comma-separated lists (`{a,b}` braces keep their commas), `!` exclusions and ` AND `, as `bitx pattern`
+/// reads them. `$` state filters need the workspace (`deprecation::filter_ids`) and match nothing here.
 pub fn matches_pattern(id: &ComponentId, pattern: &str) -> bool {
-    let p = match pattern.rfind('@').filter(|i| *i > 0) {
-        Some(i) => &pattern[..i],
-        None => pattern,
-    };
-    let full = id.to_string();
-    if !p.contains(['*', '?', '[']) {
-        return p == full || p == id.name;
-    }
-    match globset::GlobBuilder::new(p).literal_separator(true).build() {
-        Ok(g) => {
-            let m = g.compile_matcher();
-            m.is_match(&full) || m.is_match(&id.name)
-        }
-        Err(_) => false,
-    }
+    crate::pattern::Pattern::parse(pattern).matches(id)
 }
 
 #[cfg(test)]
@@ -392,6 +412,54 @@ mod pattern_tests {
         assert!(matches_pattern(&id, "actions/action-button"));
         assert!(matches_pattern(&id, "teambit.hope/actions/action-button@1.0.0"));
         assert!(matches_pattern(&ComponentId::new("teambit.hope", "hope"), "teambit.hope/*"));
+    }
+
+    #[test]
+    fn multi_term_patterns() {
+        let id = ComponentId::new("acme.design", "actions/action-button");
+        let other = ComponentId::new("acme.web", "pages/home");
+        // A list matches any of its terms.
+        assert!(matches_pattern(&id, "acme.web/pages/home, acme.design/actions/action-button"));
+        assert!(matches_pattern(&other, "acme.web/pages/home, acme.design/actions/action-button"));
+        assert!(!matches_pattern(&ComponentId::new("acme.design", "ui/card"), "acme.web/**,acme.design/actions/*"));
+        // `!` terms exclude, alone or after includes.
+        assert!(!matches_pattern(&id, "**, !acme.design/actions/action-button"));
+        assert!(matches_pattern(&other, "**, !acme.design/actions/action-button"));
+        assert!(!matches_pattern(&id, "!acme.design/**"));
+        assert!(matches_pattern(&other, "!acme.design/**"));
+        // AND narrows a term; braces keep their commas.
+        assert!(matches_pattern(&id, "acme.design/** AND actions/*"));
+        assert!(!matches_pattern(&other, "acme.web/** AND actions/*"));
+        assert!(matches_pattern(&id, "acme.design/{actions,ui}/**"));
+        assert!(!matches_pattern(&other, "acme.design/{actions,ui}/**"));
+        // State filters need the workspace.
+        assert!(!matches_pattern(&id, "$modified"));
+    }
+}
+
+#[cfg(test)]
+mod unversioned_ids_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// what legacy's validateVersionInstance refuses ("… does not have a version"): a component aspect (a custom env
+    /// configured without its version), a dependency, a flattened dependency; core aspects (`name` only) are fine
+    #[test]
+    fn component_ids_without_a_version_are_found() {
+        let ok = json!({
+            "dependencies": [{ "id": { "scope": "org.s", "name": "b", "version": "1.0.0" } }],
+            "devDependencies": [],
+            "flattenedDependencies": [{ "scope": "org.s", "name": "b", "version": "1.0.0" }, { "scope": "org.envs", "name": "my-env", "version": "2.0.0" }],
+            "extensions": [{ "name": "teambit.envs/envs", "config": { "env": "org.envs/my-env" }, "data": {} }, { "extensionId": { "scope": "org.envs", "name": "my-env", "version": "2.0.0" }, "config": {}, "data": {} }],
+        });
+        assert!(unversioned_component_ids(&ok).is_empty());
+        let bad = json!({
+            "dependencies": [{ "id": { "scope": "org.s", "name": "b" } }],
+            "devDependencies": [{ "id": { "scope": "org.s", "name": "c", "version": "" } }],
+            "flattenedDependencies": [{ "scope": "org.s", "name": "b" }],
+            "extensions": [{ "extensionId": { "scope": "org.envs", "name": "my-env", "version": null }, "config": {}, "data": {} }],
+        });
+        assert_eq!(unversioned_component_ids(&bad), ["dependency org.s/b", "dev dependency org.s/c", "flattened dependency org.s/b", "aspect org.envs/my-env"]);
     }
 }
 

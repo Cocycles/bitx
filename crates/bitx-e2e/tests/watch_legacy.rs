@@ -200,6 +200,21 @@ fn without_parcel_the_watcher_still_rebuilds() {
     assert!(wait_for(&h, &dist("comp1", "index.js"), "hello-from-chokidar"));
 }
 
+/// (bitx) The OS's file events lost (FSEvents overflowing under disk load): the backup poll alone still rebuilds a
+/// changed file and picks a new component up from the .bitmap - it skips node_modules, not the components' files.
+#[test]
+fn with_no_os_events_the_poll_alone_rebuilds() {
+    let h = Helper::with_remote(R);
+    populate_ts(&h);
+    let _w = Watcher::start(&h, &[("BITX_WATCH_POLL_ONLY", "1")]);
+    h.write("comp1/index.ts", "console.log(\"hello-from-the-poll\")");
+    assert!(wait_for(&h, &dist("comp1", "index.js"), "hello-from-the-poll"));
+    std::thread::sleep(Duration::from_secs(1));
+    h.write("comp4/index.ts", "console.log(\"hello\")");
+    h.bit("add comp4");
+    assert!(wait_for(&h, &dist("comp4", "index.js"), "hello"));
+}
+
 /// `setWorkspaceWithRemoteScope({ initGit })`: with git, the local scope is `.git/bit`.
 fn scope_watching(git: bool) -> (Helper, Watcher, &'static str) {
     let h = Helper::with_remote(R);

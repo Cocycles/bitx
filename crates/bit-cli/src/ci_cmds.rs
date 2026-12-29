@@ -1217,10 +1217,15 @@ fn branch_name() -> Result<String> {
     Ok(current)
 }
 
-/// legacy's lane id for a branch: `<defaultScope>/<branch>`, `/` and `.` as `-`, lower case.
+/// legacy's lane id for a branch: `<defaultScope>/<branch>`, `/` and `.` as `-`, lower case. A defaultScope that's
+/// missing or bitx init's placeholder gives way to the one scope of the components in .bitmap (said once).
 fn lane_for_branch(ws: &Workspace, branch: &str) -> Result<String> {
-    let scope = ws.default_scope()?.ok_or_else(|| anyhow!("the workspace has no defaultScope (workspace.jsonc) to name the lane in"))?;
-    Ok(format!("{scope}/{}", branch.replace(['/', '.'], "-").to_lowercase()))
+    let found = ws.work_scope()?.ok_or_else(|| anyhow!("the workspace has no defaultScope (workspace.jsonc) to name the lane in"))?;
+    if let Some(note) = found.note() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!(" ⚠ {note}"));
+    }
+    Ok(format!("{}/{}", found.scope(), branch.replace(['/', '.'], "-").to_lowercase()))
 }
 
 /// The last commit's message: subject, and the body after a blank line.
@@ -1274,8 +1279,17 @@ fn default_branch(st: &Style) -> String {
             return "master".into();
         }
     }
+    // (no remote to ask: the branch checked out, never an assumed `master`)
+    if let Some(b) = git(&["branch", "--show-current"]).ok().map(|b| b.trim().to_string()).filter(|b| valid_branch(b)) {
+        return b;
+    }
     println!("   {}", st.yellow("Unable to detect default branch, using 'master'"));
     "master".into()
+}
+
+/// The repository has an `origin` remote to pull from and push to
+fn has_origin() -> bool {
+    git(&["remote", "get-url", "origin"]).is_ok()
 }
 
 /// `bitx ci run` installs the workspace's dependencies before its first status (unless `--skip-install`)
@@ -1474,8 +1488,8 @@ fn build_in_ci(st: &Style, sum: &mut Summary, versions: &[(bit_core::models::Com
     }
     sum.phase("build");
     section(st, "🔨 Building in this CI job (--build)");
-    let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose, script_tested: Vec::new() };
-    let opts = bit_core::local_build::BuildOptions { pipeline: Some(pipeline), env_compiler: false, env_tasks: Default::default() };
+    let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose, script_tested: Vec::new(), load_component_aspects: false };
+    let opts = bit_core::local_build::BuildOptions { pipeline: Some(pipeline), env_compiler: false, ..Default::default() };
     let r = crate::remote_cmds::run_local_build(&ws()?, st, versions, &opts, !b.ignore_build_errors)?;
     let failed = r.failed.len();
     let msg = r.error_message(b.loose).unwrap_or_else(|| r.failed.iter().map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n"));
@@ -1855,6 +1869,22 @@ fn archive_lane(st: &Style, lane: &LaneId) -> Result<bool> {
     Ok(removed.iter().any(|r| *r == lane.to_string()))
 }
 
+/// A dry run's check of what the export would refuse for certain: components whose env isn't on its scope (the
+/// export's own dry run; whatever else it reports is the real run's to settle - a remote lane replaced first).
+fn dry_run_env_check(st: &Style) -> Result<()> {
+    match bit_core::export::export_with(&ws()?, &Remote::new(), &bit_core::export::ExportOptions { dry_run: true, ..Default::default() }) {
+        Err(e) if e.downcast_ref::<bit_core::export::EnvsNotOnScope>().is_some() => Err(e),
+        Err(e) => {
+            note(st, &format!("dry-run: the export's own dry run didn't finish ({e:#}) - not checked here"));
+            Ok(())
+        }
+        Ok(_) => {
+            println!(" {} dry-run: every env the export needs is on its scope", st.green("✓"));
+            Ok(())
+        }
+    }
+}
+
 /// Back to the lane (or main) the workspace was on, unless `--skip-cleanup`. Whether it switched.
 fn restore(st: &Style, original: Option<&LaneId>, skip_cleanup: bool) -> bool {
     section(st, "🔄 Cleanup");
@@ -1935,10 +1965,11 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export, lane deletion and rename", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
         note(st, &format!("temporary lane {temp_id} kept for debugging - remove it with: {BIT} lane remove {temp_id} --silent"));
         sum.phase("cleanup");
         restore(st, original, opts.skip_cleanup);
-        return Ok(());
+        return checked;
     }
     sum.phase("export");
     section(st, "🔄 Finalizing Lane");
@@ -1981,7 +2012,7 @@ fn lane_with_restored_packages(st: &Style, lane: &LaneId, temp_id: &LaneId, guar
     ci_switch(st, &lane.to_string(), true).with_context(|| format!("Failed to switch to remote lane {lane}"))?;
     bit_core::lanes::remove(&ws()?, &[temp_id.to_string()], true)?;
     let w = ws()?;
-    let restored = w.bitmap()?.entries.iter().any(|e| w.root.join(e.root_dir()).is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false));
+    let restored = w.bitmap()?.entries.iter().any(|e| w.root.join(e.root_dir()).is_dir() && e.is_recovery_pending());
     Ok(Some(restored))
 }
 
@@ -2053,6 +2084,12 @@ fn pr_reusing_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions, o
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
+        if checked.is_err() {
+            sum.phase("cleanup");
+            restore(st, original, opts.skip_cleanup);
+            return checked;
+        }
     } else {
         if let Some(m) = &opts.mirror {
             mark_mirrored(st, lane, m)?;
@@ -2177,9 +2214,10 @@ fn pr_resetting_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping the remote lane's replacement and the export", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
         sum.phase("cleanup");
         restore(st, original, opts.skip_cleanup);
-        return Ok(());
+        return checked;
     }
     mark_mirrored(st, lane, target)?;
     sum.phase("export");
@@ -2921,7 +2959,12 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     sum.phase("git pull");
     let default = default_branch(st);
     section(st, &format!("⬇️  Pulling latest git changes from {default}"));
-    let dirty = !git(&["status", "--porcelain"])?.is_empty();
+    // (no `origin` remote - a local repository: nothing to pull)
+    let origin = has_origin();
+    if !origin {
+        note(st, "no origin remote: nothing to pull");
+    }
+    let dirty = origin && !git(&["status", "--porcelain"])?.is_empty();
     // popped only when the push made a stash: with core.autocrlf (Git for Windows' default) status can list a file
     // whose content is unchanged, and the push then saves nothing ("No local changes to save")
     let stash_top = || git(&["rev-parse", "-q", "--verify", "refs/stash"]).ok();
@@ -2932,14 +2975,16 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         git(&["stash", "push", "-u", "-m", "CI merge temporary stash"])?;
         stashed = stash_top() != before;
     }
-    let pulled = git(&["pull", "--rebase", "origin", &default]);
+    let pulled = if origin { git(&["pull", "--rebase", "origin", &default]).map(|_| ()) } else { Ok(()) };
     if stashed {
         // a failed pull gets the changes back too
         note(st, "restoring stashed changes after rebase");
         git(&["stash", "pop"])?;
     }
     pulled?;
-    println!(" {} pulled the latest git changes", st.green("✓"));
+    if origin {
+        println!(" {} pulled the latest git changes", st.green("✓"));
+    }
     let log = merged_commits_of("HEAD");
     let mut released_commits = match commit_back_marks.then(|| merged_commits(&log, &commit_changes_workspace, &is_commit_back)).flatten() {
         Some(c) => c,
@@ -3094,7 +3139,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
         let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = sum.api.iter().filter(|(_, (b, _))| *b != "patch").map(|(id, _)| bit_core::models::ComponentId::parse_scoped(id).0).collect();
         if opts.auto_release.is_none() && !soft_tagged && !api_changed.is_empty() {
-            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed));
+            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed), None);
             for (id, c) in &dependents {
                 let bump = bit_core::api::bump(c);
                 // (a type TypeScript couldn't compare across the versions: nothing to show changed - a patch, said)
@@ -3167,18 +3212,18 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         if opts.no_bitmap_commit {
             note(st, "skipping the .bitmap commit (--no-bitmap-commit): the new versions are in the scope, no git commit on the default branch");
         } else {
-            sum.phase("git push");
+            sum.phase(if opts.skip_push { "git commit" } else { "git push" });
             commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
         }
     } else if current_lane.is_some() && !opts.no_bitmap_commit {
-        sum.phase("git push");
+        sum.phase(if opts.skip_push { "git commit" } else { "git push" });
         note(st, "no components were tagged; committing main's .bitmap");
         commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
     } else if !opts.no_bitmap_commit && !release_pr && workspace_versions_moved() {
         // nothing to tag, yet the checkout moved the workspace's versions to bit.cloud's newer ones: a release whose
         // commit-back never landed (bit.cloud completed a queued export after its run failed) - committed back now,
         // so the repository records what was released
-        sum.phase("git push");
+        sum.phase(if opts.skip_push { "git commit" } else { "git push" });
         note(st, "no components were tagged, but bit.cloud has newer versions this repository doesn't record (a release whose commit-back didn't land): committing them back");
         commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
     } else {
@@ -3313,8 +3358,15 @@ fn commit_and_push(st: &Style, cfg: &Value, default: &str, verbose: bool, skip_p
     };
     // the push: on top of the default branch as it is - another push landing between the pull and the push
     // (another run's commit-back, a merge) is pulled again, a few times
+    let origin = has_origin();
+    if !origin && skip_push {
+        note(st, "skipping git push (--skip-push)");
+        return Ok(());
+    }
     for attempt in 1..=PUSH_TRIES {
-        git(&["pull", "--rebase", "origin", default])?;
+        if origin {
+            git(&["pull", "--rebase", "origin", default])?;
+        }
         // commits merged while this run released are under the commit-back now: it says what it released up to, so
         // the next run releases those commits with their bump keywords instead of taking them as released. Only
         // our own commit-back is amended: the rebase drops it when the default branch has the same change already,
@@ -3581,7 +3633,10 @@ fn lane_releasable(lane: &LaneId, released: &std::collections::HashMap<String, S
     };
     let Some((_, comps)) = lanes.into_iter().find(|(id, _)| id.name == lane.name) else { return Ok(None) };
     let w = ws()?;
-    let own = w.default_scope()?.unwrap_or_default();
+    let own = match w.work_scope() {
+        Ok(Some(s)) => s.scope().to_string(),
+        _ => w.default_scope()?.unwrap_or_default(),
+    };
     let foreign: Vec<_> = comps.into_iter().filter(|(id, _)| id.scope != own && !released.contains_key(&id.to_string())).collect();
     if foreign.is_empty() {
         return Ok(None);

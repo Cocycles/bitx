@@ -10,13 +10,18 @@ const BIT_CMD = process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx';
 
 async function main() {
   const [bitDir, wsRoot, appId, appName, port] = process.argv.slice(2);
+  // (a sandbox running as root that may not chown: Bit's object writes keep working)
+  tolerateChownRefusal();
   process.chdir(wsRoot);
   // Bit loads an env from node_modules/.bit_roots/<env>@<version>/node_modules/<package> (legacy install's
   // per-env roots). bitx installs each env version once, in node_modules/.pnpm: those paths resolve there.
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   redirectAspectCapsules(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);
+  fetchMissingSources(bitDir);
+  shimBabelCreateTask();
   skipCompileCascade(bitDir);
+  skipStoreInPollingWatch();
   const t0 = Date.now();
   process.stderr.write(`bitx: loading Bit's framework and ${appName}…\n`);
   const took = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
@@ -51,7 +56,7 @@ async function main() {
   // through its slots, which picks the wrong component when only this app is loaded)
   const app = application.listApps().find((a) => a.name === appName);
   if (!app) throw new Error(await whyNotRegistered(workspace, application, id, appId, appName));
-  await workspace.setComponentPathsRegExps();
+  await setComponentPathsRegExps(workspace, bitDir);
   const component = await workspace.get(id);
   const envs = harmony.get('teambit.envs/envs');
   const env = await envs.createEnvironment([component]);
@@ -75,8 +80,16 @@ async function main() {
   );
   process.stderr.write(`bitx: ${appName} ready in ${((Date.now() - t0) / 1000).toFixed(1)}s, starting its dev server…\n`);
   logLine(`run: starting ${appName}'s dev server (${took()})`);
-  const instance = await app.run(context);
-  const p = typeof instance === 'number' ? instance : instance && instance.port;
+  const listened = recordListeningPorts();
+  let instance;
+  try {
+    instance = await app.run(context);
+  } finally {
+    listened.stop();
+  }
+  const asked = typeof instance === 'number' ? instance : instance && instance.port;
+  const p = servedPort(asked, listened.ports);
+  if (p !== asked) logLine(`run: ${appName}'s app type asked for port ${asked}; its server listens on ${p} (the port was taken)`);
   logLine(`run: ${appName} ${p ? `is running on port ${p}` : 'started'} (${took()})`);
   if (p) process.stderr.write(`bitx: ${appName} is running on http://localhost:${p} (${((Date.now() - t0) / 1000).toFixed(1)}s)\n`);
   // like legacy `bit run`: the browser opens on the app (unless --no-browser)
@@ -91,6 +104,112 @@ async function main() {
       child.unref();
     } catch {}
   }
+}
+
+/**
+ * The servers this process starts listening with until `stop()`, and the ports of those still listening then: what an
+ * app type's dev server serves on. Vite, its port taken, listens on the next free one - while the app type returns
+ * the port it asked for. (Still listening: Vite probes each port with servers it closes right away, one of them
+ * succeeding on the taken port when only another address family has it.)
+ */
+function recordListeningPorts() {
+  const net = require('net');
+  const listen = net.Server.prototype.listen;
+  const servers = new Set();
+  net.Server.prototype.listen = function (...args) {
+    servers.add(this);
+    return listen.apply(this, args);
+  };
+  const out = { ports: [] };
+  out.stop = () => {
+    net.Server.prototype.listen = listen;
+    for (const s of servers) {
+      try {
+        const a = s.listening && s.address();
+        if (a && typeof a === 'object' && !out.ports.includes(a.port)) out.ports.push(a.port);
+      } catch {}
+    }
+  };
+  return out;
+}
+
+/**
+ * The port the app is served on: the one its app type returned, unless no server of the run listens there and one
+ * does just above it (Vite moving off a taken port: the next free one, a few ports up) - then that one. A server on an
+ * unrelated port (an HMR socket of its own) is never taken for the app's.
+ */
+function servedPort(asked, ports) {
+  if (!asked || ports.includes(asked)) return asked;
+  const moved = ports.filter((p) => p > asked && p <= asked + 100).sort((a, b) => a - b);
+  return moved.length ? moved[0] : asked;
+}
+
+/**
+ * The workspace components' packages, left out of the dev server's webpack snapshot (managedPaths): their dist
+ * changes while the app runs. Bit's Workspace.setComponentPathsRegExps gets their names by loading every workspace
+ * component - 11s of a 21s start on a workspace of 528 components, the whole of what bitx logged as the env getting
+ * ready. bitx passes the names instead (BITX_RUN_PACKAGES: a JSON file), and the pattern is built the way Bit
+ * builds it. Without the file or Bit's pattern helper, Bit's own method.
+ */
+async function setComponentPathsRegExps(workspace, bitDir) {
+  let packages = null;
+  let excluder = null;
+  try {
+    packages = JSON.parse(require('fs').readFileSync(process.env.BITX_RUN_PACKAGES, 'utf8'));
+    const ws = path.dirname(require.resolve('@teambit/workspace', { paths: [bitDir] }));
+    excluder = require(require.resolve('@teambit/dependencies.modules.packages-excluder', { paths: [ws] }));
+  } catch {}
+  if (!Array.isArray(packages) || !excluder || typeof excluder.generateNodeModulesPattern !== 'function' || !excluder.PatternTarget) {
+    return workspace.setComponentPathsRegExps();
+  }
+  if (!packages.length) {
+    workspace.componentPathsRegExps = [];
+    return;
+  }
+  const pm = workspace.dependencyResolver && workspace.dependencyResolver.packageManagerName;
+  const isPnpmEnabled = typeof pm === 'undefined' || pm.includes('pnpm');
+  const pattern = excluder.generateNodeModulesPattern({ packages, target: excluder.PatternTarget.WEBPACK, isPnpmEnabled });
+  workspace.componentPathsRegExps = [new RegExp(pattern)];
+}
+
+/**
+ * The app's dev server watching by polling (@teambit/webpack.webpack-dev-server's dev config sets
+ * `watchOptions.poll: true`) stats every module it built every few seconds - most of them in the package store
+ * (node_modules/.pnpm, Bit's runtime in ~/.bitx/runtime), which doesn't change while the app runs: ~55% of a core
+ * idle on a 528-component workspace. A polling watch leaves the store out (`watchOptions.ignored`); the workspace's
+ * component packages (node_modules/<package>, the .bit_roots copies) and sources are polled as before. Every
+ * webpack the app loads: its Compiler's watch (webpack-dev-middleware passes the config's watchOptions there).
+ */
+function skipStoreInPollingWatch() {
+  const patched = new WeakSet();
+  const load = Module._load;
+  Module._load = function () {
+    const exported = load.apply(this, arguments);
+    const proto = exported && typeof exported === 'function' && exported.Compiler && exported.Compiler.prototype;
+    if (proto && typeof proto.watch === 'function' && !patched.has(proto)) {
+      patched.add(proto);
+      const watch = proto.watch;
+      proto.watch = function (watchOptions, handler) {
+        return watch.call(this, watchOptionsSkippingStore(watchOptions), handler);
+      };
+    }
+    return exported;
+  };
+}
+
+// (preview_host.js has the same, for bitx start's dev servers)
+const STORE = /[\\/]node_modules[\\/]\.pnpm[\\/]|[\\/]\.bitx[\\/]runtime[\\/]/;
+const STORE_GLOBS = ['**/node_modules/.pnpm/**', '**/.bitx/runtime/**'];
+function watchOptionsSkippingStore(o) {
+  if (!o || !o.poll) return o;
+  const ig = o.ignored;
+  let ignored;
+  if (ig === undefined || ig === null || (Array.isArray(ig) && !ig.length)) ignored = STORE;
+  else if (ig instanceof RegExp) ignored = new RegExp(`(?:${ig.source})|(?:${STORE.source})`, ig.flags.replace(/[gy]/g, ''));
+  else if (typeof ig === 'string' || (Array.isArray(ig) && ig.every((g) => typeof g === 'string'))) ignored = [].concat(ig, STORE_GLOBS);
+  // (a function or a mix: the env's own, left as it is)
+  else return o;
+  return Object.assign({}, o, { ignored });
 }
 
 /**
@@ -182,8 +301,8 @@ for (const [sig, code] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) 
 main().catch((err) => {
   const first = String((err && err.message) || err).split('\n')[0];
   logLine(`run: failed: ${first}`);
-  // a request failing on the network's proxy: what to set, not Bit's stack (in bitx.log)
-  const hint = networkHint(err, BIT_CMD);
+  // a request failing on the network's proxy, or refused by bit.cloud: what to do, not Bit's stack (in bitx.log)
+  const hint = networkHint(err, BIT_CMD) || authHint(err, BIT_CMD);
   if (hint) {
     logLine(`run: ${(err && err.stack) || err}`);
     process.stderr.write(`${BIT_CMD} run failed: ${first}\n  hint: ${hint}\n`);

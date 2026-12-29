@@ -50,7 +50,16 @@ fn register_slot(v: i32) {
 }
 
 /// How long registered children get after the SIGTERM before they're killed
+/// (the run_app e2e tests bound a stop by it: their `STOP_GRACE`)
 const GRACE_MS: u32 = 3000;
+
+/// Set when bitx is going away (Ctrl-C, a closed terminal, `kill`): a child exiting now is part of that, not a
+/// failure to report (the terminal's Ctrl-C reaches the dev servers too, often before bitx's handler is done)
+pub static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
 
 /// SIGTERM to every registered child, and to every process of each registered group (a negative slot is a group:
 /// `kill(-pgid)`); what's still there [`GRACE_MS`] later gets SIGKILL. A Node app whose startup blocks its event loop
@@ -58,6 +67,8 @@ const GRACE_MS: u32 = 3000;
 /// `kill(2)`, `waitpid(2)` and `nanosleep(2)` only.
 #[cfg(unix)]
 pub fn terminate_all() {
+    // (first: an atomic store, async-signal-safe)
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
     for slot in &CHILDREN {
         let pid = slot.load(Ordering::SeqCst);
         if pid != 0 {
