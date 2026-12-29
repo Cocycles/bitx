@@ -823,6 +823,18 @@ fn a_java_builds_root_component_builds_nothing() {
     }
 }
 
+/// A component that only has an aggregator pom beside its own sources (a template, a TypeScript component with no
+/// package.json) isn't a Java build's root: it builds through its env, as before.
+#[test]
+fn a_component_with_an_aggregator_pom_beside_its_sources_still_builds() {
+    let h = Helper::new();
+    h.write("comps/tmpl/index.ts", "export const a = 1;\n");
+    h.write("comps/tmpl/pom.xml", "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>tmpl</artifactId><version>1.0.0</version><packaging>pom</packaging></project>\n");
+    h.bit("add comps/tmpl");
+    let out = h.run("build my-scope/tmpl");
+    assert!(!out.out.contains("nothing to build in tmpl") && !out.out.contains("the Java build's root"), "{}", out.out);
+}
+
 /// A Gradle build's root that is only its settings (no root build file): the workspace-root component, which builds
 /// nothing of its own.
 #[test]

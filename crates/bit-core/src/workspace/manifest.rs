@@ -77,12 +77,18 @@ fn split_bit_name(n: &str) -> (Option<String>, String) {
 /// The `source` of a Java build's workspace-root component.
 pub const JAVA_ROOT: &str = "java-root";
 
-/// Whether the component at `dir` is a Java build's root component, as `discover` makes one: an aggregator pom or
-/// Gradle settings (`java::is_aggregator_root`) that is no other component itself - an npm package, a Python project,
-/// a module. At the workspace root, or imported into another workspace (a module's import brings its parent).
-pub fn is_java_root(root: &Path, dir: &str) -> bool {
+/// Whether the component at `dir` (main file `main_file`) is a Java build's root component, as `discover` makes one: an
+/// aggregator pom or Gradle settings (`java::is_aggregator_root`) that is no other component itself - an npm package, a
+/// Python project, a module. At the workspace root, or imported into another workspace (a module's import brings its
+/// parent) - there only when its main file is that build file, as discover records it: a component that merely has an
+/// aggregator pom beside its sources (a template, a TypeScript component without a package.json) builds as before.
+pub fn is_java_root(root: &Path, dir: &str, main_file: &str) -> bool {
     let d = root.join(dir);
-    !d.join("package.json").is_file() && crate::java::is_aggregator_root(&d) && crate::core_envs::for_dir(root, &d).is_none()
+    let at_root = dir == crate::workspace::files::WORKSPACE_ROOT_DIR || dir.is_empty();
+    (at_root || matches!(main_file, "pom.xml" | "settings.gradle" | "settings.gradle.kts"))
+        && !d.join("package.json").is_file()
+        && crate::java::is_aggregator_root(&d)
+        && crate::core_envs::for_dir(root, &d).is_none()
 }
 
 pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered>> {
@@ -1940,9 +1946,12 @@ mod tests {
             std::fs::write(f, src).unwrap();
         }
         std::fs::create_dir_all(ws.join("money/src/main/java")).unwrap();
-        assert!(super::is_java_root(&ws, "."));
-        assert!(super::is_java_root(&ws, "imported/shop"));
-        assert!(!super::is_java_root(&ws, "money"));
+        assert!(super::is_java_root(&ws, ".", "pom.xml"));
+        assert!(super::is_java_root(&ws, "imported/shop", "pom.xml"));
+        assert!(!super::is_java_root(&ws, "money", "pom.xml"));
+        // a component with an aggregator pom beside its own main file (a template) isn't one
+        std::fs::write(ws.join("imported/shop/index.ts"), "export {};\n").unwrap();
+        assert!(!super::is_java_root(&ws, "imported/shop", "index.ts"));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

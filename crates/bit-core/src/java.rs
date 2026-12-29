@@ -673,6 +673,12 @@ pub fn gradle_shared_version(src: &str) -> Option<String> {
         let t = line.trim();
         if shared.is_none() && depth == 0 && ["allprojects", "subprojects"].iter().any(|b| t.strip_prefix(b).is_some_and(|r| r.trim_start().starts_with('{'))) {
             shared = Some(1);
+            // (a one-line block, `allprojects { version = "1.0" }`: the statements after its brace)
+            let body = t.split_once('{').map(|(_, b)| b).unwrap_or_default();
+            let body = body.split('}').next().unwrap_or_default();
+            if let Some(v) = body.split(';').find_map(|st| gradle_version(st.trim())) {
+                return Some(v.value);
+            }
         } else if shared == Some(depth) {
             if let Some(v) = gradle_version(t) {
                 return Some(v.value);
@@ -1295,6 +1301,8 @@ pub enum Echo {
     Quiet,
     Stderr,
     All,
+    /// all of it but its `[ERROR]` lines (a step whose failure bitx tells in its own words)
+    AllButErrors,
 }
 
 /// How long one run of the build tool may take: `BITX_BUILD_TOOL_TIMEOUT` - minutes, or with a unit (`90s`, `10m`);
@@ -1324,21 +1332,40 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let read = |mut r: Box<dyn Read + Send>, show: bool| {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let into = buf.clone();
+        let filter = echo == Echo::AllButErrors;
         let handle = std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
+            // (filtered: shown a whole line at a time)
+            let mut line: Vec<u8> = Vec::new();
+            let shown = |l: &[u8]| {
+                if !l.starts_with(b"[ERROR]") {
+                    let _ = std::io::stderr().write_all(l);
+                }
+            };
             while let Ok(n) = r.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if show {
+                if show && filter {
+                    for &b in &chunk[..n] {
+                        line.push(b);
+                        if b == b'\n' {
+                            shown(&line);
+                            line.clear();
+                        }
+                    }
+                } else if show {
                     let _ = std::io::stderr().write_all(&chunk[..n]);
                 }
                 into.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]);
             }
+            if show && filter && !line.is_empty() {
+                shown(&line);
+            }
         });
         (buf, handle)
     };
-    let out = child.stdout.take().map(|o| read(Box::new(o), echo == Echo::All));
+    let out = child.stdout.take().map(|o| read(Box::new(o), matches!(echo, Echo::All | Echo::AllButErrors)));
     let err = child.stderr.take().map(|e| read(Box::new(e), echo != Echo::Quiet));
     let started = Instant::now();
     let status = loop {
@@ -1370,7 +1397,7 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
     // (in a build: what it showed on the terminal is the running task's output - its log too)
     match echo {
-        Echo::All => crate::build_output::log(&text),
+        Echo::All | Echo::AllButErrors => crate::build_output::log(&text),
         Echo::Stderr => crate::build_output::log(&String::from_utf8_lossy(&stderr)),
         Echo::Quiet => {}
     }
@@ -1469,10 +1496,11 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
     }
     let mut cmd = tool(root, t)?;
     let echo = match t {
-        // (its output kept, not shown: a prefetch that doesn't complete is a note, not Maven's [ERROR] lines)
+        // (its downloads shown as they come - a first one can take minutes - but not its [ERROR] lines: a prefetch
+        // that doesn't complete is a note)
         BuildTool::Maven => {
             cmd.args(["dependency:go-offline"]);
-            Echo::Quiet
+            Echo::AllButErrors
         }
         // (the dependency reports themselves aren't wanted, the downloads are)
         BuildTool::Gradle => {
@@ -3285,6 +3313,8 @@ include 'groovy',
         assert_eq!(gradle_shared_version("plugins { id 'java' }\n\nallprojects {\n  group = \"a\"\n  version = \"1.15.2\"\n  repositories {\n    mavenCentral()\n  }\n}\n").as_deref(), Some("1.15.2"));
         assert_eq!(gradle_shared_version("subprojects {\n  dependencies {\n    version = \"9\"\n  }\n}\n"), None, "not a nested block's");
         assert_eq!(gradle_shared_version("version = \"1.0\"\n"), None, "a top-level one is gradle_version's");
+        assert_eq!(gradle_shared_version("allprojects { version = \"2.1.0\" }\n").as_deref(), Some("2.1.0"), "a one-line block");
+        assert_eq!(gradle_shared_version("subprojects { group = \"a\"; version = \"3.0\" }\n").as_deref(), Some("3.0"));
         let v = gradle_version(src).unwrap();
         assert_eq!((v.value.as_str(), &src[v.span.0..v.span.1]), ("1.4.0", "1.4.0"));
         assert!(gradle_version("plugins {\n  id 'java'\n}\n").is_none());

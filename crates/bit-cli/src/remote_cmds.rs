@@ -3733,7 +3733,7 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     // (and a Java build's workspace-root component - the root pom or Gradle settings, the build logic its modules
     // share - has nothing of its own to build: its modules' builds build with it, and no env pipeline (Bit's
     // runtime) loads for it)
-    let java_root = |e: &bit_core::workspace::BitMapEntry| bit_core::workspace::manifest::is_java_root(&ws.root, e.root_dir());
+    let java_root = |e: &bit_core::workspace::BitMapEntry| bit_core::workspace::manifest::is_java_root(&ws.root, e.root_dir(), e.main_file());
     let (js, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
         js.into_iter().partition(|e| {
             !java_root(e)
