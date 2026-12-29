@@ -79,6 +79,9 @@ upgrades, and `export` checks that env is on its scope.
 
 ### Fixed
 
+- A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
+  of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
+  stalls until the timeout with its output cut short: its output is always read and kept in full.
 - Stopping `bitx start` with Ctrl-C no longer reports its preview servers as "✗ exited", and doesn't restart one on
   the way out.
 - After a bitx upgrade, `start` plans previews from the last run's answers at once and asks the envs again in the
