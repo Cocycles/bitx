@@ -263,12 +263,13 @@ fn undo_lines(before: &str, after: &str, now: &str, only: Option<&[&str]>) -> (S
     };
     let (ca, cn) = (counts(&a, &ia), counts(&n, &inow));
     let one = |c: &HashMap<(String, String, String), usize>, l: &str, p: &Place| c.get(&(norm(l).to_string(), p.section.clone(), p.source.clone())) == Some(&1);
-    // the same text in the same section (and block source), and after the same line - or, a line added just above
-    // it since, the only line like it in its section in both
+    // the same text in the same section (and block source and owner), and after the same line - or, a line added
+    // just above it since, the only line like it in its section in both
     let same = |j: usize, i: usize| {
         norm(a[j]) == norm(n[i])
             && ia[j].section == inow[i].section
             && ia[j].source == inow[i].source
+            && ia[j].owner == inow[i].owner
             && (ia[j].prev == inow[i].prev || (one(&ca, a[j], &ia[j]) && one(&cn, n[i], &inow[i])))
     };
     // each changed line of the tag's: the line of now it is
@@ -321,13 +322,16 @@ fn adapt(before: &str, after: &str, now: &str) -> String {
 }
 
 /// Where a line is: its enclosing section (the nearest open `{` / `[` or `[table]` above it, nested blocks skipped)
-/// and, for a line setting a bare `version`, the line before it (what the version is of) and its TOML block's
-/// `source` line (Cargo.lock: a registry crate and a local one of the same name are different blocks).
+/// and, for a line setting a bare `version`, the line before it (what the version is of), its TOML block's
+/// `source` line (Cargo.lock: a registry crate and a local one of the same name are different blocks) and its owner:
+/// the block's `name = …` line in TOML, the element's `<artifactId>` in XML (a pom has no sections, and every
+/// Cargo.lock block is in `[[package]]`: the owner tells one package's version line from another's).
 #[derive(PartialEq)]
 struct Place {
     section: String,
     prev: String,
     source: String,
+    owner: String,
 }
 
 fn identity(lines: &[&str], k: usize) -> Place {
@@ -338,13 +342,18 @@ fn identity(lines: &[&str], k: usize) -> Place {
     // the block's `source = …` (a TOML block: from its `[header]` to the next one or a blank line)
     let toml_key = |l: &str| l.split_once('=').map(|(key, _)| key.trim().to_string());
     let mut source = String::new();
+    let mut owner = String::new();
     if generic && t.contains('=') {
         let block = lines[..k].iter().rev().map(|l| norm(l)).take_while(|l| !l.is_empty() && !l.starts_with('[')).chain(lines[k + 1..].iter().map(|l| norm(l)).take_while(|l| !l.is_empty() && !l.starts_with('[')));
         for l in block {
-            if toml_key(l).as_deref() == Some("source") {
-                source = l.to_string();
+            match toml_key(l).as_deref() {
+                Some("source") => source = l.to_string(),
+                Some("name") if owner.is_empty() => owner = l.to_string(),
+                _ => {}
             }
         }
+    } else if generic && t.starts_with('<') {
+        owner = xml_owner(lines, k);
     }
     let mut depth = 0usize;
     let mut section = String::new();
@@ -366,7 +375,40 @@ fn identity(lines: &[&str], k: usize) -> Place {
             break;
         }
     }
-    Place { section, prev, source }
+    Place { section, prev, source, owner }
+}
+
+/// The `<artifactId>` line of the element a pom's line `k` is directly in (nested elements skipped), above it or
+/// below it; empty for none.
+fn xml_owner(lines: &[&str], k: usize) -> String {
+    let opens = |l: &str| l.starts_with('<') && !l.starts_with("</") && !l.starts_with("<?") && !l.starts_with("<!") && !l.contains("</") && !l.ends_with("/>");
+    let mut depth = 0usize;
+    for l in lines[..k].iter().rev().map(|l| norm(l)) {
+        if l.starts_with("</") {
+            depth += 1;
+        } else if opens(l) {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        } else if depth == 0 && l.starts_with("<artifactId>") {
+            return l.to_string();
+        }
+    }
+    let mut depth = 0usize;
+    for l in lines[k + 1..].iter().map(|l| norm(l)) {
+        if opens(l) {
+            depth += 1;
+        } else if l.starts_with("</") {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        } else if depth == 0 && l.starts_with("<artifactId>") {
+            return l.to_string();
+        }
+    }
+    String::new()
 }
 
 /// For each line of `n`, the line of `a` it's matched with (a longest common subsequence; the common start and end
@@ -503,6 +545,33 @@ mod tests {
         // the local x bumped by hand since, and reordered after the registry one
         let now = format!("{reg}\n[[package]]\nname = \"x\"\nversion = \"0.4.0\"\n");
         let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, now);
+        assert_eq!(kept, vec!["version = \"0.3.2\"".to_string()]);
+    }
+
+    #[test]
+    fn another_artifacts_version_line_in_a_pom_is_left_alone() {
+        let dep = |a: &str, v: &str| format!("<dependency>\n<artifactId>{a}</artifactId>\n<version>{v}</version>\n</dependency>\n");
+        let pom = |deps: &str| format!("<project>\n<dependencies>\n{deps}</dependencies>\n</project>\n");
+        let (before, after) = (pom(&dep("money", "0.3.1")), pom(&dep("money", "0.3.2")));
+        // money set by hand since, and guava added at the tag's version
+        let now = pom(&format!("{}{}", dep("money", "0.4.0"), dep("guava", "0.3.2")));
+        let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, now);
+        assert_eq!(kept, vec!["<version>0.3.2</version>".to_string()]);
+        // a line added above the version since still lets it go back
+        let now = pom("<dependency>\n<artifactId>money</artifactId>\n<scope>test</scope>\n<version>0.3.2</version>\n</dependency>\n");
+        let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, now.replace("0.3.2", "0.3.1"));
+        assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    #[test]
+    fn another_crates_version_line_in_a_cargo_lock_is_left_alone() {
+        let before = "[[package]]\nname = \"x\"\nversion = \"0.3.1\"\n";
+        let after = "[[package]]\nname = \"x\"\nversion = \"0.3.2\"\n";
+        let now = "[[package]]\nname = \"w\"\nversion = \"0.3.2\"\n\n[[package]]\nname = \"x\"\nversion = \"0.4.0\"\n";
+        let (t, kept) = undo_lines(before, after, now, None);
         assert_eq!(t, now);
         assert_eq!(kept, vec!["version = \"0.3.2\"".to_string()]);
     }
