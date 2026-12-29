@@ -3,8 +3,7 @@
 //! (legacy's scope-api fetch, `type: 'object'`), so a workspace that walks history (`bit log`, a merge's base)
 //! doesn't download every old version's graph data - what grew a long-lived local scope to tens of GB.
 
-#![allow(dead_code, unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

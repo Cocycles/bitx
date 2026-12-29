@@ -131,6 +131,7 @@ mod graph_harmony_legacy;
 mod harmony_workspace_legacy;
 mod harness_write;
 mod help;
+mod history_fetch_objects;
 mod hoisting_legacy;
 mod id_with_wildcard_legacy;
 mod ide;
