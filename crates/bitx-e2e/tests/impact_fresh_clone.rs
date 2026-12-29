@@ -66,4 +66,37 @@ fn a_pending_components_file_dependencies_stay_out_of_status() {
     let out = common::strip_ansi(&h.bit("impact mixed-scope/comp2 --offline"));
     assert!(out.contains("comp1"), "{out}");
     assert!(json["autoTagPendingComponents"].as_array().is_none_or(|a| a.is_empty()), "{json}");
+    // (named, its version not local: said, next to the dependents)
+    assert!(out.contains("not measured") && out.contains("mixed-scope/comp2@0.0.1"), "{out}");
+}
+
+/// `impact --offline` (no --base) in a fresh clone whose local scope has none of the versions .bitmap records: what
+/// changed since them can't be read, so it says that and how to fetch them - never "nothing changed", in its JSON
+/// neither. Once fetched, the change shows.
+#[test]
+fn offline_impact_without_the_recorded_versions_never_says_nothing_changed() {
+    let h = Helper::with_remote("offline-scope");
+    h.populate_in("offline-scope", 2);
+    h.bit("compile");
+    h.bit("tag -m initial");
+    h.bit("export");
+    // a fresh clone: the local scope empty (its remotes kept)
+    let scope_json = std::fs::read_to_string(h.ws.join(".bit/scope.json")).unwrap();
+    std::fs::remove_dir_all(h.ws.join(".bit")).unwrap();
+    std::fs::create_dir_all(h.ws.join(".bit/objects")).unwrap();
+    std::fs::write(h.ws.join(".bit/scope.json"), scope_json).unwrap();
+    h.write("comp2/index.js", &format!("{}\n// changed\n", h.read("comp2/index.js")));
+
+    let r = h.run("impact --offline");
+    let out = common::strip_ansi(&r.out);
+    assert!(!r.ok && !out.contains("nothing changed"), "{out}");
+    assert!(out.contains("can't tell what changed") && out.contains("aren't in the local scope") && out.contains("offline-scope/comp2@0.0.1"), "{out}");
+    assert!(out.contains("without --offline") && out.contains("import"), "says how to fetch them: {out}");
+    let r = h.run("impact --offline --json");
+    assert!(!r.ok && r.out.contains("can't tell what changed"), "{}", r.out);
+
+    // fetched: the change is measured
+    h.bit("import");
+    let out = common::strip_ansi(&h.bit("impact --offline"));
+    assert!(out.contains("offline-scope/comp2") && !out.contains("nothing changed") && !out.contains("not measured"), "{out}");
 }

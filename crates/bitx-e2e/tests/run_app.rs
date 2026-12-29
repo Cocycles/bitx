@@ -651,3 +651,76 @@ fn the_runtime_gets_the_saved_login_and_a_refusal_hints_at_it() {
     let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
     assert_eq!(token(), "(none)", "bit.cloud off: no login passed on: {}", r.out);
 }
+
+/// The app type's port taken (another process on it): its dev server moves to the next free one, as Vite does, while
+/// the app type returns the port it asked for. `bitx run` says the port the server listens on. The stand-in's dev
+/// server probes ports as Vite does (servers it closes right away), and the stand-in exits once started.
+#[test]
+fn run_says_the_port_the_dev_server_moved_to() {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return;
+    }
+    let h = Helper::new();
+    stand_in_bit(&h);
+    h.write(
+        "node_modules/@teambit/bit/dist/load-bit.js",
+        r#"const fs = require('fs');
+const net = require('net');
+const http = require('http');
+const path = require('path');
+// (bound to `localhost` only: a server on the same port and another address can still listen, as Vite's probe does)
+const listen = (server, port, host) => new Promise((resolve) => {
+  server.once('error', () => resolve(false));
+  server.once('listening', () => resolve(true));
+  server.listen(port, host);
+});
+exports.loadBit = async (ws) => {
+  // another process's server, on the port the app type will ask for
+  const taken = net.createServer();
+  await listen(taken, 0, '127.0.0.1');
+  const asked = taken.address().port;
+  fs.writeFileSync(path.join(ws, 'asked.txt'), String(asked));
+  const workspace = {
+    path: ws,
+    resolveComponentId: async (id) => ({ toString: () => id }),
+    loadAspects: async () => [],
+    setComponentPathsRegExps: async () => {},
+    get: async (id) => ({ id }),
+    getComponentPackagePath: async () => path.join(ws, 'my-app'),
+    componentDir: () => path.join(ws, 'my-app'),
+  };
+  const app = {
+    name: 'my-app',
+    run: async () => {
+      // Vite's httpServerStart: each port probed (a server listening a moment, closed), then bound - the next on
+      // EADDRINUSE - and the app type returns the port it asked for
+      const server = http.createServer();
+      for (let port = asked; ; port++) {
+        const probe = net.createServer();
+        if (await listen(probe, port, '0.0.0.0')) await new Promise((r) => probe.close(r));
+        if (await listen(server, port, '127.0.0.1')) break;
+      }
+      setTimeout(() => process.exit(0), 300);
+      return { appName: 'my-app', port: asked };
+    },
+  };
+  const application = { appService: {}, loadAllAppsAsAspects: async (ids) => ids, listApps: () => [app] };
+  const envs = { createEnvironment: async () => ({ run: async () => ({ results: [{ data: {} }] }) }) };
+  const aspects = { 'teambit.workspace/workspace': workspace, 'teambit.harmony/application': application, 'teambit.envs/envs': envs };
+  return { get: (id) => aspects[id] };
+};
+"#,
+    );
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/package.json", &json!({ "name": "@teambit/application", "version": "1.0.0", "main": "index.js" }).to_string());
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/index.js", "module.exports = {};\n");
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/app-context.js", "exports.AppContext = class AppContext {};\n");
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
+    h.bit("add my-app");
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
+    assert!(r.ok, "{}", r.out);
+    let asked: u16 = std::fs::read_to_string(h.ws.join("asked.txt")).unwrap().trim().parse().unwrap();
+    let line = r.out.lines().find(|l| l.contains("is running on")).unwrap_or_else(|| panic!("{}", r.out));
+    let served: u16 = line.split("http://localhost:").nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("{line}"));
+    assert!(served > asked && served <= asked + 100, "the port the server moved to, not the one asked for ({asked}): {line}");
+}

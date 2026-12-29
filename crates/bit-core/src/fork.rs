@@ -74,8 +74,19 @@ pub fn fork_scope(ws: &Workspace, remote: &crate::remote::Remote, original: &str
         bail!("unable to find components to fork from {original}");
     }
     if let Some(p) = pattern {
-        let patterns: Vec<String> = p.split(',').map(str::trim).map(|p| if p.starts_with(&format!("{original}/")) { p.to_string() } else { format!("{original}/{p}") }).collect();
-        ids.retain(|id| patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p));
+        // each term under the original scope (legacy's getPatternWithScopeName), its `!` kept in front
+        let prefixed: Vec<String> = crate::pattern::Pattern::parse(p)
+            .terms
+            .iter()
+            .map(|t| {
+                let conds: Vec<String> = t.conditions.iter().map(|c| if c.starts_with('$') || c.starts_with(&format!("{original}/")) { c.to_string() } else { format!("{original}/{c}") }).collect();
+                format!("{}{}", if t.exclude { "!" } else { "" }, conds.join(" AND "))
+            })
+            .collect();
+        ids = crate::pattern::Pattern::parse(&prefixed.join(", ")).filter(&ids)?;
+        if ids.is_empty() {
+            return Err(crate::pattern::no_match(p));
+        }
     }
     ids.sort_by_key(|id| id.to_string());
     let bitmap = ws.bitmap()?;
