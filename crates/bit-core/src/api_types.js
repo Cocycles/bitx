@@ -732,13 +732,18 @@ function judge(ts, item, program) {
       seen.add(o);
       if (lib.tuple) {
         const [ot, nt] = [checker.getTypeArguments(o), checker.getTypeArguments(n)];
-        if (tupleShape(n).max < tupleShape(o).min) return `\`${path}${tupleShape(n).max}\` removed: code reading it no longer compiles`;
+        // (an element - or a rest's - the old one may have had, the new one can't: code reading it by index no
+        // longer compiles)
+        if (tupleShape(n).max < tupleShape(o).max) return `\`${path}${tupleShape(n).max}\` removed: code reading it no longer compiles`;
         for (let i = 0; i < Math.min(ot.length, nt.length); i++) {
           const inner = readLoss(ot[i], nt[i], `${path}${i}.`, depth + 1, seen);
           if (inner) return inner;
         }
         return null;
       }
+      // (only when the new type doesn't fit where the old one was read: a type argument's variance is the generic's
+      // - `Handler<T> { (x: T): void }` reads nothing of its `T` - and assignability of the whole type knows it)
+      if (assignable(n, o)) return null;
       for (const [a, b] of lib.args) {
         const inner = readLoss(a, b, path, depth + 1, seen);
         if (inner) return inner;
@@ -824,6 +829,10 @@ function judge(ts, item, program) {
         }
         return null;
       }
+      // (only when an old value no longer fits the new type as a whole: a type argument's variance is the generic's -
+      // `Handler<string | number>` → `Handler<string>` still takes every handler it took - and assignability of the
+      // whole type knows it; across the two trees' copies, where it can't be trusted, each argument is compared)
+      if (assignable(o, n)) return null;
       for (let i = 0; i < lib.args.length; i++) {
         const [a, b] = lib.args[i];
         const loss = valueLoss([a], [b], `${path}<${i + 1}>`, depth, seen);

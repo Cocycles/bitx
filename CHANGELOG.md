@@ -392,8 +392,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
     `provider([logger]: [LoggerMain])`, is no longer made a major by that class losing a method. Callers pass the
     instance they already have.
   - **Tuples and library generics:** a tuple is compared element by element, and an array, `Promise`, `Map` or
-    `Set` by its type arguments. Their own members, such as `sort`, are never compared. Before, a provider taking a
-    long tuple of classes could get a false major from them.
+    `Set` by its type arguments, only where the whole type no longer fits, so a generic that takes its argument in
+    (`Handler<T> { (x: T): void }`) narrowed is no major. Their own members, such as `sort`, are never compared.
+    Before, a provider taking a long tuple of classes could get a false major from them. A returned tuple's rest
+    element removed is a major.
   - **Large components:** when the type walk runs out of budget, a type that may hold a type parameter, a class or a
     conditional type is left to review. Before, it could get a false major.
 

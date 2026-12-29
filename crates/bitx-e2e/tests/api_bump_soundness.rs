@@ -1203,3 +1203,42 @@ fn a_long_tuple_of_dependency_classes_is_compared_by_its_elements() {
         assert!(!out.contains("`sort`") && !out.contains("no longer accepted"), "large: {large}\n{out}");
     }
 }
+
+/// An installed package's generic in a parameter, by its variance: `Handler<T> { (x: T): void }` and
+/// `PropBox<T> { set: (x: T) => void }` take their `T` in - narrowed, every handler callers passed still fits (a minor),
+/// widened it doesn't (a major); `Promise<T>` gives it out - narrowed, a major; `Set<T>` widened is left to review.
+/// A returned tuple's rest element removed: code reading `t[1]` no longer compiles - a major.
+#[test]
+fn an_installed_generics_type_arguments_are_compared_by_its_variance() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let lib = "export interface Handler<T> { (x: T): void }\nexport interface PropBox<T> { set: (x: T) => void }\n";
+    let on = |p: &str| format!("import type {{ Handler, PropBox }} from 'ext-lib';\nexport type Keep = Handler<string> | PropBox<string>;\nexport function on(h: {p}): void {{}}\n");
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("a handler's parameter narrowed", "Handler<string | number>", "Handler<string>", "2.1.0"),
+        ("a handler's parameter widened", "Handler<string>", "Handler<string | number>", "3.0.0"),
+        ("a setter's parameter narrowed", "PropBox<string | number>", "PropBox<string>", "2.1.0"),
+        ("a setter's parameter widened", "PropBox<string>", "PropBox<string | number>", "3.0.0"),
+        ("a promise narrowed", "Promise<string | number>", "Promise<string>", "3.0.0"),
+        ("a set widened", "Set<string>", "Set<string | number>", "2.1.0"),
+    ];
+    for (what, before, after, want) in cases {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("node_modules/ext-lib/package.json", r#"{ "name": "ext-lib", "version": "1.0.0", "types": "index.d.ts" }"#);
+        h.write("node_modules/ext-lib/index.d.ts", lib);
+        h.write("ui/schema/index.ts", &on(before));
+        h.bit("add ui/schema");
+        h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+        h.write("ui/schema/index.ts", &on(after));
+        let out = h.bit("tag -m changed --skip-build");
+        let b = h.bitmap();
+        assert_eq!(b["schema"]["version"].as_str(), Some(*want), "{what}: {out}");
+    }
+    let tuple = |t: &str| format!("export function t(): {t} {{ return null as any; }}\n");
+    let Some((v, out)) = bump_with_typescript(&tuple("[string, ...number[]]"), &tuple("[string]")) else { return };
+    assert_eq!(v, "3.0.0", "a returned tuple's rest removed: {out}");
+}
