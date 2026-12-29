@@ -938,3 +938,68 @@ fn an_enum_member_removed_is_a_feature_only_where_consumers_only_read_it() {
         assert_eq!(v, *want, "{what}: {out}");
     }
 }
+
+/// As `bump_files_with_typescript`, without TypeScript in the workspace (syntax only).
+fn bump_files(before: &[(&str, &str)], after: &[(&str, &str)]) -> (String, String) {
+    let h = Helper::new();
+    for (f, c) in before {
+        h.write(&format!("ui/schema/{f}"), c);
+    }
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    for (f, c) in after {
+        h.write(&format!("ui/schema/{f}"), c);
+    }
+    let out = h.bit("tag -m changed --skip-build");
+    let b = h.bitmap();
+    (b["schema"]["version"].as_str().unwrap_or_default().to_string(), out)
+}
+
+/// A parameter's default switched to another value of its type (`u = Unit.A` → `Unit.B`, one const for another, a
+/// literal for a path, a method's): the signature reads `u?` either way - no API change, with TypeScript or without,
+/// and nothing listed by `api --diff`.
+#[test]
+fn a_default_switched_to_another_value_of_its_type_is_no_api_change() {
+    let unit = "export enum Unit { A = 'a', B = 'b' }\nexport const ONE = 1;\nexport const TWO = 2;\n";
+    let cases: &[(&str, &str, &str)] = &[
+        ("an enum member for another", "import { Unit } from './ctx';\nexport function f(u = Unit.A): void {}\n", "import { Unit } from './ctx';\nexport function f(u = Unit.B): void {}\n"),
+        ("a const for another", "import { ONE } from './ctx';\nexport function f(n = ONE): void {}\n", "import { TWO } from './ctx';\nexport function f(n = TWO): void {}\n"),
+        ("a literal for a path", "import { ONE } from './ctx';\nexport function f(n = 3): number { return ONE; }\n", "import { ONE } from './ctx';\nexport function f(n = ONE): number { return ONE; }\n"),
+        ("a method's", "import { Unit } from './ctx';\nexport class C { m(u = Unit.A): void {} }\n", "import { Unit } from './ctx';\nexport class C { m(u = Unit.B): void {} }\n"),
+    ];
+    for (what, index0, index1) in cases {
+        let (v, out) = bump_files(&[("ctx.ts", unit), ("index.ts", index0)], &[("index.ts", index1)]);
+        assert_eq!(v, "2.0.1", "{what}, without TypeScript: {out}");
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", unit), ("index.ts", index0)], &[("index.ts", index1)]) else { continue };
+        assert_eq!(v, "2.0.1", "{what}: {out}");
+    }
+    // (and `api --diff` lists nothing)
+    let h = Helper::new();
+    h.write("ui/schema/ctx.ts", unit);
+    h.write("ui/schema/index.ts", cases[0].1);
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    h.write("ui/schema/index.ts", cases[0].2);
+    let out = h.bit("api --diff");
+    assert!(!out.contains("typeof") && !out.contains("~ f"), "{out}");
+}
+
+/// A string enum consumers can't import, losing a member: a generic constraint (`g<T extends Unit>(u: T)`) takes it
+/// in, and a returned type keyed or shaped by it (`Record<Unit, number>` - code reading `.b` breaks) isn't its values
+/// handed out - a major. An array of it, or a `Promise` of one, returned is a feature.
+#[test]
+fn a_string_enum_constrained_or_wrapped_is_not_only_read() {
+    let s2 = "export enum Unit { A = 'a', B = 'b' }\n";
+    let s1 = "export enum Unit { A = 'a' }\n";
+    let cases: &[(&str, &str, &str)] = &[
+        ("a generic constraint", "import { Unit } from './ctx';\nexport function g<T extends Unit>(u: T): void {}\n", "3.0.0"),
+        ("a returned Record keyed by it", "import { Unit } from './ctx';\nexport function g(): Record<Unit, number> { return {} as any; }\n", "3.0.0"),
+        ("a returned Map keyed by it", "import { Unit } from './ctx';\nexport function g(): Map<Unit, number> { return new Map(); }\n", "3.0.0"),
+        ("an array of it returned", "import { Unit } from './ctx';\nexport function g(): Unit[] { return [Unit.A]; }\n", "2.1.0"),
+        ("a Promise of an array of it returned", "import { Unit } from './ctx';\nexport async function g(): Promise<Unit[]> { return [Unit.A]; }\n", "2.1.0"),
+    ];
+    for (what, index, want) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", s2), ("index.ts", index)], &[("ctx.ts", s1)]) else { return };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}

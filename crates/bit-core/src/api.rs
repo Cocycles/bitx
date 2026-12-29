@@ -28,6 +28,10 @@ pub struct ApiItem {
     pub type_only: bool,
     /// one line: `name(params): Return` for functions, the field names for interfaces…
     pub summary: String,
+    /// the declarations its parameters' default values name, untyped (`u = Unit.A`: `Unit`): their type is the
+    /// parameter's, so a change to one reaches it - never compared, its signature reads `u?` either way
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
     /// a class's or interface's members, one line each - a class's and an interface's inherited ones too (`from`
     /// names the base), so a member moved into a base it extends is still there
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -764,6 +768,10 @@ impl Extractor {
             for m in &i.members {
                 t.push('\n');
                 t.push_str(&m.signature);
+            }
+            for r in &i.refs {
+                t.push('\n');
+                t.push_str(r);
             }
             t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
         };
@@ -1622,21 +1630,25 @@ fn decl_items(decl: &Decl, file: &str, tags: &Tags) -> Vec<ApiItem> {
     let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), doc: doc.clone(), ..Default::default() };
     match decl {
         Decl::Fn(f) => {
+            let refs = function_refs(&f.function);
             let mut f = f.clone();
             strip_function(&mut f.function);
             f.declare = false;
             let mut i = item(f.ident.sym.to_string(), "function", code(&Decl::Fn(f.clone())));
             i.summary = fn_summary(&f.ident.sym, &f.function);
+            i.refs = refs;
             vec![i]
         }
         Decl::Class(c) => {
             // an untyped property holding a function (`static create = (p?: P): T => …`): its signature is read from
             // the declaration before stripping drops the value
             let with_values = class_members(&c.class, tags);
+            let refs = class_refs(&c.class);
             let mut c = c.clone();
             strip_class(&mut c.class);
             c.declare = false;
             let mut i = item(c.ident.sym.to_string(), "class", code(&Decl::Class(c.clone())));
+            i.refs = refs;
             i.members = class_members(&c.class, tags)
                 .into_iter()
                 .map(|m| match with_values.iter().find(|v| m.kind == "property" && v.kind == "property" && v.name == m.name && v.is_static == m.is_static && m.signature == m.name) {
@@ -2113,32 +2125,52 @@ fn strip_function(f: &mut Function) {
 
 /// `x: T = value` is `x?: T` to a caller, and so is `{ a }: T = {}` (`{ a }?: T`). A default inside a
 /// destructuring pattern (`{ a = 1 }: T`) stays: the parameter itself is still required.
-/// (An untyped one set from a name or a property path - `u = Unit.A`, `size = DEFAULTS.size` - takes the type of that
-/// value: written `u?: typeof Unit.A`, so what it names is reached and compared like a written type.)
-fn strip_default(pat: &mut Pat) {
-    fn entity(e: &Expr) -> Option<TsEntityName> {
+/// The declaration an untyped parameter's default value names by a path (`u = Unit.A`, `size = DEFAULTS.size`): its
+/// root, `Unit` - the parameter's type comes from it.
+fn default_ref(pat: &Pat) -> Option<String> {
+    fn root(e: &Expr) -> Option<String> {
         match e {
-            Expr::Ident(i) if &*i.sym != "undefined" => Some(TsEntityName::Ident(i.clone())),
-            Expr::Member(m) => match &m.prop {
-                MemberProp::Ident(p) => Some(TsEntityName::TsQualifiedName(Box::new(TsQualifiedName { span: m.span, left: entity(&m.obj)?, right: p.clone() }))),
-                _ => None,
-            },
-            Expr::Paren(p) => entity(&p.expr),
+            Expr::Ident(i) if &*i.sym != "undefined" => Some(i.sym.to_string()),
+            Expr::Member(m) if matches!(m.prop, MemberProp::Ident(_)) => root(&m.obj),
+            Expr::Paren(p) => root(&p.expr),
             _ => None,
         }
     }
+    match pat {
+        Pat::Assign(a) => match &*a.left {
+            Pat::Ident(b) if b.type_ann.is_none() => root(&a.right),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `default_ref` of each of a function's parameters
+fn function_refs(f: &Function) -> Vec<String> {
+    f.params.iter().filter_map(|p| default_ref(&p.pat)).collect()
+}
+
+/// `default_ref` of each of a class's methods' and constructor's parameters
+fn class_refs(c: &Class) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in &c.body {
+        match m {
+            ClassMember::Method(m) => out.extend(function_refs(&m.function)),
+            ClassMember::Constructor(k) => out.extend(k.params.iter().filter_map(|p| match p {
+                ParamOrTsParamProp::Param(p) => default_ref(&p.pat),
+                ParamOrTsParamProp::TsParamProp(_) => None,
+            })),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn strip_default(pat: &mut Pat) {
     if let Pat::Assign(a) = pat {
         let mut left = (*a.left).clone();
         match &mut left {
-            Pat::Ident(b) => {
-                b.id.optional = true;
-                if b.type_ann.is_none() {
-                    if let Some(name) = entity(&a.right) {
-                        let span = a.span;
-                        b.type_ann = Some(Box::new(TsTypeAnn { span, type_ann: Box::new(TsType::TsTypeQuery(TsTypeQuery { span, expr_name: TsTypeQueryExpr::TsEntityName(name), type_args: None })) }));
-                    }
-                }
-            }
+            Pat::Ident(b) => b.id.optional = true,
             Pat::Object(o) => o.optional = true,
             Pat::Array(a) => a.optional = true,
             _ => {}
@@ -3261,13 +3293,18 @@ mod tests {
         assert_eq!(changes(&[("index.ts", callback), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", callback), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
     }
 
-    /// an untyped parameter set from a name or a property path takes that value's type: `typeof` it
+    /// an untyped parameter set from a name or a property path takes that value's type: what it names is one of the
+    /// function's references (reached, never compared), its signature `u?` as before - a default switched to another
+    /// value of the same type is no change
     #[test]
     fn a_parameter_defaulted_from_a_path_names_it() {
-        let a = api(&[("index.ts", "enum Unit { A }\nexport function g(u = Unit.A, n = 1, v = undefined, k = make()): void {}\nfunction make() { return 1; }\n")]);
+        let a = api(&[("index.ts", "enum Unit { A, B }\nexport function g(u = Unit.A, n = 1, v = undefined, k = make(), t: Unit = Unit.A): void {}\nfunction make() { return 1; }\nexport class C { m(u = Unit.A): void {} }\n")]);
         let g = a.iter().find(|i| i.name == "g").unwrap();
-        assert!(g.signature.contains("u?: typeof Unit.A"), "{}", g.signature);
-        assert!(g.signature.contains("n?") && !g.signature.contains("typeof undefined") && !g.signature.contains("typeof make"), "{}", g.signature);
+        assert_eq!(g.refs, vec!["Unit".to_string()], "{g:?}");
+        assert!(g.signature.contains("u?,") && !g.signature.contains("typeof"), "{}", g.signature);
+        assert_eq!(a.iter().find(|i| i.name == "C").unwrap().refs, vec!["Unit".to_string()]);
+        let b = api(&[("index.ts", "enum Unit { A, B }\nexport function g(u = Unit.B, n = 1, v = undefined, k = make(), t: Unit = Unit.A): void {}\nfunction make() { return 1; }\nexport class C { m(u = Unit.B): void {} }\n")]);
+        assert!(diff(&a, &b).is_empty(), "{:#?}", diff(&a, &b));
     }
 
     /// an export moved into a sibling package the package now re-exports (`export * from '@scope/core'`) is still
@@ -6647,6 +6684,10 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
             t.push('\n');
             t.push_str(&m.signature);
         }
+        for r in &i.refs {
+            t.push('\n');
+            t.push_str(r);
+        }
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
     };
     let local_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), words(l))).collect();
@@ -6725,6 +6766,10 @@ fn item_words(i: &ApiItem) -> HashSet<String> {
         t.push('\n');
         t.push_str(&m.signature);
     }
+    for r in &i.refs {
+        t.push('\n');
+        t.push_str(r);
+    }
     t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
 }
 
@@ -6762,6 +6807,24 @@ pub fn sealed_local_classes(before: &PackageApi, now: &PackageApi) -> HashSet<St
 fn enum_only_read(local: &str, before: &PackageApi, now: &PackageApi) -> bool {
     let plain = |t: &str| !t.contains("=>") && !t.contains('{') && !t.contains('(');
     let named = |t: &str| t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == local);
+    // a type that hands out the enum's values and nothing keyed or shaped by it: the enum itself, an array of it or a
+    // `Promise` of either, in a union with types that don't name it (`Record<Unit, number>` - a key consumers read -
+    // or a template literal isn't)
+    let read_only_type = |t: &str| {
+        let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+        if !plain(&t) {
+            return false;
+        }
+        let l = local;
+        let forms = [l.to_string(), format!("{l}[]"), format!("Array<{l}>"), format!("ReadonlyArray<{l}>"), format!("readonly{l}[]")];
+        split_top(&t, '|').into_iter().map(|p| unwrap_parens(p.trim()).to_string()).all(|p| {
+            if !named(&p) {
+                return true;
+            }
+            let inner = p.strip_prefix("Promise<").and_then(|x| x.strip_suffix('>')).unwrap_or(&p);
+            forms.iter().any(|f| f == inner)
+        })
+    };
     let string_valued = |m: &ApiMember| m.signature.split_once('=').is_some_and(|(_, v)| {
         let v = v.trim();
         (v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"')) || (v.starts_with('`') && v.ends_with('`') && !v.contains("${"))
@@ -6779,18 +6842,24 @@ fn enum_only_read(local: &str, before: &PackageApi, now: &PackageApi) -> bool {
             continue;
         }
         let text = std::iter::once(i.signature.as_str()).chain(i.members.iter().map(|m| m.signature.as_str())).collect::<Vec<_>>().join("\n");
-        if text.contains(&format!("typeof {local}")) {
+        // (named as `typeof`, or by a parameter's default value - `u = Unit.A` takes a `Unit`)
+        if text.contains(&format!("typeof {local}")) || i.refs.iter().any(|r| r == local) {
             return false;
         }
         let ok = match i.kind.as_str() {
             "function" => {
                 let sigs: Vec<&str> = std::iter::once(i.signature.as_str()).chain(i.members.iter().filter(|m| m.kind == "overload").map(|m| m.signature.as_str())).collect();
                 sigs.iter().all(|s| match callable(s) {
-                    Some((generics, params, ret)) => !named(&generics) && params.iter().all(|p| !named(&p.ty) && !named(&p.name)) && plain(&ret),
+                    // (the head as written - a constraint `<T extends Unit>` among its words)
+                    Some((_, params, ret)) => {
+                        let line = one_line(s);
+                        let head = line.split('(').next().unwrap_or(&line);
+                        !named(head) && params.iter().all(|p| !named(&p.ty) && !named(&p.name)) && read_only_type(&ret)
+                    }
                     None => false,
                 })
             }
-            "variable" => one_line(&i.signature).split_once(':').is_some_and(|(_, t)| plain(t)),
+            "variable" => one_line(&i.signature).split_once(':').is_some_and(|(_, t)| read_only_type(t)),
             _ => false,
         };
         if !ok {
@@ -7637,7 +7706,7 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
                 // who implements the interface a member is in: consumers (their side is judged), the package alone
                 // (only reading is), or unknown
                 let implemented_by = name.split_once('.').and_then(|(p, _)| owners.get(p)).copied().flatten();
-                Some(serde_json::json!({ "name": name, "orig": c.name, "kind": c.kind, "parentKind": parent, "change": c.change, "implementedBy": implemented_by }))
+                Some(serde_json::json!({ "name": name, "orig": c.name, "kind": c.kind, "parentKind": parent, "change": c.change, "implementedBy": implemented_by, "probe": c.probe }))
             })
             .collect();
         if !review.is_empty() {

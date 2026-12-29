@@ -868,10 +868,14 @@ function judge(ts, item, program) {
   // constructor aren't
   const sealedLocals = new Set(item.sealedLocals || []);
   let exportedSymbols = null;
+  // (one of this entry's exports, in either version)
+  const exportedHere = (sym) => {
+    if (!exportedSymbols) exportedSymbols = new Set([...before.map.values(), ...after.map.values()].map(resolve));
+    return exportedSymbols.has(sym);
+  };
   const sealedClass = (os, ns) => {
     if (!sealedLocals.has(String(os.escapedName)) || !sealedLocals.has(String(ns.escapedName))) return false;
-    if (!exportedSymbols) exportedSymbols = new Set([...before.map.values(), ...after.map.values()].map(resolve));
-    return !exportedSymbols.has(os) && !exportedSymbols.has(ns);
+    return !exportedHere(os) && !exportedHere(ns);
   };
   const classLossOf = (os, ns, name) => {
     if (!os || !ns || !(os.flags & ts.SymbolFlags.Class) || !(ns.flags & ts.SymbolFlags.Class)) return null;
@@ -1072,11 +1076,15 @@ function judge(ts, item, program) {
     return true;
   };
   // the first loss of a class the old type names against the new type's class of its name: `null` when none
-  const namedClassLoss = (o, n) => {
+  // (`ownListed`: leaving out a class this entry exports - its own changes are listed with their own verdicts, and an
+  // export that only names it, unchanged, isn't changed again by them: `first<T>(s: Stream<T>): T` when
+  // `Stream.next` narrowed is `Stream.next`'s change, not a second one of `first`'s)
+  const namedClassLoss = (o, n, ownListed = false) => {
     const [oc, nc] = [treeClassesOf(o), treeClassesOf(n)];
     for (const [name, os] of oc) {
       const ns = nc.get(name);
       if (!ns || ns === os) continue;
+      if (ownListed && (exportedHere(os) || exportedHere(ns))) continue;
       const loss = classLossOf(os, ns, name);
       if (loss) return loss;
     }
@@ -1219,7 +1227,9 @@ function judge(ts, item, program) {
     if (!fits && !implementedCall && (namesTreeTypes(o) || namesTreeTypes(n))) {
       // (a class it names - the same class, or one of its name - compared member by member first: one lost or
       // narrowed is a break for code using what the export hands out or takes)
-      const loss = namedClassLoss(o, n);
+      // (an export only probed - it reads the same, a declaration it names changed - isn't changed by an exported
+      // class's own listed changes)
+      const loss = namedClassLoss(o, n, !!change.probe);
       if (loss) {
         out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `${loss} (TypeScript)`, before: short(ot), after: short(nt) });
         continue;

@@ -140,8 +140,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the removal stays a major. A class whose constructor an export hands out (`new () => Ctx`, `abstract new`, a
   type's `new (): Ctx`) can be subclassed, so its protected members count. A numeric enum, one named through
   `typeof`, or one a parameter's default value uses is never treated as read-only. An untyped parameter whose default
-  is a name or property path (`u = Unit.A`) is now shown as `u?: typeof Unit.A`, so changes to the declaration it
-  names are compared.
+  is a name or property path (`u = Unit.A`) now reaches the declaration it names, so changes to that declaration
+  are compared. Its signature still reads `u?`, so switching the default to another value is no API change. A string
+  enum used as a generic constraint, or wrapped in a returned type other than an array or `Promise` of it
+  (`Record<Unit, number>`), also isn't read-only.
 
 ## [0.1.0-beta.6] - 2026-12-27
 
