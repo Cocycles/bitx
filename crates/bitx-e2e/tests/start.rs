@@ -34,18 +34,27 @@ impl Drop for Start {
 impl Start {
     /// An HTTP request to the UI server: the response's body (None: not answering).
     fn request(&self, method: &str, path: &str, body: &str) -> Option<String> {
-        let mut s = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        self.request_at("127.0.0.1".parse().unwrap(), method, path, body, &[]).map(|(_, body)| body)
+    }
+
+    /// An HTTP request to the UI server at `ip` with extra `headers`: the response's status and body (None: not
+    /// answering, or no connection)
+    fn request_at(&self, ip: std::net::IpAddr, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Option<(u16, String)> {
+        let mut s = TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, self.port), Duration::from_secs(3)).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
-        let req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let host = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map_or("localhost", |(_, v)| v);
+        let extra: String = headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("host")).map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         s.write_all(req.as_bytes()).ok()?;
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out);
         let text = String::from_utf8_lossy(&out).into_owned();
         let (head, body) = text.split_once("\r\n\r\n")?;
+        let status = head.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-            return Some(dechunk(body));
+            return Some((status, dechunk(body)));
         }
-        Some(body.to_string())
+        Some((status, body.to_string()))
     }
 
     fn graphql(&self, query: &str) -> Value {
@@ -275,6 +284,68 @@ fn start_next_serves_the_workspace_ui_from_the_binary() {
     h.write("comp2/index.js", "module.exports = 2;\n");
     h.bit("add comp2");
     s.wait_for(30, "comp2 in the app's components", |s| ids(s).iter().any(|i| i.ends_with("comp2")));
+}
+
+/// An address of this machine other machines reach it at (the interface its default route leaves from; no packet is
+/// sent), None without one (an offline machine)
+fn non_loopback_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+/// `bitx start` listens on this machine only unless `--host` says otherwise.
+#[test]
+fn start_listens_on_this_machine_only_by_default() {
+    let h = Helper::new();
+    ui_packages(&h);
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.bit("add comp1");
+    let s = start(&h);
+    assert!(!s.console().contains("--host"), "no note on the default address:\n{}", s.console());
+    let Some(ip) = non_loopback_ip() else {
+        eprintln!("skipped: this machine has no address but loopback");
+        return;
+    };
+    assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]), None, "the UI answered on {ip}:{}", s.port);
+    drop(s);
+    // `--host 0.0.0.0`: other machines reach it, and the console says so
+    let s = start_with(&h, &["--host", "0.0.0.0"], |s| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string());
+    let (status, body) = s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]).unwrap_or_else(|| panic!("no answer on {ip}:{}\n{}", s.port, s.console()));
+    assert!(status == 200 && body.contains("\"name\""), "{status} {body}");
+    assert!(s.console().contains(&format!("listening on 0.0.0.0:{} (--host)", s.port)), "{}", s.console());
+}
+
+/// `start --next --host 0.0.0.0`: other machines browse, but a change (a README, running checks) is accepted only
+/// from a connection on this machine - whatever the request's headers say.
+#[test]
+fn start_next_accepts_changes_only_from_this_machine() {
+    let Some(ip) = non_loopback_ip() else {
+        eprintln!("skipped: this machine has no address but loopback");
+        return;
+    };
+    let h = Helper::new();
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.bit("add comp1");
+    const NO_UI: &str = "built without its workspace UI";
+    let s = start_with(&h, &["--next", "--host", "0.0.0.0"], |s| s.console().contains(NO_UI) || s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
+    if s.console().contains(NO_UI) {
+        eprintln!("skipped: this bitx was built without its workspace UI (scripts/build-ui.sh)");
+        return;
+    }
+    let origin = format!("http://localhost:{}", s.port);
+    let host = format!("localhost:{}", s.port);
+    let page = [("Host", host.as_str()), ("Origin", origin.as_str()), ("Sec-Fetch-Site", "same-origin")];
+    let readme = json!({ "id": "my-scope/no-such-comp", "content": "x" }).to_string();
+    let (status, _) = s.request_at(ip, "GET", "/api/next/workspace", "", &[]).expect("an answer to a read from the network");
+    assert_eq!(status, 200);
+    for (path, body) in [("/api/next/readme", readme.as_str()), ("/api/next/check", r#"{"task":"test","ids":[]}"#)] {
+        let (status, body) = s.request_at(ip, "POST", path, body, &page).expect("an answer");
+        assert_eq!(status, 403, "{path} from {ip}: {body}");
+    }
+    // the app's page on this machine: past the check (no such component)
+    let (status, body) = s.request_at("127.0.0.1".parse().unwrap(), "POST", "/api/next/readme", &readme, &page).expect("an answer");
+    assert_eq!(status, 404, "{body}");
 }
 
 #[test]

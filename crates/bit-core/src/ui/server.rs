@@ -2,7 +2,7 @@
 //! app (GraphQL subscriptions). No async runtime: a local server with a handful of connections.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +15,26 @@ pub struct Request {
     pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// the connection's other end (None: unknown - never this machine)
+    pub peer: Option<SocketAddr>,
 }
 
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+    /// Whether the connection came from this machine: its peer address is a loopback one. Unlike the Host and
+    /// Origin headers, the client can't choose it.
+    pub fn from_this_machine(&self) -> bool {
+        self.peer.is_some_and(|p| is_loopback(p.ip()))
+    }
+}
+
+/// `127.x.x.x`, `::1`, or a loopback IPv4 address seen on an IPv6 socket (`::ffff:127.0.0.1`)
+pub fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
     }
 }
 
@@ -70,16 +85,18 @@ pub fn port_free(p: u16) -> bool {
         .all(|a| !matches!(TcpListener::bind((*a, p)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse))
 }
 
-/// Where the UI listens: every IPv4 interface, as Bit's UI server does (`server.listen(port)`). A loopback-only
-/// listener can't be reached through a container's published port or a cloud workspace's proxy.
-const UI_HOST: &str = "0.0.0.0";
+/// Where the UI listens unless `start --host` says otherwise: this machine only. (IPv4: a browser's `localhost`
+/// falls back to it from `::1`, and the previews' proxy connects to 127.0.0.1.) A container's published port or
+/// another machine needs `--host 0.0.0.0`.
+pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-/// The UI's port: the one asked for (an error when it's taken), else the first free one from 3000 (Bit's UI range).
-pub fn bind(port: Option<u16>) -> Result<TcpListener> {
+/// The UI's listener on `host`: the port asked for (an error when it's taken), else the first free one from 3000
+/// (Bit's UI range). A port is free when nothing listens on it on any interface, whichever `host` is.
+pub fn bind(host: IpAddr, port: Option<u16>) -> Result<TcpListener> {
     match port {
         Some(p) if !port_free(p) => Err(anyhow!("port {p} is in use (another app listens on it): pick another with -p, or leave -p out for the first free one")),
-        Some(p) => TcpListener::bind((UI_HOST, p)).map_err(|e| anyhow!("port {p}: {e}")),
-        None => (3000..3200).filter(|p| port_free(*p)).find_map(|p| TcpListener::bind((UI_HOST, p)).ok()).ok_or_else(|| anyhow!("no free port in 3000-3199")),
+        Some(p) => TcpListener::bind((host, p)).map_err(|e| anyhow!("{}: {e}", SocketAddr::new(host, p))),
+        None => (3000..3200).filter(|p| port_free(*p)).find_map(|p| TcpListener::bind((host, p)).ok()).ok_or_else(|| anyhow!("no free port in 3000-3199 on {host}")),
     }
 }
 
@@ -218,7 +235,8 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
         reader.read_exact(&mut body)?;
         body
     };
-    Ok(Some(Request { method, path: percent_decode(path), query: query.to_string(), headers, body }))
+    let peer = reader.get_ref().peer_addr().ok();
+    Ok(Some(Request { method, path: percent_decode(path), query: query.to_string(), headers, body, peer }))
 }
 
 /// The largest request body read (an export's objects, a publish's tarball): beyond it the connection is dropped.
@@ -346,9 +364,47 @@ mod tests {
     }
 
     #[test]
-    fn the_ui_listens_on_every_interface() {
-        let l = bind(None).unwrap();
+    fn the_ui_listens_on_this_machine_by_default() {
+        let l = bind(DEFAULT_HOST, None).unwrap();
+        assert!(l.local_addr().unwrap().ip().is_loopback(), "UI bound to {:?}", l.local_addr());
+        // `--host`: the address asked for
+        let l = bind("0.0.0.0".parse().unwrap(), None).unwrap();
         assert!(l.local_addr().unwrap().ip().is_unspecified(), "UI bound to {:?}", l.local_addr());
+    }
+
+    fn from(peer: Option<&str>, headers: &[(&str, &str)]) -> bool {
+        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Request { method: "POST".into(), path: "/".into(), query: String::new(), headers, body: Vec::new(), peer: peer.map(|p| p.parse().unwrap()) }.from_this_machine()
+    }
+
+    /// This machine is the connection's peer address alone: what the request says of itself doesn't count
+    #[test]
+    fn from_this_machine_is_the_peer_address() {
+        for p in ["127.0.0.1:50000", "127.8.9.10:1", "[::1]:50000", "[::ffff:127.0.0.1]:50000"] {
+            assert!(from(Some(p), &[]), "{p}");
+        }
+        let local = [("Host", "localhost:3000"), ("Origin", "http://localhost:3000"), ("Sec-Fetch-Site", "same-origin"), ("X-Forwarded-For", "127.0.0.1")];
+        for p in ["192.168.1.20:50000", "10.0.0.5:1", "[fe80::1]:50000", "[::ffff:192.168.1.20]:50000", "0.0.0.0:1", "[::]:1"] {
+            assert!(!from(Some(p), &local), "{p}");
+        }
+        assert!(!from(None, &local), "an unknown peer");
+    }
+
+    /// The peer as the server sees it, over a real connection
+    #[test]
+    fn a_loopback_connection_is_from_this_machine() {
+        let l = bind(DEFAULT_HOST, None).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"POST /api/next/check HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+            s
+        });
+        let (stream, _) = l.accept().unwrap();
+        let req = read_request(&mut BufReader::new(stream)).unwrap().unwrap();
+        drop(client.join());
+        assert!(req.peer.is_some_and(|p| p.ip().is_loopback()), "{:?}", req.peer);
+        assert!(req.from_this_machine());
     }
 
     #[test]

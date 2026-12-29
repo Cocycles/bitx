@@ -44,9 +44,7 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
         return None;
     }
     if let Some(api) = p.strip_prefix("/api/next/") {
-        // a write (run checks, add a README) only from the app's own page: another site open in the browser can
-        // send a request to localhost, but not one its browser marks same-origin
-        if req.method != "GET" && req.method != "HEAD" && !same_origin(req) {
+        if req.method != "GET" && req.method != "HEAD" && !write_allowed(req) {
             return Some(Response::new(403, "application/json", json!({ "error": "not from this workspace's UI" }).to_string()));
         }
         let snap = ui.model.snapshot();
@@ -650,10 +648,18 @@ fn review_base(ui: &Ui, snap: &Snapshot, c: &Comp) -> Option<(String, crate::mod
 /// The unit's public API changes against its review base: (base, exports now, changes). Kept while its files and
 /// base stay the same - extracting a stored version's API writes it to a temporary directory and parses it.
 type ApiDiff = (Option<String>, usize, Vec<crate::api::ApiChange>);
-/// Whether a write comes from the app's own page on this machine. The host it was asked as must be a loopback name
-/// (the UI listens on every interface, and a site rebound to 127.0.0.1 by its DNS sends its own name as the host -
-/// with a matching Origin), and the browser must say where it came from: Sec-Fetch-Site same-origin, else an
-/// Origin naming that host. A request saying neither (another machine's curl) isn't a write the app made.
+/// A write (run checks, add a README) only from the app's own page on this machine: a connection from another
+/// machine (`start --host`) is refused whatever its headers say, and another site open in the browser can send a
+/// request to localhost, but not one its browser marks same-origin.
+fn write_allowed(req: &Request) -> bool {
+    req.from_this_machine() && same_origin(req)
+}
+
+/// Whether a write comes from the app's own page (the connection being from this machine is checked apart:
+/// `Request::from_this_machine`). The host it was asked as must be a loopback name (a site rebound to 127.0.0.1 by
+/// its DNS sends its own name as the host - with a matching Origin), and the browser must say where it came from:
+/// Sec-Fetch-Site same-origin, else an Origin naming that host. A request saying neither (a script's request)
+/// isn't a write the app made.
 fn same_origin(req: &Request) -> bool {
     let Some(host) = req.header("Host") else { return false };
     let name = if host.starts_with('[') { host.split(']').next().map(|h| format!("{h}]")).unwrap_or_default() } else { host.split(':').next().unwrap_or_default().to_string() };
@@ -998,7 +1004,14 @@ pub fn events(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
 #[cfg(test)]
 mod tests {
     fn req(headers: &[(&str, &str)]) -> Request {
-        Request { method: "POST".into(), path: "/api/next/readme".into(), query: String::new(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: Vec::new() }
+        Request {
+            method: "POST".into(),
+            path: "/api/next/readme".into(),
+            query: String::new(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+            peer: Some("127.0.0.1:50000".parse().unwrap()),
+        }
     }
 
     /// A write only from the app's page on this machine: a loopback host, and the browser saying same-origin
@@ -1015,6 +1028,22 @@ mod tests {
         // another machine on the network, or a request saying nothing of where it came from
         assert!(!super::same_origin(&req(&[("Host", "192.168.1.20:3001")])));
         assert!(!super::same_origin(&req(&[("Host", "localhost:3001")])));
+    }
+
+    /// A write needs both: a connection from this machine, and the app's own page's headers
+    #[test]
+    fn writes_only_from_connections_on_this_machine() {
+        let page = [("Host", "localhost:3001"), ("Origin", "http://localhost:3001"), ("Sec-Fetch-Site", "same-origin")];
+        assert!(super::write_allowed(&req(&page)));
+        for peer in ["192.168.1.20:50000", "[::ffff:10.0.0.7]:50000", "[fe80::1]:50000"] {
+            let mut r = req(&page);
+            r.peer = Some(peer.parse().unwrap());
+            assert!(!super::write_allowed(&r), "a write from {peer}");
+        }
+        let mut r = req(&page);
+        r.peer = None;
+        assert!(!super::write_allowed(&r), "a write from an unknown peer");
+        assert!(!super::write_allowed(&req(&[("Host", "localhost:3001"), ("Origin", "http://evil.test")])));
     }
 
 

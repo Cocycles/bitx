@@ -439,7 +439,8 @@ fn event_data(ui: &Arc<Ui>, event: &Event, payload: &Value) -> Option<Value> {
 
 /// Serve the workspace UI; `on_url` gets the address once it's listening.
 /// `ready`: called once, right before the first line is printed (a caller's progress line ends there).
-pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(), on_url: impl FnMut(&str)) -> Result<()> {
+/// `host`: the address to listen on (`server::DEFAULT_HOST`: this machine only).
+pub fn start(ws: Workspace, host: std::net::IpAddr, port: Option<u16>, next: bool, ready: impl FnOnce(), on_url: impl FnMut(&str)) -> Result<()> {
     if next && !next::available() {
         anyhow::bail!("this bitx was built without its workspace UI (ui/workspace-ui): build the app (npm run build there), then bitx");
     }
@@ -461,8 +462,10 @@ pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(),
     };
     let ui = Arc::new(Ui::new(ws, next)?);
     took("loaded the model");
-    let listener = server::bind(port)?;
+    let listener = server::bind(host, port)?;
     let addr = listener.local_addr()?;
+    let url = url_of(addr);
+    let open_note = open_note(addr);
     let snap = ui.model.snapshot();
     // bitx's own UI shows the workspace without a preview: the URL now, the previews planned behind it (asking each
     // env how it previews is most of a start's wait - a minute on a workspace of many envs). Until then a preview
@@ -473,8 +476,10 @@ pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(),
         crate::progress::log_file(&format!("start: serving {n} components at {addr} after {:.1}s, the previews planned next", t0.elapsed().as_secs_f64()));
         crate::diag::heartbeat_stop();
         console.line(&format!(" {} {} {}", console.bold(crate::cmds!("{BIT} start")), console.dim("·"), console.dim(&format!("{} · {n} component{} · {:.1}s", snap.name, if n == 1 { "" } else { "s" }, t0.elapsed().as_secs_f64()))));
-        let url = format!("http://localhost:{}", addr.port());
         console.line(&format!(" {} {}", console.green("✓"), console.cyan(&url)));
+        if let Some(note) = &open_note {
+            console.line(&format!(" {} {note}", console.yellow("!")));
+        }
         let planner = ui.clone();
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
@@ -516,8 +521,10 @@ pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(),
             t0.elapsed().as_secs_f64()
         ))
     ));
-    let url = format!("http://localhost:{}", addr.port());
     console.line(&format!(" {} {}", console.green("✓"), console.cyan(&url)));
+    if let Some(note) = &open_note {
+        console.line(&format!(" {} {note}", console.yellow("!")));
+    }
     let warm_set: std::collections::HashSet<usize> = warm.iter().copied().collect();
     console.servers(previews.listing(&snap).into_iter().map(|(i, name, comps)| (name, comps, if warm_set.contains(&i) { console::State::Compiling(std::time::Instant::now()) } else { console::State::Lazy })).collect());
     let _ = ui.previews.set(previews);
@@ -525,6 +532,28 @@ pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(),
         start_preview(&ui, i);
     }
     watch_and_serve(ui, listener, on_url, url)
+}
+
+/// The URL the UI is opened at: `localhost` when this machine reaches it so (a loopback or every-interface
+/// listener) - writes are accepted from a loopback host only - else the address it listens on.
+fn url_of(addr: std::net::SocketAddr) -> String {
+    if server::is_loopback(addr.ip()) || addr.ip().is_unspecified() {
+        format!("http://localhost:{}", addr.port())
+    } else {
+        format!("http://{addr}")
+    }
+}
+
+/// What `start --host` with an address other machines reach means, said once it listens (None: this machine only)
+fn open_note(addr: std::net::SocketAddr) -> Option<String> {
+    (!server::is_loopback(addr.ip())).then(|| {
+        let changes = if addr.ip().is_unspecified() {
+            format!("only from http://localhost:{} on this machine", addr.port())
+        } else {
+            "only from localhost on this machine, which this address isn't (--host 0.0.0.0 listens on both)".to_string()
+        };
+        format!("listening on {addr} (--host): other machines that reach this address can browse the workspace's components and their files. Changes (running checks, adding a README) are accepted {changes}")
+    })
 }
 
 /// Follows the workspace (a change recompiles its components, refreshes them in the model and tells the UI), then

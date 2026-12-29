@@ -37,6 +37,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx start` (and `start --next`) listens on this machine only by default (127.0.0.1), and accepts changes (running
+  checks, adding a README) only from connections on this machine. `--host <addr>` opens it to other machines (e.g.
+  `--host 0.0.0.0` in a container or for a remote machine); it then says so when it starts. The previews' dev servers
+  listen on this machine only too: `bitx start` serves them.
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,

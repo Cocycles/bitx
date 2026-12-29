@@ -426,6 +426,10 @@ enum Cmd {
         /// the UI server's port
         #[arg(short, long)]
         port: Option<u16>,
+        /// the address to listen on (default 127.0.0.1: this machine only); 0.0.0.0 or another address lets other
+        /// machines browse the UI - changes are still accepted only from this machine
+        #[arg(long, value_name = "ADDR")]
+        host: Option<std::net::IpAddr>,
         /// don't open a browser when ready
         #[arg(short, long)]
         no_browser: bool,
@@ -3695,9 +3699,9 @@ impl Cli {
             Cmd::RefreshHeads => crate::remote_cmds::refresh_heads(),
             Cmd::Add { paths, id, main, namespace, scope, env, json, root } => crate::workspace_cmds::add(paths, id, main, namespace, scope, env, json, root),
             Cmd::Move { from, to } => crate::workspace_cmds::move_component(&from, &to),
-            Cmd::Start { port, no_browser, skip_compilation, next, .. } => {
+            Cmd::Start { port, host, no_browser, skip_compilation, next, .. } => {
                 crate::remote_cmds::fetch_pending_objects();
-                crate::workspace_cmds::start_native(port, no_browser, skip_compilation, next)
+                crate::workspace_cmds::start_native(host, port, no_browser, skip_compilation, next)
             }
             Cmd::Whoami => crate::account_cmds::whoami(),
             Cmd::Login { port, no_browser, skip_config_update, machine_name, refresh_token } => {
