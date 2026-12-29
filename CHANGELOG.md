@@ -374,6 +374,18 @@ upgrades, and `export` checks that env is on its scope.
 
 ### Fixed
 
+- `install` no longer resolves an aspect's pinned versions from the registry on every install. An aspect is installed
+  once per workspace, at the highest version referenced; when the components pinned only older versions, the next
+  install dropped that version from bit.lock's roots (no pin matched it), resolved each pin again with its whole
+  dependency tree, then replaced them all with the same version. A workspace of imported components spent 10-40 s
+  per install on this. bitx now keeps the aspect's version while every pin is at or below it. A newer pin, or a range,
+  is still resolved.
+- `install`'s summary now adds up. The packages line counts each version taken from the store, downloaded, or kept as
+  an earlier install laid it out, plus the extra copies of a version linked for other peer dependencies
+  (`7,409 packages` is `6,839 from the store · 570 peer variants`). Versions resolved from the registry are listed on
+  the bit.lock line (`910 versions resolved from the registry`). Before, "new from the registry" sat next to the
+  download counts and was added to them by readers, "from the cache" meant the package store, and packages downloaded
+  while planning (to read their manifests) were counted as from the store.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
