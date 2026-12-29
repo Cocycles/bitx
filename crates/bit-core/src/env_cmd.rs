@@ -202,7 +202,10 @@ pub fn set(ws: &Workspace, remote: &crate::remote::Remote, pattern: &str, env: &
             report.changed.push(id);
             continue;
         }
-        if e.value["config"][ENVS]["env"] == bare.as_str() && e.value["config"].get(&env_cfg).is_some() {
+        // (not when the env is configured at another version too: a bit.lock an older bitx wrote with a core env's
+        // other version is read with the shipped one implied beside it - the other goes)
+        let other_version = e.value["config"].as_object().is_some_and(|c| c.keys().any(|k| k != &env_cfg && k.split('@').next() == Some(bare.as_str()) && k.contains('@')));
+        if e.value["config"][ENVS]["env"] == bare.as_str() && e.value["config"].get(&env_cfg).is_some() && !other_version {
             report.unchanged.push(id);
             continue;
         }
