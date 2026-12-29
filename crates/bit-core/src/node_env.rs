@@ -118,8 +118,9 @@ static ENGINE_PROXY: std::sync::OnceLock<Option<NodeProxy>> = std::sync::OnceLoc
 /// resolution, object fetches) ignore the proxy environment variables: `run`'s app host, the env data probes, the
 /// build pipeline's host. It gets the proxy and the preload that applies it; the preload takes the settings out of the
 /// engine's environment, so the processes it starts don't get them. (With BITX_NODE_PROXY=all every process has them
-/// already.)
+/// already.) It gets bitx's saved login too, when the environment has no token (`remote::give_runtime_token`).
 pub fn engine_process(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    crate::remote::give_runtime_token(cmd);
     let proxy = ENGINE_PROXY.get().and_then(|p| p.as_ref()).filter(|_| !proxy_for_all());
     with_engine_proxy(cmd, proxy, &|| preload_option(PROXY_PRELOAD_FILE, PROXY_PRELOAD))
 }

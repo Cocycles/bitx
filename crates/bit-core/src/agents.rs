@@ -245,15 +245,191 @@ pub fn write_mcp_agent_rules(editor: CloudEditor, dir: &Path) -> Result<Option<S
     Ok(Some(rel.to_string()))
 }
 
-/// Bit's section in `.gitignore` (legacy updateGitignore): appended unless it has one, or the file created with it.
-pub fn update_gitignore(dir: &Path) -> Result<()> {
-    const SECTION: &str = "\n# Bit\n.bit\npublic\n# Bit files - generated during bit ws-config write command\ntsconfig.json\n.eslintrc.json\n.prettierrc.cjs\n# allow tsconfig from the env's config dir to be tracked\n!**/config/tsconfig.json\nnode_modules\n";
-    let path = dir.join(".gitignore");
-    match fs::read_to_string(&path) {
-        Ok(content) if content.contains("# Bit") => Ok(()),
-        Ok(content) => Ok(fs::write(&path, format!("{content}{SECTION}"))?),
-        Err(_) => Ok(fs::write(&path, SECTION.trim())?),
+/// The first line of bitx's block in a workspace's `.gitignore`: bitx rewrites only the lines between it and
+/// [`GITIGNORE_END`].
+pub const GITIGNORE_START: &str = "# bitx (managed)";
+pub const GITIGNORE_END: &str = "# end bitx";
+
+/// What bitx itself keeps at the workspace root and nobody commits, each anchored to the root: the local scope where
+/// it's `.bit` (outside Git, or `init --standalone`), and the capsules (`.bitx-capsules`: a build's and sign's tests
+/// and schema, left in place) and preview scratch (`.bitx-preview`: removed when the build is done, left by one
+/// that's stopped) the builds write there.
+pub const WORKSPACE_IGNORES: [&str; 3] = ["/.bit/", "/.bitx-capsules/", "/.bitx-preview/"];
+
+/// The block bitx and classic Bit's interactive init (HostInitializerMain.updateGitignore) appended before: unanchored,
+/// so it ignored a repository's own `public/`, `tsconfig.json`, `.eslintrc.json` and `.prettierrc.cjs` at any depth.
+/// Replaced by bitx's block where it's found exactly as it was written.
+const LEGACY_GITIGNORE: [&str; 10] = [
+    "# Bit",
+    ".bit",
+    "public",
+    "# Bit files - generated during bit ws-config write command",
+    "tsconfig.json",
+    ".eslintrc.json",
+    ".prettierrc.cjs",
+    "# allow tsconfig from the env's config dir to be tracked",
+    "!**/config/tsconfig.json",
+    "node_modules",
+];
+
+/// What a `.gitignore` update did: the patterns added to and removed from it, and those it left out because git
+/// tracks their path (a pattern never hides a file the repository has).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GitignoreChange {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub tracked: Vec<String>,
+}
+
+impl GitignoreChange {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.tracked.is_empty()
     }
+}
+
+/// `bitx init`'s `.gitignore` update: bitx's block with [`WORKSPACE_IGNORES`] (see [`update_managed_gitignore`]).
+pub fn update_gitignore(dir: &Path) -> Result<GitignoreChange> {
+    let add: Vec<String> = WORKSPACE_IGNORES.iter().map(|p| p.to_string()).collect();
+    update_managed_gitignore(dir, &add, &[])
+}
+
+/// Only the old block replaced (see [`LEGACY_GITIGNORE`]), for a workspace whose `.gitignore` bitx doesn't otherwise
+/// change (manifest mode).
+pub fn migrate_legacy_gitignore(dir: &Path) -> Result<GitignoreChange> {
+    let content = fs::read_to_string(dir.join(".gitignore")).unwrap_or_default();
+    let lines: Vec<&str> = content.lines().collect();
+    if legacy_block_at(&lines).is_none() {
+        return Ok(GitignoreChange::default());
+    }
+    update_gitignore(dir)
+}
+
+/// bitx's block in `dir/.gitignore`, in a Git repository (outside one, nothing is written): `add` added to it (each a
+/// pattern anchored to `dir`, unless git tracks its path) and `remove` taken out. Only the lines between
+/// [`GITIGNORE_START`] and [`GITIGNORE_END`] are rewritten, so running it again changes nothing. Without the block, the
+/// old one ([`LEGACY_GITIGNORE`], exactly and contiguously) is replaced by it; else it's appended. Lines outside the
+/// block are never touched.
+pub fn update_managed_gitignore(dir: &Path, add: &[String], remove: &[String]) -> Result<GitignoreChange> {
+    let mut change = GitignoreChange::default();
+    if !in_git_repo(dir) {
+        return Ok(change);
+    }
+    let path = dir.join(".gitignore");
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(anyhow!("reading {}: {e}", path.display())),
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let is = |l: &str, marker: &str| l.trim_end() == marker;
+    let start = lines.iter().position(|l| is(l, GITIGNORE_START));
+    // (before, the block's current lines, after; whether there was a block to rewrite)
+    let (before, current, after, had_block): (&[&str], Vec<&str>, &[&str], bool) = match start {
+        Some(s) => {
+            let end = lines[s + 1..].iter().position(|l| is(l, GITIGNORE_END) || is(l, GITIGNORE_START)).map(|e| s + 1 + e);
+            match end {
+                Some(e) if is(lines[e], GITIGNORE_END) => (&lines[..s], lines[s + 1..e].to_vec(), &lines[e + 1..], true),
+                _ => bail!("{} has `{GITIGNORE_START}` without `{GITIGNORE_END}` after it: fix the block (or remove it) and run again", path.display()),
+            }
+        }
+        None => match legacy_block_at(&lines) {
+            Some(i) => (&lines[..i], LEGACY_GITIGNORE.to_vec(), &lines[i + LEGACY_GITIGNORE.len()..], true),
+            None => (&lines[..], Vec::new(), &[][..], false),
+        },
+    };
+    let previous: Vec<String> = current.iter().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).map(|l| l.trim_end().to_string()).collect();
+    // a legacy block's patterns all go; a managed block's stay but for those removed
+    let legacy = had_block && start.is_none();
+    let mut next: Vec<String> = if legacy { Vec::new() } else { previous.iter().filter(|p| !remove.contains(p)).cloned().collect() };
+    for p in add {
+        if next.contains(p) || remove.contains(p) {
+            continue;
+        }
+        if is_tracked(dir, &unescape(p.trim_start_matches('/').trim_end_matches('/'))) {
+            change.tracked.push(p.clone());
+            continue;
+        }
+        next.push(p.clone());
+    }
+    change.added = next.iter().filter(|p| !previous.contains(p)).cloned().collect();
+    change.removed = previous.iter().filter(|p| !next.contains(p)).cloned().collect();
+    if !had_block && next.is_empty() {
+        return Ok(change);
+    }
+    let mut out: Vec<String> = before.iter().map(|l| l.to_string()).collect();
+    if !had_block && out.last().is_some_and(|l| !l.trim().is_empty()) {
+        out.push(String::new());
+    }
+    out.push(GITIGNORE_START.to_string());
+    out.extend(next);
+    out.push(GITIGNORE_END.to_string());
+    out.extend(after.iter().map(|l| l.to_string()));
+    let nl = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut text = out.join(nl);
+    if after.is_empty() || content.ends_with('\n') {
+        text.push_str(nl);
+    }
+    if text != content {
+        fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(change)
+}
+
+/// The `.gitignore` patterns for files bitx wrote (`bitx ws-config write`): each one's exact path, anchored to `root`.
+/// None for a file under a `node_modules` directory (the install's, never bitx's to ignore) or outside `root`.
+pub fn gitignore_patterns_for(root: &Path, files: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in files {
+        let Ok(rel) = f.strip_prefix(root) else { continue };
+        let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+        if parts.is_empty() || parts.iter().any(|p| p == "node_modules" || p == ".." || p == ".") {
+            continue;
+        }
+        let mut p = String::from("/");
+        for ch in parts.join("/").chars() {
+            if matches!(ch, '*' | '?' | '[' | '\\') {
+                p.push('\\');
+            }
+            p.push(ch);
+        }
+        if p.ends_with(' ') {
+            p.insert(p.len() - 1, '\\');
+        }
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Where the old block starts: its lines exactly (but trailing whitespace) and contiguously.
+fn legacy_block_at(lines: &[&str]) -> Option<usize> {
+    let n = LEGACY_GITIGNORE.len();
+    (0..lines.len().saturating_sub(n - 1)).find(|&i| lines[i..i + n].iter().zip(LEGACY_GITIGNORE).all(|(l, want)| l.trim_end() == want))
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
+    use std::process::{Command, Stdio};
+    Command::new("git").current_dir(dir).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())
+}
+
+fn in_git_repo(dir: &Path) -> bool {
+    git_ok(dir, &["rev-parse", "--is-inside-work-tree"]).is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+/// A pattern's path as it is on disk (its `\\` escapes undone).
+fn unescape(p: &str) -> String {
+    let mut out = String::new();
+    let mut chars = p.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+    }
+    out
+}
+
+/// Whether git tracks `rel` (relative to `dir`): the file, or a file under the directory.
+fn is_tracked(dir: &Path, rel: &str) -> bool {
+    !rel.is_empty() && git_ok(dir, &["ls-files", "--error-unmatch", "--", &format!(":(literal){rel}")]).is_some()
 }
 
 fn write_file(path: &Path, content: &str) -> Result<()> {
@@ -377,17 +553,118 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    const BLOCK: &str = "# bitx (managed)\n/.bit/\n/.bitx-capsules/\n/.bitx-preview/\n# end bitx\n";
+    const LEGACY: &str = "# Bit\n.bit\npublic\n# Bit files - generated during bit ws-config write command\ntsconfig.json\n.eslintrc.json\n.prettierrc.cjs\n# allow tsconfig from the env's config dir to be tracked\n!**/config/tsconfig.json\nnode_modules\n";
+
+    fn git_repo(name: &str) -> PathBuf {
+        let d = tmp(name);
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&d).status().unwrap().success());
+        d
+    }
+
+    fn git_add(d: &Path, paths: &[&str]) {
+        for p in paths {
+            let f = d.join(p);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            if !f.exists() {
+                fs::write(&f, "x\n").unwrap();
+            }
+        }
+        assert!(std::process::Command::new("git").arg("add").args(paths).current_dir(d).status().unwrap().success());
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The block alone in a new .gitignore, anchored patterns only; again: nothing changes
     #[test]
-    fn gitignore_section_once() {
-        let d = tmp("gitignore");
+    fn gitignore_block_is_anchored_and_idempotent() {
+        let d = git_repo("gi-new");
+        let c = update_gitignore(&d).unwrap();
+        assert_eq!(c.added, strs(&WORKSPACE_IGNORES));
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), BLOCK);
+        assert!(update_gitignore(&d).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), BLOCK);
+        // appended after the user's lines, a blank line between; their lines kept as they are
+        fs::write(d.join(".gitignore"), "dist\n# Bit is our build tool\n").unwrap();
         update_gitignore(&d).unwrap();
-        let first = fs::read_to_string(d.join(".gitignore")).unwrap();
-        assert!(first.starts_with("# Bit\n.bit\n") && first.ends_with("node_modules"));
         update_gitignore(&d).unwrap();
-        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), first);
-        fs::write(d.join(".gitignore"), "dist\n").unwrap();
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), format!("dist\n# Bit is our build tool\n\n{BLOCK}"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Outside a Git repository nothing is written (as before: init wrote .gitignore only in one)
+    #[test]
+    fn gitignore_untouched_outside_git() {
+        let d = tmp("gi-nogit");
+        assert!(update_gitignore(&d).unwrap().is_empty());
+        assert!(!d.join(".gitignore").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The old unanchored block, written by bitx and classic Bit, is replaced in place; the user's lines around it stay
+    #[test]
+    fn gitignore_legacy_block_migrated() {
+        let d = git_repo("gi-legacy");
+        fs::write(d.join(".gitignore"), format!("dist\n\n{LEGACY}.env\n")).unwrap();
+        let c = update_gitignore(&d).unwrap();
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), format!("dist\n\n{BLOCK}.env\n"));
+        assert_eq!(c.removed, strs(&[".bit", "public", "tsconfig.json", ".eslintrc.json", ".prettierrc.cjs", "!**/config/tsconfig.json", "node_modules"]));
+        assert_eq!(c.added, strs(&WORKSPACE_IGNORES));
+        // only the exact block: one the user edited is theirs (the block is appended after it)
+        let edited = LEGACY.replace("public\n", "");
+        fs::write(d.join(".gitignore"), &edited).unwrap();
+        assert!(migrate_legacy_gitignore(&d).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), edited);
         update_gitignore(&d).unwrap();
-        assert!(fs::read_to_string(d.join(".gitignore")).unwrap().starts_with("dist\n\n# Bit\n"));
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), format!("{edited}\n{BLOCK}"));
+        // as created (no leading blank line, no trailing newline)
+        fs::write(d.join(".gitignore"), LEGACY.trim()).unwrap();
+        migrate_legacy_gitignore(&d).unwrap();
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), BLOCK);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A path git tracks is never ignored: left out, and said
+    #[test]
+    fn gitignore_skips_tracked_paths() {
+        let d = git_repo("gi-tracked");
+        git_add(&d, &[".bitx-capsules/keep.txt"]);
+        let c = update_gitignore(&d).unwrap();
+        assert_eq!(c.tracked, strs(&["/.bitx-capsules/"]));
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), "# bitx (managed)\n/.bit/\n/.bitx-preview/\n# end bitx\n");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// ws-config write's files: their exact paths, those under node_modules and tracked ones left out; removed again
+    #[test]
+    fn gitignore_ws_config_paths() {
+        let d = git_repo("gi-wsconfig");
+        git_add(&d, &["tsconfig.json"]);
+        let files = [d.join("tsconfig.json"), d.join("comp1/tsconfig.json"), d.join("comp1/.eslintrc.json"), d.join("node_modules/.cache/tsconfig.bit.abc.json"), d.join("we[i]rd/*.json")];
+        let patterns = gitignore_patterns_for(&d, &files);
+        assert_eq!(patterns, strs(&["/tsconfig.json", "/comp1/tsconfig.json", "/comp1/.eslintrc.json", "/we\\[i]rd/\\*.json"]));
+        update_gitignore(&d).unwrap();
+        let c = update_managed_gitignore(&d, &patterns, &[]).unwrap();
+        assert_eq!(c.tracked, strs(&["/tsconfig.json"]));
+        assert_eq!(c.added, strs(&["/comp1/tsconfig.json", "/comp1/.eslintrc.json", "/we\\[i]rd/\\*.json"]));
+        assert!(fs::read_to_string(d.join(".gitignore")).unwrap().starts_with("# bitx (managed)\n/.bit/\n/.bitx-capsules/\n/.bitx-preview/\n/comp1/tsconfig.json\n"));
+        let c = update_managed_gitignore(&d, &[], &strs(&["/comp1/.eslintrc.json"])).unwrap();
+        assert_eq!(c.removed, strs(&["/comp1/.eslintrc.json"]));
+        // init again keeps them
+        assert!(update_gitignore(&d).unwrap().is_empty());
+        assert!(fs::read_to_string(d.join(".gitignore")).unwrap().contains("/comp1/tsconfig.json\n"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A start marker without its end is an error, nothing written
+    #[test]
+    fn gitignore_broken_block_is_an_error() {
+        let d = git_repo("gi-broken");
+        fs::write(d.join(".gitignore"), "# bitx (managed)\n/.bit/\nmine\n").unwrap();
+        assert!(update_gitignore(&d).unwrap_err().to_string().contains("without `# end bitx`"));
+        assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), "# bitx (managed)\n/.bit/\nmine\n");
         fs::remove_dir_all(&d).unwrap();
     }
 }

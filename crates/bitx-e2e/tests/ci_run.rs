@@ -2110,7 +2110,7 @@ fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
     assert!(body.contains("### bitx · 🔴 1 API change · 1 breaking (minor, 0.x)") && body.contains("(0.x: a breaking change bumps the minor)"), "{body}");
     assert!(body.contains(&format!("#### API changes · since `main @ {base}`")) && body.contains("| `ci-scope/comp1` | `legacy` "), "{body}");
     // (no TypeScript here: the uses syntax found are to review, said first - never "Breaks")
-    assert!(body.contains("> ⚠️ TypeScript didn't run (TypeScript isn't installed in the workspace): syntax only, can't tell what breaks\n\n⚠️ **May break [acme/storefront](https://github.com/acme/storefront)** · 2 uses\n\n- can't tell without a type check: `legacy` was removed · 2 uses: "), "{body}");
+    assert!(body.contains("> ⚠️ TypeScript didn't run (TypeScript isn't installed for this repository: not in its `node_modules`, the pnpm store (`node_modules/.pnpm`) or the directories above): syntax only, can't tell what breaks\n\n⚠️ **May break [acme/storefront](https://github.com/acme/storefront)** · 2 uses\n\n- can't tell without a type check: `legacy` was removed · 2 uses: "), "{body}");
     assert!(body.contains(&format!("[`src/pay.ts:1`](https://github.com/acme/storefront/blob/{sha}/src/pay.ts#L1), [`src/pay.ts:3`]")), "{body}");
     assert!(body.contains("```diff\n- legacy()\n```"), "{body}");
     assert!(body.contains("[job log](https://github.com/acme/shop/actions/runs/42)"), "{body}");
@@ -2135,6 +2135,36 @@ fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
     assert_ne!(check["conclusion"], "failure", "{check}");
     let last = gh.reqs().into_iter().filter(|r| r.path.contains("/check-runs")).last().unwrap();
     assert!(last.body["output"]["annotations"].as_array().unwrap().iter().all(|a| a["annotation_level"] == "warning"), "{:?}", last.body);
+}
+
+/// A pull request adding an export (a feature) whose --impact-repo consumer imports the changed component, nothing
+/// of it type-checked (no TypeScript): not checked - never a pass under `--fail-on review`, so the check fails, as
+/// `impact --fail-on review` exits 1. Under `--fail-on breaking` (the default) it doesn't fail the check.
+#[test]
+fn a_consumer_not_checked_fails_the_check_under_fail_on_review() {
+    let h = repo(true);
+    h.write("comp1/index.js", "export function total() { return 1; }\n");
+    git(&h, &["commit", "-q", "-am", "comp1: total"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("comp1/index.js", "export function total() { return 1; }\nexport function extra() { return 2; }\n");
+    git(&h, &["commit", "-q", "-am", "feat: extra"]);
+    let consumer = h.root.join("storefront");
+    fs::create_dir_all(consumer.join("src")).unwrap();
+    fs::write(consumer.join("src/pay.ts"), "import { total } from '@ci-scope/comp1';\n\nexport const pay = () => total();\n").unwrap();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let args = |fail_on: &str| format!("--no-verify --plain --impact-repo {} {fail_on}", consumer.display());
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Extra"))), &args(""), &[]);
+    assert!(r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("1 feature") && body.contains("not checked: 1 file imports the package"), "the consumer isn't checked: {body}");
+    let check = gh.checks().last().unwrap().clone();
+    assert_ne!(check["conclusion"], "failure", "--fail-on breaking: {check}");
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "synchronize", false, "Extra"))), &args("--fail-on review"), &[]);
+    assert!(r.ok, "the check fails, never the run:\n{}", r.out);
+    let check = gh.checks().last().unwrap().clone();
+    assert_eq!(check["conclusion"], "failure", "--fail-on review: {check}");
 }
 
 // ---------------------------------------------------------------- GitLab, Azure DevOps, Bitbucket

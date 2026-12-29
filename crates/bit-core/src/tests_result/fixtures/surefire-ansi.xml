@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report-3.0.xsd" version="3.0" name="com.acme.ColorTest" time="0.02" tests="2" errors="0" skipped="0" failures="1">
+  <properties>
+  </properties>
+  <testcase name="plain" classname="com.acme.ColorTest" time="0.001"/>
+  <testcase name="colored" classname="com.acme.ColorTest" time="0.004">
+    <failure message="&#27;[31mexpected red&#27;[0m" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: [31mexpected red[0m
+	at com.acme.ColorTest.colored(ColorTest.java:9)
+]]></failure>
+    <system-out><![CDATA[bell  and backspace ]]></system-out>
+  </testcase>
+</testsuite>

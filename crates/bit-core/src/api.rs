@@ -56,6 +56,17 @@ pub struct ApiItem {
     /// value side of the name - what `new X(…)` and `X.member` go through - compared as an export of its own
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "mergedConst")]
     pub merged_const: Option<Box<ApiItem>>,
+    /// its doc comment's text (`/** … */`, the leading `*`s gone, tags kept): what it's for, for whoever reads the
+    /// API. Never compared - a reworded comment isn't an API change
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// an exported object literal's value at a glance, for reading (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// what the API reference shows beyond what's compared (its declaration as written, its parameters): the core
+    /// envs' readers fill it in, never part of a verdict
+    #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
+    pub reference: ApiReference,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -75,6 +86,61 @@ pub struct ApiMember {
     /// `beta`, `alpha` or `experimental`: its TSDoc release tag
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    /// its doc comment's text, as an item's (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// an exported object literal's value at a glance (`{ name: 'x', fields: [6] }`), for reading (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// what the API reference shows beyond what's compared (`ApiItem::reference`)
+    #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
+    pub reference: ApiReference,
+}
+
+/// An item's or member's API reference: what Bit Cloud's API tab shows (the schema artifact, `api_schema`), read
+/// with the rest by the language's own reader - nothing here is compared or decides a verdict.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiReference {
+    /// the declaration as the language writes it (`def fmt(amount: int, *, sep: str = '.') -> str`, `public static
+    /// String fmt(int amount)`) where `signature` is bitx's comparison form; none: `signature` is already it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
+    /// the line it's declared on in `file` (1-based)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// a function's, method's or constructor's parameters as declared
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ApiParam>,
+    /// a function's return type, a field's or variable's type, as written (none: not written)
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub ty: Option<String>,
+    /// its decorators or annotations as written (`@dataclass`, `@Override`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorators: Vec<String>,
+}
+
+impl ApiReference {
+    pub fn is_empty(&self) -> bool {
+        *self == ApiReference::default()
+    }
+}
+
+/// One declared parameter (`ApiReference::params`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiParam {
+    pub name: String,
+    /// its type as written (none: not written)
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub ty: Option<String>,
+    /// its default value as written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// callers may leave it out (a default, a keyword-only one with a default)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    /// `*args`, `**kwargs`, `T... rest`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -98,12 +164,16 @@ pub struct PackageApi {
     pub locals: Vec<ApiItem>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct EntryApi {
     /// the `exports` subpath (`./v4`), how consumers import it (`<package>/v4`)
     pub subpath: String,
     pub main_file: String,
     pub items: Vec<ApiItem>,
+    /// the other subpaths serving the same file through a wildcard pattern (`./server/index.js` for `./server`, from
+    /// `"./*": "./dist/esm/*"`): the same entry point - still served while this one is
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// The workspace's packages, for following a re-export of one from another (`export * from '@tanstack/query-core'`
@@ -135,6 +205,10 @@ pub fn workspace_packages_at(root: &Path, entries: &[crate::workspace::BitMapEnt
         out.entries.insert(name.clone(), dir.join(main));
         for (sub, file) in crate::workspace::manifest::npm_subpath_entries(&dir, &pj) {
             out.entries.insert(format!("{name}/{}", sub.trim_start_matches("./")), dir.join(file));
+        }
+        // (what a wildcard subpath serves: `name/types.js`)
+        for (sub, file) in crate::workspace::manifest::npm_wildcard_entries(&dir, &pj) {
+            out.entries.entry(format!("{name}/{}", sub.trim_start_matches("./"))).or_insert_with(|| dir.join(file));
         }
         out.dirs.push((name, dir));
     }
@@ -174,7 +248,12 @@ pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::syn
     }
     // (on a stack of its own: reading follows the module graph recursively)
     let (id, dir, main_file, packages) = (id.to_string(), dir.to_path_buf(), main_file.to_string(), packages.clone());
-    let read = move || typescript_package_api(&id, &dir, &main_file, &packages);
+    // (a caller catching its panics catches them on this stack too: `diag::caught`)
+    let caught = crate::diag::in_caught();
+    let read = move || {
+        let _section = caught.then(crate::diag::Caught::enter);
+        typescript_package_api(&id, &dir, &main_file, &packages)
+    };
     match std::thread::Builder::new().name("api".into()).stack_size(EXTRACT_STACK).spawn(read.clone()) {
         Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
         Err(_) => read(),
@@ -188,13 +267,27 @@ fn typescript_package_api(id: &str, dir: &Path, main_file: &str, packages: &std:
     // .d.ts): the declarations are its API - what TypeScript consumers compile against
     let main = typed_entry(dir, main_file, &pj);
     let mut items = x.sorted_exports(&dir.join(&main));
-    let mut entries: Vec<EntryApi> = crate::workspace::manifest::npm_subpath_entries(dir, &pj)
-        .into_iter()
+    let explicit = crate::workspace::manifest::npm_subpath_entries(dir, &pj);
+    let mut entries: Vec<EntryApi> = explicit
+        .iter()
         .map(|(subpath, file)| {
-            let file = typed_entry(dir, &file, &Value::Null);
-            EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath, main_file: file }
+            let file = typed_entry(dir, file, &Value::Null);
+            EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath: subpath.clone(), main_file: file, ..Default::default() }
         })
         .collect();
+    // what a wildcard subpath serves (`"./*": "./dist/esm/*"` → `./types.js`): an entry point of its own, unless it's a
+    // file an entry above already is (`./server/index.js` for `./server`: an alias of it, not its changes twice)
+    for (subpath, file) in crate::workspace::manifest::npm_wildcard_entries(dir, &pj) {
+        if file == main_file || file == main {
+            continue;
+        }
+        if let Some(at) = explicit.iter().position(|(_, f)| *f == file) {
+            entries[at].aliases.push(subpath);
+            continue;
+        }
+        let file = typed_entry(dir, &file, &Value::Null);
+        entries.push(EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath, main_file: file, ..Default::default() });
+    }
     // the interfaces the package's own code implements: a required member added to one breaks implementers
     if items.iter().chain(entries.iter().flat_map(|e| e.items.iter())).any(|i| i.kind == "interface") {
         let mut implemented = implemented_names(dir);
@@ -827,6 +920,7 @@ impl Extractor {
                         let local = item.name.clone();
                         let mut item = with_overloads(item, overloads, &local);
                         item.release = item.release.or_else(|| tag_at(&tags, e.span.lo));
+                        item.doc = item.doc.or_else(|| doc_at(&tags, e.span.lo));
                         push(&mut out, item);
                     }
                 }
@@ -848,12 +942,13 @@ impl Extractor {
                         }
                     };
                     item.release = tag_at(&tags, e.span.lo);
+                    item.doc = item.doc.or_else(|| doc_at(&tags, e.span.lo));
                     push(&mut out, with_overloads(item, &overloads, "default"));
                 }
                 ModuleDecl::ExportDefaultExpr(e) => {
                     let item = match &*e.expr {
                         Expr::Ident(i) => self.binding_item(path, &bindings, &i.sym, "default"),
-                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), ..Default::default() }),
+                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), value: value_preview(expr), ..Default::default() }),
                     };
                     if let Some(item) = item {
                         push(&mut out, item);
@@ -1149,7 +1244,7 @@ fn module_members(items: &[ApiItem]) -> Vec<ApiMember> {
         .filter(|i| !i.name.starts_with("* from "))
         .map(|i| {
             let summary = if i.summary.is_empty() { one_line(&i.signature) } else { one_line(&i.summary) };
-            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), ..member(i.name.clone(), &i.kind, summary, false) }
+            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), doc: i.doc.clone(), value: i.value.clone(), ..member(i.name.clone(), &i.kind, summary, false) }
         })
         .collect()
 }
@@ -1255,12 +1350,37 @@ fn is_code(path: &Path) -> bool {
     matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"))
 }
 
-/// The TSDoc release tag (`@internal`, `@alpha`, `@beta`, `@experimental`) of each declaration whose doc comment
-/// has one, by where the declaration starts.
-type Tags = HashMap<swc_common::BytePos, &'static str>;
+/// Each declaration's doc comment, by where the declaration starts: its TSDoc release tag (`@internal`, `@alpha`,
+/// `@beta`, `@experimental`) and its text.
+type Tags = HashMap<swc_common::BytePos, DocComment>;
+
+#[derive(Debug, Clone, Default)]
+struct DocComment {
+    release: Option<&'static str>,
+    text: Option<String>,
+}
 
 fn tag_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
-    tags.get(&pos).map(|t| t.to_string())
+    tags.get(&pos).and_then(|d| d.release).map(|t| t.to_string())
+}
+
+fn doc_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
+    tags.get(&pos).and_then(|d| d.text.clone())
+}
+
+/// A `/** … */` comment's text: each line without its leading `*`, the common indentation gone, blank edges trimmed.
+fn doc_text(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.lines().map(|l| l.trim_start()).map(|l| l.strip_prefix('*').unwrap_or(l)).collect();
+    // (counted and cut in characters: a comment's indentation may be a full-width or non-breaking space)
+    let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).count()).min().unwrap_or(0);
+    fn dedent(l: &str, indent: usize) -> &str {
+        let cut = l.char_indices().take(indent).take_while(|(_, c)| c.is_whitespace()).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+        &l[cut..]
+    }
+    let text: Vec<&str> = lines.iter().map(|l| dedent(l, indent)).map(|l| l.trim_end()).collect();
+    let text = text.join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// A doc comment's release tag: `@internal`, `@alpha`, `@beta` or `@experimental` as a whole word.
@@ -1291,7 +1411,8 @@ fn parse_module(path: &Path) -> Result<(Module, Tags)> {
         .iter()
         .filter_map(|(pos, cs)| {
             let doc = cs.iter().rev().find(|c| c.kind == swc_common::comments::CommentKind::Block && c.text.starts_with('*'))?;
-            release_tag(&doc.text).map(|t| (*pos, t))
+            // (`/**` leaves a leading `*` in the comment's text)
+            Some((*pos, DocComment { release: release_tag(&doc.text), text: doc_text(&doc.text[1..]) }))
         })
         .collect();
     Ok((module, tags))
@@ -1393,6 +1514,7 @@ fn local_bindings(module: &Module, file: &str, tags: &Tags) -> HashMap<String, B
                     let local = i.name.clone();
                     let mut i = with_overloads(i, &overloads, &local);
                     i.release = i.release.or_else(|| tag_at(tags, e.span.lo));
+                    i.doc = i.doc.or_else(|| doc_at(tags, e.span.lo));
                     // (an interface and the const of its name: the interface is what a base names)
                     match out.get_mut(&local) {
                         Some(Binding::Item(prev)) if merges_over(prev, &i) || merges_over(&i, prev) || (prev.kind == "interface" && matches!(i.kind.as_str(), "variable" | "function")) => merge_declaration(prev, i),
@@ -1446,7 +1568,8 @@ fn code<N: swc_ecma_codegen::Node>(node: &N) -> String {
 fn decl_items(decl: &Decl, file: &str, tags: &Tags) -> Vec<ApiItem> {
     use swc_common::Spanned;
     let release = tag_at(tags, decl.span().lo);
-    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), ..Default::default() };
+    let doc = doc_at(tags, decl.span().lo);
+    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), doc: doc.clone(), ..Default::default() };
     match decl {
         Decl::Fn(f) => {
             let mut f = f.clone();
@@ -1676,6 +1799,24 @@ fn member(name: String, kind: &str, signature: String, is_static: bool) -> ApiMe
     ApiMember { internal: name.starts_with('_'), name, kind: kind.into(), signature, is_static, ..Default::default() }
 }
 
+/// An exported object literal as written (nested objects and arrays included: a schema's fields are what it's
+/// for), capped at [`VALUE_MAX`] characters; None for anything but an object literal. The app shows it on one line,
+/// and whole when opened.
+fn value_preview(e: &Expr) -> Option<String> {
+    let obj = match e {
+        Expr::Object(_) => e,
+        Expr::TsAs(a) => return value_preview(&a.expr),
+        Expr::TsSatisfies(s) => return value_preview(&s.expr),
+        Expr::TsConstAssertion(a) => return value_preview(&a.expr),
+        Expr::Paren(p) => return value_preview(&p.expr),
+        _ => return None,
+    };
+    let text = code(obj);
+    Some(if text.chars().count() > VALUE_MAX { format!("{}\n// … ({} more characters)", text.chars().take(VALUE_MAX).collect::<String>(), text.chars().count() - VALUE_MAX) } else { text })
+}
+
+const VALUE_MAX: usize = 20_000;
+
 /// The keys of an object literal (`{ a: 1, b }`, `{…} as const`, `Object.freeze({…})`), each a member; none for
 /// anything else, or an object spreading another (its keys aren't all here).
 fn object_keys(e: &Expr) -> Vec<ApiMember> {
@@ -1777,6 +1918,8 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
             _ => {}
         }
         mark_release(&mut out[before..], tag_at(tags, m.span().lo));
+        let doc = doc_at(tags, m.span().lo);
+        out[before..].iter_mut().for_each(|x| x.doc = doc.clone());
     }
     out
 }
@@ -1819,6 +1962,7 @@ fn interface_members(body: &[TsTypeElement], tags: &Tags) -> Vec<ApiMember> {
         .zip(body.iter())
         .map(|(mut m, el)| {
             mark_release(std::slice::from_mut(&mut m), tag_at(tags, el.span().lo));
+            m.doc = doc_at(tags, el.span().lo);
             m
         })
         .collect()
@@ -1984,6 +2128,14 @@ fn strip_class(c: &mut Class) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn doc_text_dedents_by_characters() {
+        // a full-width (U+3000) or non-breaking space as indentation: cut by character, never inside one
+        assert_eq!(super::doc_text("*\n * 説明\n *\u{3000}全角\n ").as_deref(), Some("説明\n全角"));
+        assert_eq!(super::doc_text("*\n *\u{a0}\n * text\n ").as_deref(), Some("text"));
+        assert_eq!(super::doc_text("*\n *   a\n *     b\n ").as_deref(), Some("a\n  b"));
+    }
+
 
     #[test]
     fn caught_in_the_wild_rules() {
@@ -2442,7 +2594,7 @@ mod tests {
     #[test]
     fn internal_apis_probes_are_listed_as_internal() {
         let item = |name: &str| ApiItem { name: name.into(), kind: "variable".into(), signature: "const x = make()".into(), ..Default::default() };
-        let pkg = |items: Vec<ApiItem>, entry: Vec<ApiItem>| PackageApi { id: "x".into(), items, entries: vec![EntryApi { subpath: "./internal".into(), main_file: "i.ts".into(), items: entry }], ..Default::default() };
+        let pkg = |items: Vec<ApiItem>, entry: Vec<ApiItem>| PackageApi { id: "x".into(), items, entries: vec![EntryApi { subpath: "./internal".into(), main_file: "i.ts".into(), items: entry, ..Default::default() }], ..Default::default() };
         let probes = inferred_probes(&pkg(vec![item("_hidden"), item("open")], vec![item("helper")]), &pkg(vec![item("_hidden"), item("open")], vec![item("helper")]));
         let why = |n: &str| probes.iter().find(|c| c.name == n).and_then(|c| c.reason.clone()).unwrap();
         assert_eq!(why("open"), PROBE_REASON);
@@ -2953,6 +3105,47 @@ mod tests {
         assert_eq!(breaking(&d), vec!["on removed: overload removed: calls that used it match no remaining overload".to_string()], "{d:#?}");
     }
 
+    /// a const typed by its call signatures (Effect's `dual`: data-last and data-first) is compared as a set of
+    /// overloads: reordered or with one added it isn't breaking; one whose calls no other takes is
+    #[test]
+    fn dual_const_overloads_compare_as_a_set() {
+        let v = |a: &str, b: &str| diff(&api(&[("index.ts", a)]), &api(&[("index.ts", b)]));
+        let verdict = |d: &[ApiChange]| d.iter().find(|c| c.name == "bodyJson").map(|c| (c.verdict.clone(), c.reason.clone().unwrap_or_default()));
+        let dual = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (body: unknown): (self: Req) => Req\n  (self: Req, body: unknown): Req\n}\n";
+        // reordered, an optional parameter added to each (HttpClientRequest.bodyJson in effect 4.2.2)
+        let reordered = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (self: Req, body: unknown, options?: { readonly contentType?: string }): Req\n  (body: unknown, options?: { readonly contentType?: string }): (self: Req) => Req\n}\n";
+        let d = v(dual, reordered);
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(FEATURE.to_string()), "{d:#?}");
+        // the same overloads, in another order
+        let swapped = "export interface Req { url: string }\nexport declare const bodyJson: {\n  (self: Req, body: unknown): Req\n  (body: unknown): (self: Req) => Req\n}\n";
+        assert_eq!(verdict(&v(dual, swapped)), Some((COMPATIBLE.to_string(), "the same overloads, in another order".to_string())));
+        // a single signature made dual (KeyValueStore.toSchemaStore): its calls are still taken
+        let single = "export interface Req { url: string }\nexport declare const bodyJson: (self: Req, body: unknown) => Req\n";
+        let d = v(single, swapped);
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(FEATURE.to_string()), "{d:#?}");
+        // an optional parameter split into overloads (Effect.catchReasons): every argument count still taken
+        let optional = "export declare const bodyJson: {\n  (tag: string, orElse?: () => void): number\n  (self: number, tag: string, orElse?: () => void): number\n}\n";
+        let split = "export declare const bodyJson: {\n  (tag: string, orElse: () => void): number\n  (tag: string): number\n  (self: number, tag: string, orElse: () => void): number\n  (self: number, tag: string): number\n}\n";
+        assert!(breaking(&v(optional, split)).is_empty(), "{:#?}", v(optional, split));
+        // the data-first form removed: its two-argument calls match nothing now
+        let d = v(dual, "export interface Req { url: string }\nexport declare const bodyJson: {\n  (body: unknown): (self: Req) => Req\n}\n");
+        assert_eq!(verdict(&d).map(|x| x.0), Some(BREAKING.to_string()), "{d:#?}");
+        assert!(verdict(&d).unwrap().1.starts_with("overload removed: calls matching `(self: Req, body: unknown) : Req`"), "{d:#?}");
+    }
+
+    #[test]
+    fn const_call_signatures_reads_function_types_and_call_signature_literals() {
+        assert_eq!(const_call_signatures("export declare const f: { (a: A): B; <T>(a: A, t: T): B }"), Some(vec!["(a: A): B".to_string(), "<T>(a: A, t: T): B".to_string()]));
+        assert_eq!(const_call_signatures("const f: <T = never>(a: T) => T"), Some(vec!["<T = never>(a: T) => T".to_string()]));
+        // an object with a property, a construct signature, or a parenthesized type isn't a set of call signatures
+        assert_eq!(const_call_signatures("const f: { (a: A): B; name: string }"), None);
+        assert_eq!(const_call_signatures("const f: { new (a: A): B }"), None);
+        assert_eq!(const_call_signatures("const f: (A | B)[]"), None);
+        assert_eq!(const_call_signatures("function f(a: A): B"), None);
+    }
+
     /// an export moved into a sibling package the package now re-exports (`export * from '@scope/core'`) is still
     /// exported; one the sibling doesn't export is removed
     #[test]
@@ -3168,7 +3361,7 @@ mod tests {
         assert_eq!((flush.verdict.as_str(), flush.reason.as_deref()), (INTERNAL, Some("internal API: export removed")));
         assert!(breaking(&d).is_empty(), "{d:#?}");
         assert!(d.iter().filter(|c| c.name.starts_with("StrategyContext.")).all(|c| c.verdict == REVIEW && c.reason.as_deref().unwrap().contains("no longer declared as an interface")), "{d:#?}");
-        let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items };
+        let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items, ..Default::default() };
         let pkg = |entries: Vec<EntryApi>| PackageApi { id: "x".into(), main_file: "index.ts".into(), entries, ..Default::default() };
         let gone = api(&[("index.ts", "export const a = 1;\n")]);
         let d = package_diff(&pkg(vec![entry("./utilities/internal", gone.clone()), entry("./internal", gone.clone())]), &pkg(vec![entry("./utilities/internal", vec![])]));
@@ -3543,7 +3736,7 @@ mod tests {
     fn an_inferred_const_merged_with_an_interface_in_a_subpath_is_probed() {
         let entry = |src: &str| {
             let items = api(&[("index.ts", src)]);
-            PackageApi { id: "x".into(), entries: vec![EntryApi { subpath: "./sub".into(), main_file: "sub.ts".into(), items }], ..Default::default() }
+            PackageApi { id: "x".into(), entries: vec![EntryApi { subpath: "./sub".into(), main_file: "sub.ts".into(), items, ..Default::default() }], ..Default::default() }
         };
         // (the interface's own line changed: a change named `./sub:X`)
         let before = entry("function makeX() { return { a: 1 }; }\nexport interface A { run(): void }\nexport interface B { run(): void }\nexport interface X extends A {}\nexport const X = makeX();\n");
@@ -4062,6 +4255,10 @@ pub fn required_params(sig: &str) -> Option<usize> {
 /// parameter isn't an argument. None when nothing it had changed, or for an overloaded or unreadable signature.
 pub fn args_breaking_from(before: &str, after: &str) -> Option<usize> {
     if before.trim().contains('\n') || after.trim().contains('\n') {
+        return None;
+    }
+    // (a const typed by its overloads: none of them alone says which calls break)
+    if [before, after].iter().any(|s| const_call_signatures(s).is_some_and(|sigs| sigs.len() > 1)) {
         return None;
     }
     let (og, op, _) = callable(before)?;
@@ -5084,11 +5281,88 @@ fn call_shapes_accepted(old: &str, new: &[String]) -> Option<bool> {
     if unsure { None } else { Some(true) }
 }
 
+/// A const's call signatures, when its declared type is a function type (`const f: (a: A) => R`) or a type literal
+/// of call signatures only - overloads, as Effect's `dual` APIs declare them (`const f: { (b: B): (self: A) => R;
+/// (self: A, b: B): R }`): each one as `callable` reads it. None for any other const.
+pub fn const_call_signatures(summary: &str) -> Option<Vec<String>> {
+    let s = one_line(summary);
+    let mut rest = s.as_str();
+    for m in ["export ", "declare "] {
+        rest = rest.strip_prefix(m).unwrap_or(rest);
+    }
+    let rest = ["const ", "let ", "var "].iter().find_map(|k| rest.strip_prefix(k))?;
+    let name_end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))?;
+    let ty = rest[name_end..].trim_start().strip_prefix(':')?.trim().trim_end_matches(';').trim();
+    if ty.starts_with('{') {
+        let end = closing(ty, 0)?;
+        // (an initializer after the type isn't part of it)
+        let after = ty[end + 1..].trim();
+        if !(after.is_empty() || after.starts_with('=') && !after.starts_with("=>")) {
+            return None;
+        }
+        let sigs: Vec<String> = split_top(&ty[1..end], ';').into_iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+        // (call signatures only: a property, a `new (…)`, an index signature make it an object, not a function)
+        return (!sigs.is_empty() && sigs.iter().all(|m| (m.starts_with('(') || m.starts_with('<')) && callable(m).is_some())).then_some(sigs);
+    }
+    // a function type: its parameter list followed by `=>` (not a parenthesized type: `(A | B)[]`)
+    let open = if ty.starts_with('<') { closing(ty, 0).map(|g| g + 1)? } else { 0 };
+    if !ty[open..].starts_with('(') {
+        return None;
+    }
+    let close = closing(ty, open)?;
+    ty[close + 1..].trim_start().starts_with("=>").then(|| vec![ty.to_string()])
+}
+
+/// The verdict on a callable whose overloads changed (`old` and `new`, each a signature as `callable` reads it, one
+/// side at least with several): breaking only when some old signature's calls match no new one - an overload added
+/// or the overloads reordered (a dual API's data-first and data-last forms) aren't. A pair whose types differ is left
+/// to TypeScript (review), which compares each old signature with every new one.
+fn overload_set_verdict(old: &[String], new: &[String]) -> (&'static str, String) {
+    let norm = |s: &String| one_line(s).replace(' ', "");
+    let (mut o, mut n): (Vec<String>, Vec<String>) = (old.iter().map(norm).collect(), new.iter().map(norm).collect());
+    o.sort();
+    n.sort();
+    if o == n {
+        return (COMPATIBLE, "the same overloads, in another order".into());
+    }
+    let mut unsure = false;
+    for sig in old {
+        match call_shapes_accepted(sig, new) {
+            Some(true) => {}
+            Some(false) => {
+                let shown = one_line(sig);
+                let shown = if shown.chars().count() > 60 { format!("{}…", shown.chars().take(59).collect::<String>()) } else { shown };
+                return (BREAKING, format!("overload removed: calls matching `{shown}` match no remaining overload"));
+            }
+            None => unsure = true,
+        }
+    }
+    let overloads = if new.len() > 1 { format!("by its {} overloads", new.len()) } else { "by the new signature".into() };
+    // (every old call still accepted, and the signatures differ: calls the old ones didn't take are new)
+    match () {
+        _ if unsure => (REVIEW, "overloads changed: each old signature's calls are for TypeScript to match against the new ones".into()),
+        _ if new.len() > old.len() => (FEATURE, format!("overload added: every call it took is still accepted ({overloads})")),
+        _ => (FEATURE, format!("every call it took is still accepted ({overloads})")),
+    }
+}
+
 /// A signature split into overloads, or overloads merged: a breaking change, or an overload removed, whose every
 /// old call is still accepted by the new overloads is compatible; an overload removed whose argument count no
 /// overload takes any more breaks those calls.
 fn settle_call_shapes(out: &mut [ApiChange], new: &[ApiItem]) {
     for c in out.iter_mut() {
+        // a const typed by its overloads (a dual API): compared as a set, not first signature against first
+        if c.kind == "variable" && c.change == "changed" {
+            let sigs = |s: &Option<String>| s.as_deref().and_then(const_call_signatures);
+            if let (Some(b), Some(a)) = (sigs(&c.before), sigs(&c.after)) {
+                if b.len() > 1 || a.len() > 1 {
+                    let (v, r) = overload_set_verdict(&b, &a);
+                    c.verdict = v.into();
+                    c.reason = Some(r);
+                }
+            }
+            continue;
+        }
         let removed_overload = c.change == "removed" && c.kind == "overload";
         let broken_call = c.change == "changed" && c.verdict == BREAKING && matches!(c.kind.as_str(), "overload" | "function" | "method" | "constructor");
         if !removed_overload && !broken_call {
@@ -6104,8 +6378,11 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
         }
         c
     };
+    // (a subpath served as another's alias through a wildcard is that entry: compared with it, never added or removed
+    // while it's served)
+    let served = |entries: &[EntryApi], sub: &str| entries.iter().any(|e| e.subpath == sub || e.aliases.iter().any(|a| a == sub));
     for n in &now.entries {
-        match before.entries.iter().find(|b| b.subpath == n.subpath) {
+        match before.entries.iter().find(|b| b.subpath == n.subpath).or_else(|| before.entries.iter().find(|b| b.aliases.contains(&n.subpath))) {
             Some(b) => {
                 let mut changes = diff(&b.items, &n.items);
                 let taken: HashSet<String> = changes.iter().map(|c| c.name.clone()).collect();
@@ -6116,7 +6393,7 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
             None => out.push(mark(entry(&n.subpath, "added"), &n.subpath)),
         }
     }
-    for b in before.entries.iter().filter(|b| !now.entries.iter().any(|n| n.subpath == b.subpath)) {
+    for b in before.entries.iter().filter(|b| !served(&now.entries, &b.subpath)) {
         out.push(mark(entry(&b.subpath, "removed"), &b.subpath));
     }
     // a private package (never published): its API has no consumers outside the repository - its changes are

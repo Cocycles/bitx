@@ -308,11 +308,7 @@ pub fn remote(args: Vec<OsString>) -> Result<()> {
         Err(e) => bail!("{e}"),
     };
     let path = if a.global {
-        let p = bit_core::file_remote::global_remotes_path();
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        p
+        bit_core::file_remote::global_remotes_path()
     } else {
         Workspace::find(&std::env::current_dir()?)?.scope_path.join("scope.json")
     };
@@ -327,8 +323,8 @@ pub fn remote(args: Vec<OsString>) -> Result<()> {
                 v = Value::Object(Default::default());
             }
             f(v.as_object_mut().expect("object"));
-            std::fs::write(p, bit_core::json::stringify_indent(&v, 2)?)?;
-            Ok(())
+            // (beside the config that holds the token, and a URL can carry credentials: owner-only)
+            bit_core::platform::write_private(p, bit_core::json::stringify_indent(&v, 2)?.as_bytes())
         } else {
             bit_core::file_remote::edit_scope_remotes(p, |m| f(m))
         }

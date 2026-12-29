@@ -10,6 +10,10 @@ const path = require('path');
 const fs = require('fs');
 const readline = require('readline');
 
+// (deps_cache_guard.js is appended: an env's compiler or linter writing over a file in a sandbox that runs as root but
+// may not chown)
+tolerateChownRefusal();
+
 // Every compiler package (`@teambit/compilation.babel-compiler`, `@teambit/mdx.compilers.mdx-compiler`,
 // `@teambit/typescript.typescript-compiler`) exports its build task from its index, and the task's base
 // (`@teambit/compilation.compiler-task`) requires Bit's core `@teambit/compiler` when it loads - only for the aspect id
@@ -462,7 +466,7 @@ async function buildLints(job) {
  * pipeline can't be read here (a core env's is Bit's own).
  */
 async function buildTasks(job) {
-  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null });
+  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null, description: (t && typeof t.description === 'string' && t.description) || null });
   const noop = new Proxy(function () {}, { get: () => noop, apply: () => noop });
   const context = new Proxy({ envId: job.envId, createLogger: () => logger, getAspect: () => noop }, { get: (t, k) => (k in t ? t[k] : noop) });
   const resolve = (t) => (typeof t.handler === 'function' ? t.handler(context) : t);

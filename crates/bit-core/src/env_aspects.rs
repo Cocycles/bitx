@@ -37,6 +37,13 @@ pub fn for_new_component(
     if let Some(readme) = readme_defaults(bare, main_file) {
         return readme;
     }
+    // bitx's core envs: from their descriptor, with the schema aspect's data legacy records whatever the env (no pkg
+    // props: no JavaScript package, as before they had descriptors)
+    if let Some(d) = crate::core_envs::descriptor_of(bare) {
+        let mut data = core_env_data(d);
+        insert_in_order(&mut data, SCHEMA_ASPECT, schema_data(root));
+        return data;
+    }
     let (same, other) = from_sibling(repo, components, own, env, bare);
     // a workspace env's code can change without a new version (and a new env has none), so a sibling's data on the
     // same version may be another build's: the env's answer for its current build comes first, as legacy loads the env
@@ -381,6 +388,26 @@ fn env_unreachable(env: &str) -> Vec<(&'static str, Value)> {
     patterns.insert(COMPOSITIONS_ASPECT.into(), json!(COMPOSITION_PATTERNS));
     patterns.insert(DOCS_ASPECT.into(), json!(DOCS_PATTERNS));
     vec![(DEV_FILES_ASPECT, json!({ "devPatterns": Value::Object(patterns) })), (COMPOSITIONS_ASPECT, json!({})), (DOCS_ASPECT, json!({}))]
+}
+
+/// What a component on one of bitx's core envs records about its env, from the env's descriptor: the env itself
+/// ([`core_envs_aspect_data`]), its test files as the tester's dev patterns, its fixtures and config as the env's own,
+/// its docs page; no compositions (they're JavaScript previews).
+pub fn core_env_data(d: &bitx_env::Descriptor) -> Vec<(&'static str, Value)> {
+    let mut patterns = Map::new();
+    patterns.insert("config".into(), json!([]));
+    patterns.insert("teambit.defender/tester".into(), json!(d.test_patterns));
+    patterns.insert(COMPOSITIONS_ASPECT.into(), json!([]));
+    patterns.insert(DOCS_ASPECT.into(), json!(d.docs));
+    patterns.insert(d.id.into(), json!(d.dev_patterns));
+    vec![(ENVS_ASPECT, core_envs_aspect_data(d)), (DEV_FILES_ASPECT, json!({ "devPatterns": Value::Object(patterns) })), (COMPOSITIONS_ASPECT, json!({})), (DOCS_ASPECT, json!({}))]
+}
+
+/// The envs aspect's data for a component on a core env, as legacy records an env's descriptor (environments.main
+/// getEnvDescriptorFromEnvDef: `{ type, id, name, icon, description }`, the id without a version): what Bit Cloud's
+/// env badge, its component cards and its env filter show.
+pub fn core_envs_aspect_data(d: &bitx_env::Descriptor) -> Value {
+    json!({ "type": d.kind, "id": d.id, "name": d.name, "icon": d.icon, "description": d.description })
 }
 
 /// The tester's default spec patterns (tester.main.runtime defaultConfig).
@@ -2084,6 +2111,24 @@ mod cache_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a component on a core env records the env's badge as legacy records an env's descriptor: type, id (no
+    /// version), name, icon and description - for each language
+    #[test]
+    fn core_env_data_records_each_languages_badge() {
+        for (lang, kind, name, icon) in [("python", "python", "Python", "python.svg"), ("java", "java", "Java", "java.svg"), ("rust", "rust", "Rust", "rust-lang.svg")] {
+            let d = crate::core_envs::descriptor_of(&format!("cocycles.envs/{lang}@1.0.0")).unwrap();
+            let data = core_env_data(d);
+            let envs = &data.iter().find(|(n, _)| *n == ENVS_ASPECT).unwrap().1;
+            let keys: Vec<&str> = envs.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(keys, ["type", "id", "name", "icon", "description"], "{lang}");
+            assert_eq!(envs["type"], kind);
+            assert_eq!(envs["id"], format!("cocycles.envs/{lang}"));
+            assert_eq!(envs["name"], name);
+            assert_eq!(envs["icon"], format!("https://static.bit.dev/extensions-icons/{icon}"));
+            assert!(envs["description"].as_str().is_some_and(|s| !s.is_empty()), "{lang}");
+        }
+    }
 
     /// the env's own group of env.jsonc patterns is keyed by the env as loaded (its id with its version): a new group
     /// takes that key, and a group the parent keyed by another version of the env (or none) is rekeyed

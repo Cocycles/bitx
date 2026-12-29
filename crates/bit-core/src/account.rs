@@ -28,6 +28,18 @@ pub fn whoami() -> Result<Option<String>> {
     Ok(me.or_else(|| cfg.get(NAME_KEY)))
 }
 
+/// The logged-in user as bit.cloud shows them (username, display name, picture), for the workspace UI; with no
+/// answer from bit.cloud, the username saved at login alone. None without a token. Never includes the token.
+pub fn me() -> Option<serde_json::Value> {
+    let cfg = GlobalConfig::load();
+    cfg.token()?;
+    let me = crate::impact::symphony("query GET_ME { me { username displayName image } }", json!({}))
+        .ok()
+        .map(|d| d["me"].clone())
+        .filter(|m| m["username"].is_string());
+    me.or_else(|| cfg.get(NAME_KEY).map(|u| json!({ "username": u, "displayName": null, "image": null })))
+}
+
 /// Removes the token from wherever it is (the OS store and the config file; the legacy CLI's login, read as a fallback,
 /// is ignored from then on), this machine's signing key, and the
 /// saved username.
@@ -160,6 +172,29 @@ impl PendingLogin {
     }
 }
 
+/// A file's permission bits (unix), None when it doesn't exist.
+fn existing_mode(path: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The mode ~/.npmrc is left at once it holds our token: a new one 0600 (as npm writes it); an existing one keeps
+/// its own unless its group or others can read it - then 0600.
+fn npmrc_mode(existing: Option<u32>) -> u32 {
+    match existing {
+        Some(m) if m & 0o044 == 0 => m,
+        _ => 0o600,
+    }
+}
+
 /// ~/.npmrc for bit.cloud's registry (legacy updateNpmConfig): the preset orgs', the user's organizations' and the
 /// user's own scope resolve from it, with the token. Other lines stay.
 fn update_npmrc(token: &str, username: Option<&str>) -> Result<Vec<String>> {
@@ -182,7 +217,7 @@ fn update_npmrc(token: &str, username: Option<&str>) -> Result<Vec<String>> {
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> = existing.lines().filter(|l| !entries.iter().any(|(k, _)| l.split_once('=').is_some_and(|(lk, _)| lk.trim() == k))).map(String::from).collect();
     lines.extend(entries.iter().map(|(k, v)| format!("{k}={v}")));
-    std::fs::write(&path, lines.join("\n") + "\n")?;
+    crate::platform::write_secret_file(&path, (lines.join("\n") + "\n").as_bytes(), npmrc_mode(existing_mode(&path)))?;
     // what was written, the token masked
     Ok(entries.iter().map(|(k, v)| if k.ends_with("_authToken") { format!("{k}=***") } else { format!("{k}={v}") }).collect())
 }
@@ -391,5 +426,16 @@ mod tests {
         assert_eq!(super::urlencode("home & away #1"), "home%20%26%20away%20%231");
         assert_eq!(super::urldecode("home%20%26%20away%20%231"), "home & away #1");
         assert_eq!(super::urldecode("a+b%2"), "a b%2");
+    }
+
+    /// ~/.npmrc holding the token: a new one 0600, an owner-only one keeps its mode, a readable one becomes 0600
+    #[test]
+    fn npmrc_mode() {
+        assert_eq!(super::npmrc_mode(None), 0o600);
+        assert_eq!(super::npmrc_mode(Some(0o600)), 0o600);
+        assert_eq!(super::npmrc_mode(Some(0o400)), 0o400);
+        assert_eq!(super::npmrc_mode(Some(0o644)), 0o600);
+        assert_eq!(super::npmrc_mode(Some(0o640)), 0o600);
+        assert_eq!(super::npmrc_mode(Some(0o604)), 0o600);
     }
 }

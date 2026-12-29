@@ -432,6 +432,9 @@ enum Cmd {
         /// don't compile changed components first
         #[arg(long)]
         skip_compilation: bool,
+        /// bitx's new workspace UI (preview)
+        #[arg(long)]
+        next: bool,
         // legacy bit start's options, accepted for scripts that pass them (the prebuilt UI needs none)
         #[arg(short, long, hide = true)]
         dev: bool,
@@ -456,7 +459,10 @@ enum Cmd {
     },
     /// The bit.cloud user this machine is logged in as
     Whoami,
-    /// Log in to bit.cloud (in the browser; the token is saved to Bit's global config)
+    /// Log in to bit.cloud in the browser
+    ///
+    /// The token is saved to bitx's global config, readable by you alone, or to the OS credential store with
+    /// BITX_KEYCHAIN=1. Bit's runtime gets it from bitx: one login is enough.
     Login {
         /// the local port bit.cloud redirects back to (default 8888, or the next free one)
         #[arg(short, long)]
@@ -474,7 +480,9 @@ enum Cmd {
         #[arg(long)]
         refresh_token: bool,
     },
-    /// Log out of bit.cloud (the token is removed from Bit's global config)
+    /// Log out of bit.cloud
+    ///
+    /// The token is removed from bitx's global config and the OS credential store.
     Logout,
     /// Print bitx's version (--verbose: how it was installed and how to upgrade it)
     Version {
@@ -502,7 +510,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Bit's global config (shared with the classic bit CLI): list, get, set, del
+    /// bitx's global config: list, get, set, del
+    ///
+    /// The classic bit CLI's config is imported once, then left alone.
     Config {
         #[command(subcommand)]
         action: Option<ConfigCmd>,
@@ -1043,6 +1053,14 @@ enum Cmd {
         /// its tarball from the registry
         #[arg(long, value_name = "NAME")]
         package: Vec<String>,
+        /// exit 1 on: breaking, review (plus unchecked consumers), or never (the default)
+        ///
+        /// breaking: a breaking API change or a consumer that breaks. review: those, a change or consumer to
+        /// review, or a consumer TypeScript checked none of (not-checked) or couldn't read (unknown). An API that
+        /// couldn't be worked out fails either. The report is the same; a final line says what failed (on stderr
+        /// after --json or --markdown).
+        #[arg(long, default_value = "never", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
+        fail_on: crate::ci_cmds::FailOn,
     },
     /// Lint components with their env's linter (ESLint and its config)
     ///
@@ -3651,7 +3669,7 @@ impl Cli {
             Cmd::Reset { never_exported: true, force, .. } => crate::remote_cmds::reset_never_exported(force),
             Cmd::Reset { ids, soft: true, .. } => {
                 let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                let dropped = bit_core::reset::reset_soft(&ws, &ids)?;
+                let (dropped, manifests) = bit_core::reset::reset_soft(&ws, &ids)?;
                 let st = crate::pretty::Style::detect();
                 if dropped.is_empty() {
                     println!(" {} no soft-tags to reset", st.dim("·"));
@@ -3660,6 +3678,7 @@ impl Cli {
                     for id in &dropped {
                         println!("   {} {id}", st.dim("·"));
                     }
+                    crate::remote_cmds::print_reset_files(&st, &manifests);
                 }
                 Ok(())
             }
@@ -3684,9 +3703,9 @@ impl Cli {
             Cmd::RefreshHeads => crate::remote_cmds::refresh_heads(),
             Cmd::Add { paths, id, main, namespace, scope, env, json, root } => crate::workspace_cmds::add(paths, id, main, namespace, scope, env, json, root),
             Cmd::Move { from, to } => crate::workspace_cmds::move_component(&from, &to),
-            Cmd::Start { port, no_browser, skip_compilation, .. } => {
+            Cmd::Start { port, no_browser, skip_compilation, next, .. } => {
                 crate::remote_cmds::fetch_pending_objects();
-                crate::workspace_cmds::start_native(port, no_browser, skip_compilation)
+                crate::workspace_cmds::start_native(port, no_browser, skip_compilation, next)
             }
             Cmd::Whoami => crate::account_cmds::whoami(),
             Cmd::Login { port, no_browser, skip_config_update, machine_name, refresh_token } => {
@@ -3719,11 +3738,11 @@ impl Cli {
                 crate::remote_cmds::fetch_pending_objects();
                 crate::component_cmds::api(pattern.as_deref(), unmodified, full, diff, syntax, base.as_deref(), json)
             }
-            Cmd::Impact { pattern, offline, details, json, markdown, base, repo, package } => {
+            Cmd::Impact { pattern, offline, details, json, markdown, base, repo, package, fail_on } => {
                 if !offline {
                     crate::remote_cmds::fetch_pending_objects();
                 }
-                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, markdown, base.as_deref(), &repo, &package)
+                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, markdown, base.as_deref(), &repo, &package, fail_on)
             }
             Cmd::Lint { pattern, changed, fix, fix_type, json } => warn_dangling_global_bit_links().and_then(|_| crate::component_cmds::defender(true, pattern.as_deref(), changed, fix, fix_type.as_deref(), false, json)),
             Cmd::Format { pattern, changed, check, json } => crate::component_cmds::defender(false, pattern.as_deref(), changed, false, None, check, json),
@@ -4328,7 +4347,8 @@ pub enum CiCmd {
         #[arg(long)]
         simulate: bool,
         /// the API change that fails the pull request's check run: breaking (the default), review (a type
-        /// change TypeScript couldn't judge too), or never; the run itself doesn't fail on it
+        /// change TypeScript couldn't judge, or an --impact-repo consumer to review or not checked, too), or never;
+        /// a consumer that breaks is breaking; the run itself doesn't fail on it
         #[arg(long, default_value = "breaking", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
         fail_on: crate::ci_cmds::FailOn,
         /// a repository that uses the workspace's packages (a path or a git URL; repeatable): the pull request's
@@ -4394,7 +4414,8 @@ pub enum CiCmd {
         #[arg(long)]
         simulate: bool,
         /// the API change that fails the pull request's check run: breaking (the default), review (a type
-        /// change TypeScript couldn't judge too), or never; the run itself doesn't fail on it
+        /// change TypeScript couldn't judge, or an --impact-repo consumer to review or not checked, too), or never;
+        /// a consumer that breaks is breaking; the run itself doesn't fail on it
         #[arg(long, default_value = "breaking", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
         fail_on: crate::ci_cmds::FailOn,
         /// a repository that uses the workspace's packages (a path or a git URL; repeatable): the pull request's
