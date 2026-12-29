@@ -12,6 +12,14 @@ pub struct Descriptor {
     pub version: &'static str,
     /// `Python`: the language in reports
     pub language: &'static str,
+    /// `python`: the env's type, as Bit's envs aspect records it on a component (legacy's descriptor `type`)
+    pub kind: &'static str,
+    /// `Python`: the env's name on its badge in Bit Cloud and the workspace UI
+    pub name: &'static str,
+    /// the env's icon: its language's icon among Bit's extension icons (`https://static.bit.dev/extensions-icons/<language>.svg`)
+    pub icon: &'static str,
+    /// one line on what the env builds and with which tools, beside its name
+    pub description: &'static str,
     /// the files that declare a component (`pyproject.toml`), first the one a new component gets
     pub manifests: &'static [&'static str],
     /// the tool each service runs
