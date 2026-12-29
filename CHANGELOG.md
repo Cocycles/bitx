@@ -37,6 +37,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Compositions a composition file re-exports (`export { Basic } from './basic'`, `export { Local as Renamed }`,
+  `export * as ns from './x'`) are recorded in the tagged or snapped version, under that file, as Bit records them
+  (#240); so are `export default function X` and `export abstract class X`. `export const enum` is no longer taken
+  for a composition named `enum`.
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,
