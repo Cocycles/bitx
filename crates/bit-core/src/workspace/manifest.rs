@@ -1912,6 +1912,11 @@ pub fn current_lane(scope_path: &Path) -> Option<String> {
     Some(format!("{}/{}", id["scope"].as_str()?, id["name"].as_str()?))
 }
 
+/// Where a manifest-mode workspace keeps its local state (the current lane) in its scope.
+pub fn state_path(scope_path: &Path) -> PathBuf {
+    scope_path.join(STATE)
+}
+
 fn read_state(scope_path: &Path) -> Result<Value> {
     Ok(crate::repo::read_json_opt(&scope_path.join(STATE))?.unwrap_or(Value::Null))
 }
