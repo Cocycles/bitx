@@ -339,12 +339,12 @@ fn identity(lines: &[&str], k: usize) -> Place {
     let key = if t.starts_with('<') { t[1..].split(['>', ' ']).next().unwrap_or("") } else { t.split([':', '=']).next().unwrap_or("") };
     let generic = key.trim().trim_matches(|c| c == '"' || c == '\'' || c == '{').eq_ignore_ascii_case("version");
     let prev = if generic { lines[..k].iter().rev().map(|l| norm(l)).find(|l| !l.is_empty()).unwrap_or("").to_string() } else { String::new() };
-    // the block's `source = …` (a TOML block: from its `[header]` to the next one or a blank line)
+    // the block's `source = …` and `name = …` (a TOML block: from its `[header]` to the next one, blank lines in it)
     let toml_key = |l: &str| l.split_once('=').map(|(key, _)| key.trim().to_string());
     let mut source = String::new();
     let mut owner = String::new();
     if generic && t.contains('=') {
-        let block = lines[..k].iter().rev().map(|l| norm(l)).take_while(|l| !l.is_empty() && !l.starts_with('[')).chain(lines[k + 1..].iter().map(|l| norm(l)).take_while(|l| !l.is_empty() && !l.starts_with('[')));
+        let block = lines[..k].iter().rev().map(|l| norm(l)).take_while(|l| !l.starts_with('[')).chain(lines[k + 1..].iter().map(|l| norm(l)).take_while(|l| !l.starts_with('[')));
         for l in block {
             match toml_key(l).as_deref() {
                 Some("source") => source = l.to_string(),
@@ -378,34 +378,62 @@ fn identity(lines: &[&str], k: usize) -> Place {
     Place { section, prev, source, owner }
 }
 
-/// The `<artifactId>` line of the element a pom's line `k` is directly in (nested elements skipped), above it or
-/// below it; empty for none.
+/// The `<artifactId>` of the element a pom's version line `k` is directly in (nested elements skipped), before its
+/// `<version>` or after it, read tag by tag (a compact pom: `<dependency><artifactId>x</artifactId>` on one line);
+/// empty for none.
 fn xml_owner(lines: &[&str], k: usize) -> String {
-    let opens = |l: &str| l.starts_with('<') && !l.starts_with("</") && !l.starts_with("<?") && !l.starts_with("<!") && !l.contains("</") && !l.ends_with("/>");
+    let line = lines[k];
+    let at = line.find("<version").unwrap_or(0);
+    let past = line[at..].find("</version>").map(|e| at + e + "</version>".len()).unwrap_or(line.len());
+    // a line's tags: where each ends, its name, and whether it opens (Some(true)), closes (Some(false)) or neither
+    let tags = |l: &str| -> Vec<(usize, String, Option<bool>)> {
+        let mut out = Vec::new();
+        let mut rest = 0;
+        while let Some(o) = l[rest..].find('<') {
+            let st = rest + o;
+            let Some(e) = l[st..].find('>') else { break };
+            let en = st + e + 1;
+            let tag = &l[st..en];
+            let kind = if tag.starts_with("<?") || tag.starts_with("<!") || tag.ends_with("/>") {
+                None
+            } else {
+                Some(!tag.starts_with("</"))
+            };
+            let name = tag.trim_start_matches(['<', '/']).split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("").to_string();
+            out.push((en, name, kind));
+            rest = en;
+        }
+        out
+    };
+    let value = |l: &str, en: usize| l[en..].split('<').next().unwrap_or("").trim().to_string();
     let mut depth = 0usize;
-    for l in lines[..k].iter().rev().map(|l| norm(l)) {
-        if l.starts_with("</") {
-            depth += 1;
-        } else if opens(l) {
-            if depth == 0 {
-                break;
+    let before = std::iter::once(&line[..at]).chain(lines[..k].iter().rev().copied());
+    for l in before {
+        for (en, name, kind) in tags(l).into_iter().rev() {
+            match kind {
+                Some(false) => depth += 1,
+                Some(true) if depth == 0 => return String::new(),
+                Some(true) => {
+                    depth -= 1;
+                    if depth == 0 && name == "artifactId" {
+                        return value(l, en);
+                    }
+                }
+                None => {}
             }
-            depth -= 1;
-        } else if depth == 0 && l.starts_with("<artifactId>") {
-            return l.to_string();
         }
     }
     let mut depth = 0usize;
-    for l in lines[k + 1..].iter().map(|l| norm(l)) {
-        if opens(l) {
-            depth += 1;
-        } else if l.starts_with("</") {
-            if depth == 0 {
-                break;
+    let after = std::iter::once(&line[past..]).chain(lines[k + 1..].iter().copied());
+    for l in after {
+        for (en, name, kind) in tags(l) {
+            match kind {
+                Some(true) if depth == 0 && name == "artifactId" => return value(l, en),
+                Some(true) => depth += 1,
+                Some(false) if depth == 0 => return String::new(),
+                Some(false) => depth -= 1,
+                None => {}
             }
-            depth -= 1;
-        } else if depth == 0 && l.starts_with("<artifactId>") {
-            return l.to_string();
         }
     }
     String::new()
@@ -563,6 +591,53 @@ mod tests {
         let now = pom("<dependency>\n<artifactId>money</artifactId>\n<scope>test</scope>\n<version>0.3.2</version>\n</dependency>\n");
         let (t, kept) = undo_lines(&before, &after, &now, None);
         assert_eq!(t, now.replace("0.3.2", "0.3.1"));
+        assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    #[test]
+    fn another_artifacts_version_line_in_a_compact_pom_is_left_alone() {
+        let pom = |deps: &str| format!("<project>\n<dependencies>\n{deps}</dependencies>\n</project>\n");
+        let dep = |a: &str, v: &str| format!("<dependency><artifactId>{a}</artifactId>\n<version>{v}</version>\n</dependency>\n");
+        let (before, after) = (pom(&dep("money", "0.3.1")), pom(&dep("money", "0.3.2")));
+        let now = pom(&format!("{}{}", dep("money", "0.4.0"), dep("guava", "0.3.2")));
+        let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, now);
+        assert_eq!(kept, vec!["<version>0.3.2</version>".to_string()]);
+        // the version and its element's end on one line
+        let dep = |a: &str, v: &str| format!("<dependency><artifactId>{a}</artifactId>\n<version>{v}</version></dependency>\n");
+        let (before, after) = (pom(&dep("money", "0.3.1")), pom(&dep("money", "0.3.2")));
+        let now = pom(&format!("{}{}", dep("money", "0.4.0"), dep("guava", "0.3.2")));
+        let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, now);
+        assert_eq!(kept, vec!["<version>0.3.2</version></dependency>".to_string()]);
+        // a dependency on one line: its artifact is in the line itself
+        let dep = |a: &str, v: &str| format!("<dependency><artifactId>{a}</artifactId><version>{v}</version></dependency>\n");
+        let (before, after) = (pom(&dep("money", "0.3.1")), pom(&dep("money", "0.3.2")));
+        let now = pom(&format!("{}{}", dep("money", "0.4.0"), dep("guava", "0.3.2")));
+        let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, now);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        // still as the tag left it, with a dependency added since: back
+        let now = pom(&format!("{}{}", dep("money", "0.3.2"), dep("guava", "0.3.2")));
+        let (t, _) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, pom(&format!("{}{}", dep("money", "0.3.1"), dep("guava", "0.3.2"))));
+    }
+
+    #[test]
+    fn a_blank_line_between_a_packages_name_and_version_keeps_its_owner() {
+        let before = "[package]\nname = \"x\"\n\nversion = \"0.3.1\"\nedition = \"2021\"\n";
+        let after = before.replace("0.3.1", "0.3.2");
+        // the blank line gone since
+        let now = after.replace("\n\nversion", "\nversion");
+        let (t, kept) = undo_lines(before, &after, &now, None);
+        assert_eq!(t, now.replace("0.3.2", "0.3.1"));
+        assert!(kept.is_empty(), "{kept:?}");
+        let before = "[project]\nname = \"acme\"\n\nversion = \"1.2.0\"\n";
+        let after = before.replace("1.2.0", "1.2.1");
+        // a key in place of the blank line since
+        let now = after.replace("\n\nversion", "\nreadme = \"README.md\"\nversion");
+        let (t, kept) = undo_lines(before, &after, &now, None);
+        assert_eq!(t, now.replace("1.2.1", "1.2.0"));
         assert!(kept.is_empty(), "{kept:?}");
     }
 
