@@ -120,14 +120,18 @@ fn package_root_nested(root: &Path) -> Option<Vec<String>> {
     Some(manifest_components_dirs(root, &lock))
 }
 
-/// In manifest mode (no .bitmap), when bit.lock tracks the workspace-root component at "." (a Java build's root):
-/// the other components' directories, as for a package root - it owns what none of them does.
+/// In manifest mode (no .bitmap), the workspace-root component at "." (a Java build's root) when bit.lock doesn't
+/// track it as a package root: the other components' directories, as for a package root - it owns what none of them
+/// does. Before bit.lock tracks it too (its first tag writes bit.lock after its files are read): the components the
+/// manifests declare - else a parent pom's first version would record its modules' files as its own.
 fn manifest_root_nested(root: &Path) -> Option<Vec<String>> {
     if root.join(".bitmap").is_file() {
         return None;
     }
-    let lock = crate::workspace::manifest::read_lock(root).ok()?;
-    lock.get(WORKSPACE_ROOT_DIR).filter(|e| e["packageRoot"] != true)?;
+    let lock = crate::workspace::manifest::read_lock(root).unwrap_or_default();
+    if lock.get(WORKSPACE_ROOT_DIR).is_some_and(|e| e["packageRoot"] == true) {
+        return None;
+    }
     Some(manifest_components_dirs(root, &lock))
 }
 

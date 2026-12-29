@@ -57,6 +57,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A Maven parent pom imported with its modules builds: the modules go under the parent component's folder, where
+  they were under it in their repository, so their `../pom.xml` is the parent component's own pom. They were placed
+  beside it with a copy of the parent from their graphs, which a build at the components' versions didn't rewrite:
+  Maven failed on a non-resolvable parent POM at the parent component's version. A module imported without its parent
+  brings it along the same way.
+- The first tag of a manifest-mode workspace's root component (a Maven parent pom, a Gradle root project) records
+  only its own files. It recorded its modules' and projects' files too, before bit.lock listed them.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.

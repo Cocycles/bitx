@@ -123,12 +123,21 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     // Gradle projects: (folder here, folder in their build), and their builds' root files
     let mut gradle_projects: Vec<(String, String)> = Vec::new();
     let mut gradle_files: Vec<(String, String)> = Vec::new();
+    // Maven modules whose parent pom is a component here too: under its folder, as they were under it in their
+    // repository (their parent resolves to that component's pom, never to a copy of it from their graphs)
+    let under_parent = if opts.as_in_repository { Vec::new() } else { modules_under_parent_components(ws, results, &graphs, tracked_before, opts, &mut notes)? };
     for (r, graph) in results.iter().zip(&graphs) {
         let Some((_, g)) = graph else { continue };
         let Some((files, _)) = crate::java::graph_layout(g) else { continue };
         let original = g["root"].as_str().and_then(|root| g["packages"][root]["dir"].as_str()).unwrap_or_default().to_string();
         // (at the path it has in its own repository - a sign's layout, under the root build it recorded: as it is)
         if opts.as_in_repository {
+            continue;
+        }
+        if under_parent.contains(&r.id) {
+            if !java_modules.iter().any(|(d, _)| *d == r.root_dir) {
+                java_modules.push((r.root_dir.clone(), r.id.scope.clone()));
+            }
             continue;
         }
         if crate::java::is_gradle_layout(&files) && !gradle_projects.iter().any(|(d, _)| *d == r.root_dir) {
@@ -188,6 +197,68 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         }
     }
     Ok(notes)
+}
+
+/// The imported Maven modules whose parent pom is a component of this workspace (imported with them, or before):
+/// each one this import placed moved under that component's folder, where it was under its parent in its repository
+/// ([`crate::java::place_under_parent_component`]) - its pom as exported, its `../pom.xml` the parent component's own.
+/// Not one the workspace had already or the import was told where to write, nor into a folder another component or
+/// file holds. The modules so placed (those already there too).
+fn modules_under_parent_components(ws: &Workspace, results: &mut [Imported], graphs: &[Option<(Version, serde_json::Value)>], tracked_before: &BTreeSet<ComponentId>, opts: &ImportOptions, notes: &mut Vec<String>) -> Result<Vec<ComponentId>> {
+    let explicit = |id: &ComponentId| opts.path.is_some() || opts.path_per_id.contains_key(&ComponentId::new(&id.scope, &id.name).to_string());
+    let mut placed: Vec<ComponentId> = Vec::new();
+    for i in 0..results.len() {
+        if placed.contains(&results[i].id) {
+            continue;
+        }
+        let Some((_, g)) = graphs.get(i).and_then(|g| g.as_ref()) else { continue };
+        let Some((files, _)) = crate::java::graph_layout(g) else { continue };
+        if crate::java::is_gradle_layout(&files) {
+            continue;
+        }
+        let original = g["root"].as_str().and_then(|root| g["packages"][root]["dir"].as_str()).unwrap_or_default().to_string();
+        let mut bitmap = ws.bitmap()?;
+        let components: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+        let old = results[i].root_dir.clone();
+        let Some((parent, expected)) = crate::java::place_under_parent_component(&ws.root, &old, &original, &files, &components) else { continue };
+        if crate::core_envs::normalize(&old) == expected {
+            placed.push(results[i].id.clone());
+            continue;
+        }
+        let id = results[i].id.clone();
+        if tracked_before.contains(&id) || explicit(&id) {
+            continue;
+        }
+        // (never a folder holding other components, nor one another component - but its parent - or a file takes)
+        if bitmap.entries.iter().any(|e| e.root_dir().starts_with(&format!("{old}/"))) {
+            continue;
+        }
+        let clash = bitmap.entries.iter().filter(|e| e.root_dir() != old && e.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR).any(|e| {
+            let r = crate::core_envs::normalize(e.root_dir());
+            r == expected || r.starts_with(&format!("{expected}/")) || (r != parent && expected.starts_with(&format!("{r}/")) && r.starts_with(&format!("{parent}/")))
+        });
+        if clash || fs::symlink_metadata(ws.root.join(&expected)).is_ok() {
+            continue;
+        }
+        if let Some(d) = ws.root.join(&expected).parent() {
+            fs::create_dir_all(d)?;
+        }
+        fs::rename(ws.root.join(&old), ws.root.join(&expected))?;
+        // (the folder it leaves, when nothing else is in it)
+        if let Some(d) = ws.root.join(&old).parent().filter(|p| *p != ws.root) {
+            let _ = fs::remove_dir(d);
+        }
+        if let Some(e) = bitmap.entries.iter_mut().find(|e| e.id() == id) {
+            e.value["rootDir"] = serde_json::Value::String(expected.clone());
+        }
+        ws.write_bitmap(&bitmap)?;
+        notes.push(format!("placed {id} at {expected}, under its parent pom's component ({parent})"));
+        for r in results.iter_mut().filter(|r| r.id == id) {
+            r.root_dir = expected.clone();
+        }
+        placed.push(id);
+    }
+    Ok(placed)
 }
 
 /// The imported crates (`results` that are Cargo packages) made to build here with their own Cargo.toml as exported

@@ -175,8 +175,9 @@ fn maven_build() -> Helper {
     h
 }
 
-/// The modules as exported, in a fresh workspace: their poms unchanged (the parent pom written where their default
-/// `../pom.xml` has it), status clean, and Maven builds and tests them.
+/// The modules as exported, in a fresh workspace, their parent pom (a component: the root's) brought along: their poms
+/// unchanged, under the parent's folder where their default `../pom.xml` has it, status clean, and bitx and Maven
+/// build and test them.
 #[test]
 fn imported_maven_modules_keep_their_poms_and_build() {
     if !has("mvn") {
@@ -185,12 +186,15 @@ fn imported_maven_modules_keep_their_poms_and_build() {
     }
     let h = maven_build();
     let (b, out) = import_fresh(&h, &["acme-datatypes", "acme-module-parameter-names"]);
-    assert_eq!(b.read(&format!("{R}/acme-datatypes/pom.xml")), h.read("datatypes/pom.xml"), "{out}");
-    assert_eq!(b.read(&format!("{R}/acme-module-parameter-names/pom.xml")), h.read("parameter-names/pom.xml"), "{out}");
-    assert!(b.read(&format!("{R}/pom.xml")).contains("<artifactId>acme-modules-java8</artifactId>"), "the parent pom next to the modules:\n{out}");
+    let parent = format!("{R}/acme-modules-java8");
+    assert_eq!(b.read(&format!("{parent}/datatypes/pom.xml")), h.read("datatypes/pom.xml"), "{out}");
+    assert_eq!(b.read(&format!("{parent}/parameter-names/pom.xml")), h.read("parameter-names/pom.xml"), "{out}");
+    assert_eq!(b.read(&format!("{parent}/pom.xml")), h.read("pom.xml"), "the parent pom above the modules:\n{out}");
     assert_clean(&b, &out);
+    let r = b.run("build --unmodified");
+    assert!(r.ok, "bitx build failed:\n{}\n{out}", r.out);
     run_ok(&b.ws, "mvn", &["-q", "-B", "test"]);
-    assert!(b.path(&format!("{R}/acme-datatypes/target/surefire-reports")).is_dir(), "the module's tests ran");
+    assert!(b.path(&format!("{parent}/datatypes/target/surefire-reports")).is_dir(), "the module's tests ran");
 }
 
 /// moshi's layout: a Gradle build whose projects take their group and version from the root build script, which reads
@@ -548,4 +552,63 @@ fn a_maven_parent_and_its_modules_version_in_lockstep() {
         assert!(!jars.is_empty() && jars.iter().all(|j| j.ends_with("acme-datatypes-2.19.0.jar")), "{jars:?}\n{out}");
         run_ok(&h.ws, "mvn", &["-q", "-B", "-o", "compile"]);
     }
+}
+
+/// A Maven parent (a `pom`-packaging aggregator, versioned apart from the pom here: the root has a package.json with
+/// no version) imported with one of its modules into a fresh workspace, the module it depends on brought along: the
+/// modules under the parent component's folder, where they were under it in their repository, so their
+/// `../pom.xml` is the parent component's own pom - never a copy of it from their graphs, which a build at the
+/// components' versions doesn't rewrite. Every pom as exported, status clean, and bitx and Maven build and test them.
+#[test]
+fn an_imported_maven_parent_and_its_modules_build_together() {
+    if !has("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = maven_build();
+    // (the parent's version: its own files, never its modules' - they're components of their own)
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let comp = parse(h.bit(&format!("cat-component {R}/acme-modules-java8")));
+    let v = parse(h.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+    let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+    assert!(files.contains(&"pom.xml") && !files.iter().any(|f| f.starts_with("datatypes/") || f.starts_with("parameter-names/")), "{files:?}");
+    let (b, out) = import_fresh(&h, &["acme-modules-java8", "acme-datatypes"]);
+    let parent = format!("{R}/acme-modules-java8");
+    assert_eq!(b.read(&format!("{parent}/pom.xml")), h.read("pom.xml"), "{out}");
+    assert_eq!(b.read(&format!("{parent}/datatypes/pom.xml")), h.read("datatypes/pom.xml"), "the module under its parent:\n{out}");
+    assert_eq!(b.read(&format!("{parent}/parameter-names/pom.xml")), h.read("parameter-names/pom.xml"), "the module brought along, under its parent:\n{out}");
+    assert!(!b.path(&format!("{R}/pom.xml")).exists(), "no copy of the parent pom beside its component:\n{out}");
+    let bitmap = b.read(".bitmap");
+    assert!(bitmap.contains(&format!("\"{parent}/datatypes\"")) && bitmap.contains(&format!("\"{parent}/parameter-names\"")), "{bitmap}");
+    assert_clean(&b, &out);
+    let r = b.run("build --unmodified");
+    assert!(r.ok, "bitx build failed:\n{}\n{out}", r.out);
+    run_ok(&b.ws, "mvn", &["-q", "-B", "test"]);
+    assert!(b.path(&format!("{parent}/datatypes/target/surefire-reports")).is_dir(), "the module's tests ran");
+}
+
+/// A Gradle root project (the build's root build script and settings, a component of its own) imported with its
+/// projects into a fresh workspace: the root's version has its own files, never its projects' (they're components of
+/// their own), status is clean, and bitx and Gradle build and test them.
+#[test]
+fn an_imported_gradle_root_and_its_projects_build_together() {
+    let h = gradle_build();
+    h.bit("tag -m first --skip-build");
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let comp = parse(h.bit(&format!("cat-component {R}/acme-moshi")));
+    let v = parse(h.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+    let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+    assert!(files.contains(&"settings.gradle.kts") && !files.iter().any(|f| f.starts_with("moshi/") || f.starts_with("moshi-adapters/")), "{files:?}");
+    export(&h);
+    let (b, out) = import_fresh(&h, &["acme-moshi", "moshi-adapters"]);
+    assert_eq!(b.read(&format!("{R}/moshi-adapters/build.gradle.kts")), h.read("moshi-adapters/build.gradle.kts"), "{out}");
+    assert_clean(&b, &out);
+    if !has("gradle") {
+        eprintln!("skipped the build: no gradle on this machine");
+        return;
+    }
+    let r = b.run("build --unmodified");
+    assert!(r.ok, "bitx build failed:\n{}\n{out}", r.out);
+    run_ok(&b.ws, "gradle", &["-q", "--no-daemon", "test"]);
+    assert!(b.path(&format!("{R}/moshi-adapters/build/test-results/test")).is_dir(), "the project's tests ran");
 }
