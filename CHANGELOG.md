@@ -6,16 +6,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
-### Fixed
-
-- An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
-  overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
-  read as gone.
-- A type's call signatures (`type Resolver = { (input: I): O; <T>(input: I, opts?: T): R }`) are listed as its
-  overloads, under its name; construct and index signatures as `constructor` and `[index]`. All three were listed as
-  `Resolver.`, a member without a name.
 ### Added
 
+- `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
+  (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
+  pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or
+  component.json), also when variants set its env, and the env is always written with its version. The version is
+  fetched with its files, so status and build work right after. Core envs are skipped without an env; bitx's own,
+  named (`env update cocycles.envs/python`), move to the version given, else this bitx's, as `env set` records it.
+- `bitx impact --fail-on breaking|review|never` exits 1 when the report reaches the level: `breaking` on a breaking
+  API change or a consumer (`--repo`, `--package`) that breaks; `review` also on a change or consumer to review, a
+  consumer TypeScript checked none of (`not-checked`), or one that couldn't be read (`unknown`). An API that couldn't
+  be worked out fails either, as in `bitx ci`. The default is `never`: the exit stays 0 for existing callers. The
+  report is unchanged, with one final line on failure (`failing: 2 breaking (--fail-on breaking)`), on stderr after
+  `--json` or `--markdown` so stdout stays the document. `bitx ci`'s check run reads `--impact-repo` consumers the
+  same way: under `--fail-on review` a not-checked or unknown consumer fails the check, and a consumer that breaks
+  fails it under `breaking`.
 - A Python, Java or Rust component's Overview on Bit Cloud shows its README as docs: `tag --build` and `sign` write
   it as the component's preview, one static page rendered at build time (GitHub-flavored Markdown, highlighted code,
   images from the component's files inlined, a README's image sizes and alignment kept as GitHub shows them),
@@ -51,6 +57,48 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
+  overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
+  read as gone.
+- A type's call signatures (`type Resolver = { (input: I): O; <T>(input: I, opts?: T): R }`) are listed as its
+  overloads, under its name; construct and index signatures as `constructor` and `[index]`. All three were listed as
+  `Resolver.`, a member without a name.
+- `status` warns about a version recorded with a newer core env than the bitx running it (built with this bitx's
+  own env until bitx is upgraded), as `sign` does. An env version deleted on its scope no longer counts for
+  `export`'s check that the env is on its scope.
+- `lane merge <lane> "a/x, b/y"` (or `"**, !scope/z"`) merges the components the pattern matches. It used to read the
+  pattern as a single id, match nothing and report "nothing to merge … already has" its changes. Every command
+  that takes a component pattern (`lane merge`, `_merge-lane`, `pattern`, `export`, `reset`, `remove`, `switch
+  --pattern`, `lane diff`, `fork`, `checkout`, `test`, `lint`, …) now reads it the same way: a
+  comma-separated list, with `!` exclusions (exclusions alone mean everything but them), ` AND ` between
+  conditions, and `{a,b}` braces that keep their commas. A pattern that matches nothing is an error (`unable to
+  find any component matching the "<p>" pattern`) in `lane merge`, `lane diff`, `switch --pattern`, `fork`,
+  `export` and `test`, rather than a silent success. `remove`, `delete` and `reset` refuse a pattern of only
+  exclusions (`"!x"`), which would match every component: add what to include, e.g. `"**, !x"`.
+- `install` no longer resolves an aspect's pinned versions from the registry on every install. An aspect is installed
+  once per workspace, at the highest version referenced; when the components pinned only older versions, the next
+  install dropped that version from bit.lock's roots (no pin matched it), resolved each pin again with its whole
+  dependency tree, then replaced them all with the same version. A workspace of imported components spent 10-40 s
+  per install on this. bitx now keeps the aspect's version while every pin is at or below it. A newer pin, or a range,
+  is still resolved.
+- `install`'s summary now adds up. The packages line counts each version taken from the store, downloaded, or kept as
+  an earlier install laid it out, plus the extra copies of a version linked for other peer dependencies
+  (`7,409 packages` is `6,839 from the store · 570 peer variants`). Versions resolved from the registry are listed on
+  the bit.lock line (`910 versions resolved from the registry`). Before, "new from the registry" sat next to the
+  download counts and was added to them by readers, "from the cache" meant the package store, and packages downloaded
+  while planning (to read their manifests) were counted as from the store.
+- `status` shows a Maven module that takes its parent's version (or a crate taking its workspace's) at the version
+  it was tagged at, not the parent's: a tag can't write that version into the module's own manifest.
+- `tag <id>@<version>` no longer warns "first tag, no release to compare the API with - bumped as a patch": the
+  version was given, so nothing was bumped.
+- `tag --build` and `snap --build` show their new versions as pending ("kept once the build passes") rather than done,
+  since a failed build resets them.
+- An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
+  followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
+- `bitx impact` and `bitx api --diff` read a TypeScript function's type parameters past their modifiers and
+  constraints (`const T extends X = Y`, `in out T`): a type parameter added with a default is a feature, since calls
+  naming the type arguments (`f<A>(…)`) still compile. It was a run-on name (`constTextendsX`) to review. The reason
+  for a TypeScript function shows how its calls name type arguments (`f<…>(…)`), not Rust's `f::<…>(…)`.
 - `delete` in a bit.lock workspace: `delete --range` is recorded by the next snap or tag. Before, its pending
   deletion was taken for a recovery and cleared, leaving nothing to snap. `delete` of a package that was tagged but
   not exported yet is recorded too, as in a .bitmap workspace. Before, the package was dropped along with its
@@ -340,12 +388,6 @@ upgrades, and `export` checks that env is on its scope.
 
 ### Added
 
-- `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
-  (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
-  pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or
-  component.json), also when variants set its env, and the env is always written with its version. The version is
-  fetched with its files, so status and build work right after. Core envs are skipped without an env; bitx's own,
-  named (`env update cocycles.envs/python`), move to the version given, else this bitx's, as `env set` records it.
 - `bitx start --next` serves a new workspace UI, built into the binary: nothing more to install. It has a home page
   with every unit and what changed, unit pages (docs and previews that update as you edit, API, code with images,
   dependencies, changes, history including versions only on the remote), the dependency graph, and Review: what
@@ -363,17 +405,7 @@ upgrades, and `export` checks that env is on its scope.
   (`@cocycles/envs.python`), never their crate's. Language components need bitx; the classic CLI doesn't support them.
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
-  of a version recorded with a newer core env than the bitx running it says so, and so does `status` (a warning:
-  built with this bitx's own env until bitx is upgraded). An env version deleted on its scope doesn't count.
   of a version recorded with a newer core env than the bitx running it says so.
-- `bitx impact --fail-on breaking|review|never` exits 1 when the report reaches the level: `breaking` on a breaking
-  API change or a consumer (`--repo`, `--package`) that breaks; `review` also on a change or consumer to review, a
-  consumer TypeScript checked none of (`not-checked`), or one that couldn't be read (`unknown`). An API that couldn't
-  be worked out fails either, as in `bitx ci`. The default is `never`: the exit stays 0 for existing callers. The
-  report is unchanged, with one final line on failure (`failing: 2 breaking (--fail-on breaking)`), on stderr after
-  `--json` or `--markdown` so stdout stays the document. `bitx ci`'s check run reads `--impact-repo` consumers the
-  same way: under `--fail-on review` a not-checked or unknown consumer fails the check, and a consumer that breaks
-  fails it under `breaking`.
 
 ### Changed
 
@@ -386,27 +418,6 @@ upgrades, and `export` checks that env is on its scope.
 
 ### Fixed
 
-- `lane merge <lane> "a/x, b/y"` (or `"**, !scope/z"`) merges the components the pattern matches. It used to read the
-  pattern as a single id, match nothing and report "nothing to merge … already has" its changes. Every command
-  that takes a component pattern (`lane merge`, `_merge-lane`, `pattern`, `export`, `reset`, `remove`, `switch
-  --pattern`, `lane diff`, `fork`, `checkout`, `test`, `lint`, …) now reads it the same way: a
-  comma-separated list, with `!` exclusions (exclusions alone mean everything but them), ` AND ` between
-  conditions, and `{a,b}` braces that keep their commas. A pattern that matches nothing is an error (`unable to
-  find any component matching the "<p>" pattern`) in `lane merge`, `lane diff`, `switch --pattern`, `fork`,
-  `export` and `test`, rather than a silent success. `remove`, `delete` and `reset` refuse a pattern of only
-  exclusions (`"!x"`), which would match every component: add what to include, e.g. `"**, !x"`.
-- `install` no longer resolves an aspect's pinned versions from the registry on every install. An aspect is installed
-  once per workspace, at the highest version referenced; when the components pinned only older versions, the next
-  install dropped that version from bit.lock's roots (no pin matched it), resolved each pin again with its whole
-  dependency tree, then replaced them all with the same version. A workspace of imported components spent 10-40 s
-  per install on this. bitx now keeps the aspect's version while every pin is at or below it. A newer pin, or a range,
-  is still resolved.
-- `install`'s summary now adds up. The packages line counts each version taken from the store, downloaded, or kept as
-  an earlier install laid it out, plus the extra copies of a version linked for other peer dependencies
-  (`7,409 packages` is `6,839 from the store · 570 peer variants`). Versions resolved from the registry are listed on
-  the bit.lock line (`910 versions resolved from the registry`). Before, "new from the registry" sat next to the
-  download counts and was added to them by readers, "from the cache" meant the package store, and packages downloaded
-  while planning (to read their manifests) were counted as from the store.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes
@@ -417,12 +428,6 @@ upgrades, and `export` checks that env is on its scope.
   Init prints each pattern it adds or removes. A manifest-mode workspace only gets the old block replaced, and
   outside a Git repository nothing is written. `bitx ws-config write` adds the exact paths of the files it writes
   (not those under `node_modules`), and `ws-config clean` removes them again.
-- `status` shows a Maven module that takes its parent's version (or a crate taking its workspace's) at the version
-  it was tagged at, not the parent's: a tag can't write that version into the module's own manifest.
-- `tag <id>@<version>` no longer warns "first tag, no release to compare the API with - bumped as a patch": the
-  version was given, so nothing was bumped.
-- `tag --build` and `snap --build` show their new versions as pending ("kept once the build passes") rather than done,
-  since a failed build resets them.
 - `impact --repo` no longer reports a real break as safe in four cases:
   - An import of a subpath through a wildcard export (`@modelcontextprotocol/sdk/server/index.js`, `/types.js`, from
     `"./*": "./dist/esm/*"` or `typesVersions`) is resolved to the library's source, so TypeScript checks it. Before,
@@ -510,8 +515,6 @@ second.
 
 ### Fixed
 
-- An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
-  followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
 - `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
   chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
   '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
@@ -1169,11 +1172,6 @@ a company registry (it now comes from bit.cloud's registry), and package metadat
   request's commit carries it.
 
 ### Fixed
-
-- `bitx impact` and `bitx api --diff` read a TypeScript function's type parameters past their modifiers and
-  constraints (`const T extends X = Y`, `in out T`): a type parameter added with a default is a feature, since calls
-  naming the type arguments (`f<A>(…)`) still compile. It was a run-on name (`constTextendsX`) to review. The reason
-  for a TypeScript function shows how its calls name type arguments (`f<…>(…)`), not Rust's `f::<…>(…)`.
 
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
   graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
