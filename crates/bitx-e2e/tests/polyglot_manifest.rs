@@ -795,6 +795,15 @@ fn a_java_builds_root_component_builds_nothing() {
     let out = h.run("build my-scope/shop");
     assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
     assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
+    // a tag with its build: the module built by Maven, the root by nothing - never Bit's runtime - and kept
+    if std::process::Command::new("mvn").arg("-v").output().is_ok_and(|o| o.status.success()) {
+        let out = h.run("tag --build -m first");
+        assert!(out.ok, "{}", out.out);
+        assert!(!out.out.contains("Bit's runtime") && !out.out.contains("loading Bit"), "{}", out.out);
+        let lock = h.read("bit.lock");
+        let lock: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+        assert!(lock["components"]["."]["version"].as_str().is_some_and(|v| !v.is_empty()), "the root's version kept: {lock}");
+    }
 }
 
 /// A Gradle build's root that is only its settings (no root build file): the workspace-root component, which builds

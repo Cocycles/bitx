@@ -333,6 +333,8 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
     // Maven modules by artifactId
     let mut maven_names: HashMap<String, Semver> = HashMap::new();
     let mut gradle_shared: Vec<String> = Vec::new();
+    // (modules taking the version the root build file sets - at its top, or in allprojects / subprojects)
+    let mut gradle_root_build: Vec<String> = Vec::new();
     let mut maven_inherited: Vec<String> = Vec::new();
     for (id, dir, v, version) in &tagged {
         let version = version.clone();
@@ -361,11 +363,16 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                 }
             } else if fs::read_to_string(root.join("gradle.properties")).ok().as_deref().and_then(properties_version).is_some() {
                 gradle_shared.push(id.to_string());
+            } else if crate::java::gradle_build_file(root).and_then(|p| fs::read_to_string(p).ok()).is_some_and(|b| crate::java::gradle_version(&b).is_some() || crate::java::gradle_shared_version(&b).is_some()) {
+                gradle_root_build.push(id.to_string());
             }
         }
     }
     if !maven_inherited.is_empty() {
         notes.push(format!("pom.xml version not changed: {} take their parent's (give a module a <version> of its own to version it apart)", maven_inherited.join(", ")));
+    }
+    if !gradle_root_build.is_empty() {
+        notes.push(format!("Gradle version not changed: {} take the root build file's (set version in each module's build file to version them apart)", gradle_root_build.join(", ")));
     }
     if !gradle_shared.is_empty() {
         notes.push(format!(

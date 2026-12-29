@@ -53,6 +53,19 @@ upgrades, and `export` checks that env is on its scope.
 
 ### Fixed
 
+- `tag --build` and `snap --build` no longer install Bit's runtime for a Maven or Gradle build's root component
+  (the root pom or Gradle settings). It has nothing of its own to build, as `sign` and `build` already knew. `build`
+  also skips such a root once it's imported into another workspace. If a `--build` can't run at all (its tools or
+  runtime can't be installed), the new versions are now reset, as for a failed build. Before, they were kept and the
+  next export sent them.
+- `tag --build` and `snap --build` build a Cargo repository whose root package is also its workspace (ripgrep's
+  layout). Before, the isolated build kept the root crate's own `[workspace]` table, so Cargo found two workspace
+  roots and every Rust task failed.
+- When Maven's dependency prefetch (`dependency:go-offline`) doesn't complete, bitx prints one note naming what Maven
+  couldn't resolve, not Maven's raw `[ERROR]` lines. Maven's full output goes to bitx's log.
+- Gradle modules take the version their root build file sets in `allprojects { }` or `subprojects { }` (moshi's
+  `version = "1.15.2"`). Before, they were versioned from 0.0.1 with "no version in the manifest". A tag notes that it
+  doesn't rewrite that shared version, as it does for the root gradle.properties version.
 - `bitx init` no longer makes git ignore a repository's own files. The interactive setup appended a `# Bit` block
   whose patterns weren't anchored (`public`, `tsconfig.json`, `.eslintrc.json`, `.prettierrc.cjs`, `node_modules`),
   so a repository's `public/` folder and root configs were ignored at any depth. In a Git repository, init now writes

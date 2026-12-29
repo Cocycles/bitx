@@ -2786,19 +2786,24 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
         script_tested: Vec::new(),
         load_component_aspects: false,
     });
-    let r = run_local_build(ws, st, &versions, &bit_core::local_build::BuildOptions { pipeline, env_compiler: false, env_tasks: Default::default() }, explicit)?;
+    let ids: Vec<String> = snapped.iter().map(|s| s.id.to_string()).collect();
+    let reset = || match bit_core::reset::reset_with(ws, &ids, false, true, true) {
+        Ok(_) => "the new versions were reset: nothing was created".to_string(),
+        Err(e) => format!("resetting the new versions failed ({e:#}): {BIT} reset them"),
+    };
+    // (a build that couldn't run at all - its tools or runtime not installable - kept nothing either)
+    let r = match run_local_build(ws, st, &versions, &bit_core::local_build::BuildOptions { pipeline, env_compiler: false, env_tasks: Default::default() }, explicit) {
+        Ok(r) => r,
+        Err(e) if explicit && !opts.ignore_build_errors => anyhow::bail!("{e:#}\n\n{}", reset()),
+        Err(e) => return Err(e),
+    };
     if explicit && !r.failed.is_empty() {
         let msg = r.error_message(opts.loose).unwrap_or_else(|| r.failed.iter().map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n"));
         if opts.ignore_build_errors {
             println!(" {} {}", st.yellow("⚠"), st.dim(&format!("--ignore-build-errors: the versions are kept, the failed ones without their build artifacts{}", dependencies_failed_note(&r.dependencies_failed))));
             return Ok(!r.built.is_empty());
         }
-        let ids: Vec<String> = snapped.iter().map(|s| s.id.to_string()).collect();
-        let undone = match bit_core::reset::reset_with(ws, &ids, false, true, true) {
-            Ok(_) => "the new versions were reset: nothing was created".to_string(),
-            Err(e) => format!("resetting the new versions failed ({e:#}): {BIT} reset them"),
-        };
-        anyhow::bail!("{}\n\n{undone}\n\n{}", bit_core::local_build::condense_for_terminal(&msg), bit_core::build_pipeline::show_output_log());
+        anyhow::bail!("{}\n\n{}\n\n{}", bit_core::local_build::condense_for_terminal(&msg), reset(), bit_core::build_pipeline::show_output_log());
     }
     Ok(!r.built.is_empty())
 }
@@ -3581,7 +3586,7 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
                 && std::fs::read(ws.root.join(e.root_dir()).join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_none_or(|pj| bit_core::workspace::manifest::publishes(&pj))
         })
     } else {
-        (js, Vec::new())
+        js.into_iter().partition(|e| !java_root(e))
     };
     let (roots, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = unbuilt.into_iter().partition(|e| java_root(e));
     for e in roots {

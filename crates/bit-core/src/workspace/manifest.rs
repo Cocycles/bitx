@@ -77,11 +77,12 @@ fn split_bit_name(n: &str) -> (Option<String>, String) {
 /// The `source` of a Java build's workspace-root component.
 pub const JAVA_ROOT: &str = "java-root";
 
-/// Whether the component at `dir` is a Java build's workspace-root component, as `discover` makes one: the root of a
-/// workspace that is only a Java build (`java::is_aggregator_root`: an aggregator pom, Gradle settings), and no
-/// other component - an npm package, a Python project - itself.
+/// Whether the component at `dir` is a Java build's root component, as `discover` makes one: an aggregator pom or
+/// Gradle settings (`java::is_aggregator_root`) that is no other component itself - an npm package, a Python project,
+/// a module. At the workspace root, or imported into another workspace (a module's import brings its parent).
 pub fn is_java_root(root: &Path, dir: &str) -> bool {
-    dir == crate::workspace::files::WORKSPACE_ROOT_DIR && !root.join("package.json").is_file() && crate::java::is_aggregator_root(root) && crate::core_envs::for_dir(root, root).is_none()
+    let d = root.join(dir);
+    !d.join("package.json").is_file() && crate::java::is_aggregator_root(&d) && crate::core_envs::for_dir(root, &d).is_none()
 }
 
 pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered>> {
@@ -1911,6 +1912,25 @@ fn read_state(scope_path: &Path) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// A Java build's root: at the workspace root, and imported into a directory of another workspace (a module's import
+    /// brings its parent) - never one of its modules.
+    #[test]
+    fn a_java_builds_root_is_one_wherever_it_sits() {
+        let ws = std::env::temp_dir().join(format!("bitx-java-root-{}", uuid::Uuid::new_v4().simple()));
+        let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>money</module></modules></project>";
+        let module = "<project><modelVersion>4.0.0</modelVersion><parent><groupId>a</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent><artifactId>money</artifactId></project>";
+        for (path, src) in [("pom.xml", parent), ("money/pom.xml", module), ("imported/shop/pom.xml", parent)] {
+            let f = ws.join(path);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, src).unwrap();
+        }
+        std::fs::create_dir_all(ws.join("money/src/main/java")).unwrap();
+        assert!(super::is_java_root(&ws, "."));
+        assert!(super::is_java_root(&ws, "imported/shop"));
+        assert!(!super::is_java_root(&ws, "money"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     /// A Version that records no package name (a legacy-made one): a package of another name than the derived one isn't
     /// taken for the component by its name - the deletion and main-file checks decide. One that records a name, or a
     /// package of the derived name, is.

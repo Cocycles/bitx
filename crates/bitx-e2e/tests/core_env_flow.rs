@@ -164,6 +164,32 @@ fn core_env_apps_through_local_scopes() {
     }
 }
 
+/// A Cargo repository whose root package is its workspace too (ripgrep's layout): `tag --build` lays the crates out
+/// as members of one workspace - the root crate's own `[workspace]` and `[profile]` not a second root - and builds,
+/// tests and keeps them.
+#[test]
+fn a_root_package_that_is_its_cargo_workspace_builds_with_its_tag() {
+    if !has("cargo") {
+        return;
+    }
+    let h = Helper::new();
+    git(&h, &["init", "-q"]);
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    h.write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"crates/core\", version = \"0.1.0\" }\n\n[workspace]\nmembers = [\"crates/core\"]\n\n[profile.release]\ndebug = 1\n");
+    h.write("src/main.rs", "fn main() { println!(\"{}\", core::answer()); }\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn answer() -> u32 { 42 }\n\n#[test]\nfn answers() { assert_eq!(answer(), 42); }\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    let out = h.bit("tag --build -m first");
+    assert!(!out.contains("multiple workspace roots") && !out.contains("✗"), "{out}");
+    assert!(out.contains("built 2 components"), "{out}");
+    assert!(out.contains("my-scope/app  1.0.0 → 1.0.1"), "{out}");
+}
+
 /// The very env version a component records has to be on the env's scope: an older tag of it doesn't do, nor a head
 /// that's a snap (its hash names no version).
 #[test]

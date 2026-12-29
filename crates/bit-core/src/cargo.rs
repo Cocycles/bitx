@@ -239,6 +239,12 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         }
         let manifest = graph["manifests"]["Cargo.toml"].as_str().ok_or_else(|| anyhow::anyhow!("{id}: its version didn't record its Cargo.toml (tag it again with this bitx)"))?;
         let mut m: toml::Table = toml::from_str(manifest)?;
+        // (a member of the laid-out workspace, as `lay_out_from_tree` makes one: a root crate's recorded manifest -
+        // ripgrep's, which is its repository's `[workspace]` too - would be a second root, and the root's [patch] /
+        // [profile] are the laid-out workspace's below)
+        for k in ["workspace", "patch", "profile", "replace"] {
+            m.remove(k);
+        }
         let name = m.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(String::from).ok_or_else(|| anyhow::anyhow!("{id}: its recorded Cargo.toml names no package"))?;
         // its version: the tag's (a snap's hash isn't one Cargo takes)
         let model = ModelComponent::load(repo, &id)?;

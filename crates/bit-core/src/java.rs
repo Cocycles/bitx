@@ -592,6 +592,37 @@ pub fn gradle_version(src: &str) -> Option<Spanned> {
     None
 }
 
+/// The version a Gradle root build file sets for every project: `version = "1.15.2"` in an `allprojects { }` or
+/// `subprojects { }` block (moshi's), not in a nested block of it.
+pub fn gradle_shared_version(src: &str) -> Option<String> {
+    let mut depth = 0usize;
+    // the depth the current allprojects/subprojects block's body is at
+    let mut shared: Option<usize> = None;
+    for line in src.lines() {
+        let t = line.trim();
+        if shared.is_none() && depth == 0 && ["allprojects", "subprojects"].iter().any(|b| t.strip_prefix(b).is_some_and(|r| r.trim_start().starts_with('{'))) {
+            shared = Some(1);
+        } else if shared == Some(depth) {
+            if let Some(v) = gradle_version(t) {
+                return Some(v.value);
+            }
+        }
+        for c in t.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if shared.is_some_and(|s| depth < s) {
+                        shared = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 // ---- modules ---------------------------------------------------------------------------------------------------
 
 /// The workspace's build tool: its root's build file.
@@ -833,7 +864,11 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
     })
     // the root build script's own, then the one version the build's convention plugins set (okhttp's
     // `version = "5.6.0-SNAPSHOT"` in build-logic's base conventions)
-    .or_else(|| gradle_build_file(root).filter(|_| !same_path(root, dir)).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|b| gradle_version(&b)).map(|v| v.value))
+    // (and what its allprojects / subprojects block sets: moshi's `allprojects { version = "1.15.2" }`)
+    .or_else(|| {
+        let b = gradle_build_file(root).filter(|_| !same_path(root, dir)).and_then(|p| std::fs::read_to_string(p).ok())?;
+        gradle_version(&b).map(|v| v.value).or_else(|| gradle_shared_version(&b))
+    })
     .or_else(|| convention_version(root))
 }
 
@@ -1105,15 +1140,33 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
         // (the dependency reports themselves aren't wanted, the downloads are)
         BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "dependencies")).stdout(Stdio::null()),
     };
-    let ok = cmd.status().context("running the build tool")?.success();
-    // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
-    // SNAPSHOT siblings aren't published anywhere: the prefetch fails where the build itself resolves them.
-    // Compile resolves what it needs, and reports a dependency that really is missing)
-    if !ok && t == BuildTool::Maven {
-        crate::progress::log("java install: Maven's dependency prefetch didn't complete (go-offline asks for the build's own modules); compile resolves the rest");
-        eprintln!(" · Maven's dependency prefetch (go-offline) didn't complete - often only the build's own modules, which aren't published; compile resolves what it needs and says what's missing");
-        return Ok(Installed::Done);
-    }
+    // (Maven's output kept: a prefetch that doesn't complete is a note, not Maven's [ERROR] lines in bitx's output)
+    let ok = match t {
+        BuildTool::Maven => {
+            let out = cmd.output().context("running the build tool")?;
+            if !out.status.success() {
+                let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                crate::progress::log(&format!("java install: mvn dependency:go-offline failed:\n{}", text.lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")));
+                // (what it couldn't get, when Maven says: `com.sun:tools:jar:0`, not the goal's full name)
+                let why = text.lines().find_map(|l| l.strip_prefix("[ERROR] ").map(str::trim).filter(|l| !l.is_empty())).map(|l| {
+                    let l = l.split(" -> [Help").next().unwrap_or(l);
+                    let l = match l.split_once("could not be resolved: ") {
+                        Some((_, rest)) => format!("couldn't resolve {}", rest.split(": Could not").next().unwrap_or(rest).trim_end_matches(':')),
+                        None => l.to_string(),
+                    };
+                    if l.chars().count() > 160 { format!(" ({}…)", l.chars().take(160).collect::<String>()) } else { format!(" ({l})") }
+                });
+                // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
+                // SNAPSHOT siblings aren't published anywhere - and resolves every profile's dependencies: the prefetch
+                // fails where the build itself resolves them. Compile resolves what it needs, and reports a dependency
+                // that really is missing)
+                eprintln!(" · Maven's dependency prefetch (go-offline) didn't complete{} - compile resolves what it needs and says what's missing", why.unwrap_or_default());
+                return Ok(Installed::Done);
+            }
+            true
+        }
+        BuildTool::Gradle => cmd.status().context("running the build tool")?.success(),
+    };
     if !ok {
         return Ok(Installed::Failed);
     }
@@ -1737,6 +1790,9 @@ include 'groovy',
     #[test]
     fn a_gradle_version_is_its_top_level_one() {
         let src = "plugins {\n    id(\"org.jetbrains.kotlin.jvm\") version \"2.0.0\"\n}\ngroup = \"com.acme\"\nversion = \"1.4.0\"\n";
+        assert_eq!(gradle_shared_version("plugins { id 'java' }\n\nallprojects {\n  group = \"a\"\n  version = \"1.15.2\"\n  repositories {\n    mavenCentral()\n  }\n}\n").as_deref(), Some("1.15.2"));
+        assert_eq!(gradle_shared_version("subprojects {\n  dependencies {\n    version = \"9\"\n  }\n}\n"), None, "not a nested block's");
+        assert_eq!(gradle_shared_version("version = \"1.0\"\n"), None, "a top-level one is gradle_version's");
         let v = gradle_version(src).unwrap();
         assert_eq!((v.value.as_str(), &src[v.span.0..v.span.1]), ("1.4.0", "1.4.0"));
         assert!(gradle_version("plugins {\n  id 'java'\n}\n").is_none());
