@@ -1110,11 +1110,21 @@ fn wrapper_gradle(root: &Path) -> Option<PathBuf> {
     std::fs::create_dir_all(&tmp).ok()?;
     std::fs::write(tmp.join("settings.gradle.kts"), "rootProject.name = \"bitx-gradle-wrapper\"\n").ok()?;
     let mut c = Command::new(installed);
-    c.current_dir(&tmp).stdin(Stdio::null()).args(["-q", "--console=plain", "wrapper", "--gradle-distribution-url", &url]);
+    c.current_dir(&tmp).args(["-q", "--console=plain"]).args(NO_DAEMON).args(["wrapper", "--gradle-distribution-url", &url]);
     if let Some(s) = &sum {
         c.args(["--gradle-distribution-sha256-sum", s]);
     }
-    let made = c.output().ok().is_some_and(|o| o.status.success());
+    let made = match run(&mut c, "gradle wrapper", Echo::Quiet) {
+        Ok((true, _)) => true,
+        Ok((false, out)) => {
+            crate::progress::log(&format!("java: making a wrapper for {url} failed (the installed Gradle builds instead):\n{out}"));
+            false
+        }
+        Err(e) => {
+            crate::progress::log(&format!("java: making a wrapper for {url}: {e:#}"));
+            false
+        }
+    };
     let _ = std::fs::remove_dir_all(tmp.join(".gradle"));
     if made && std::fs::rename(&tmp, &dir).is_err() {
         // (another build put one there first: that one)
@@ -1160,9 +1170,110 @@ fn tool(root: &Path, t: BuildTool) -> Result<Command> {
     cmd.current_dir(root).stdin(Stdio::null());
     match t {
         BuildTool::Maven => cmd.args(["-B", "-q"]),
-        BuildTool::Gradle => cmd.args(["-q", "--console=plain"]),
+        BuildTool::Gradle => cmd.args(["-q", "--console=plain"]).args(NO_DAEMON),
     };
     Ok(cmd)
+}
+
+/// Gradle's daemon kept out on Windows: there the daemon a run starts inherits the run's handles - its output pipes,
+/// so whoever reads them (bitx, or what reads bitx's output) never sees them close - and keeps holding the build's
+/// directories after it, so a build's scratch copy can't be renamed or removed. A daemon-less run (or the single-use
+/// daemon one starts for the build's JVM settings) exits with its build. Unix keeps the daemon: it detaches there.
+const NO_DAEMON: &[&str] = if cfg!(windows) { &["--no-daemon"] } else { &[] };
+
+/// What of the build tool's output goes to bitx's stderr as it comes (it's always kept)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Echo {
+    Quiet,
+    Stderr,
+    All,
+}
+
+/// How long one run of the build tool may take: `BITX_BUILD_TOOL_TIMEOUT` - minutes, or with a unit (`90s`, `10m`);
+/// `0` waits forever - else 60 minutes.
+fn tool_timeout() -> Option<std::time::Duration> {
+    crate::env_aspects::parse_timeout(std::env::var("BITX_BUILD_TOOL_TIMEOUT").ok().as_deref(), std::time::Duration::from_secs(60 * 60))
+}
+
+/// Runs the build tool: (succeeded, its output - stdout, then stderr). No terminal input, its output through pipes of
+/// bitx's own (never bitx's handles: a process it leaves running would hold them past bitx's exit), done when the
+/// process exits - not when its pipes close, which a daemon it started can hold open. Stopped, with everything it
+/// started, after [`tool_timeout`]: an error with the output it gave until then.
+pub fn run(cmd: &mut Command, what: &str, echo: Echo) -> Result<(bool, String)> {
+    run_within(cmd, what, echo, tool_timeout())
+}
+
+fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time::Duration>) -> Result<(bool, String)> {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    crate::platform::keep_std_handles_from_children();
+    crate::children::own_tree(cmd);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = crate::diag::proc::spawn(cmd).with_context(|| format!("running {what}"))?;
+    crate::children::register_tree(&child);
+    let tracked = crate::diag::proc::track(cmd, child.id());
+    let read = |mut r: Box<dyn Read + Send>, show: bool| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let into = buf.clone();
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if show {
+                    let _ = std::io::stderr().write_all(&chunk[..n]);
+                }
+                into.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]);
+            }
+        });
+        (buf, handle)
+    };
+    let out = child.stdout.take().map(|o| read(Box::new(o), echo == Echo::All));
+    let err = child.stderr.take().map(|e| read(Box::new(e), echo != Echo::Quiet));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {}
+            Err(e) => {
+                crate::children::kill_tree(&mut child);
+                crate::children::unregister_tree(child.id());
+                return Err(e).with_context(|| format!("waiting for {what}"));
+            }
+        }
+        if limit.is_some_and(|l| started.elapsed() >= l) {
+            crate::children::kill_tree(&mut child);
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    crate::children::unregister_tree(child.id());
+    // (what it left running - a daemon - may hold the pipes: what's been read a moment after it exited is its output)
+    let grace = Instant::now();
+    while [&out, &err].iter().any(|r| r.as_ref().is_some_and(|(_, h)| !h.is_finished())) && grace.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    type Reader = Option<(Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)>;
+    let take = |r: &Reader| r.as_ref().map(|(b, _)| b.lock().unwrap_or_else(|p| p.into_inner()).clone()).unwrap_or_default();
+    let (stdout, stderr) = (take(&out), take(&err));
+    let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+    match status {
+        Some(st) => {
+            tracked.finish_output(&st, &stderr);
+            Ok((st.success(), text))
+        }
+        None => {
+            tracked.stopped();
+            let secs = limit.unwrap_or_default().as_secs();
+            crate::progress::log_file(&format!("{what}: timed out after {secs}s: killed"));
+            let tail: Vec<&str> = text.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
+            let tail = if tail.is_empty() { " (it printed nothing)".to_string() } else { format!(", its last output:\n{}", tail.join("\n")) };
+            anyhow::bail!("{what} didn't finish within {secs}s: stopped with what it started (BITX_BUILD_TOOL_TIMEOUT sets the limit){tail}")
+        }
+    }
 }
 
 /// Gradle's path of the project at `dir`: `libs/money` → `:libs:money` (the root: no path).
@@ -1191,10 +1302,7 @@ fn maven_projects(dirs: &[String]) -> String {
 
 /// Run, its output on the terminal (stderr: bitx's stdout stays its own) and kept: (succeeded, output).
 fn run_kept(cmd: &mut Command, what: &str) -> Result<(bool, String)> {
-    let out = cmd.output().with_context(|| format!("running {what}"))?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    eprint!("{text}");
-    Ok((out.status.success(), text))
+    run(cmd, what, Echo::All)
 }
 
 /// The modules (of `dirs`) a failed run's output names a file of; all of them when it names none.
@@ -1246,12 +1354,18 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
         return Ok(Installed::UpToDate);
     }
     let mut cmd = tool(root, t)?;
-    match t {
-        BuildTool::Maven => cmd.args(["dependency:go-offline"]),
+    let echo = match t {
+        BuildTool::Maven => {
+            cmd.args(["dependency:go-offline"]);
+            Echo::All
+        }
         // (the dependency reports themselves aren't wanted, the downloads are)
-        BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "dependencies")).stdout(Stdio::null()),
+        BuildTool::Gradle => {
+            cmd.args(gradle_tasks(root, dirs, "dependencies"));
+            Echo::Stderr
+        }
     };
-    let ok = cmd.status().context("running the build tool")?.success();
+    let (ok, _) = run(&mut cmd, "the build tool", echo)?;
     // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
     // SNAPSHOT siblings aren't published anywhere: the prefetch fails where the build itself resolves them.
     // Compile resolves what it needs, and reports a dependency that really is missing)
@@ -1294,7 +1408,7 @@ pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {
         BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "test")),
     };
     // (its output streamed: test reports are long)
-    Ok(cmd.stdout(Stdio::from(std::io::stderr())).status().context("running the build tool")?.success())
+    Ok(run(&mut cmd, "the build tool", Echo::All)?.0)
 }
 
 /// An isolated build: the module's jar (its build tool's `package` / `jar`), copied into `out`.
@@ -3552,5 +3666,26 @@ include 'groovy',
         let out = "[ERROR] /w/money/src/main/java/com/acme/Money.java:[3,5] ';' expected\n";
         assert_eq!(failed_modules(root, out, &dirs), vec!["money".to_string()]);
         assert_eq!(failed_modules(root, "BUILD FAILURE\n", &dirs), dirs);
+    }
+
+    /// A build tool run is done when its process exits, though a process it left running (a daemon) holds its output
+    /// pipes; and one that doesn't finish is stopped at the limit, saying so with what it printed.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_returns_at_its_exit_and_stops_at_the_limit() {
+        let started = std::time::Instant::now();
+        let mut c = Command::new("sh");
+        c.args(["-c", "sleep 8 & echo built"]);
+        let (ok, out) = run_within(&mut c, "the build tool", Echo::Quiet, Some(std::time::Duration::from_secs(60))).unwrap();
+        assert!(ok && out.contains("built"), "{out}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(6), "waited on the daemon's pipe: {:?}", started.elapsed());
+        let mut c = Command::new("sh");
+        c.args(["-c", "echo resolving; sleep 30"]);
+        let e = run_within(&mut c, "the build tool", Echo::Quiet, Some(std::time::Duration::from_secs(1))).unwrap_err().to_string();
+        assert!(e.contains("BITX_BUILD_TOOL_TIMEOUT") && e.contains("resolving"), "{e}");
+        let mut c = Command::new("sh");
+        c.args(["-c", "echo nope >&2; exit 3"]);
+        let (ok, out) = run_within(&mut c, "the build tool", Echo::Quiet, None).unwrap();
+        assert!(!ok && out.contains("nope"), "{out}");
     }
 }
