@@ -124,6 +124,11 @@ impl<'a> Detector<'a> {
     }
 }
 
+/// Whether the store's copy of the package with `integrity` is an aspect (false when the store doesn't have it).
+pub(crate) fn stored_aspect(store: &Store, integrity: &str) -> bool {
+    store.has(integrity) && store.path_for(integrity).is_ok_and(|d| package_kind(&d).0 == Kind::Aspect)
+}
+
 /// A package directory's kind, and the application types it registers.
 fn package_kind(dir: &Path) -> (Kind, Vec<String>) {
     let Some(pj) = fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return (Kind::Other, vec![]) };

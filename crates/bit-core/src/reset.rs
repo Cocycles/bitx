@@ -32,11 +32,12 @@ pub struct ResetReport {
 /// matching components or all. Returns the components it was dropped from, and (manifest mode) the manifests put back
 /// to before those soft tags wrote their versions into them.
 pub fn reset_soft(ws: &Workspace, patterns: &[String]) -> Result<(Vec<ComponentId>, crate::workspace::tag_manifests::Restored)> {
+    refuse_only_excludes(patterns)?;
     let mut bitmap = ws.bitmap()?;
     let mut out = Vec::new();
     for e in bitmap.entries.iter_mut() {
         let id = e.id();
-        if !patterns.is_empty() && !patterns.iter().any(|p| crate::models::matches_pattern(&id, p) || id.to_string() == *p || id.name == *p) {
+        if !patterns.is_empty() && !patterns.iter().any(|p| crate::models::matches_pattern(&id, p)) {
             continue;
         }
         if e.value.as_object_mut().and_then(|o| o.shift_remove("nextVersion")).is_some_and(|v| !v.is_null()) {
@@ -83,6 +84,11 @@ pub fn reset_never_exported(ws: &Workspace, force: bool) -> Result<ResetReport> 
     reset_with(ws, &ids, false, false, force)
 }
 
+/// Exclusions alone (`!scope/x`) would reset every other component (legacy resets them): refused.
+fn refuse_only_excludes(patterns: &[String]) -> Result<()> {
+    patterns.iter().try_for_each(|p| crate::pattern::Pattern::parse(p).refuse_only_excludes())
+}
+
 pub fn reset(ws: &Workspace, patterns: &[String], all: bool, head_only: bool) -> Result<ResetReport> {
     reset_with(ws, patterns, all, head_only, false)
 }
@@ -92,6 +98,7 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
     if patterns.is_empty() && !all {
         bail!("specify the components to reset, or --all for every component with local snaps");
     }
+    refuse_only_excludes(patterns)?;
     let repo = Repository::open(&ws.scope_path)?;
     let mut bitmap = ws.bitmap()?;
     let lane_id = bitmap.lane_id().and_then(|l| LaneId::parse(&l));

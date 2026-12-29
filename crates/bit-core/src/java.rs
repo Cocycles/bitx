@@ -1333,6 +1333,12 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let take = |r: &Reader| r.as_ref().map(|(b, _)| b.lock().unwrap_or_else(|p| p.into_inner()).clone()).unwrap_or_default();
     let (stdout, stderr) = (take(&out), take(&err));
     let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+    // (in a build: what it showed on the terminal is the running task's output - its log too)
+    match echo {
+        Echo::All => crate::build_output::log(&text),
+        Echo::Stderr => crate::build_output::log(&String::from_utf8_lossy(&stderr)),
+        Echo::Quiet => {}
+    }
     match status {
         Some(st) => {
             tracked.finish_output(&st, &stderr);
