@@ -406,6 +406,8 @@ second.
 
 ### Fixed
 
+- An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
+  followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
 - `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
   chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
   '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
