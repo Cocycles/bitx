@@ -3537,7 +3537,7 @@ pub fn tag_from_scope(data: &str, opts: &bit_core::from_scope::TagFromScopeOptio
 /// `--json` prints legacy's `data` (`mergedNow`, `mergedPreviously`, ...) or, when the merge fails, `{ code: 1,
 /// error }` with exit code 1 - only that JSON on stdout. Without it, legacy's report.
 #[allow(clippy::too_many_arguments)]
-pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<String>, title: Option<String>, title_base64: Option<String>, push: bool, build: bool, partial: bool, keep_readme: bool, no_squash: bool, include_deps: bool, json: bool) -> Result<()> {
+pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<String>, title: Option<String>, title_base64: Option<String>, push: bool, build: bool, partial: bool, keep_readme: bool, no_squash: bool, include_deps: bool, allow_deps_only_behind: bool, json: bool) -> Result<()> {
     use base64::Engine;
     if include_deps && pattern.is_none() {
         anyhow::bail!("\"--include-deps\" flag is relevant only for --pattern flag");
@@ -3552,15 +3552,19 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     };
     // legacy's --json handler doesn't pass the title on (the report does)
     let snap_message = if json { None } else { decoded.or(title) };
-    // (nor --build)
-    let build = build && !json;
-    let opts = bit_core::merge_lane_scope::MergeFromScopeOptions { from: from.to_string(), to: to.map(String::from), pattern, push, keep_readme, no_squash, include_deps, snap_message, build, partial };
+    let allow_deps_only_behind = allow_deps_only_behind || std::env::var(bit_core::merge_lane_scope::ALLOW_DEPS_ONLY_BEHIND_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    // (nor --build; bitx's --allow-deps-only-behind, which has no legacy output to match, does: its merge snaps put
+    // dependency versions on main the lane's files weren't built with)
+    let build = build && (!json || allow_deps_only_behind);
+    let opts = bit_core::merge_lane_scope::MergeFromScopeOptions { from: from.to_string(), to: to.map(String::from), pattern, push, keep_readme, no_squash, include_deps, snap_message, build, partial, allow_deps_only_behind };
     let run = || -> Result<bit_core::merge_lane_scope::MergeFromScopeResult> {
         let scope = std::env::current_dir()?;
         bit_core::merge_lane_scope::merge_from_scope(&scope, &Remote::new(), &opts)
     };
     if json {
         use std::io::Write;
+        // (a build's CI output too: stdout is the JSON document)
+        bit_core::ci_format::to_stderr();
         let (value, code) = match run() {
             Ok(r) => (r.to_json(), 0),
             Err(e) => (bit_core::merge_lane_scope::error_json(&format!("{e:#}")), 1),

@@ -1769,6 +1769,11 @@ enum Cmd {
         /// helpful when last merge failed during export. do not skip components that seemed to be merged
         #[arg(long)]
         re_merge: bool,
+        /// (bitx, into main) merge components main moved past when main changed only their dependency versions: a
+        /// merge snap of the lane's files and config with main's newer dependency versions (env:
+        /// BITX_MERGE_ALLOW_DEPS_ONLY_BEHIND=1). Honors --build with --json too
+        #[arg(long)]
+        allow_deps_only_behind: bool,
         /// (tests, benchmarks) with --build: build only what bitx runs natively (not through Bit's runtime), the build recorded as failed
         #[arg(long, hide = true)]
         partial: bool,
@@ -3182,8 +3187,8 @@ impl Cli {
                 let opts = bit_core::from_scope::UpdateDepsOptions { tag, simulation, push, message, username, email, lane, skip_new_scope_validation, partial };
                 crate::remote_cmds::update_dependencies(&data, &opts, save_exit_code_file.as_deref())
             }
-            Cmd::MergeLaneFromScope { from_lane, to_lane, pattern, title, title_base64, push, build, keep_readme, no_squash, include_deps, re_merge: _, partial, json } => {
-                crate::remote_cmds::merge_lane_from_scope(&from_lane, to_lane.as_deref(), pattern, title, title_base64, push, build, partial, keep_readme, no_squash, include_deps, json)
+            Cmd::MergeLaneFromScope { from_lane, to_lane, pattern, title, title_base64, push, build, keep_readme, no_squash, include_deps, re_merge: _, allow_deps_only_behind, partial, json } => {
+                crate::remote_cmds::merge_lane_from_scope(&from_lane, to_lane.as_deref(), pattern, title, title_base64, push, build, partial, keep_readme, no_squash, include_deps, allow_deps_only_behind, json)
             }
             Cmd::TagFromScope { data, push, rebuild_artifacts, ignore_last_pkg_json, override_head, detach_head, ignore_newest_version, message, ver, increment, prerelease_id, patch, minor, major, pre_release, increment_by, partial, save_exit_code_file } => {
                 let release = if pre_release.is_some() {

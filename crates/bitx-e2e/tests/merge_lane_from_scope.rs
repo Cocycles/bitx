@@ -579,3 +579,194 @@ fn from_a_workspace_is_refused() {
     assert!(!ok);
     assert_eq!(out, json!({ "code": 1, "error": "unable to run this command from a workspace, please create a new bare-scope and run it from there" }));
 }
+
+// --allow-deps-only-behind (bitx only): main moved past a lane's components with dependency-version bumps only (the
+// dependents another merge snapped) - merged with a merge snap instead of "not up-to-date".
+
+const COMP1_ON_LANE: &str = "const comp2 = require('@remote-scope/comp2');\n\nmodule.exports = () => `comp1 on-lane and ${comp2()}`;";
+
+fn merge_json_env(h: &Helper, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, Value) {
+    let mut all = vec!["_merge-lane"];
+    all.extend_from_slice(args);
+    all.push("--json");
+    let (ok, stdout, stderr) = run_raw(h, dir, &all, env);
+    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("_merge-lane {args:?} --json: stdout isn't JSON ({e}):\n{stdout}\n{stderr}"));
+    (ok, v)
+}
+
+fn file_content(h: &Helper, dir: &Path, v: &Value, path: &str) -> String {
+    let hash = v["files"].as_array().unwrap().iter().find(|f| f["relativePath"] == path).unwrap_or_else(|| panic!("no {path}: {v}"))["file"].as_str().unwrap().to_string();
+    let out = Command::new(bin()).args(["cat-object", &hash, "--scope", &dir.display().to_string()]).current_dir(dir).env("HOME", h.root.join("home")).output().unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// comp1 → comp2, tagged; comp1 changed on the lane `dev`; on main comp2 changed and tagged, comp1 auto-tagged with
+/// only its dependency on comp2 bumped. (comp1 on the lane, comp1 on main)
+fn lane_behind_on_deps_only(h: &Helper) -> (String, String) {
+    populate(h, 2, "");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.js", COMP1_ON_LANE);
+    h.bit("snap");
+    let comp1_on_lane = head_of_lane(h, "dev", "comp1");
+    h.bit("export");
+    sw(h, "switch main -x");
+    h.write("comp2/index.js", "module.exports = () => 'comp2 on-main';");
+    h.bit("tag");
+    h.bit("export");
+    (comp1_on_lane, head(h, "comp1"))
+}
+
+#[test]
+fn lane_to_main_behind_on_deps_only_is_merge_snapped_with_the_flag() {
+    let h = Helper::with_remote(R);
+    let (comp1_on_lane, comp1_on_main) = lane_behind_on_deps_only(&h);
+    let lane = format!("{R}/dev");
+    // without the flag: legacy's refusal
+    let b = bare(&h, "bare-merge");
+    let (ok, err) = merge_json(&h, &b, &[&lane]);
+    assert!(!ok);
+    assert_eq!(err["error"], format!("unable to merge, the following components are not up-to-date:\n{R}/comp1"), "{err}");
+    // with it: a merge snap on main, pushed
+    let b2 = bare(&h, "bare-merge-2");
+    let (ok, out) = merge_json(&h, &b2, &[&lane, "--allow-deps-only-behind", "--push"]);
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b2, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    assert_ne!(head_now, comp1_on_main);
+    assert_ne!(head_now, comp1_on_lane);
+    assert_eq!(out["mergedNow"], json!([format!("{R}/comp1@{head_now}")]), "{out}");
+    assert_eq!(out["snappedIds"], json!([format!("{R}/comp1@{head_now}")]), "{out}");
+    let v = object_in(&h, &b2, &head_now);
+    // a real merge: main's head and the lane's
+    assert_eq!(parents(&v), [comp1_on_main.clone(), comp1_on_lane.clone()], "{v}");
+    assert_eq!(v["log"]["message"], format!("merge {lane}"), "{v}");
+    // the lane's files, main's dependency version
+    assert_eq!(file_content(&h, &b2, &v, "index.js"), COMP1_ON_LANE);
+    assert_eq!(v["dependencies"][0]["id"]["version"], "0.0.2", "{v}");
+    let dr = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+    let dep = dr["data"]["dependencies"].as_array().unwrap().iter().find(|d| d["componentId"]["name"] == "comp2").unwrap_or_else(|| panic!("{dr}"));
+    assert_eq!(dep["version"], "0.0.2", "{dr}");
+    // not built (--json drops --build without the flag; none here): unbuilt as the lane merge snaps
+    assert_eq!(v["buildStatus"], "pending", "{v}");
+    // on the remote
+    let remote = h.root.join(R);
+    assert_eq!(cat_in(&h, &remote, &format!("{R}/comp1"))["head"], head_now.as_str());
+    assert!(object_in(&h, &remote, &comp1_on_lane)["parents"].is_array());
+    // the environment variable does what the flag does
+    let b3 = bare(&h, "bare-merge-3");
+    let (ok, out) = merge_json_env(&h, &b3, &[&lane], &[("BITX_MERGE_ALLOW_DEPS_ONLY_BEHIND", "1")]);
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn lane_to_main_behind_with_a_file_changed_on_main_is_refused_with_the_flag() {
+    let h = Helper::with_remote(R);
+    populate(&h, 2, "");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.js", COMP1_ON_LANE);
+    h.bit("snap");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp1/index.js", "const comp2 = require('@remote-scope/comp2');\n\nmodule.exports = () => `comp1 on-main and ${comp2()}`;");
+    h.bit("tag");
+    h.bit("export");
+    let b = bare(&h, "bare-merge");
+    let (ok, err) = merge_json(&h, &b, &[&format!("{R}/dev"), "--allow-deps-only-behind"]);
+    assert!(!ok, "{err}");
+    let msg = err["error"].as_str().unwrap();
+    assert!(msg.starts_with("unable to merge, the following components are not up-to-date and main changed more than their dependency versions"), "{msg}");
+    assert!(msg.contains(&format!("{R}/comp1 (main changed: files index.js")), "{msg}");
+    assert!(!msg.contains(&format!("{R}/comp2")), "{msg}");
+}
+
+#[test]
+fn lane_to_main_behind_with_a_dependency_both_changed_is_refused_with_the_flag() {
+    let h = Helper::with_remote(R);
+    populate(&h, 2, "");
+    h.bit("tag");
+    h.bit("export");
+    // comp2 at 0.0.2 in the workspace, comp1 still depending on 0.0.1 on main
+    h.bit("tag comp2 --unmodified --skip-auto-tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.js", COMP1_ON_LANE);
+    h.bit("snap comp1");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.bit("tag comp2 --unmodified");
+    h.bit("export");
+    let b = bare(&h, "bare-merge");
+    let (ok, err) = merge_json(&h, &b, &[&format!("{R}/dev"), "--allow-deps-only-behind"]);
+    assert!(!ok, "{err}");
+    let msg = err["error"].as_str().unwrap();
+    assert!(msg.contains("both the lane and main changed these dependencies"), "{msg}");
+    assert!(msg.contains(&format!("{R}/comp1 ({R}/comp2: base 0.0.1, lane 0.0.2, main 0.0.3)")), "{msg}");
+}
+
+/// comp1 → comp2 → comp3: comp2 changed on the lane (comp1 snapped along), comp3 tagged on main (both auto-tagged):
+/// both get merge snaps, comp1's dependency on comp2 at comp2's
+#[test]
+fn lane_to_main_behind_on_deps_only_chain_points_at_the_merge_snaps() {
+    let h = Helper::with_remote(R);
+    populate(&h, 3, "");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp2/index.js", "const comp3 = require('@remote-scope/comp3');\n\nmodule.exports = () => `comp2 on-lane and ${comp3()}`;");
+    h.bit("snap");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp3/index.js", "module.exports = () => 'comp3 on-main';");
+    h.bit("tag");
+    h.bit("export");
+    let b = bare(&h, "bare-merge");
+    let (ok, out) = merge_json(&h, &b, &[&format!("{R}/dev"), "--allow-deps-only-behind"]);
+    assert!(ok, "{out}");
+    let (comp1, comp2) = (cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string(), cat_in(&h, &b, &format!("{R}/comp2"))["head"].as_str().unwrap().to_string());
+    let mut snapped = strs(&out["snappedIds"]);
+    snapped.sort();
+    assert_eq!(snapped, [format!("{R}/comp1@{comp1}"), format!("{R}/comp2@{comp2}")], "{out}");
+    let v1 = object_in(&h, &b, &comp1);
+    assert_eq!(v1["dependencies"][0]["id"]["version"], comp2.as_str(), "{v1}");
+    let v2 = object_in(&h, &b, &comp2);
+    assert_eq!(v2["dependencies"][0]["id"]["version"], "0.0.2", "{v2}");
+    assert_eq!(len(&v2["parents"]), 2, "{v2}");
+}
+
+/// comp1 → comp2 → comp3: comp2 changed on the lane (comp1 snapped along); on main comp3 tagged and comp2 tagged with
+/// its dependency bumped, comp1 left: comp2 gets a merge snap and comp1, which the merge moves to the lane's head,
+/// is snapped along to depend on it; `--build` builds them
+#[test]
+fn lane_to_main_behind_on_deps_only_snaps_the_moved_dependents_along() {
+    let h = Helper::with_remote(R);
+    populate(&h, 3, "");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp2/index.js", "const comp3 = require('@remote-scope/comp3');\n\nmodule.exports = () => `comp2 on-lane and ${comp3()}`;");
+    h.bit("snap");
+    let comp1_on_lane = head_of_lane(&h, "dev", "comp1");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp3/index.js", "module.exports = () => 'comp3 on-main';");
+    h.bit("tag comp3 --skip-auto-tag");
+    h.bit("tag comp2 --unmodified --skip-auto-tag");
+    h.bit("export");
+    let b = bare(&h, "bare-merge");
+    let (ok, out) = merge_json(&h, &b, &[&format!("{R}/dev"), "--allow-deps-only-behind", "--build", "--partial"]);
+    assert!(ok, "{out}");
+    let (comp1, comp2) = (cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string(), cat_in(&h, &b, &format!("{R}/comp2"))["head"].as_str().unwrap().to_string());
+    assert_eq!(out["snappedIds"], json!([format!("{R}/comp2@{comp2}")]), "{out}");
+    assert_eq!(out["autoSnappedIds"], json!([format!("{R}/comp1@{comp1}")]), "{out}");
+    let v1 = object_in(&h, &b, &comp1);
+    assert_eq!(parents(&v1), [comp1_on_lane], "{v1}");
+    assert_eq!(v1["log"]["message"], "bump dependencies versions", "{v1}");
+    assert_eq!(v1["dependencies"][0]["id"]["version"], comp2.as_str(), "{v1}");
+    let v2 = object_in(&h, &b, &comp2);
+    assert_eq!(v2["dependencies"][0]["id"]["version"], "0.0.2", "{v2}");
+    // --build with --json: built (--partial: what bitx builds natively)
+    assert_ne!(v2["buildStatus"], "pending", "{v2}");
+}
