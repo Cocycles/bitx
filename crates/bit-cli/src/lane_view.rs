@@ -363,10 +363,14 @@ fn install_brief(ws: &Workspace, remote: &bit_core::remote::Remote, st: &Style) 
 pub fn merge_abort() -> Result<()> {
     let st = Style::detect();
     let ws = workspace()?;
-    let removed = bit_core::lane_merge::merge_abort(&ws, &bit_core::remote::Remote::new())?;
-    println!(" {} {} {}", st.green("✓"), st.bold("lane merge aborted"), st.dim("workspace, .bitmap and lane back to before the merge"));
-    for d in &removed {
+    let r = bit_core::lane_merge::merge_abort(&ws, &bit_core::remote::Remote::new())?;
+    let what = if ws.is_manifest_mode() { "workspace, bit.lock and lane back to before the merge" } else { "workspace, .bitmap and lane back to before the merge" };
+    println!(" {} {} {}", st.green("✓"), st.bold("lane merge aborted"), st.dim(what));
+    for d in &r.removed {
         println!("   {} {}", st.dim("-"), st.dim(&format!("{d} (added by the merge)")));
+    }
+    for (d, why) in &r.kept {
+        println!("   {} {}", st.yellow("⚠"), st.dim(&format!("{d} (added by the merge) kept: {why}")));
     }
     Ok(())
 }
@@ -505,7 +509,7 @@ pub fn checkout_history(history_id: &str, revert: bool, restore_deleted: bool, s
         let mark = if c.conflicts.is_empty() { st.magenta("↻") } else { st.yellow("!") };
         println!("   {mark} {}  {}  {}", c.id, versions, st.dim(&format!("{} written", c.written)));
         for f in &c.conflicts {
-            println!("       {} {f}", st.yellow("conflict"));
+            println!("       {} {f}", st.yellow(if c.binary_conflicts.contains(f) { "binary conflict" } else { "conflict" }));
         }
     }
     for (id, why) in &r.skipped {
