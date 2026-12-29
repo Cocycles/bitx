@@ -408,11 +408,12 @@ fn xml_owner(lines: &[&str], k: usize) -> String {
     let value = |l: &str, en: usize| l[en..].split('<').next().unwrap_or("").trim().to_string();
     let mut depth = 0usize;
     let before = std::iter::once(&line[..at]).chain(lines[..k].iter().rev().copied());
-    for l in before {
+    // (up to the element's start: an artifactId after the version is looked for next)
+    'back: for l in before {
         for (en, name, kind) in tags(l).into_iter().rev() {
             match kind {
                 Some(false) => depth += 1,
-                Some(true) if depth == 0 => return String::new(),
+                Some(true) if depth == 0 => break 'back,
                 Some(true) => {
                     depth -= 1;
                     if depth == 0 && name == "artifactId" {
@@ -621,6 +622,22 @@ mod tests {
         let now = pom(&format!("{}{}", dep("money", "0.3.2"), dep("guava", "0.3.2")));
         let (t, _) = undo_lines(&before, &after, &now, None);
         assert_eq!(t, pom(&format!("{}{}", dep("money", "0.3.1"), dep("guava", "0.3.2"))));
+    }
+
+    #[test]
+    fn a_pom_artifact_after_its_version_owns_it() {
+        let pom = |deps: &str| format!("<project>\n<artifactId>billing</artifactId>\n<dependencies>\n{deps}</dependencies>\n</project>\n");
+        let dep = |a: &str, v: &str| format!("<dependency>\n<version>{v}</version>\n<exclusions>\n<exclusion><artifactId>junit</artifactId></exclusion>\n</exclusions>\n<artifactId>{a}</artifactId>\n</dependency>\n");
+        let (before, after) = (pom(&dep("money", "0.3.1")), pom(&dep("money", "0.3.2")));
+        let now = pom(&format!("{}{}", dep("money", "0.4.0"), dep("guava", "0.3.2")));
+        let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, now);
+        assert_eq!(kept, vec!["<version>0.3.2</version>".to_string()]);
+        // unedited, with a dependency added since: back
+        let now = pom(&format!("{}{}", dep("money", "0.3.2"), dep("guava", "0.3.2")));
+        let (t, kept) = undo_lines(&before, &after, &now, None);
+        assert_eq!(t, pom(&format!("{}{}", dep("money", "0.3.1"), dep("guava", "0.3.2"))));
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[test]
