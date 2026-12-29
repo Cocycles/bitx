@@ -4,11 +4,12 @@
 // defaults): once against the workspace as it is now, and once with the changed components' files as they were
 // (their old sources read in place of the new ones - every other file, and every module resolution, the same).
 // Only the files whose imports reach a changed component are checked, and only those with errors now are checked
-// against the old sources; an error the old sources have too (at its position, or by its code and message) isn't
-// the change's.
+// against the old sources; their errors there come back too, for the caller to drop the ones the old sources have
+// too (`consumers::new_errors`: the consumer's files are the same text in both programs, so positions compare).
 // stdin: {"root", "files": [abs], "wsRoot", "outside": bool, "packages": [[name, dir, main|null]],
 //         "overlays": [{"dir": abs, "files": {rel: text}}]}
-//   → stdout: {"version", "checked": [abs], "diags": [{"file", "line", "code", "msg", "spec", "export"}], "ms": {}}
+//   → stdout: {"version", "checked": [abs], "diags": [{"file", "line", "code", "msg", "spec", "export", "start",
+//              "norm", "statement"}], "had": [{"file", "start", "code", "norm", "statement"}], "ms": {}}
 'use strict';
 const { createRequire } = require('module');
 const fs = require('fs');
@@ -220,7 +221,7 @@ function run(ts, req) {
 
   const sourceCache = new Map();
   const unreached = new Set();
-  const out = { version: ts.version, checked: [], diags: [], ms: {} };
+  const out = { version: ts.version, checked: [], diags: [], had: [], ms: {} };
   for (const g of groups.values()) judgeGroup(g);
   out.unreached = [...unreached].sort();
   out.ms.total = Date.now() - t0;
@@ -398,34 +399,27 @@ function run(ts, req) {
     const checker = after.getTypeChecker();
     for (const [f, ds] of now) {
       const sf = before.getSourceFile(f);
-      // an error the old sources have too isn't the change's: the same code at the same place, or the same code with
-      // the same message (its paths left out) anywhere in the file - a line that moved, an error TypeScript reports on
-      // another node of the same expression - or any error at the same place
-      const had = (sf ? before.getSemanticDiagnostics(sf) : []).filter((d) => d.start !== undefined).map((d) => ({ start: d.start, code: d.code, msg: normalMessage(d), statement: statementAt(d.file, d.start), taken: false }));
-      const take = (match) => {
-        const h = had.find((x) => !x.taken && match(x));
-        if (h) h.taken = true;
-        return !!h;
-      };
+      const file = given.get(f) || f;
+      // the old sources' errors in the file: which of the errors now it had too is the caller's to match
+      // (`consumers::new_errors`), by position, code, message and statement
+      for (const d of sf ? before.getSemanticDiagnostics(sf) : []) {
+        if (d.start === undefined || d.category !== ts.DiagnosticCategory.Error) continue;
+        out.had.push({ file, start: d.start, code: d.code, norm: normalMessage(d), statement: statementAt(d.file, d.start) });
+      }
       for (const d of ds) {
-        if (take((h) => h.start === d.start && h.code === d.code)) continue;
-        const said = normalMessage(d);
-        if (take((h) => h.code === d.code && h.msg === said)) continue;
-        // (an error in the same statement, under another code or on another node of it: the statement didn't compile
-        // before either - TypeScript names one failure 2375, 2322 or 2719, on the declaration or on the property, by how
-        // it elaborates the two types)
-        const statement = statementAt(d.file, d.start);
-        if (take((h) => h.start === d.start || h.statement === statement)) continue;
         const { spec, exp } = attribute(d.file, d.start, checker, edges, affected);
         const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
         out.diags.push({
-          file: given.get(f) || f,
+          file,
           line: d.file.getLineAndCharacterOfPosition(d.start).line + 1,
           code: d.code,
           msg: msg.slice(0, 300),
           spec,
           export: exp,
           erased: !TYPED.test(f) && erased(d.file, d.start, d.code, checker),
+          start: d.start,
+          norm: normalMessage(d),
+          statement: statementAt(d.file, d.start),
         });
       }
     }

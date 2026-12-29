@@ -227,3 +227,47 @@ fn a_call_of_a_removed_overload_breaks_but_a_pre_existing_error_does_not() {
     let breaks: Vec<&(String, u64, String)> = f.iter().filter(|(_, _, verdict)| verdict == "breaks").collect();
     assert_eq!(breaks, [&("src/headers.ts".to_string(), 3, "breaks".to_string())], "{f:?}");
 }
+
+/// (line, note) of each "breaks" in the consumer's `file`
+fn breaks_in(v: &Value, file: &str) -> Vec<(u64, String)> {
+    v["consumers"][0]["uses"].as_array().unwrap().iter().filter(|u| u["verdict"] == "breaks" && u["file"] == file).map(|u| (u["line"].as_u64().unwrap(), u["note"].as_str().unwrap_or("").to_string())).collect()
+}
+
+/// `library` with `extra` added to its entry, committed as the base
+fn library_with(case: &str, extra: &str) -> Option<Helper> {
+    let h = library(case)?;
+    h.write("index.ts", &format!("{INDEX}{extra}"));
+    git(&h.ws, &["add", "-A"]);
+    git(&h.ws, &["commit", "-qm", "4.2.2"]);
+    Some(h)
+}
+
+/// rxjs 7.8.1 → 7.8.2 in small: `start`'s argument becomes required (line 3 stops compiling); `stop` always required
+/// one (line 4 never compiled). Both say "Expected 1 arguments, but got 0." - the old error on line 4 doesn't hide
+/// the new one on line 3, nor is it reported itself.
+#[test]
+fn an_old_error_with_the_same_message_does_not_hide_a_new_one() {
+    let extra = "export declare function start(value?: number): void;\nexport declare function stop(value: number): void;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/calls.ts"), "import { start, stop } from '@acme/fx';\n\nexport const a = () => start();\nexport const b = () => stop();\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("value?: number", "value: number")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/calls.ts");
+    assert_eq!(b.iter().map(|(l, _)| *l).collect::<Vec<_>>(), [3], "{b:?}");
+}
+
+/// A required member `trace` added to `Logger`; the consumer's `const log: Logger = { info: jest.fn() }` had "Cannot
+/// find name 'jest'" before (no jest types) and has it still: the missing `trace` is the break, not hidden by it.
+#[test]
+fn an_old_error_in_the_same_statement_does_not_hide_a_new_one() {
+    let extra = "export interface Logger {\n  info(msg: string): void;\n}\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/logger.ts"), "import type { Logger } from '@acme/fx';\n\nexport const log: Logger = { info: jest.fn() };\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("  info(msg: string): void;\n", "  info(msg: string): void;\n  trace(msg: string): void;\n")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/logger.ts");
+    assert!(b.iter().any(|(l, note)| *l == 3 && note.contains("'trace'")), "{b:?}");
+    assert!(!b.iter().any(|(_, note)| note.contains("jest")), "{b:?}");
+}

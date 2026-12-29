@@ -37,6 +37,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `impact --repo`: a type error the consumer already had with the old version no longer hides a new one. Since
+  beta.7 an old error with the same code and message anywhere in the file, or any old error in the same statement,
+  absorbed the new error ("Expected 1 arguments, but got 0." from another call, as with rxjs 7.8.1 → 7.8.2; "Cannot
+  find name 'jest'" swallowing a newly missing required member). An error is now the old version's only when one old
+  error matches it one-to-one: at the same position with the same code and message, the same message on another
+  node of the same statement (no more of them than before), or the statement's one failed assignment, which TypeScript
+  names by another of TS2322 / TS2375 / TS2412 / TS2719 after. When which error is new isn't clear, it's reported.
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,

@@ -794,6 +794,9 @@ struct JudgeOut {
     checked: Vec<String>,
     #[serde(default)]
     diags: Vec<JudgeDiag>,
+    /// the old sources' errors in the files with errors now (`new_errors` drops the errors now they had too)
+    #[serde(default)]
+    had: Vec<OldError>,
     #[serde(default)]
     unreached: Vec<String>,
     #[serde(default)]
@@ -816,6 +819,89 @@ struct JudgeDiag {
     /// contextual type, an `unknown`/`any` inferred where typed code had a type
     #[serde(default)]
     erased: bool,
+    /// where it starts in the file (its offset), its message on one line without `import("…")` paths, and the
+    /// statement holding it (`start:end`): for matching it against the old sources' errors (`new_errors`)
+    #[serde(default)]
+    start: usize,
+    #[serde(default)]
+    norm: String,
+    #[serde(default)]
+    statement: String,
+}
+
+/// One of the old sources' errors in a consumer's file (the same text in both programs: its offsets compare)
+#[derive(serde::Deserialize, Clone, Debug)]
+struct OldError {
+    file: String,
+    start: usize,
+    code: u32,
+    #[serde(default)]
+    norm: String,
+    #[serde(default)]
+    statement: String,
+}
+
+/// The codes TypeScript names one failed assignment by, by how it elaborates the two types: the same statement
+/// failing under one before and another after is the same failure (`new_errors`). Under `exactOptionalPropertyTypes`
+/// TypeScript reports one on the property (2412) or on the declaration (2375).
+const ONE_ASSIGNMENT_FAILURE: &[u32] = &[2322, 2375, 2412, 2719];
+
+/// The errors now (`now`) that the old sources (`had`) didn't give: the change's. Each old error accounts for at most
+/// one error now, and when which one it is isn't clear the error now stays (a false break over a hidden one):
+/// 1. the same file, position, code and message;
+/// 2. else the same code and message on another node of the same statement - only when the old sources have at least
+///    as many of those left in it as there are now;
+/// 3. else a failed assignment named by another code (`ONE_ASSIGNMENT_FAILURE`: TS2412 before, TS2375 after) in the
+///    same statement - only when it's the one such error left in it, now and before.
+///
+/// An error with another message (a member now missing) is never one an old error in its file or statement accounts
+/// for (`Cannot find name 'jest'`), nor is one at another place with the same message (another call's).
+fn new_errors(now: Vec<JudgeDiag>, had: &[OldError]) -> Vec<JudgeDiag> {
+    let mut taken = vec![false; had.len()];
+    let mut old = vec![false; now.len()];
+    for (i, d) in now.iter().enumerate() {
+        if let Some(j) = (0..had.len()).find(|&j| !taken[j] && had[j].file == d.file && had[j].start == d.start && had[j].code == d.code && had[j].norm == d.norm) {
+            taken[j] = true;
+            old[i] = true;
+        }
+    }
+    // (left over, by statement and what they say: the errors now and the old ones, by index)
+    type Pairs = (Vec<usize>, Vec<usize>);
+    let mut same: BTreeMap<(&str, &str, u32, &str), Pairs> = BTreeMap::new();
+    for (i, d) in now.iter().enumerate().filter(|(i, d)| !old[*i] && !d.statement.is_empty()) {
+        same.entry((&d.file, &d.statement, d.code, &d.norm)).or_default().0.push(i);
+    }
+    for (j, h) in had.iter().enumerate().filter(|(j, _)| !taken[*j]) {
+        if let Some(g) = same.get_mut(&(h.file.as_str(), h.statement.as_str(), h.code, h.norm.as_str())) {
+            g.1.push(j);
+        }
+    }
+    for (is, js) in same.values() {
+        if is.len() <= js.len() {
+            for (&i, &j) in is.iter().zip(js) {
+                old[i] = true;
+                taken[j] = true;
+            }
+        }
+    }
+    let mut renamed: BTreeMap<(&str, &str), Pairs> = BTreeMap::new();
+    for (i, d) in now.iter().enumerate().filter(|(i, d)| !old[*i] && !d.statement.is_empty() && ONE_ASSIGNMENT_FAILURE.contains(&d.code)) {
+        renamed.entry((&d.file, &d.statement)).or_default().0.push(i);
+    }
+    for (j, h) in had.iter().enumerate().filter(|(j, h)| !taken[*j] && ONE_ASSIGNMENT_FAILURE.contains(&h.code)) {
+        if let Some(g) = renamed.get_mut(&(h.file.as_str(), h.statement.as_str())) {
+            g.1.push(j);
+        }
+    }
+    for (is, js) in renamed.values() {
+        if let ([i], [j]) = (is.as_slice(), js.as_slice()) {
+            if now[*i].code != had[*j].code {
+                old[*i] = true;
+                taken[*j] = true;
+            }
+        }
+    }
+    now.into_iter().zip(old).filter(|(_, o)| !o).map(|(d, _)| d).collect()
 }
 
 /// TypeScript's errors in plain JavaScript that don't depend on a type argument: an export or module that's gone
@@ -897,6 +983,8 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
     if let Some(e) = &r.error {
         return Err(e.lines().next().unwrap_or(e).to_string());
     }
+    // (an error the consumer had with the old sources too isn't the change's)
+    r.diags = new_errors(std::mem::take(&mut r.diags), &std::mem::take(&mut r.had));
     // (the worker's paths are the files' real ones: relative to the consumer's root here)
     let local = |p: &str| rel(&root, Path::new(p));
     r.checked = r.checked.iter().map(|p| local(p)).collect();
@@ -2298,5 +2386,99 @@ mod tests {
         let wrap = changed("StackProps.wrap", "property", "removed", Some("wrap?: FlexWrap"), None, "property removed");
         let src = "import { Stack } from '@acme/kitchen';\nconst a = <Stack gap={2} />;\nconst b = <Stack wrap=\"wrap\" />;\n";
         assert_eq!(judged(vec![wrap], src, "a.tsx"), [(3, "StackProps.wrap".into(), "breaks".into())]);
+    }
+
+    /// A TypeScript error in `a.ts` on `line`, at offset `start`, in the statement `statement`: as the worker gives it
+    /// now, and as one of the old sources' errors
+    fn ts_error(line: usize, start: usize, code: u32, msg: &str, statement: &str) -> (JudgeDiag, OldError) {
+        let now = JudgeDiag { file: "a.ts".into(), line, code, msg: msg.into(), spec: "pkg".into(), export: String::new(), erased: false, start, norm: msg.into(), statement: statement.into() };
+        let had = OldError { file: "a.ts".into(), start, code, norm: msg.into(), statement: statement.into() };
+        (now, had)
+    }
+
+    /// (line, code) of the errors `new_errors` keeps, against one old error
+    fn kept(now: Vec<JudgeDiag>, had: &OldError) -> Vec<(usize, u32)> {
+        new_errors(now, std::slice::from_ref(had)).iter().map(|d| (d.line, d.code)).collect()
+    }
+
+    /// rxjs 7.8.1 → 7.8.2: `new Observable<number>(s => { s.next(); })` stops compiling (line 2); `new
+    /// Subject<string>().next()` never did (line 3). Both say "Expected 1 arguments, but got 0.": the old line 3
+    /// accounts for line 3 only, not for line 2's new error.
+    #[test]
+    fn an_old_error_with_the_same_message_elsewhere_does_not_hide_a_new_one() {
+        const EXPECTED: &str = "Expected 1 arguments, but got 0.";
+        let (observable, _) = ts_error(2, 98, 2554, EXPECTED, "95:105");
+        let (subject, subject_before) = ts_error(3, 160, 2554, EXPECTED, "117:168");
+        assert_eq!(kept(vec![observable, subject], &subject_before), [(2, 2554)]);
+        // (whichever comes first)
+        let (observable, _) = ts_error(2, 98, 2554, EXPECTED, "95:105");
+        let (subject, _) = ts_error(3, 160, 2554, EXPECTED, "117:168");
+        assert_eq!(kept(vec![subject, observable], &subject_before), [(2, 2554)]);
+    }
+
+    /// `trace` becomes a required member of `Logger`; `const a: Logger = { info: jest.fn() }` without jest's types
+    /// had "Cannot find name 'jest'" before and has it still, in the same statement: the missing `trace` is new.
+    #[test]
+    fn an_old_error_in_the_same_statement_does_not_hide_a_new_one_with_another_message() {
+        let (missing, _) = ts_error(3, 6, 2741, "Property 'trace' is missing in type '{ info: any; }' but required in type 'Logger'.", "0:40");
+        let (jest, jest_before) = ts_error(3, 28, 2304, "Cannot find name 'jest'.", "0:40");
+        assert_eq!(kept(vec![missing, jest], &jest_before), [(3, 2741)]);
+        let (missing, _) = ts_error(3, 6, 2741, "Property 'trace' is missing in type '{ info: any; }' but required in type 'Logger'.", "0:40");
+        let (jest, _) = ts_error(3, 28, 2304, "Cannot find name 'jest'.", "0:40");
+        assert_eq!(kept(vec![jest, missing], &jest_before), [(3, 2741)]);
+    }
+
+    /// The same error before and after, at the same place (t3code's `PullRequestService.ts`): not the change's - each
+    /// old error once
+    #[test]
+    fn the_same_error_before_and_after_is_not_the_changes_and_accounts_for_one_error_now() {
+        let (now, had) = ts_error(7, 140, 2345, "Argument of type 'string' is not assignable to parameter of type 'never'.", "120:180");
+        assert_eq!(kept(vec![now], &had), []);
+        let (now, _) = ts_error(7, 140, 2345, "Argument of type 'string' is not assignable to parameter of type 'never'.", "120:180");
+        let (twin, _) = ts_error(7, 140, 2345, "Argument of type 'string' is not assignable to parameter of type 'never'.", "120:180");
+        assert_eq!(kept(vec![now, twin], &had), [(7, 2345)]);
+    }
+
+    /// At the same place under the same code with another message ("Expected 2 arguments" where it was 1), it's new
+    #[test]
+    fn an_error_at_an_old_errors_place_with_another_message_is_new() {
+        let (now, _) = ts_error(4, 60, 2554, "Expected 2 arguments, but got 0.", "50:70");
+        let (_, had) = ts_error(4, 60, 2554, "Expected 1 arguments, but got 0.", "50:70");
+        assert_eq!(kept(vec![now], &had), [(4, 2554)]);
+    }
+
+    /// TypeScript reports the same failure on another node of the statement (the property rather than the
+    /// declaration): not the change's - unless there are more of them now than before (which one is new isn't clear)
+    #[test]
+    fn the_same_error_on_another_node_of_its_statement_is_not_the_changes_unless_there_are_more_now() {
+        const MSG: &str = "Type 'number' is not assignable to type 'string'.";
+        let (now, _) = ts_error(4, 30, 2322, MSG, "10:60");
+        let (_, had) = ts_error(4, 12, 2322, MSG, "10:60");
+        assert_eq!(kept(vec![now], &had), []);
+        let (a, _) = ts_error(4, 30, 2322, MSG, "10:60");
+        let (b, _) = ts_error(4, 44, 2322, MSG, "10:60");
+        assert_eq!(kept(vec![a, b], &had), [(4, 2322), (4, 2322)]);
+    }
+
+    /// One failed assignment that TypeScript named TS2322 before and TS2375 after (`exactOptionalPropertyTypes`), in
+    /// the same statement: not the change's. Two such errors now against one before: which is new isn't clear - both
+    /// stay. Another code (a member now missing, TS2741) is never that failure.
+    #[test]
+    fn a_failed_assignment_renamed_in_its_statement_is_not_the_changes_when_unambiguous() {
+        let (_, before) = ts_error(4, 33, 2322, "Type 'number | undefined' is not assignable to type 'string | undefined'.", "20:60");
+        let (after, _) = ts_error(4, 26, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "20:60");
+        assert_eq!(kept(vec![after], &before), []);
+        let (after, _) = ts_error(4, 26, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "20:60");
+        let (other, _) = ts_error(4, 40, 2719, "Type 'Headers' is not assignable to type 'Headers'. Two different types with this name exist.", "20:60");
+        assert_eq!(kept(vec![after, other], &before), [(4, 2375), (4, 2719)]);
+        let (missing, _) = ts_error(4, 26, 2741, "Property 'trace' is missing in type '{}' but required in type 'Logger'.", "20:60");
+        assert_eq!(kept(vec![missing], &before), [(4, 2741)]);
+        // (on the property under `exactOptionalPropertyTypes` before, on the declaration after)
+        let (_, on_property) = ts_error(4, 33, 2412, "Type 'number | undefined' is not assignable to type 'string | undefined' with 'exactOptionalPropertyTypes: true'.", "20:60");
+        let (after, _) = ts_error(4, 26, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "20:60");
+        assert_eq!(kept(vec![after], &on_property), []);
+        // (in another statement: new)
+        let (elsewhere, _) = ts_error(6, 90, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "80:120");
+        assert_eq!(kept(vec![elsewhere], &before), [(6, 2375)]);
     }
 }
