@@ -6,6 +6,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
+  previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
+  link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,
+  ones a finished process left, and those an older bitx wrote.
+
+## [0.1.0-beta.7] - 2026-12-28
+
+A new workspace UI, and core envs as versioned components. `bitx start --next` serves bitx's own UI from the binary:
+unit pages with live docs and previews, the dependency graph, and Review, which shows what a change does to each
+unit's public API, where the workspace uses it, and its type, test and lint checks. `bitx start` is unchanged. Python,
+Java and Rust components record their core env at a version (`cocycles.envs/python@1.0.0`) and keep it across bitx
+upgrades, and `export` checks that env is on its scope.
+
 ### Added
 
 - `bitx start --next` serves a new workspace UI, built into the binary: nothing more to install. It has a home page
