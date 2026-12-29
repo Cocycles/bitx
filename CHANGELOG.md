@@ -11,14 +11,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `_merge-lane <lane> --allow-deps-only-behind` (or `BITX_MERGE_ALLOW_DEPS_ONLY_BEHIND=1`, which a capsule can set
   whatever `bit` its image runs): a lane merged into main is no longer refused for components main moved past with
   dependency-version bumps only, as another lane's merge leaves its dependents. Main's net change since the snap a
-  component shares with the lane is checked: when it's only component dependency, package and dependency-resolver
-  policy versions, the component gets a merge snap on main - the lane's files, config and aspects, the versions main
-  bumped that the lane didn't, parents main's head and the lane's (squashed onto their common snap unless
-  `--no-squash`). Components the merge moves that depend on it are snapped along. A file, an aspect or env version,
-  other config or data changed on main still refuses the merge, now saying which component and what changed, and so
-  does a dependency both sides changed to different versions. `--build` builds the merge snaps before anything is
-  saved, with `--json` too under this flag (Bit's `--json` drops `--build`), and the build's output goes to stderr so
-  stdout stays the JSON. Without the flag nothing changes.
+  component shares with the lane is checked: when it's only versions - of component dependencies (peers included),
+  packages, the dependency-resolver policy and `deps set` overrides, each a plain version or range to another (an
+  alias, URL, `file:`, `git+`, `workspace:` or dist-tag is a real change) - the component gets a merge snap on main:
+  the lane's files, config and aspects, the versions main bumped that the lane didn't, parents main's head and the
+  lane's (squashed onto their common snap unless `--no-squash`). Components the merge moves that depend on it, also
+  through a peer, are snapped along. A file, an aspect or env version, other config or data changed on main still
+  refuses the merge, now saying which component and what changed, and so does a dependency both sides changed to
+  different versions. `--build` builds the merge snaps (with `--json` too for a merge into main under this flag; Bit's
+  `--json` drops `--build`); a failed build fails the merge with nothing saved or exported. With `--json`, the
+  build's output goes to stderr so stdout stays the JSON. Without the flag nothing changes.
 - `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
   (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
   pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or

@@ -770,3 +770,510 @@ fn lane_to_main_behind_on_deps_only_snaps_the_moved_dependents_along() {
     // --build with --json: built (--partial: what bitx builds natively)
     assert_ne!(v2["buildStatus"], "pending", "{v2}");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// verify-267: adversarial cases for --allow-deps-only-behind
+
+const DR: &str = "teambit.dependencies/dependency-resolver";
+
+fn v_ext<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == name || format!("{}/{}", e["extensionId"]["scope"].as_str().unwrap_or(""), e["extensionId"]["name"].as_str().unwrap_or("")) == name)
+        .unwrap_or_else(|| panic!("no {name}: {v}"))
+}
+
+fn v_registry(h: &Helper) -> NpmRegistry {
+    let reg = h.npm_registry(&["@ci"]);
+    for v in ["1.0.0", "1.1.0", "2.0.0"] {
+        reg.publish(h, &Package::new("@ci/lib", v).file("index.js", "exports.v = 1;\n"));
+    }
+    for v in ["1.0.0", "1.1.0"] {
+        reg.publish(h, &Package::new("@ci/other", v).file("index.js", "exports.v = 1;\n"));
+    }
+    reg
+}
+
+/// comp1 → comp2 tagged, comp1 with `base_cmd` (a deps set); lane dev: comp1's file changed (+ `lane_cmd`); back on main.
+/// Returns comp1's lane head.
+const V_BASE: &str = "const comp2 = require('@remote-scope/comp2');\nconst lib = require('@ci/lib');\n\nmodule.exports = () => `comp1 and ${comp2()} ${lib.v}`;";
+const V_LANE: &str = "const comp2 = require('@remote-scope/comp2');\nconst lib = require('@ci/lib');\n\nmodule.exports = () => `comp1 on-lane and ${comp2()} ${lib.v}`;";
+
+fn v_pkg_base(h: &Helper, base_cmd: &str, lane_cmd: Option<&str>) -> String {
+    populate(h, 2, "");
+    h.write("comp1/index.js", V_BASE);
+    h.bit(base_cmd);
+    h.bit("install");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.js", V_LANE);
+    if let Some(c) = lane_cmd {
+        h.bit(c);
+    }
+    h.bit("snap");
+    let l = head_of_lane(h, "dev", "comp1");
+    h.bit("export");
+    sw(h, "switch main -x");
+    l
+}
+
+fn v_main(h: &Helper, cmds: &[&str]) -> String {
+    for c in cmds {
+        h.bit(c);
+    }
+    h.bit("tag");
+    h.bit("export");
+    head(h, "comp1")
+}
+
+fn v_merge(h: &Helper, name: &str, extra: &[&str]) -> (PathBuf, bool, Value) {
+    let b = bare(h, name);
+    let lane = format!("{R}/dev");
+    let mut args: Vec<&str> = vec![&lane, "--allow-deps-only-behind"];
+    args.extend_from_slice(extra);
+    let (ok, v) = merge_json(h, &b, &args);
+    (b, ok, v)
+}
+
+fn v_remote_head(h: &Helper, name: &str) -> String {
+    cat_in(h, &h.root.join(R), &format!("{R}/{name}"))["head"].as_str().unwrap().to_string()
+}
+
+/// A refusal: the error mentions `needle`, the bare scope's and the remote's heads of comp1 are main's.
+fn v_assert_refused(h: &Helper, b: &Path, ok: bool, out: &Value, main_head: &str, needle: &str) {
+    assert!(!ok, "expected a refusal: {out}");
+    let msg = out["error"].as_str().unwrap_or_else(|| panic!("no error: {out}"));
+    assert!(msg.contains(needle), "error doesn't mention {needle:?}:\n{msg}");
+    assert_eq!(cat_in(h, b, &format!("{R}/comp1"))["head"], main_head, "bare scope changed");
+    assert_eq!(v_remote_head(h, "comp1"), main_head, "remote changed");
+}
+
+#[test]
+fn v267_package_bump_on_main_is_merged_with_mains_versions() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    let on_lane = v_pkg_base(&h, "install @ci/lib@1.0.0", None);
+    let on_main = v_main(&h, &["install @ci/lib@1.1.0"]);
+    let (b, ok, out) = v_merge(&h, "bare-v1", &["--push"]);
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let (v, m, l) = (object_in(&h, &b, &head_now), object_in(&h, &b, &on_main), object_in(&h, &b, &on_lane));
+    eprintln!("MERGE SNAP: {v:#}\nMAIN: {m:#}\nLANE: {l:#}");
+    assert_eq!(parents(&v), [on_main.clone(), on_lane.clone()]);
+    assert_eq!(file_content(&h, &b, &v, "index.js"), V_LANE);
+    assert_eq!(v["packageDependencies"], m["packageDependencies"], "{v}");
+    eprintln!("DR CONFIG merge snap {} | main {} | lane {}", v_ext(&v, DR)["config"], v_ext(&m, DR)["config"], v_ext(&l, DR)["config"]);
+    assert_eq!(v_ext(&v, DR)["data"]["policy"], v_ext(&m, DR)["data"]["policy"]);
+    // downstream: the merged component imported into a fresh workspace is clean
+    let w = fresh(&h, "ws-import");
+    w.bit(&format!("import {R}/comp1 -x"));
+    let st = w.run("status --json");
+    eprintln!("IMPORTED STATUS: {}", st.out);
+    let show = w.run(&format!("show {R}/comp1 --json"));
+    eprintln!("IMPORTED SHOW ok={}: {}", show.ok, &show.out[..show.out.len().min(3000)]);
+    assert_eq!(v_ext(&v, DR)["config"], v_ext(&l, DR)["config"], "the merge snap's dependency-resolver config isn't the lane's");
+    let pkg_entry = |x: &Value| v_ext(x, DR)["data"]["dependencies"].as_array().unwrap().iter().find(|d| d["id"] == "@ci/lib").cloned().unwrap();
+    assert_eq!(pkg_entry(&v), pkg_entry(&m));
+    // the rest is the lane's
+    assert_eq!(v["dependencies"], l["dependencies"]);
+    assert_eq!(v["flattenedDependencies"], l["flattenedDependencies"], "{v}");
+    assert_eq!(v_remote_head(&h, "comp1"), head_now);
+    // the lane head on the remote, squashed onto the common snap
+    let lane_on_remote = object_in(&h, &h.root.join(R), &on_lane);
+    eprintln!("LANE HEAD ON REMOTE: {lane_on_remote:#}");
+}
+
+/// a package version bumped on main with `deps set` (the component's own config)
+#[test]
+fn v267_package_bump_by_deps_set_on_main() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    let on_lane = v_pkg_base(&h, "deps set comp1 @ci/lib@1.0.0", None);
+    let on_main = v_main(&h, &["deps set comp1 @ci/lib@1.1.0", "install"]);
+    let (b, ok, out) = v_merge(&h, "bare-v1b", &[]);
+    let (base, m) = (object_in(&h, &b, &parents(&object_in(&h, &b, &on_lane))[0]), object_in(&h, &b, &on_main));
+    eprintln!("DEPS-SET BUMP ok={ok}: {out}\nBASE overrides: {}\nMAIN overrides: {}", base["overrides"], m["overrides"]);
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn v267_package_added_on_main_is_refused() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "deps set comp1 @ci/lib@1.0.0", None);
+    let on_main = v_main(&h, &["deps set comp1 @ci/other@1.0.0", "install"]);
+    let (b, ok, out) = v_merge(&h, "bare-v2", &["--push"]);
+    v_assert_refused(&h, &b, ok, &out, &on_main, "@ci/other");
+}
+
+#[test]
+fn v267_package_removed_on_main_is_refused() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "deps set comp1 @ci/lib@1.0.0 @ci/other@1.0.0", None);
+    let on_main = v_main(&h, &["deps remove comp1 @ci/other"]);
+    let (b, ok, out) = v_merge(&h, "bare-v3", &["--push"]);
+    v_assert_refused(&h, &b, ok, &out, &on_main, "@ci/other");
+}
+
+#[test]
+fn v267_package_runtime_to_peer_on_main_is_refused() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "deps set comp1 @ci/lib@1.0.0", None);
+    let on_main = v_main(&h, &["deps set comp1 @ci/lib@1.0.0 --peer", "install"]);
+    let (b, ok, out) = v_merge(&h, "bare-v4", &["--push"]);
+    v_assert_refused(&h, &b, ok, &out, &on_main, "@ci/lib");
+}
+
+#[test]
+fn v267_package_runtime_to_dev_on_main_is_refused() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "deps set comp1 @ci/lib@1.0.0", None);
+    let on_main = v_main(&h, &["deps set comp1 @ci/lib@1.0.0 --dev", "install"]);
+    let (b, ok, out) = v_merge(&h, "bare-v4b", &["--push"]);
+    v_assert_refused(&h, &b, ok, &out, &on_main, "@ci/lib");
+}
+
+#[test]
+fn v267_peer_package_range_bump_on_main() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "install @ci/lib@^1.0.0 --type peer", None);
+    let on_main = v_main(&h, &["install @ci/lib@^1.1.0 --type peer"]);
+    let (b, ok, out) = v_merge(&h, "bare-v5", &[]);
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let (v, m) = (object_in(&h, &b, &head_now), object_in(&h, &b, &on_main));
+    eprintln!("MERGE SNAP: {v:#}\nMAIN: {m:#}");
+    assert_eq!(v["peerPackageDependencies"], m["peerPackageDependencies"]);
+    assert_eq!(v_ext(&v, DR)["data"]["policy"], v_ext(&m, DR)["data"]["policy"]);
+    assert_eq!(v_ext(&v, DR)["data"]["dependencies"], v_ext(&m, DR)["data"]["dependencies"]);
+}
+
+#[test]
+fn v267_package_both_changed_is_refused() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "install @ci/lib@1.0.0", Some("install @ci/lib@1.1.0"));
+    let on_main = v_main(&h, &["install @ci/lib@2.0.0"]);
+    let (b, ok, out) = v_merge(&h, "bare-v6", &["--push"]);
+    v_assert_refused(&h, &b, ok, &out, &on_main, "both the lane and main changed");
+    eprintln!("CONFLICT MSG: {}", out["error"]);
+}
+
+#[test]
+fn v267_policy_range_both_changed_is_refused() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "install @ci/lib@1.0.0", Some("install @ci/lib@^1.0.0"));
+    let on_main = v_main(&h, &["install @ci/lib@~1.0.0"]);
+    let (b, ok, out) = v_merge(&h, "bare-v7", &["--push"]);
+    v_assert_refused(&h, &b, ok, &out, &on_main, "both the lane and main changed");
+    eprintln!("CONFLICT MSG: {}", out["error"]);
+}
+
+#[test]
+fn v267_two_deps_only_snaps_on_main() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "install @ci/lib@1.0.0", None);
+    v_main(&h, &["install @ci/lib@1.1.0"]);
+    let on_main = v_main(&h, &["install @ci/lib@2.0.0"]);
+    let (b, ok, out) = v_merge(&h, "bare-v8", &[]);
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let (v, m) = (object_in(&h, &b, &head_now), object_in(&h, &b, &on_main));
+    assert_eq!(v["packageDependencies"], m["packageDependencies"]);
+    assert_eq!(parents(&v)[0], on_main);
+}
+
+/// the PR's own fixture (comp2 tagged on main, comp1 auto-tagged): the merge snap's flattened dependencies and
+/// dependency-resolver data follow main's comp2
+#[test]
+fn v267_component_dep_bump_flattened_and_dr_data() {
+    let h = Helper::with_remote(R);
+    let (_on_lane, on_main) = lane_behind_on_deps_only(&h);
+    let (b, ok, out) = v_merge(&h, "bare-v20", &[]);
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let (v, m) = (object_in(&h, &b, &head_now), object_in(&h, &b, &on_main));
+    eprintln!("COMP-DEP MERGE SNAP: {v:#}");
+    assert_eq!(v["flattenedDependencies"], m["flattenedDependencies"], "{v}");
+    assert_eq!(v_ext(&v, DR)["data"]["dependencies"], v_ext(&m, DR)["data"]["dependencies"]);
+    let edges = |x: &Value| run_in(&h, &b, &["cat-object", x["flattenedEdgesRef"].as_str().unwrap_or("none"), "--scope", &b.display().to_string()], &[]).1;
+    eprintln!("EDGES merge {} main {}", edges(&v), edges(&m));
+    assert_eq!(v_ext(&v, DR)["config"], v_ext(&m, DR)["config"], "dependency-resolver config differs from main's/lane's");
+}
+
+/// comp2 a peer of its dependents (`deps set-peer`): main tags comp2, comp1 auto-tagged with its peer bumped
+#[test]
+fn v267_peer_component_dep_bump() {
+    let h = Helper::with_remote(R);
+    populate(&h, 2, "");
+    h.bit(&format!("deps set-peer {R}/comp2"));
+    h.bit("tag");
+    // comp1 again, now that comp2 is a peer
+    h.write("comp2/index.js", "module.exports = () => 'comp2 v2';");
+    h.bit("tag");
+    h.bit("export");
+    let b0 = object_in(&h, &h.root.join(R), &head(&h, "comp1"));
+    eprintln!("PEER BASE comp1: peerDependencies {} dependencies {}", b0["peerDependencies"], b0["dependencies"]);
+    h.bit("lane create dev");
+    h.write("comp1/index.js", COMP1_ON_LANE);
+    h.bit("snap comp1");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp2/index.js", "module.exports = () => 'comp2 on-main';");
+    h.bit("tag");
+    // (a peer isn't auto-tagged) comp1 snapped on main with its peer at comp2's new version
+    h.bit("tag comp1 --unmodified");
+    h.bit("export");
+    let on_main = head(&h, "comp1");
+    let base = object_in(&h, &h.root.join(R), &on_main);
+    eprintln!("PEER MAIN comp1: peerDependencies {} dependencies {} dr data deps {}", base["peerDependencies"], base["dependencies"], v_ext(&base, DR)["data"]["dependencies"]);
+    let (b, ok, out) = v_merge(&h, "bare-v21", &[]);
+    eprintln!("PEER RESULT ok={ok}: {out}");
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let (v, m) = (object_in(&h, &b, &head_now), object_in(&h, &b, &on_main));
+    eprintln!("PEER MERGE: peerDependencies {} dependencies {} dr data deps {}", v["peerDependencies"], v["dependencies"], v_ext(&v, DR)["data"]["dependencies"]);
+    assert_eq!(v["peerDependencies"], m["peerDependencies"]);
+    assert_eq!(v["dependencies"], m["dependencies"]);
+    assert_eq!(v_ext(&v, DR)["data"]["dependencies"], v_ext(&m, DR)["data"]["dependencies"], "dependency-resolver data doesn't follow main's peer version");
+    assert_eq!(v["flattenedDependencies"], m["flattenedDependencies"]);
+}
+
+/// main changes a file then reverts it (net: dependency versions only): documents what happens
+#[test]
+fn v267_main_file_change_reverted_is_net_deps_only() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "install @ci/lib@1.0.0", None);
+    let orig = h.read("comp1/index.js");
+    h.write("comp1/index.js", &format!("{orig}\n// on main"));
+    v_main(&h, &[]);
+    h.write("comp1/index.js", &orig);
+    v_main(&h, &["install @ci/lib@1.1.0"]);
+    let (_b, ok, out) = v_merge(&h, "bare-v9", &[]);
+    eprintln!("REVERTED-FILE RESULT ok={ok}: {out}");
+}
+
+#[test]
+fn v267_env_changed_on_main_is_refused() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "deps set comp1 @ci/lib@1.0.0", None);
+    let on_main = v_main(&h, &["env set comp1 teambit.harmony/node"]);
+    let (b, ok, out) = v_merge(&h, "bare-v10", &["--push"]);
+    v_assert_refused(&h, &b, ok, &out, &on_main, "main changed");
+    eprintln!("ENV MSG: {}", out["error"]);
+}
+
+/// comp3 used by comp1 as an aspect: tagged on main (comp1 auto-tagged with the aspect at its new version)
+#[test]
+fn v267_aspect_version_bump_on_main_is_refused() {
+    let h = Helper::with_remote(R);
+    populate(&h, 2, "");
+    h.write("comp3/index.js", "module.exports = () => 'comp3';");
+    h.bit("add comp3");
+    let out = Command::new(bin())
+        .current_dir(&h.ws)
+        .args(["aspect", "set", "comp1", &format!("{R}/comp3"), "{}"])
+        .env("HOME", h.root.join("home"))
+        .env("CI", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "aspect set: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.js", COMP1_ON_LANE);
+    h.bit("snap comp1");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp3/index.js", "module.exports = () => 'comp3 on main';");
+    h.bit("tag");
+    h.bit("export");
+    let on_main = head(&h, "comp1");
+    let m = object_in(&h, &h.root.join(R), &on_main);
+    eprintln!("MAIN comp1 after comp3 tag: {m:#}");
+    let (b, ok, out) = v_merge(&h, "bare-v11", &["--push"]);
+    eprintln!("ASPECT RESULT ok={ok}: {out}");
+    if on_main != cat_in(&h, &h.root.join(R), &format!("{R}/comp1"))["head"].as_str().unwrap() {
+        panic!("remote moved");
+    }
+    v_assert_refused(&h, &b, ok, &out, &on_main, "comp3");
+}
+
+/// lane: comp1 and comp3 changed; main: comp1 deps-only, comp3 file changed: all refused, nothing written
+#[test]
+fn v267_mixed_lane_is_all_or_nothing() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    populate(&h, 2, "");
+    h.write("comp3/index.js", "module.exports = () => 'comp3';");
+    h.bit("add comp3");
+    h.write("comp1/index.js", V_BASE);
+    h.bit("install @ci/lib@1.0.0");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.js", V_LANE);
+    h.write("comp3/index.js", "module.exports = () => 'comp3 on lane';");
+    h.bit("snap");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp3/index.js", "module.exports = () => 'comp3 on main';");
+    let on_main = v_main(&h, &["install @ci/lib@1.1.0"]);
+    let comp3_main = head(&h, "comp3");
+    let (b, ok, out) = v_merge(&h, "bare-v12", &["--push"]);
+    v_assert_refused(&h, &b, ok, &out, &on_main, "comp3");
+    assert_eq!(cat_in(&h, &b, &format!("{R}/comp3"))["head"], comp3_main.as_str());
+    eprintln!("MIXED MSG: {}", out["error"]);
+}
+
+/// lane: comp1 and comp3 changed; main: comp1 deps-only only. --pattern comp1: comp1 merged, comp3 untouched
+#[test]
+fn v267_pattern_merges_the_deps_only_component_only() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    populate(&h, 2, "");
+    h.write("comp3/index.js", "module.exports = () => 'comp3';");
+    h.bit("add comp3");
+    h.write("comp1/index.js", V_BASE);
+    h.bit("install @ci/lib@1.0.0");
+    h.bit("tag");
+    h.bit("export");
+    let comp3_main = head(&h, "comp3");
+    h.bit("lane create dev");
+    h.write("comp1/index.js", V_LANE);
+    h.write("comp3/index.js", "module.exports = () => 'comp3 on lane';");
+    h.bit("snap");
+    let comp1_lane = head_of_lane(&h, "dev", "comp1");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    let on_main = v_main(&h, &["install @ci/lib@1.1.0"]);
+    let (b, ok, out) = v_merge(&h, "bare-v13", &["--pattern", &format!("{R}/comp1"), "--push"]);
+    assert!(ok, "{out}");
+    eprintln!("PATTERN OUT: {out:#}");
+    let head_now = v_remote_head(&h, "comp1");
+    let v = object_in(&h, &b, &head_now);
+    assert_eq!(parents(&v), [on_main, comp1_lane]);
+    assert_eq!(v_remote_head(&h, "comp3"), comp3_main);
+    assert_eq!(strs(&out["mergedNow"]), [format!("{R}/comp1@{head_now}")]);
+}
+
+#[test]
+fn v267_deleted_on_main_is_refused() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "install @ci/lib@1.0.0", None);
+    h.bit("delete comp1 --silent");
+    h.bit("snap");
+    h.bit("export");
+    let on_main = cat_in(&h, &h.root.join(R), &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let (b, ok, out) = v_merge(&h, "bare-v14", &["--push"]);
+    eprintln!("DELETED RESULT ok={ok}: {out}");
+    v_assert_refused(&h, &b, ok, &out, &on_main, "comp1");
+}
+
+/// --no-squash: the lane's history kept, the merge snap's second parent the lane head as it was
+#[test]
+fn v267_no_squash_keeps_the_lane_history() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    populate(&h, 2, "");
+    h.write("comp1/index.js", V_BASE);
+    h.bit("install @ci/lib@1.0.0");
+    h.bit("tag");
+    h.bit("export");
+    let base = head(&h, "comp1");
+    h.bit("lane create dev");
+    h.write("comp1/index.js", V_LANE);
+    h.bit("snap");
+    let first = head_of_lane(&h, "dev", "comp1");
+    h.write("comp1/index.js", &format!("{V_LANE}\n// second"));
+    h.bit("snap");
+    let second = head_of_lane(&h, "dev", "comp1");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    let on_main = v_main(&h, &["install @ci/lib@1.1.0"]);
+    let (b, ok, out) = v_merge(&h, "bare-v15", &["--no-squash", "--push"]);
+    assert!(ok, "{out}");
+    let head_now = v_remote_head(&h, "comp1");
+    let v = object_in(&h, &b, &head_now);
+    assert_eq!(parents(&v), [on_main.clone(), second.clone()]);
+    let l = object_in(&h, &h.root.join(R), &second);
+    assert_eq!(parents(&l), [first.clone()]);
+    assert_eq!(parents(&object_in(&h, &h.root.join(R), &first)), [base.clone()]);
+    // squashed (the default): the lane head onto the common snap
+    let h2_dir = bare(&h, "bare-v15b");
+    let _ = h2_dir;
+}
+
+/// the lane merged main once (it has main's first bump), main bumped again: common = the snap the lane merged
+#[test]
+fn v267_lane_merged_main_before() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "install @ci/lib@1.0.0", None);
+    v_main(&h, &["install @ci/lib@1.1.0"]);
+    sw(&h, "switch dev -x");
+    h.bit("install @ci/lib@1.0.0");
+    sw(&h, "lane merge main -x");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    let on_main = v_main(&h, &["install @ci/lib@2.0.0"]);
+    let (b, ok, out) = v_merge(&h, "bare-v16", &[]);
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let (v, m) = (object_in(&h, &b, &head_now), object_in(&h, &b, &on_main));
+    assert_eq!(v["packageDependencies"], m["packageDependencies"]);
+    assert_eq!(file_content(&h, &b, &v, "index.js"), V_LANE);
+}
+
+/// TS chain comp1 → comp2 → comp3; the lane: comp2 with a type error (snapped without a build, comp1 along); main:
+/// comp3 tagged with comp2 auto-tagged (deps only). `--build --json` through Bit's runtime: the build fails.
+#[test]
+fn v267_build_failure_with_json_saves_nothing() {
+    let h = Helper::with_remote(R);
+    h.write("comp3/index.ts", "export const three: number = 3;\n");
+    h.write("comp2/index.ts", "import { three } from '@remote-scope/comp3';\n\nexport const two: number = three;\n");
+    h.write("comp1/index.ts", "import { two } from '@remote-scope/comp2';\n\nexport const one: number = two;\n");
+    for c in ["comp1", "comp2", "comp3"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("link");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp2/index.ts", "import { three } from '@remote-scope/comp3';\n\nexport const two: number = 'two' + three;\n");
+    h.bit("snap --skip-build");
+    let comp1_lane = head_of_lane(&h, "dev", "comp1");
+    let comp2_lane = head_of_lane(&h, "dev", "comp2");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp3/index.ts", "export const three: number = 33;\n");
+    h.bit("tag comp3 --skip-auto-tag");
+    h.bit("tag comp2 --unmodified --skip-auto-tag");
+    h.bit("export");
+    let (comp1_main, comp2_main) = (head(&h, "comp1"), head(&h, "comp2"));
+    let b = bare(&h, "bare-v17");
+    let lane = format!("{R}/dev");
+    let (ok, stdout, stderr) = run_raw(&h, &b, &["_merge-lane", &lane, "--allow-deps-only-behind", "--build", "--json", "--push"], &[]);
+    eprintln!("BUILD-FAIL ok={ok}\nSTDOUT:\n{stdout}\nSTDERR (tail):\n{}", stderr.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
+    let out: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("stdout isn't JSON ({e})"));
+    let (c1, c2) = (cat_in(&h, &b, &format!("{R}/comp1")), cat_in(&h, &b, &format!("{R}/comp2")));
+    eprintln!("BARE comp1 head {} (main {comp1_main}, lane {comp1_lane}); comp2 head {} (main {comp2_main}, lane {comp2_lane})", c1["head"], c2["head"]);
+    eprintln!("BARE comp2 lane head object: {}", object_in(&h, &b, &comp2_lane));
+    assert_eq!(v_remote_head(&h, "comp1"), comp1_main, "remote comp1 moved");
+    assert_eq!(v_remote_head(&h, "comp2"), comp2_main, "remote comp2 moved");
+    assert!(!ok || out.get("mergeSnapError").is_some(), "a failed build reported as success: {out}");
+    assert_eq!(c2["head"], comp2_main.as_str(), "bare comp2 moved");
+    assert_eq!(c1["head"], comp1_main.as_str(), "bare comp1 moved although the merge snaps failed (half-written)");
+}

@@ -3554,8 +3554,9 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     let snap_message = if json { None } else { decoded.or(title) };
     let allow_deps_only_behind = allow_deps_only_behind || std::env::var(bit_core::merge_lane_scope::ALLOW_DEPS_ONLY_BEHIND_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     // (nor --build; bitx's --allow-deps-only-behind, which has no legacy output to match, does: its merge snaps put
-    // dependency versions on main the lane's files weren't built with)
-    let build = build && (!json || allow_deps_only_behind);
+    // dependency versions on main the lane's files weren't built with) - into main only, where it applies
+    let to_main = to.is_none_or(|t| t == "main");
+    let build = build && (!json || (allow_deps_only_behind && to_main));
     let opts = bit_core::merge_lane_scope::MergeFromScopeOptions { from: from.to_string(), to: to.map(String::from), pattern, push, keep_readme, no_squash, include_deps, snap_message, build, partial, allow_deps_only_behind };
     let run = || -> Result<bit_core::merge_lane_scope::MergeFromScopeResult> {
         let scope = std::env::current_dir()?;

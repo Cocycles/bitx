@@ -291,6 +291,10 @@ impl Transaction {
         self.remove.push(hash.into());
         self
     }
+    /// The objects the transaction writes, replaces or removes (to remember what they were before it)
+    pub fn hashes(&self) -> Vec<String> {
+        self.objects.iter().chain(&self.replace).map(|o| o.hash.clone()).chain(self.remove.iter().cloned()).collect()
+    }
 
     pub fn commit(self, repo: &Repository) -> Result<()> {
         // a scope removed meanwhile (background work in a workspace just deleted) isn't brought back

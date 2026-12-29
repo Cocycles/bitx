@@ -383,7 +383,7 @@ pub(crate) struct Undo {
 }
 
 impl Undo {
-    fn remember(&mut self, repo: &Repository, hash: &str) -> Result<()> {
+    pub(crate) fn remember(&mut self, repo: &Repository, hash: &str) -> Result<()> {
         if !self.objects.iter().any(|(h, _)| h == hash) {
             self.objects.push((hash.to_string(), repo.read_compressed(hash)?));
         }

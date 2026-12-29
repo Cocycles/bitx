@@ -735,6 +735,13 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
         txn.replace_object(crate::lane::history_with_entry(&repo, lane, lv, &who, &format!("merge from \"{from_str}\""))?);
         txn.replace_object(RawObject::json(ObjectType::Lane, lane.hash.clone(), lv)?);
     }
+    // (--allow-deps-only-behind: what the merge writes, remembered so a failed merge snap puts it all back)
+    let mut deps_only_undo = crate::from_scope::Undo::default();
+    if !deps_only.is_empty() {
+        for h in txn.hashes() {
+            deps_only_undo.remember(&repo, &h)?;
+        }
+    }
     txn.commit(&repo)?;
     // legacy snapResolvedComponents: the merge snaps, and the lane's components that depend on them snapped along
     if snap_merges {
@@ -769,19 +776,23 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
         let moved: Vec<(ComponentId, String)> = succeeded.iter().filter(|c| matches!(c.status, Status::TakeOther { .. })).map(|c| (c.id.clone(), c.other_head.clone())).collect();
         let other_lane = from_id.as_ref().expect("merging a lane into main");
         let ctx = MainSnapContext { scope_dir, remote, moved: &moved, other_lane, message: opts.snap_message.as_deref(), build: opts.build, partial: opts.partial, who: &who };
-        match snap_deps_only_into_main(&repo, &ctx, &deps_only) {
-            Ok(snapped) => {
-                for (id, hash) in &snapped.merged {
-                    let s = format!("{id}@{hash}");
-                    if let Some(m) = result.merged_now.iter_mut().find(|m| ComponentId::parse_scoped(m).0 == *id) {
-                        *m = s.clone();
-                    }
-                    result.snapped_ids.push(s);
-                }
-                result.auto_snapped_ids = snapped.auto.iter().map(|(id, h)| format!("{id}@{h}")).collect();
+        // a merge snap that fails (its build) fails the merge: nothing it wrote stays - the heads, the squashed lane
+        // heads, the versions marked local - and nothing is exported
+        let snapped = match snap_deps_only_into_main(&repo, &ctx, &deps_only, &mut deps_only_undo) {
+            Ok(s) => s,
+            Err(e) => {
+                deps_only_undo.apply(&repo);
+                bail!("unable to merge {other_name} into main: the merge snaps of the components main moved past on dependency versions only failed, nothing was merged:\n{e:#}");
             }
-            Err(e) => result.merge_snap_error = Some(format!("{e:#}")),
+        };
+        for (id, hash) in &snapped.merged {
+            let s = format!("{id}@{hash}");
+            if let Some(m) = result.merged_now.iter_mut().find(|m| ComponentId::parse_scoped(m).0 == *id) {
+                *m = s.clone();
+            }
+            result.snapped_ids.push(s);
         }
+        result.auto_snapped_ids = snapped.auto.iter().map(|(id, h)| format!("{id}@{h}")).collect();
     }
     for c in &statuses {
         if let Some((msg, _)) = c.unchanged() {
@@ -1692,18 +1703,51 @@ fn ext_of<'a>(v: &'a Value, bare: &str) -> Option<&'a Value> {
     v["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(bare)))
 }
 
-/// A dependency-resolver policy value without its version (`"1.0.0"`, or `{ version, resolveFromEnv }`).
+/// A package version or range as a registry resolves it (`1.2.3`, `^1.0.0`, `>=1 <2`, `1.x`, `*`), alone or as a
+/// policy value's `version`: not an alias (`npm:other@1`), a URL, `file:`, `git+`, `workspace:`, a dist-tag or a
+/// path - those change what's installed, not its version.
+fn plain_version(v: &Value) -> bool {
+    let s = match v {
+        Value::String(s) => s.as_str(),
+        Value::Object(o) => match o.get("version").and_then(|x| x.as_str()) {
+            Some(s) => s,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let s = s.trim();
+    let Some(first) = s.chars().next() else { return false };
+    (first.is_ascii_digit() || "v^~<>=*xX".contains(first)) && s.chars().all(|c| c.is_ascii_alphanumeric() || " .^~<>=*|+-".contains(c))
+}
+
+/// A dependency version value without its version when it's a plain one ([`plain_version`]): `"1.0.0"`, or a
+/// policy's `{ version, resolveFromEnv }`. Anything else is kept, so changing it is a change.
 fn mask_version(v: &mut Value) {
+    if !plain_version(v) {
+        return;
+    }
     match v {
-        Value::Object(o) if o.contains_key("version") => {
+        Value::Object(o) => {
             o.insert("version".into(), json!("*"));
         }
         _ => *v = json!("*"),
     }
 }
 
+/// `{ dependencies: { name: version }, devDependencies, peerDependencies }` (a dependency-resolver config's policy, a
+/// Version's overrides) with the plain versions masked.
+fn mask_version_maps(m: Option<&mut Value>) {
+    let Some(m) = m else { return };
+    for field in POLICY_FIELDS {
+        if let Some(map) = m.get_mut(field).and_then(Value::as_object_mut) {
+            map.values_mut().for_each(mask_version);
+        }
+    }
+}
+
 /// An aspect entry as compared for a deps-only change: the builder's data (the build) left out, the
-/// dependency-resolver's data mirror of the dependencies left out and its policies' versions masked.
+/// dependency-resolver's data mirror of the dependencies left out (its peer components are compared apart) and its
+/// policies' plain versions masked.
 fn normalized_ext(e: &Value) -> Value {
     let mut e = e.clone();
     match ext_id(&e).as_deref() {
@@ -1713,23 +1757,28 @@ fn normalized_ext(e: &Value) -> Value {
             }
         }
         Some(DEP_RESOLVER) => {
-            for field in POLICY_FIELDS {
-                if let Some(m) = e["config"]["policy"][field].as_object_mut() {
-                    m.values_mut().for_each(mask_version);
-                }
-            }
-            if let Some(d) = e["data"].as_object_mut() {
+            mask_version_maps(e.get_mut("config").and_then(|c| c.get_mut("policy")));
+            if let Some(d) = e.get_mut("data").and_then(Value::as_object_mut) {
                 d.shift_remove("dependencies");
             }
-            for p in e["data"]["policy"].as_array_mut().into_iter().flatten() {
-                if p["value"].is_object() {
-                    p["value"]["version"] = json!("*");
+            for p in e.get_mut("data").and_then(|d| d.get_mut("policy")).and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(value) = p.get_mut("value") {
+                    mask_version(value);
                 }
             }
         }
         _ => {}
     }
     e
+}
+
+/// The peer component dependencies (they live in the dependency-resolver's data only): `scope/name` → entry.
+fn peer_components(v: &Value) -> BTreeMap<String, Value> {
+    dr_entries(v)
+        .into_iter()
+        .filter(|e| e["__type"] == "component" && e["lifecycle"] == "peer")
+        .map(|e| (format!("{}/{}", e["componentId"]["scope"].as_str().unwrap_or_default(), e["componentId"]["name"].as_str().unwrap_or_default()), e))
+        .collect()
 }
 
 /// What main changed from `base` to `main` besides dependency versions (empty: nothing else). The net change counts,
@@ -1778,16 +1827,55 @@ pub(crate) fn behind_reasons(base: &Value, main: &Value) -> Vec<String> {
             });
         }
     }
-    // package dependencies: the same packages
+    // peer component dependencies (the dependency-resolver's data): the same ones, but for their versions
+    let peers = |v: &Value| -> BTreeMap<String, Value> {
+        peer_components(v)
+            .into_iter()
+            .map(|(k, mut e)| {
+                if let Some(o) = e.as_object_mut() {
+                    for f in ["id", "version", "versionRange"] {
+                        o.shift_remove(f);
+                    }
+                }
+                if let Some(c) = e.get_mut("componentId").and_then(Value::as_object_mut) {
+                    c.shift_remove("version");
+                }
+                (k, e)
+            })
+            .collect()
+    };
+    let (bp, mp) = (peers(base), peers(main));
+    let peer_keys: BTreeSet<&String> = bp.keys().chain(mp.keys()).filter(|k| bp.get(*k) != mp.get(*k)).collect();
+    for k in peer_keys {
+        why.push(match (bp.contains_key(k), mp.contains_key(k)) {
+            (false, _) => format!("peer component {k} added"),
+            (_, false) => format!("peer component {k} removed"),
+            _ => format!("peer component {k} changed more than its version"),
+        });
+    }
+    // package dependencies: the same packages, a plain version to a plain version
     for f in PKG_DEP_FIELDS {
-        let names = |v: &Value| -> BTreeSet<String> { v[f].as_object().into_iter().flatten().map(|(n, _)| n.clone()).collect() };
-        let (bn, mn) = (names(base), names(main));
-        for n in mn.difference(&bn) {
+        let pkgs = |v: &Value| -> BTreeMap<String, Value> { v[f].as_object().into_iter().flatten().map(|(n, x)| (n.clone(), x.clone())).collect() };
+        let (bn, mn) = (pkgs(base), pkgs(main));
+        for n in mn.keys().filter(|n| !bn.contains_key(*n)) {
             why.push(format!("{f} {n} added"));
         }
-        for n in bn.difference(&mn) {
-            why.push(format!("{f} {n} removed"));
+        for (n, b) in &bn {
+            match mn.get(n) {
+                None => why.push(format!("{f} {n} removed")),
+                Some(m) if m != b && !(plain_version(b) && plain_version(m)) => why.push(format!("{f} {n} {} → {}", show(Some(b)), show(Some(m)))),
+                _ => {}
+            }
         }
+    }
+    // overrides (`deps set`): their plain versions are dependency versions
+    let overrides = |v: &Value| -> Value {
+        let mut o = field(v, "overrides");
+        mask_version_maps(Some(&mut o));
+        o
+    };
+    if overrides(base) != overrides(main) {
+        why.push("overrides".into());
     }
     // aspects, by id
     let exts = |v: &Value| -> BTreeMap<String, Value> { v["extensions"].as_array().into_iter().flatten().map(|e| (ext_id(e).unwrap_or_default(), e.clone())).collect() };
@@ -1814,7 +1902,7 @@ pub(crate) fn behind_reasons(base: &Value, main: &Value) -> Vec<String> {
         }
     }
     // anything else
-    let handled = |k: &str| DERIVED_FIELDS.contains(&k) || COMP_DEP_FIELDS.contains(&k) || PKG_DEP_FIELDS.contains(&k) || k == "files" || k == "extensions";
+    let handled = |k: &str| DERIVED_FIELDS.contains(&k) || COMP_DEP_FIELDS.contains(&k) || PKG_DEP_FIELDS.contains(&k) || ["files", "extensions", "overrides"].contains(&k);
     let mut keys: Vec<&String> = base.as_object().into_iter().flatten().chain(main.as_object().into_iter().flatten()).map(|(k, _)| k).filter(|k| !handled(k)).collect();
     keys.sort();
     keys.dedup();
@@ -1857,7 +1945,7 @@ fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_
     let mut conflicts: Vec<String> = Vec::new();
     let comp_entry = |val: &Value, key: &str| -> Option<Value> { COMP_DEP_FIELDS.iter().flat_map(|f| val[*f].as_array().cloned().unwrap_or_default()).find(|d| dep_key(d) == key) };
     for f in COMP_DEP_FIELDS {
-        for d in v[f].as_array_mut().into_iter().flatten() {
+        for d in v.get_mut(f).and_then(Value::as_array_mut).into_iter().flatten() {
             let k = dep_key(d);
             if merge_set.contains(&k) {
                 continue;
@@ -1884,7 +1972,7 @@ fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_
     }
     let pkg_version = |val: &Value, name: &str| -> Option<Value> { PKG_DEP_FIELDS.iter().find_map(|f| val[*f].get(name).cloned()) };
     for f in PKG_DEP_FIELDS {
-        for (name, ver) in v[f].as_object_mut().into_iter().flatten() {
+        for (name, ver) in v.get_mut(f).and_then(Value::as_object_mut).into_iter().flatten() {
             let (b, m) = (pkg_version(&base.value, name), pkg_version(&main.value, name));
             match merge_dep_version(b.as_ref(), ver, m.as_ref()) {
                 Ok(Some(x)) => *ver = x,
@@ -1893,31 +1981,64 @@ fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_
             }
         }
     }
-    // the dependency-resolver policies: the config's (name → version) and the data's entries
-    let (bdr, mdr) = (ext_of(&base.value, DEP_RESOLVER).cloned().unwrap_or(Value::Null), ext_of(&main.value, DEP_RESOLVER).cloned().unwrap_or(Value::Null));
-    if let Some(e) = v["extensions"].as_array_mut().and_then(|a| a.iter_mut().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER))) {
+    // name → version maps: the overrides (`deps set`), a dependency-resolver config's policy
+    let merge_version_maps = |lane_maps: Option<&mut Value>, base_maps: &Value, main_maps: &Value, label: &str, conflicts: &mut Vec<String>| {
+        let Some(lane_maps) = lane_maps else { return };
         for f in POLICY_FIELDS {
-            for (name, ver) in e["config"]["policy"][f].as_object_mut().into_iter().flatten() {
-                let (b, m) = (bdr["config"]["policy"][f].get(name), mdr["config"]["policy"][f].get(name));
+            for (name, ver) in lane_maps.get_mut(f).and_then(Value::as_object_mut).into_iter().flatten() {
+                let (b, m) = (base_maps.get(f).and_then(|x| x.get(name)), main_maps.get(f).and_then(|x| x.get(name)));
                 match merge_dep_version(b, ver, m) {
                     Ok(Some(x)) => *ver = x,
                     Ok(None) => {}
-                    Err(()) => conflicts.push(format!("{name} ({f} policy): base {}, lane {}, main {}", show(b), show(Some(ver)), show(m))),
+                    Err(()) => conflicts.push(format!("{name} ({f} {label}): base {}, lane {}, main {}", show(b), show(Some(ver)), show(m))),
                 }
             }
         }
+    };
+    let null = Value::Null;
+    merge_version_maps(v.get_mut("overrides"), base.value.get("overrides").unwrap_or(&null), main.value.get("overrides").unwrap_or(&null), "overrides", &mut conflicts);
+    // the dependency-resolver: its config's policy, its data's policy entries and peer components
+    let (bdr, mdr) = (ext_of(&base.value, DEP_RESOLVER).cloned().unwrap_or(Value::Null), ext_of(&main.value, DEP_RESOLVER).cloned().unwrap_or(Value::Null));
+    let (bpeers, mpeers) = (peer_components(&base.value), peer_components(&main.value));
+    if let Some(e) = v.get_mut("extensions").and_then(Value::as_array_mut).and_then(|a| a.iter_mut().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER))) {
+        let policy_of = |dr: &Value| dr.get("config").and_then(|c| c.get("policy")).cloned().unwrap_or(Value::Null);
+        merge_version_maps(e.get_mut("config").and_then(|c| c.get_mut("policy")), &policy_of(&bdr), &policy_of(&mdr), "policy", &mut conflicts);
         let entry_version = |dr: &Value, p: &Value| -> Option<Value> {
-            dr["data"]["policy"].as_array().and_then(|a| a.iter().find(|x| x["dependencyId"] == p["dependencyId"] && x["lifecycleType"] == p["lifecycleType"])).map(|x| x["value"]["version"].clone())
+            dr["data"]["policy"].as_array().and_then(|a| a.iter().find(|x| x["dependencyId"] == p["dependencyId"] && x["lifecycleType"] == p["lifecycleType"])).and_then(|x| x["value"].get("version").cloned())
         };
-        for p in e["data"]["policy"].as_array_mut().into_iter().flatten() {
-            if !p["value"].is_object() {
-                continue;
-            }
+        for p in e.get_mut("data").and_then(|d| d.get_mut("policy")).and_then(Value::as_array_mut).into_iter().flatten() {
+            let Some(lane_ver) = p.get("value").and_then(|x| x.get("version")).cloned() else { continue };
             let (b, m) = (entry_version(&bdr, p), entry_version(&mdr, p));
-            match merge_dep_version(b.as_ref(), &p["value"]["version"], m.as_ref()) {
+            match merge_dep_version(b.as_ref(), &lane_ver, m.as_ref()) {
                 Ok(Some(x)) => p["value"]["version"] = x,
                 Ok(None) => {}
-                Err(()) => conflicts.push(format!("{} (policy): base {}, lane {}, main {}", show(Some(&p["dependencyId"])), show(b.as_ref()), show(Some(&p["value"]["version"])), show(m.as_ref()))),
+                Err(()) => conflicts.push(format!("{} (policy): base {}, lane {}, main {}", show(Some(&p["dependencyId"])), show(b.as_ref()), show(Some(&lane_ver)), show(m.as_ref()))),
+            }
+        }
+        for d in e.get_mut("data").and_then(|d| d.get_mut("dependencies")).and_then(Value::as_array_mut).into_iter().flatten() {
+            if d["__type"] != "component" || d["lifecycle"] != "peer" {
+                continue;
+            }
+            let k = format!("{}/{}", d["componentId"]["scope"].as_str().unwrap_or_default(), d["componentId"]["name"].as_str().unwrap_or_default());
+            if merge_set.contains(&k) {
+                continue;
+            }
+            let (b, m) = (bpeers.get(&k).map(|x| x["componentId"]["version"].clone()), mpeers.get(&k));
+            let m_ver = m.map(|x| x["componentId"]["version"].clone());
+            let lane_ver = d["componentId"]["version"].clone();
+            match merge_dep_version(b.as_ref(), &lane_ver, m_ver.as_ref()) {
+                Ok(Some(x)) => {
+                    d["componentId"]["version"] = x.clone();
+                    d["version"] = x.clone();
+                    if let Some(s) = x.as_str() {
+                        d["id"] = json!(format!("{k}@{s}"));
+                    }
+                    if let Some(r) = m.and_then(|x| x.get("versionRange")) {
+                        d["versionRange"] = r.clone();
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => conflicts.push(format!("{k} (peer): base {}, lane {}, main {}", show(b.as_ref()), show(Some(&lane_ver)), show(m_ver.as_ref()))),
             }
         }
     }
@@ -1945,7 +2066,7 @@ struct MainSnapContext<'a> {
 /// The deps-only merge snaps on main (parents main's head and the lane's), and the components the merge moved that
 /// depend on them, directly or through each other, snapped along (`bump dependencies versions`) so main has one
 /// version of each in the graph. With `build`, built before anything is saved, as the lane merge snaps.
-fn snap_deps_only_into_main(repo: &Repository, ctx: &MainSnapContext, deps_only: &[DepsOnly]) -> Result<Snapped> {
+fn snap_deps_only_into_main(repo: &Repository, ctx: &MainSnapContext, deps_only: &[DepsOnly], undo: &mut crate::from_scope::Undo) -> Result<Snapped> {
     let tag_or = |id: &ComponentId, h: &str| ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.tag_of(h)).unwrap_or_else(|| h.to_string());
     let batch_id = uuid::Uuid::new_v4().to_string();
     let date = crate::lane::now_ms();
@@ -1978,7 +2099,12 @@ fn snap_deps_only_into_main(repo: &Repository, ctx: &MainSnapContext, deps_only:
             candidates.push((id.clone(), head.clone(), v));
         }
     }
-    let deps_of = |v: &Version| -> Vec<ComponentId> { ["dependencies", "devDependencies", "peerDependencies"].iter().flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default()).map(|d| ComponentId::parse_scoped(&dep_key(&d)).0).collect() };
+    // (a peer component dependency is in the dependency-resolver's data only)
+    let deps_of = |v: &Version| -> Vec<ComponentId> {
+        let mut out: Vec<ComponentId> = ["dependencies", "devDependencies", "peerDependencies"].iter().flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default()).map(|d| ComponentId::parse_scoped(&dep_key(&d)).0).collect();
+        out.extend(peer_components(&v.value).into_keys().map(|k| ComponentId::parse_scoped(&k).0));
+        out
+    };
     let triggered = |start: &ComponentId| -> bool {
         let mut seen: HashSet<ComponentId> = HashSet::new();
         let mut stack: Vec<ComponentId> = vec![start.clone()];
@@ -2024,19 +2150,12 @@ fn snap_deps_only_into_main(repo: &Repository, ctx: &MainSnapContext, deps_only:
         crate::from_scope::apply_dep_versions(&mut p.value, &p.id, &batch)?;
     }
     let edges = crate::from_scope::flatten(repo, &mut planned)?;
-    let mut undo = crate::from_scope::Undo::default();
-    crate::from_scope::write_versions(repo, &planned, edges, None, false, &mut undo)?;
+    // (the caller puts back everything the merge wrote, this too, when this fails)
+    crate::from_scope::write_versions(repo, &planned, edges, None, false, undo)?;
     if ctx.build {
-        match crate::from_scope::build(ctx.scope_dir, ctx.remote, &planned, ctx.partial) {
-            Ok(r) if r.build_status == crate::sign::SUCCEED || ctx.partial => {}
-            Ok(r) => {
-                undo.apply(repo);
-                bail!("{}", r.error.unwrap_or_else(|| "the build of the merge snaps failed".into()));
-            }
-            Err(e) => {
-                undo.apply(repo);
-                return Err(e);
-            }
+        let r = crate::from_scope::build(ctx.scope_dir, ctx.remote, &planned, ctx.partial)?;
+        if r.build_status != crate::sign::SUCCEED && !ctx.partial {
+            bail!("{}", r.error.unwrap_or_else(|| "the build of the merge snaps failed".into()));
         }
     }
     let auto = planned.iter().filter(|p| !merged_ids.contains(&p.id)).map(|p| (p.id.clone(), p.hash.clone())).collect();
@@ -2248,7 +2367,7 @@ mod tests {
         main["packageDependencies"] = json!({});
         main["extensions"][2]["config"] = json!({ "a": 1 });
         main["overrides"] = json!({ "x": 1 });
-        assert_eq!(behind_reasons(&base, &main), ["dependencies s/other added", "packageDependencies lodash removed", "aspect s/my-env config", "overrides"]);
+        assert_eq!(behind_reasons(&base, &main), ["dependencies s/other added", "packageDependencies lodash removed", "overrides", "aspect s/my-env config"]);
     }
 
     #[test]
@@ -2273,6 +2392,74 @@ mod tests {
         // the same change on both sides isn't a conflict
         let lane = Version { hash: "l".into(), value: version_with("0.0.2", "1.1.0", "f-lane") };
         assert!(deps_only_merged_value(&base, &main, &lane, &HashSet::new()).is_ok());
+    }
+
+    // verify-267
+    #[test]
+    fn v267_package_value_swapped_for_an_alias_is_a_real_change() {
+        let base = version_with("0.0.1", "1.0.0", "f1");
+        let mut main = version_with("0.0.1", "npm:evil-lodash@9.9.9", "f1");
+        main["log"] = json!({ "message": "bump" });
+        let why = behind_reasons(&base, &main);
+        assert!(why.contains(&"packageDependencies lodash 1.0.0 → npm:evil-lodash@9.9.9".to_string()), "{why:?}");
+        assert!(why.contains(&format!("aspect {DEP_RESOLVER} config")), "{why:?}");
+        // a URL, a file, git, workspace protocol, a dist-tag: not versions either; a range is
+        for other in ["https://example.com/lodash.tgz", "file:../lodash", "git+https://example.com/l.git", "workspace:*", "latest"] {
+            assert!(!behind_reasons(&base, &version_with("0.0.1", other, "f1")).is_empty(), "{other}");
+        }
+        for range in ["^1.1.0", "~1.0.1", ">=1.0.0 <2.0.0", "1.x"] {
+            assert_eq!(behind_reasons(&base, &version_with("0.0.1", range, "f1")), Vec::<String>::new(), "{range}");
+        }
+    }
+
+    #[test]
+    fn v267_overrides_and_peer_components_merge_3_way() {
+        let mut b = version_with("0.0.1", "1.0.0", "f1");
+        let mut m = version_with("0.0.1", "1.0.0", "f1");
+        let mut l = version_with("0.0.1", "1.0.0", "f-lane");
+        let peer = |ver: &str| json!({ "id": format!("s/peer@{ver}"), "version": ver, "__type": "component", "lifecycle": "peer", "componentId": { "scope": "s", "name": "peer", "version": ver }, "isExtension": false, "packageName": "@s/peer" });
+        for (v, o, p) in [(&mut b, "1.0.0", "0.0.1"), (&mut m, "1.1.0", "0.0.2"), (&mut l, "1.0.0", "0.0.1")] {
+            v["overrides"] = json!({ "dependencies": { "lodash": o } });
+            v["extensions"][0]["data"]["dependencies"].as_array_mut().unwrap().push(peer(p));
+        }
+        assert_eq!(behind_reasons(&b, &m), Vec::<String>::new());
+        let (base, main) = (Version { hash: "b".into(), value: b.clone() }, Version { hash: "m".into(), value: m.clone() });
+        let v = deps_only_merged_value(&base, &main, &Version { hash: "l".into(), value: l.clone() }, &HashSet::new()).unwrap();
+        assert_eq!(v["overrides"]["dependencies"]["lodash"], "1.1.0");
+        let p = peer_components(&v);
+        assert_eq!(p["s/peer"]["version"], "0.0.2");
+        assert_eq!(p["s/peer"]["id"], "s/peer@0.0.2");
+        // both changed the peer: refused
+        l["extensions"][0]["data"]["dependencies"].as_array_mut().unwrap().pop();
+        l["extensions"][0]["data"]["dependencies"].as_array_mut().unwrap().push(peer("0.0.3"));
+        assert_eq!(deps_only_merged_value(&base, &main, &Version { hash: "l".into(), value: l }, &HashSet::new()).unwrap_err(), ["s/peer (peer): base 0.0.1, lane 0.0.3, main 0.0.2"]);
+        // a peer added on main is a change
+        let mut m2 = m.clone();
+        m2["extensions"][0]["data"]["dependencies"].as_array_mut().unwrap().push(json!({ "__type": "component", "lifecycle": "peer", "componentId": { "scope": "s", "name": "other", "version": "1.0.0" } }));
+        assert_eq!(behind_reasons(&b, &m2), ["peer component s/other added"]);
+    }
+
+    #[test]
+    fn v267_merge_value_leaves_the_dr_config_untouched_when_it_has_no_policy() {
+        let mut b = version_with("0.0.1", "1.0.0", "f1");
+        let mut m = version_with("0.0.2", "1.0.0", "f1");
+        let mut l = version_with("0.0.1", "1.0.0", "f-lane");
+        for v in [&mut b, &mut m, &mut l] {
+            v["extensions"][0]["config"] = json!({});
+        }
+        let (base, main, lane) = (Version { hash: "b".into(), value: b }, Version { hash: "m".into(), value: m }, Version { hash: "l".into(), value: l });
+        let v = deps_only_merged_value(&base, &main, &lane, &HashSet::new()).unwrap();
+        assert_eq!(ext_of(&v, DEP_RESOLVER).unwrap()["config"], json!({}), "{}", ext_of(&v, DEP_RESOLVER).unwrap()["config"]);
+    }
+
+    #[test]
+    fn v267_merge_value_adds_no_null_fields() {
+        let base = Version { hash: "b".into(), value: version_with("0.0.1", "1.0.0", "f1") };
+        let main = Version { hash: "m".into(), value: version_with("0.0.2", "1.0.0", "f1") };
+        let lane = Version { hash: "l".into(), value: version_with("0.0.1", "1.0.0", "f-lane") };
+        let v = deps_only_merged_value(&base, &main, &lane, &HashSet::new()).unwrap();
+        let nulls: Vec<&String> = v.as_object().unwrap().iter().filter(|(_, x)| x.is_null()).map(|(k, _)| k).collect();
+        assert!(nulls.is_empty(), "top-level null fields added: {nulls:?}");
     }
 
     #[test]
