@@ -90,6 +90,35 @@ pub fn port_free(p: u16) -> bool {
 /// another machine needs `--host 0.0.0.0`.
 pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
+/// The environment's listen address, for a start without `--host` (a container image's setting)
+pub const HOST_ENV: &str = "BITX_START_HOST";
+/// `1`: changes are accepted from connections from other machines too (still only from the app's own page) - where a
+/// proxy is the only way in, as in a hosted workspace
+pub const TRUST_REMOTE_WRITES_ENV: &str = "BITX_START_TRUST_REMOTE_WRITES";
+
+/// The address `start` listens on: `--host`, else BITX_START_HOST (`env`, unset or empty: none), else this machine
+/// only. A BITX_START_HOST that isn't an IP address is an error, as a bad `--host` is.
+pub fn listen_host(flag: Option<IpAddr>, env: Option<&str>) -> Result<IpAddr> {
+    if let Some(h) = flag {
+        return Ok(h);
+    }
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v.parse().map_err(|_| anyhow!("{HOST_ENV}={v:?} isn't an IP address (e.g. 127.0.0.1, 0.0.0.0 or ::)")),
+        None => Ok(DEFAULT_HOST),
+    }
+}
+
+/// Whether BITX_START_TRUST_REMOTE_WRITES is on (`env`: its value)
+pub fn trust_remote_writes_of(env: Option<&str>) -> bool {
+    env.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// BITX_START_TRUST_REMOTE_WRITES, read once
+pub fn trust_remote_writes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| trust_remote_writes_of(std::env::var(TRUST_REMOTE_WRITES_ENV).ok().as_deref()))
+}
+
 /// The UI's listener on `host`: the port asked for (an error when it's taken), else the first free one from 3000
 /// (Bit's UI range). A port is free when nothing listens on it on any interface, whichever `host` is.
 pub fn bind(host: IpAddr, port: Option<u16>) -> Result<TcpListener> {
@@ -388,6 +417,33 @@ mod tests {
             assert!(!from(Some(p), &local), "{p}");
         }
         assert!(!from(None, &local), "an unknown peer");
+    }
+
+    /// `--host` wins over BITX_START_HOST, which wins over this machine only
+    #[test]
+    fn listen_host_flag_then_env_then_loopback() {
+        let any: IpAddr = "0.0.0.0".parse().unwrap();
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        assert_eq!(listen_host(None, None).unwrap(), DEFAULT_HOST);
+        assert_eq!(listen_host(None, Some("")).unwrap(), DEFAULT_HOST);
+        assert_eq!(listen_host(None, Some(" 0.0.0.0 ")).unwrap(), any);
+        assert_eq!(listen_host(None, Some("::")).unwrap(), "::".parse::<IpAddr>().unwrap());
+        assert_eq!(listen_host(Some(lan), Some("0.0.0.0")).unwrap(), lan, "the flag wins");
+        assert_eq!(listen_host(Some(DEFAULT_HOST), Some("0.0.0.0")).unwrap(), DEFAULT_HOST, "--host 127.0.0.1 wins too");
+        let e = listen_host(None, Some("everywhere")).unwrap_err().to_string();
+        assert!(e.contains("BITX_START_HOST") && e.contains("everywhere"), "{e}");
+        // a bad env value doesn't matter beside the flag
+        assert_eq!(listen_host(Some(lan), Some("everywhere")).unwrap(), lan);
+    }
+
+    #[test]
+    fn trust_remote_writes_only_when_set() {
+        for v in ["1", "true", " TRUE "] {
+            assert!(trust_remote_writes_of(Some(v)), "{v:?}");
+        }
+        for v in [None, Some(""), Some("0"), Some("false"), Some("yes please")] {
+            assert!(!trust_remote_writes_of(v), "{v:?}");
+        }
     }
 
     /// The peer as the server sees it, over a real connection

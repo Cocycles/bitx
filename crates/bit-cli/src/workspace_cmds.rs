@@ -1070,6 +1070,8 @@ pub fn move_component(from: &str, to: &str) -> Result<()> {
 
 /// `bitx start [pattern]`: the workspace UI.
 pub fn start_native(host: Option<std::net::IpAddr>, port: Option<u16>, no_browser: bool, skip_compilation: bool, next: bool) -> Result<()> {
+    // (before compiling: a bad BITX_START_HOST fails right away)
+    let host = bit_core::ui::server::listen_host(host, std::env::var(bit_core::ui::server::HOST_ENV).ok().as_deref())?;
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = crate::pretty::Style::detect();
     // the preview servers the last start warmed load their envs while this compiles and loads the workspace
@@ -1098,7 +1100,7 @@ pub fn start_native(host: Option<std::net::IpAddr>, port: Option<u16>, no_browse
             eprintln!(" {} {id} failed to compile: {}", st.red("✗"), err.lines().next().unwrap_or(err));
         }
     };
-    bit_core::ui::start(ws, host.unwrap_or(bit_core::ui::server::DEFAULT_HOST), port, next, ready, |url| {
+    bit_core::ui::start(ws, host, port, next, ready, |url| {
         if !no_browser {
             crate::account_cmds::open_browser(url);
         }

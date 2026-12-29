@@ -544,15 +544,22 @@ fn url_of(addr: std::net::SocketAddr) -> String {
     }
 }
 
-/// What `start --host` with an address other machines reach means, said once it listens (None: this machine only)
+/// What `start --host` (or BITX_START_HOST) with an address other machines reach means, said once it listens (None:
+/// this machine only)
 fn open_note(addr: std::net::SocketAddr) -> Option<String> {
+    open_note_with(addr, server::trust_remote_writes())
+}
+
+fn open_note_with(addr: std::net::SocketAddr, trust_remote_writes: bool) -> Option<String> {
     (!server::is_loopback(addr.ip())).then(|| {
-        let changes = if addr.ip().is_unspecified() {
+        let changes = if trust_remote_writes {
+            format!("from the UI's own page on any machine that reaches it ({}=1)", server::TRUST_REMOTE_WRITES_ENV)
+        } else if addr.ip().is_unspecified() {
             format!("only from http://localhost:{} on this machine", addr.port())
         } else {
             "only from localhost on this machine, which this address isn't (--host 0.0.0.0 listens on both)".to_string()
         };
-        format!("listening on {addr} (--host): other machines that reach this address can browse the workspace's components and their files. Changes (running checks, adding a README) are accepted {changes}")
+        format!("listening on {addr} (--host or {}): other machines that reach this address can browse the workspace's components and their files. Changes (running checks, adding a README) are accepted {changes}", server::HOST_ENV)
     })
 }
 

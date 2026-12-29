@@ -118,6 +118,11 @@ fn start(h: &Helper) -> Start {
 
 /// `bitx start` with extra flags, returning once `ready` holds.
 fn start_with(h: &Helper, extra: &[&str], ready: impl Fn(&Start) -> bool) -> Start {
+    start_with_env(h, extra, &[], ready)
+}
+
+/// `bitx start` with extra flags and environment variables, returning once `ready` holds.
+fn start_with_env(h: &Helper, extra: &[&str], envs: &[(&str, &str)], ready: impl Fn(&Start) -> bool) -> Start {
     for attempt in 1..=5 {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let log = h.root.join(format!("start-{port}.log"));
@@ -129,6 +134,9 @@ fn start_with(h: &Helper, extra: &[&str], ready: impl Fn(&Start) -> bool) -> Sta
             .env("CI", "1")
             .env("BITX_BIT_CLOUD", "off")
             .env_remove("BITX_DEBUG")
+            .env_remove("BITX_START_HOST")
+            .env_remove("BITX_START_TRUST_REMOTE_WRITES")
+            .envs(envs.iter().copied())
             .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
             .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
             .spawn()
@@ -313,7 +321,18 @@ fn start_listens_on_this_machine_only_by_default() {
     let s = start_with(&h, &["--host", "0.0.0.0"], |s| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string());
     let (status, body) = s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]).unwrap_or_else(|| panic!("no answer on {ip}:{}\n{}", s.port, s.console()));
     assert!(status == 200 && body.contains("\"name\""), "{status} {body}");
-    assert!(s.console().contains(&format!("listening on 0.0.0.0:{} (--host)", s.port)), "{}", s.console());
+    assert!(s.console().contains(&format!("listening on 0.0.0.0:{} (--host", s.port)), "{}", s.console());
+    drop(s);
+    // BITX_START_HOST (a container image's setting): the same, without the flag
+    let ready = |s: &Start| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string();
+    let s = start_with_env(&h, &[], &[("BITX_START_HOST", "0.0.0.0")], ready);
+    let (status, body) = s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]).unwrap_or_else(|| panic!("no answer on {ip}:{} with BITX_START_HOST\n{}", s.port, s.console()));
+    assert!(status == 200 && body.contains("\"name\""), "{status} {body}");
+    assert!(s.console().contains(&format!("listening on 0.0.0.0:{}", s.port)), "{}", s.console());
+    drop(s);
+    // `--host` wins over it
+    let s = start_with_env(&h, &["--host", "127.0.0.1"], &[("BITX_START_HOST", "0.0.0.0")], ready);
+    assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]), None, "--host 127.0.0.1 answered on {ip}:{}", s.port);
 }
 
 /// `start --next --host 0.0.0.0`: other machines browse, but a change (a README, running checks) is accepted only
@@ -346,6 +365,18 @@ fn start_next_accepts_changes_only_from_this_machine() {
     // the app's page on this machine: past the check (no such component)
     let (status, body) = s.request_at("127.0.0.1".parse().unwrap(), "POST", "/api/next/readme", &readme, &page).expect("an answer");
     assert_eq!(status, 404, "{body}");
+    drop(s);
+    // BITX_START_TRUST_REMOTE_WRITES=1 (a proxy the only way in): the page's own writes from another machine pass,
+    // under the name it was reached by - a request without the page's headers still doesn't
+    let s = start_with_env(&h, &["--next"], &[("BITX_START_HOST", "0.0.0.0"), ("BITX_START_TRUST_REMOTE_WRITES", "1")], |s| s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
+    let host = format!("{ip}:{}", s.port);
+    let origin = format!("http://{host}");
+    let page = [("Host", host.as_str()), ("Origin", origin.as_str()), ("Sec-Fetch-Site", "same-origin")];
+    let (status, body) = s.request_at(ip, "POST", "/api/next/readme", &readme, &page).expect("an answer");
+    assert_eq!(status, 404, "a trusted remote write: {body}");
+    let (status, body) = s.request_at(ip, "POST", "/api/next/readme", &readme, &[("Host", host.as_str())]).expect("an answer");
+    assert_eq!(status, 403, "a remote write without the page's headers: {body}");
+    assert!(s.console().contains("BITX_START_TRUST_REMOTE_WRITES=1"), "{}", s.console());
 }
 
 #[test]
