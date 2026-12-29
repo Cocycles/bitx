@@ -37,6 +37,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx status` reports a workspace component pinned as a peer (`deps set <comp> <pkg>@<version> --peer`) as
+  PinnedDependencies, as legacy Bit does: the next tag records the pinned version, not the workspace's. Component
+  peers weren't looked at, so the pin went unreported. The warning now also names each pinned `package@version`
+  (`--warnings`, and `--json`'s `data`) instead of just saying there is one. (#247)
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,

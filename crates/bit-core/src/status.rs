@@ -43,6 +43,9 @@ pub struct ComponentStatus {
     pub circular_with: Vec<String>,
     /// dependencies deleted in this workspace or soft-removed in their scope (legacy's RemovedDependencies issue)
     pub removed_deps: Vec<String>,
+    /// workspace components it depends on at a version its config sets, not the workspace's: `package@version`
+    /// (legacy's PinnedDependencies warning data)
+    pub pinned_deps: Vec<String>,
     /// its env, soft-removed in its scope (legacy's RemovedEnv issue)
     pub removed_env: Option<String>,
     /// deleted (`bitx delete`: removed in .bitmap, its files gone) and not yet recorded: the next snap/tag records
@@ -1147,20 +1150,16 @@ fn component_status(
 
     // everything else Version.id() hashes: deps, packages, env/extensions, main file (components that
     // exist only on a lane have no main head, and need it as much)
+    let fs_deps: Vec<String>;
     {
         let (fs_c, issues) = from_filesystem(ctx, entry, &on_disk, &hashes, &version)?;
+        fs_deps = fs_c.dependencies.iter().chain(fs_c.dev_dependencies.iter()).chain(fs_c.extension_dependencies.iter()).cloned().collect();
         st.modified_reasons = Comparable::from_version(&version).diff(&fs_c).into_iter().filter(|r| r != "files").collect();
         st.issues = issues;
         if st.issues.missing_packages_soft && !st.issues.missing_packages.is_empty() {
             st.warnings.push("MissingPackagesDependenciesOnFs");
         }
-        st.fs_component_deps = fs_c
-            .dependencies
-            .iter()
-            .chain(fs_c.dev_dependencies.iter())
-            .chain(fs_c.extension_dependencies.iter())
-            .map(|d| ctx.parse_id(d).0)
-            .collect();
+        st.fs_component_deps = fs_deps.iter().map(|d| ctx.parse_id(d).0).collect();
         // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
         let own_build = crate::package_script::builds_itself(&ctx.root, entry.root_dir());
         // (an env without a version is that issue, not a failed load - legacy reports ExternalEnvWithoutVersion alone)
@@ -1186,10 +1185,13 @@ fn component_status(
     // a workspace component it depends on at a version its config sets (deps set, variants, env): not the
     // workspace's version - legacy's PinnedDependencies (not a blocker)
     // (legacy filters by workspace.hasId: an external component pinned by the config isn't one)
-    let workspace_deps: Vec<ComponentId> = st.fs_component_deps.iter().filter(|d| ctx.components.contains_key(d)).cloned().collect();
+    let workspace_deps: Vec<(ComponentId, String)> = component_dep_versions(ctx, &fs_deps, &st.issues).into_iter().filter(|(d, _)| ctx.components.contains_key(d)).collect();
     // (not bitx's env crates: their contract's pin is the policy bitx writes at its workspace version on every tag)
-    if !crate::core_envs::is_env_component(&entry.id()) && has_pinned_dependency(entry, &version, &workspace_deps) {
-        st.warnings.push("PinnedDependencies");
+    if !crate::core_envs::is_env_component(&entry.id()) {
+        st.pinned_deps = pinned_dependencies(entry, &version, &workspace_deps);
+        if !st.pinned_deps.is_empty() {
+            st.warnings.push("PinnedDependencies");
+        }
     }
     // remotely soft-removed: the stored version carries `teambit.component/remove` config removed:true
     let stored_removed = !st.during_merge
@@ -1442,24 +1444,51 @@ fn compiled_before(ws: &Workspace, pkg: &str) -> bool {
         .is_some_and(|v| v.get(pkg).is_some())
 }
 
-/// Whether one of `deps` (workspace components) has its version set in the component's dependency-resolver config
-/// (.bitmap, else what its version recorded).
-fn has_pinned_dependency(entry: &crate::workspace::BitMapEntry, version: &Version, deps: &[ComponentId]) -> bool {
+/// The component dependencies of a component with the version it records for them (legacy's getAllDependencies):
+/// its dependencies, dev and extension dependencies (`fs_deps`, `id@version`), and its component peers - a
+/// `deps set --peer`, an env's or the workspace policy's peer - which live in the dependency-resolver data, not in
+/// the hashed fields. Each component once, its first occurrence.
+fn component_dep_versions(ctx: &WorkspaceContext, fs_deps: &[String], issues: &FsIssues) -> Vec<(ComponentId, String)> {
+    let mut out: Vec<(ComponentId, String)> = Vec::new();
+    let detected = fs_deps.iter().map(|d| {
+        let (id, v) = ctx.parse_id(d);
+        (id, v.unwrap_or_default())
+    });
+    let env_peers = issues.env_peer_components.iter().map(|e| (e.0.clone(), e.1.clone()));
+    let policy_peers = issues.ordered.components.iter().filter(|d| d.peer_range.is_some()).map(|d| (d.id.clone(), d.version.clone()));
+    for (id, v) in detected.chain(env_peers).chain(policy_peers) {
+        if !out.iter().any(|(o, _)| *o == id) {
+            out.push((id, v));
+        }
+    }
+    out
+}
+
+/// The `deps` (workspace components, with their recorded version) whose version is set in the component's
+/// dependency-resolver config (.bitmap, else what its version recorded), as `package@version`.
+fn pinned_dependencies(entry: &crate::workspace::BitMapEntry, version: &Version, deps: &[(ComponentId, String)]) -> Vec<String> {
     if deps.is_empty() {
-        return false;
+        return Vec::new();
     }
     let from_bitmap = entry.config().and_then(|c| c.get(crate::fs_version::DEP_RESOLVER_ASPECT)).cloned();
     let from_version = || {
         version.value["extensions"].as_array().and_then(|a| a.iter().find(|e| crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).map(|e| e["config"].clone()))
     };
-    let Some(cfg) = from_bitmap.or_else(from_version) else { return false };
-    deps.iter().any(|d| {
-        let pkg = crate::deps::detect::component_package_name(d);
-        ["dependencies", "devDependencies", "peerDependencies"].iter().any(|f| {
-            let v = &cfg["policy"][*f][&pkg];
-            v.as_str().or(v["version"].as_str()).is_some_and(|v| v != "-" && v != "+")
+    let Some(cfg) = from_bitmap.or_else(from_version) else { return Vec::new() };
+    pinned_in_policy(&cfg, deps)
+}
+
+fn pinned_in_policy(cfg: &serde_json::Value, deps: &[(ComponentId, String)]) -> Vec<String> {
+    deps.iter()
+        .filter_map(|(d, recorded)| {
+            let pkg = crate::deps::detect::component_package_name(d);
+            let pinned = ["dependencies", "devDependencies", "peerDependencies"].iter().any(|f| {
+                let v = &cfg["policy"][*f][&pkg];
+                v.as_str().or(v["version"].as_str()).is_some_and(|v| v != "-" && v != "+")
+            });
+            pinned.then(|| if recorded.is_empty() { pkg } else { format!("{pkg}@{recorded}") })
         })
-    })
+        .collect()
 }
 
 /// Legacy's description and solution of its issue classes (@teambit/component-issues), as its status --json prints
