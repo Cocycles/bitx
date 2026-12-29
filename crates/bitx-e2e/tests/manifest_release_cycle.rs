@@ -214,6 +214,25 @@ fn a_range_deletion_is_recorded_by_the_next_tag() {
     assert!(h.bit("tag -m again").contains("nothing to tag"));
 }
 
+/// `recover` undoes a pending `delete --range` in a bit.lock workspace: its marker goes, nothing is left to tag.
+#[test]
+fn recover_undoes_a_pending_range_deletion() {
+    let h = kitchen();
+    h.bit("tag -m first");
+    let first = lock_components(&h)["packages/sauce"]["version"].as_str().unwrap().to_string();
+    h.write("packages/sauce/index.js", "export const ladle = 4;\n");
+    h.bit("tag -m second");
+    h.bit("export");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "released"]);
+    h.bit(&format!("delete {R}/sauce --silent --range {first}"));
+    assert_eq!(modified(&h), vec![format!("{R}/sauce")]);
+    let out = h.bit(&format!("recover {R}/sauce"));
+    assert!(!out.contains("wasn't deleted"), "{out}");
+    assert!(lock_components(&h)["packages/sauce"].get("config").is_none_or(|c| c.get("teambit.component/remove").is_none()), "{}", h.read("bit.lock"));
+    assert_eq!(modified(&h), Vec::<String>::new());
+}
+
 /// `bitx delete` of a package tagged here, not exported yet: its deletion is snapped (as in a .bitmap workspace), not
 /// dropped with its directory - unlike a never-exported package git alone shows gone.
 #[test]
