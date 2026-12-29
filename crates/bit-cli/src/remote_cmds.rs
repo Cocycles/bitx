@@ -3664,8 +3664,7 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
         for i in ids {
             let found = bit_core::deprecation::matching_any(&ws, &available, i)?;
             if found.is_empty() {
-                let is_pattern = i.contains(['*', '?', '{', '[', ',', '!', '$']);
-                if is_pattern {
+                if bit_core::pattern::is_pattern(i) {
                     println!(" {} no components match \"{i}\"", st.dim("·"));
                     return Ok(());
                 }
@@ -4265,10 +4264,7 @@ fn workspace_versions(ws: &Workspace, patterns: &[String]) -> Result<Vec<(bit_co
     let mut out = Vec::new();
     for e in ws.bitmap()?.entries.iter().filter(|e| !e.is_new() && !e.version().is_empty()) {
         let id = e.id();
-        let wanted = patterns.is_empty() || patterns.iter().any(|p| {
-            let p = p.split('@').next().unwrap_or(p);
-            *p == id.to_string() || p == id.name || bit_core::models::matches_pattern(&id, p)
-        });
+        let wanted = patterns.is_empty() || patterns.iter().any(|p| bit_core::models::matches_pattern(&id, p));
         if !wanted {
             continue;
         }

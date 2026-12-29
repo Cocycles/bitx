@@ -380,6 +380,15 @@ upgrades, and `export` checks that env is on its scope.
 
 ### Fixed
 
+- `lane merge <lane> "a/x, b/y"` (or `"**, !scope/z"`) merges the components the pattern matches. It used to read the
+  pattern as a single id, match nothing and report "nothing to merge … already has" its changes. Every command
+  that takes a component pattern (`lane merge`, `_merge-lane`, `pattern`, `export`, `reset`, `remove`, `switch
+  --pattern`, `lane diff`, `fork`, `checkout`, `test`, `lint`, …) now reads it the same way: a
+  comma-separated list, with `!` exclusions (exclusions alone mean everything but them), ` AND ` between
+  conditions, and `{a,b}` braces that keep their commas. A pattern that matches nothing is an error (`unable to
+  find any component matching the "<p>" pattern`) in `lane merge`, `lane diff`, `switch --pattern`, `fork`,
+  `export` and `test`, rather than a silent success. `remove`, `delete` and `reset` refuse a pattern of only
+  exclusions (`"!x"`), which would match every component: add what to include, e.g. `"**, !x"`.
 - `install` no longer resolves an aspect's pinned versions from the registry on every install. An aspect is installed
   once per workspace, at the highest version referenced; when the components pinned only older versions, the next
   install dropped that version from bit.lock's roots (no pin matched it), resolved each pin again with its whole

@@ -219,8 +219,17 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     let mut deletions: Vec<(ComponentId, String)> = Vec::new();
     // --update-main deletions merged like any version: the workspace drops them afterwards
     let mut update_main_deletions: Vec<ComponentId> = Vec::new();
+    // (legacy filterIdsFromPoolIdsByPattern over the components to merge: nothing matching is an error, not "nothing
+    // to merge")
     let mut pattern_ids: Option<HashSet<ComponentId>> = match &opts.pattern {
-        Some(p) => Some(other_heads.iter().filter(|(id, _)| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p).map(|(id, _)| id.clone()).collect()),
+        Some(p) => {
+            let pool: Vec<ComponentId> = other_heads.iter().map(|(id, _)| id.clone()).collect();
+            let picked = crate::deprecation::filter_ids(ws, &bitmap.entries, &pool, p)?;
+            if picked.is_empty() {
+                return Err(crate::pattern::no_match(p));
+            }
+            Some(picked.into_iter().collect())
+        }
         None => None,
     };
     // a partial merge of a lane: the lane's changed dependencies of the picked components come along (--include-deps)

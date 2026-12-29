@@ -5,6 +5,7 @@ pub mod hash;
 pub mod json;
 pub mod keychain;
 pub mod models;
+pub mod pattern;
 pub mod object;
 pub mod repo;
 pub mod semver;

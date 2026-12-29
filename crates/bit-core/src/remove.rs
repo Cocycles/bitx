@@ -47,6 +47,8 @@ pub fn plan(ws: &Workspace, opts: &RemoveOptions) -> Result<RemovePlan> {
     let bitmap = ws.bitmap()?;
     let mut ids: BTreeSet<ComponentId> = BTreeSet::new();
     for p in &opts.patterns {
+        // (legacy removes everything but them, behind its prompt)
+        crate::pattern::Pattern::parse(p).refuse_only_excludes()?;
         ids.extend(crate::deprecation::matching(ws, &bitmap.entries, p)?);
     }
     let status = crate::status::status(ws)?;
@@ -263,6 +265,7 @@ pub fn delete(ws: &Workspace, opts: &DeleteOptions) -> Result<DeleteReport> {
     let repo = Repository::open(&ws.scope_path)?;
     let mut ids: BTreeSet<ComponentId> = BTreeSet::new();
     for p in &opts.patterns {
+        crate::pattern::Pattern::parse(p).refuse_only_excludes()?;
         ids.extend(crate::deprecation::matching(ws, &bitmap.entries, p)?);
     }
     let new: Vec<String> = bitmap.entries.iter().filter(|e| ids.contains(&e.id()) && (e.is_new() || e.version().is_empty())).map(|e| e.id().to_string()).collect();
