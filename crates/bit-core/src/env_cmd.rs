@@ -375,7 +375,9 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
         // a remote env's (an unversioned one included - it's never left behind)
         let replaced: Vec<&String> = own_keys.iter().filter(|k| bare_id(k) == bare && (to.is_some() || k.as_str() != bare)).collect();
         let up_to_date = match to {
-            Some(v) => current_version.as_deref() == Some(v.as_str()) && !replaced.iter().any(|k| k.as_str() == bare),
+            // (and its own config names it at that version: a bitx core env configured at another version resolves to
+            // the one this bitx runs - crate::fs_version - while its config still names the other)
+            Some(v) => current_version.as_deref() == Some(v.as_str()) && replaced.iter().all(|k| **k == new_key),
             None => replaced.is_empty(),
         };
         if up_to_date {
