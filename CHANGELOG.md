@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
+  overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
+  read as gone.
+- A type's call signatures (`type Resolver = { (input: I): O; <T>(input: I, opts?: T): R }`) are listed as its
+  overloads, under its name; construct and index signatures as `constructor` and `[index]`. All three were listed as
+  `Resolver.`, a member without a name.
 ### Added
 
 - A Python, Java or Rust component's Overview on Bit Cloud shows its README as docs: `tag --build` and `sign` write
@@ -34,6 +42,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `<description>`, a Gradle build's `description`) become the component's description and labels, unless the
   README's frontmatter sets them; without a README the manifest is the doc. The workspace UI's env badge falls back
   to the core env's icon for versions tagged before.
+
+### Changed
+
+- The line `bitx install` (or a first build, test or lint) shows while it sets up Bit's runtime says
+  `setting up Bit's runtime (first time only)`, without a size: most of it is linked from bitx's package store rather
+  than downloaded, and it happens once per machine. The docs still give its size on disk (~1 GB).
 
 ### Fixed
 
@@ -264,6 +278,53 @@ version this file doesn't describe, and the section becomes the GitHub release's
   of a dependency the manifest declares, healing now plans the exact version the manifest pins if that version is
   recorded; before, the dependency was left out. This targets the "N packages planned without a dependency they
   declare" warning.
+- A fresh clone of a repository whose release pull request was merged keeps a clean `bit.lock`. Its soft tags
+  (`nextVersion`) were already released, and the first `bitx status` (or `list`, `impact`, `import`, `install`)
+  rewrote `bit.lock` to record that, so `git checkout <branch>` then failed on the modified file. Released soft tags
+  are now read as the current versions in memory, and settling them is never a reason to write `bit.lock`: the next
+  release pull request carries it settled, as before. A command that writes `bit.lock` for its own reasons (a tag,
+  a recovery) writes the released versions with it. `bitx ci` runs still settle on disk and say so.
+- `bitx test` with a Vitest tester works in a pnpm workspace whose packages point `main` or `exports` at `dist/`.
+  A package's own `node_modules` links its workspace dependencies to their source folders, which Vite followed to a
+  `dist/` nothing compiled there ("Failed to resolve entry for package"). Workspace components' packages now resolve
+  to the packages bitx links and compiles at the workspace root, wherever they're imported from.
+- `bitx run` says the port the app is served on. When the port was taken, Vite moved to the next free one while
+  the app type returned the port it asked for, and bitx printed that one ("running on http://localhost:3001" for a
+  server on 3002). bitx now reads the port from the servers still listening when the app has started.
+- `bitx impact --offline` no longer says "nothing changed" when the versions bit.lock (or .bitmap) records aren't in
+  the local scope yet, as in a fresh clone: their files couldn't be compared, so every change was missed. It now
+  fails with which versions are missing and how to fetch them (`bitx impact` without `--offline`, or `bitx import`).
+  When other changes were measured, it warns which components weren't, and `--json` lists them as `baseMissing`.
+- `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
+  names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
+  tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
+  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source
+  (the build's output directory found through the tsconfig, its `extends` and its build configs too), and the
+  files a version has byte for byte - with everything they import - are one declaration for both versions, so an
+  unchanged class with private members compares as itself. A file that a module augmentation reaches stays each
+  version's own, as does one adding to the globals; an augmentation of an installed package doesn't matter.
+- API verdicts no longer miss breaking changes next to a class with private members: a type that only reads the
+  same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
+  changed class is compared member by member - protected and static members and its constructor's parameters too.
+  A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
+  narrowed is compared through the public exports naming it. A method of an interface consumers implement, its
+  parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
+  implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
+  written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
+  `strictFunctionTypes`, so widening what it receives is breaking. A class or enum the package doesn't export, reached
+  only through an export's type (`make(): Ctx`, an interface's property), counts as part of that export: a method
+  narrowed or removed, an enum member removed or revalued is a major, no longer a patch. A generic class's member
+  naming its type parameter (`get(): T` → `get(): T | undefined`) is compared with the parameter matched by
+  position, renamed or not, so a change that breaks callers is a major (it was a review). The `protected` members of
+  such a class are ignored when consumers can't subclass it, like its statics. An enum member removed from such an
+  enum that consumers only ever read (it's returned) is a feature. If an export takes it, or the enum is exported,
+  the removal stays a major. A class whose constructor an export hands out (`new () => Ctx`, `abstract new`, a
+  type's `new (): Ctx`) can be subclassed, so its protected members count. A numeric enum, one named through
+  `typeof`, or one a parameter's default value uses is never treated as read-only. An untyped parameter whose default
+  is a name or property path (`u = Unit.A`) now reaches the declaration it names, so changes to that declaration
+  are compared. Its signature still reads `u?`, so switching the default to another value is no API change. A string
+  enum used as a generic constraint, or wrapped in a returned type other than an array or `Promise` of it
+  (`Record<Unit, number>`), also isn't read-only.
 
 ## [0.1.0-beta.7] - 2026-12-28
 
@@ -293,6 +354,14 @@ upgrades, and `export` checks that env is on its scope.
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- `bitx impact --fail-on breaking|review|never` exits 1 when the report reaches the level: `breaking` on a breaking
+  API change or a consumer (`--repo`, `--package`) that breaks; `review` also on a change or consumer to review, a
+  consumer TypeScript checked none of (`not-checked`), or one that couldn't be read (`unknown`). An API that couldn't
+  be worked out fails either, as in `bitx ci`. The default is `never`: the exit stays 0 for existing callers. The
+  report is unchanged, with one final line on failure (`failing: 2 breaking (--fail-on breaking)`), on stderr after
+  `--json` or `--markdown` so stdout stays the document. `bitx ci`'s check run reads `--impact-repo` consumers the
+  same way: under `--fail-on review` a not-checked or unknown consumer fails the check, and a consumer that breaks
+  fails it under `breaking`.
 
 ### Changed
 
@@ -402,6 +471,8 @@ second.
 
 ### Fixed
 
+- An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
+  followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
 - `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
   chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
   '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
@@ -1059,6 +1130,11 @@ a company registry (it now comes from bit.cloud's registry), and package metadat
   request's commit carries it.
 
 ### Fixed
+
+- `bitx impact` and `bitx api --diff` read a TypeScript function's type parameters past their modifiers and
+  constraints (`const T extends X = Y`, `in out T`): a type parameter added with a default is a feature, since calls
+  naming the type arguments (`f<A>(…)`) still compile. It was a run-on name (`constTextendsX`) to review. The reason
+  for a TypeScript function shows how its calls name type arguments (`f<…>(…)`), not Rust's `f::<…>(…)`.
 
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
   graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the

@@ -84,6 +84,11 @@ pub struct Impact {
     /// code against them); else their current versions are
     #[serde(skip)]
     pub base_commit: Option<String>,
+    /// the components whose version the workspace records (bit.lock, .bitmap) isn't in the local scope (`id@version`,
+    /// a fresh clone's before anything fetched them - `--offline`): what changed in them since it couldn't be read,
+    /// so they're in neither `seeds` nor the API changes
+    #[serde(skip_serializing_if = "Vec::is_empty", rename = "baseMissing")]
+    pub base_missing: Vec<String>,
 }
 
 /// Per seed, the other seeds that depend on it: the dependents `compute` leaves out of the impact.
@@ -304,7 +309,14 @@ pub fn impact(ws: &Workspace, pattern: Option<&str>, offline: bool) -> Result<Im
     let mut impact = impact?;
     impact.api_changes = changes.into_iter().filter(|(id, _)| seed_ids.contains(id)).map(|(id, c)| (id.to_string(), c)).collect();
     impact.types = Some(types);
+    impact.base_missing = base_missing(&st.components, pattern.map(|_| seed_ids.as_slice()));
     Ok(impact)
+}
+
+/// The components (of `only`, when given) whose recorded version isn't in the local scope - status can't compare
+/// their files with it, so they read as unchanged: `id@version`.
+fn base_missing(components: &[crate::status::ComponentStatus], only: Option<&[ComponentId]>) -> Vec<String> {
+    components.iter().filter(|c| c.import_pending && !c.version.is_empty()).filter(|c| only.is_none_or(|o| o.contains(&c.id))).map(|c| format!("{}@{}", c.id, c.version)).collect()
 }
 
 /// bit.cloud's lane impact panel's answer (`laneImpact`) as an `Impact`
@@ -381,7 +393,7 @@ pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[
     let within = within(&dependents, &seed_strs);
     let within_through = within_through(&component_deps(st), &within);
     let public_only = !offline && crate::remote::GlobalConfig::load().token().is_none();
-    Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, within_through, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new(), base_commit: None })
+    Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, within_through, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new(), base_commit: None, base_missing: Vec::new() })
 }
 
 /// The merge-base of HEAD with the default branch (`origin/HEAD`, else `origin/main`, `main`, `origin/master`,
@@ -542,12 +554,25 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     let before_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&tmp, &bitmap.entries));
     // the changed components as they were at base, as packages of the base tree (`<tree>/node_modules/<name>`): one
     // importing another resolves it there, not to the workspace's edited files
+    let mut copied: HashMap<String, std::path::PathBuf> = HashMap::new();
     for (name, dir) in &before_packages.dirs {
         let Some(e) = bitmap.entries.iter().find(|e| seed_ids.contains(&e.id()) && tmp.join(e.root_dir()) == *dir) else { continue };
         let to = tmp.join("node_modules").join(name);
         if copy_tree(dir, &to).is_ok() {
             let pj = read_package_json(dir);
             crate::api::before_package_json(&to, name, &crate::api::entry_file_at(dir, e.main_file(), &pj));
+            copied.insert(name.clone(), to);
+        }
+    }
+    // a package with node_modules of its own (pnpm's isolated layout): its base gets the same links, the changed
+    // packages' base versions in their place - else its imports don't resolve there, and its types read as `any`
+    if modules.is_dir() {
+        for (name, dir) in &before_packages.dirs {
+            let Some(own) = dir.strip_prefix(&tmp).ok().map(|rel| ws.root.join(rel).join("node_modules")).filter(|d| d.is_dir()) else { continue };
+            let others: HashMap<String, std::path::PathBuf> = copied.iter().filter(|(n, _)| *n != name).map(|(n, d)| (n.clone(), d.clone())).collect();
+            for to in std::iter::once(dir).chain(copied.get(name)) {
+                crate::api::mirror_node_modules(&own, &to.join("node_modules"), &others);
+            }
         }
     }
     let now_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&ws.root, &bitmap.entries));
@@ -695,6 +720,16 @@ pub fn paths(ws: &Workspace, impact: &mut Impact) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_missing_lists_recorded_versions_the_scope_lacks() {
+        let c = |id: &str, version: &str, import_pending: bool| crate::status::ComponentStatus { id: ComponentId::parse(id).0, version: version.into(), import_pending, ..Default::default() };
+        let components = vec![c("acme.shop/cart", "1.0.0", true), c("acme.shop/page", "2.1.0", false), c("acme.shop/new", "", true), c("acme.shop/oven", "0.3.0", true)];
+        assert_eq!(base_missing(&components, None), ["acme.shop/cart@1.0.0", "acme.shop/oven@0.3.0"]);
+        // (named components: only theirs)
+        let only = [ComponentId::parse("acme.shop/oven").0];
+        assert_eq!(base_missing(&components, Some(&only)), ["acme.shop/oven@0.3.0"]);
+    }
 
     #[test]
     fn partitions_like_the_lane_impact_panel() {
