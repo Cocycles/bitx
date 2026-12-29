@@ -1309,7 +1309,10 @@ fn env_dir_profile(dir: &Path, depth: usize) -> Result<Profile> {
     if let Some(p) = legacy_style_profile(dir) {
         return p;
     }
-    // inherited compiler(): the parent env, with this env's own tsconfig when it ships one (tsconfigPath override)
+    // inherited compiler(): the parent env's, with the tsconfig this env sets on the property the parent's compiler()
+    // reads (`tsconfigPath = require.resolve('./config/tsconfig.json')`) when it overrides it. A `config/tsconfig.json`
+    // alone isn't an override: the parent resolves its own `./config/tsconfig.json`, and the file may be what this
+    // env's build task uses (#246)
     // no compiler() and no env to inherit one from: the env provides no compiler (legacy skips its components)
     let Some(parent) = parent_env_package(&src) else {
         return Ok(Profile { label: "no compiler".into(), kind: CompilerKind::NoCompiler, env_dir: None });
@@ -1322,12 +1325,27 @@ fn env_dir_profile(dir: &Path, depth: usize) -> Result<Profile> {
         env_dir_profile(&parent_dir, depth + 1)?
     };
     if let CompilerKind::Typescript { esm, ts, .. } = &p.kind {
-        if own_tsconfig.exists() {
+        let prop = parent_tsconfig_property(&parent_dir);
+        if let Some(own) = explicit_tsconfig(&format!("tsconfig: this.{prop}"), &main, dir) {
             let esm = *esm || src.contains("esm: true");
-            p = Profile { label: format!("typescript ({})", short_path(&own_tsconfig, &name)), kind: CompilerKind::Typescript { options: tsconfig_options(&own_tsconfig)?, esm, ts: ts.clone() }, env_dir: None };
+            p = Profile { label: format!("typescript ({})", short_path(&own, &name)), kind: CompilerKind::Typescript { options: tsconfig_options(&own)?, esm, ts: ts.clone() }, env_dir: None };
         }
     }
     Ok(p)
+}
+
+/// The property an env's compiler() takes its tsconfig from (`tsconfig: this.tsconfigPath`), which an env extending it
+/// overrides to compile with its own; `tsconfigPath` (ReactEnv's, NodeEnv's) when the compiler() doesn't say.
+fn parent_tsconfig_property(parent_dir: &Path) -> String {
+    let named = || {
+        let main = env_main_file(parent_dir)?;
+        let src = fs::read_to_string(&main).ok()?;
+        let body = with_this_calls(&src, &method_body(&src, "compiler()")?, 3);
+        let rest = &body[body.find("tsconfig:")? + "tsconfig:".len()..];
+        let prop = rest[..rest.find([',', '}', '\n']).unwrap_or(rest.len())].trim().strip_prefix("this.")?;
+        (!prop.is_empty() && prop.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')).then(|| prop.to_string())
+    };
+    named().unwrap_or_else(|| "tsconfigPath".to_string())
 }
 
 /// What a harmony-style env's compiler setup calls (its core env's compiler, with tsconfig transformers).
@@ -1958,6 +1976,39 @@ mod tests {
             assert!(p.label.contains("tsconfig.base.json"), "{}", p.label);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// #246: an env extending one whose compiler() reads `this.tsconfigPath`, without a compiler() of its own,
+    /// compiles with the parent's tsconfig - its own `config/tsconfig.json` (for its build task, say) isn't the
+    /// compiler's. Only overriding the property (`tsconfigPath = require.resolve('./config/tsconfig.json')`) makes it so.
+    #[test]
+    fn an_inherited_compiler_keeps_the_parent_s_tsconfig_unless_overridden() {
+        let ws = std::env::temp_dir().join(format!("bitx-env-inherit-{}", uuid::Uuid::new_v4().simple()));
+        let parent = ws.join("node_modules/@acme/envs.base-env");
+        std::fs::create_dir_all(parent.join("dist/config")).unwrap();
+        std::fs::write(parent.join("package.json"), r#"{ "name": "@acme/envs.base-env", "version": "1.0.0" }"#).unwrap();
+        std::fs::write(parent.join("dist/config/tsconfig.json"), r#"{ "compilerOptions": { "target": "es2020" } }"#).unwrap();
+        std::fs::write(
+            parent.join("dist/base-env.bit-env.js"),
+            "class BaseEnv {\n  constructor() {\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: this.tsconfigPath,\n    });\n  }\n}\nexports.BaseEnv = BaseEnv;\n",
+        )
+        .unwrap();
+        let child = ws.join("my-env");
+        std::fs::create_dir_all(child.join("dist/config")).unwrap();
+        std::fs::create_dir_all(child.join("config")).unwrap();
+        for f in ["config/tsconfig.json", "dist/config/tsconfig.json"] {
+            std::fs::write(child.join(f), r#"{ "compilerOptions": { "target": "es6" } }"#).unwrap();
+        }
+        let env = |body: &str| {
+            std::fs::write(child.join("dist/my-env.bit-env.js"), format!("import {{ BaseEnv }} from '@acme/envs.base-env';\nexport class MyEnv extends BaseEnv {{\n{body}\n  build() {{\n    return Pipeline.from([TypescriptTask.from({{ tsconfig: require.resolve('./config/tsconfig.json') }})]);\n  }}\n}}\n")).unwrap();
+            let p = super::env_dir_profile(&child, 0).unwrap();
+            let CompilerKind::Typescript { options, .. } = p.kind else { panic!("{}", p.label) };
+            options["target"].as_str().unwrap_or_default().to_string()
+        };
+        assert_eq!(env(""), "es2020");
+        assert_eq!(env("  tsconfigPath = require.resolve('./config/tsconfig.json');"), "es6");
+        assert_eq!(env("  constructor() {\n    super();\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }"), "es6");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     /// An aspect-style env whose provider asks its Babel compiler for a build task (`babelCompiler.createTask()`, a
