@@ -202,6 +202,10 @@ fn log_panics() {
     std::panic::set_hook(Box::new(move |info| {
         // its message, where, the backtrace (and, on the main thread, the command's end)
         bit_core::diag::panicked(info);
+        // (one its caller catches - a reader's - is its caller's warning: not a crash)
+        if bit_core::diag::in_caught() {
+            return;
+        }
         print(info);
         let log = bit_core::platform::bitx_dir().join("logs").join("bitx.log");
         eprintln!("bitx crashed: this is a bug. Please report it with {} (or `{BIT} doctor --report`)", log.display());
