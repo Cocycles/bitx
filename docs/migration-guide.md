@@ -3,6 +3,7 @@
 bitx is a native reimplementation of the Bit CLI. It works on your existing workspace (`.bitmap`,
 `workspace.jsonc`, the local scope and bit.cloud remotes), and writes the same objects, so there's nothing to
 convert, and the legacy CLI can still work on the same workspace.
+Python, Java and Rust components are the exception: they need bitx, and the legacy CLI doesn't support them.
 
 > **Alpha.** Commands and output may change between releases. Try bitx on a lane before you use it on main.
 

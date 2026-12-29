@@ -14,6 +14,14 @@ pub fn script(dir: &Path, name: &str) -> Option<String> {
     pj["scripts"][name].as_str().filter(|s| !s.trim().is_empty()).map(String::from)
 }
 
+/// The component at `root_dir` builds itself with its own `build` script, as its repo does, instead of through an env:
+/// a manifest-mode package with one, or a .bitmap component whose Version recorded its own package.json (a package
+/// imported from a manifest-mode repository)
+pub fn builds_itself(root: &Path, root_dir: &str) -> bool {
+    let dir = root.join(root_dir);
+    script(&dir, "build").is_some() && (!root.join(crate::workspace::BITMAP).exists() || crate::workspace::files::recorded_root_files(root, root_dir).contains("package.json"))
+}
+
 /// The user agent scripts see: the repo's own package manager (package.json `packageManager`, else its lockfile) with
 /// bitx after it - `pnpm/11.5.2 bitx/0.1.0 darwin arm64`; npm's when the repo has none
 pub fn user_agent(root: &Path) -> String {
@@ -129,8 +137,16 @@ pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Dur
     let err = child.stderr.take().map(|e| read(Box::new(e)));
     let started = Instant::now();
     let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {}
+            // (not left running: killed and reaped)
+            Err(e) => {
+                crate::children::kill_tree(&mut child);
+                let _ = child.wait();
+                crate::children::unregister_tree(child.id());
+                return Err(e.into());
+            }
         }
         if started.elapsed() >= limit {
             // (the whole tree - npm → sh → node - not just the shell)
@@ -161,7 +177,7 @@ pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Dur
 
 /// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any
 /// dependency field)
-fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
+pub(crate) fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
     let read = |d: &std::path::PathBuf| std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
     let pjs: Vec<Value> = dirs.iter().map(read).collect();
     let names: Vec<Option<&str>> = pjs.iter().map(|p| p["name"].as_str()).collect();
@@ -190,8 +206,13 @@ pub fn jobs() -> usize {
 /// Runs `work` for each of `dirs`, up to `jobs` at once, a package starting once the workspace packages it depends on
 /// are done (a failure doesn't hold back the others: their own build reports what's missing); `done` gets each result
 /// as it finishes, in this thread
-pub fn run_parallel<T: Send>(dirs: &[std::path::PathBuf], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, mut done: impl FnMut(&std::path::Path, T)) {
-    let deps = workspace_deps(dirs);
+pub fn run_parallel<T: Send>(dirs: &[std::path::PathBuf], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, done: impl FnMut(&std::path::Path, T)) {
+    run_parallel_with(dirs, &workspace_deps(dirs), jobs, work, done)
+}
+
+/// [`run_parallel`] with each package's dependencies given (`deps[i]`: indices into `dirs`) - a component's, which
+/// its imports decide, not only its package.json
+pub fn run_parallel_with<T: Send>(dirs: &[std::path::PathBuf], deps: &[Vec<usize>], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, mut done: impl FnMut(&std::path::Path, T)) {
     let n = dirs.len();
     let mut finished = vec![false; n];
     let mut started = vec![false; n];

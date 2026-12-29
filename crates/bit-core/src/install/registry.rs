@@ -258,6 +258,11 @@ impl Registries {
         s
     }
 
+    /// The packages this install downloaded into the store so far (`name@version` → bytes): every pass and step of it.
+    pub fn downloaded(&self) -> HashMap<String, usize> {
+        self.fetched.downloaded()
+    }
+
     /// The packuments this install fetched ([`Packuments`]).
     pub fn packuments(&self) -> &Packuments {
         &self.packuments
@@ -414,6 +419,7 @@ impl Registries {
     /// `{registry}/{name}/-/{unscoped-name}-{version}.tgz`
     pub fn tarball_url(&self, name: &str, version: &str) -> String {
         let unscoped = name.rsplit('/').next().unwrap_or(name);
+        let version = super::package_version(version);
         format!("{}/{name}/-/{unscoped}-{version}.tgz", self.registry_for(name))
     }
 
@@ -655,6 +661,12 @@ impl FetchedTarballs {
             }
         };
         self.0.lock().unwrap().insert(key, Fetched { accept_published, result });
+    }
+
+    /// The packages this install downloaded into the store - its planning's fetches (to read a manifest, an aspect's
+    /// files) as well as the fetch step's: `name@version` → bytes.
+    fn downloaded(&self) -> HashMap<String, usize> {
+        self.0.lock().unwrap().iter().filter_map(|(k, f)| Some((k.split(' ').next()?.to_string(), f.result.as_ref().ok().map(|(n, _)| *n)?))).collect()
     }
 }
 
@@ -1691,11 +1703,15 @@ impl Downloader {
     fn dist_integrity_uncached(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.packument_with_version(regs, &registry, &url, version, Duration::from_secs(120)).with_context(|| format!("fetching metadata of {name}"))?;
-        let dist = &v["versions"][version]["dist"];
+        // (a component's snap is asked for as its package version, `0.0.0-<hash>`; its tarball remembered for the
+        // version as the plan has it)
+        let asked = super::package_version(version);
+        let v = self.packument_with_version(regs, &registry, &url, &asked, Duration::from_secs(120)).with_context(|| format!("fetching metadata of {name}"))?;
+        let dist = &v["versions"][asked.as_ref()]["dist"];
         if let Some(t) = dist["tarball"].as_str() {
             regs.remember_tarball(name, version, t);
         }
+        let version = asked.as_ref();
         dist["integrity"]
             .as_str()
             .map(String::from)

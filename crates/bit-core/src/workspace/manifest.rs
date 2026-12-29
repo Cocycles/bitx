@@ -707,6 +707,149 @@ pub(crate) fn npm_subpath_entries(dir: &Path, pj: &Value) -> Vec<(String, String
     out
 }
 
+/// The most subpaths one package's wildcard patterns are expanded to: the rest aren't listed.
+pub(crate) const WILDCARD_SUBPATHS_MAX: usize = 2000;
+
+/// A package's wildcard subpaths expanded to the source files they serve, as consumers import them: `"./*":
+/// "./dist/esm/*"` serves `src/types.ts` as `./types.js` and `src/server/index.ts` as `./server/index.js`
+/// (`@modelcontextprotocol/sdk/types.js`). `typesVersions` patterns (`{"*": {"*": ["./dist/esm/*"]}}`) are read the
+/// same way, for consumers resolving without `exports`. A pattern into build output is mapped back to the source that
+/// builds it (`dist/esm/x.js` ← `src/x.ts`); a pattern into source is matched as is. Tests, mocks and fixtures aren't
+/// served (a build leaves them out). Subpaths `exports` excludes (`"./internal/*": null`) or names explicitly aren't
+/// listed. At most `WILDCARD_SUBPATHS_MAX`, sorted by subpath.
+pub(crate) fn npm_wildcard_entries(dir: &Path, pj: &Value) -> Vec<(String, String)> {
+    let one_star = |s: &str| s.matches('*').count() == 1;
+    let mut patterns: Vec<(String, Vec<String>)> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+    let mut explicit: HashSet<String> = HashSet::new();
+    if let Value::Object(map) = &pj["exports"] {
+        for (key, node) in map.iter().filter(|(k, _)| k.starts_with("./")) {
+            if !one_star(key) {
+                explicit.insert(key.clone());
+            } else if node.is_null() {
+                excluded.push(key.clone());
+            } else {
+                let (mut primary, mut env) = (Vec::new(), Vec::new());
+                collect_conditions(node, false, &mut primary, &mut env);
+                let targets: Vec<String> = primary.into_iter().chain(env).map(|t| t.trim_start_matches("./").to_string()).filter(|t| one_star(t)).collect();
+                if !targets.is_empty() {
+                    patterns.push((key.clone(), targets));
+                }
+            }
+        }
+    }
+    if let Value::Object(ranges) = &pj["typesVersions"] {
+        for paths in ranges.values() {
+            let Value::Object(paths) = paths else { continue };
+            for (pattern, targets) in paths.iter().filter(|(p, _)| one_star(p)) {
+                let targets: Vec<String> = json_list(targets).into_iter().map(|t| t.trim_start_matches("./").to_string()).filter(|t| one_star(t)).collect();
+                if !targets.is_empty() {
+                    patterns.push((format!("./{}", pattern.trim_start_matches("./")), targets));
+                }
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+    let files = served_source_files(dir);
+    // the source root a build mirrors: `src/` (or `source/`), else the package's own directory
+    let root = ["src/", "source/"].into_iter().find(|r| dir.join(r).is_dir()).unwrap_or("");
+    let is_decl = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
+    let fits = |pattern: &str, s: &str| pattern.split_once('*').is_some_and(|(pre, suf)| s.len() >= pre.len() + suf.len() && s.starts_with(pre) && s.ends_with(suf));
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (key, targets) in &patterns {
+        for t in targets {
+            let (pre, suf) = t.split_once('*').unwrap_or((t.as_str(), ""));
+            let mut parts: Vec<&str> = pre.split('/').collect();
+            // (into a build folder, unless it names TypeScript source there: `./lib/*.ts`)
+            let names_source = [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| suf.ends_with(x)) && !is_decl(suf);
+            let built = parts.len() > 1 && BUILD_DIRS.contains(&parts[0]) && !names_source;
+            if built {
+                parts.remove(0);
+                if parts.len() > 1 && BUILD_SUBDIRS.contains(&parts[0]) {
+                    parts.remove(0);
+                }
+            }
+            let pre = if built { parts.join("/") } else { pre.to_string() };
+            for f in &files {
+                // what the target names for the file: its build output and the declaration beside it - or the file
+                let names: Vec<String> = if built {
+                    let Some(rel) = f.strip_prefix(root) else { continue };
+                    let (stem, ext) = if is_decl(rel) {
+                        let stem = rel.trim_end_matches(".d.ts").trim_end_matches(".d.mts").trim_end_matches(".d.cts");
+                        (stem, if rel.ends_with(".d.mts") { "mjs" } else if rel.ends_with(".d.cts") { "cjs" } else { "js" })
+                    } else {
+                        match rel.rsplit_once('.') {
+                            Some((stem, "mts" | "mjs")) => (stem, "mjs"),
+                            Some((stem, "cts" | "cjs")) => (stem, "cjs"),
+                            Some((stem, _)) => (stem, "js"),
+                            None => continue,
+                        }
+                    };
+                    let decl = match ext {
+                        "mjs" => "d.mts",
+                        "cjs" => "d.cts",
+                        _ => "d.ts",
+                    };
+                    vec![format!("{stem}.{ext}"), format!("{stem}.{decl}")]
+                } else {
+                    vec![f.clone()]
+                };
+                let Some(star) = names.iter().find(|n| n.len() > pre.len() + suf.len() && n.starts_with(&pre) && n.ends_with(suf)).map(|n| &n[pre.len()..n.len() - suf.len()]) else { continue };
+                let sub = key.replacen('*', star, 1);
+                if explicit.contains(&sub) || excluded.iter().any(|x| fits(x, &sub)) {
+                    continue;
+                }
+                // (a source file outranks a declaration serving the same subpath)
+                match out.get(&sub) {
+                    Some(have) if !(is_decl(have) && !is_decl(f)) => {}
+                    _ => {
+                        out.insert(sub, f.clone());
+                    }
+                }
+            }
+        }
+    }
+    if out.len() > WILDCARD_SUBPATHS_MAX {
+        crate::progress::log(&format!("{}: its wildcard exports serve {} files: the first {WILDCARD_SUBPATHS_MAX} are read", dir.display(), out.len()));
+    }
+    out.into_iter().take(WILDCARD_SUBPATHS_MAX).collect()
+}
+
+/// A package's code files a build serves, relative and `/`-separated: not its dependencies, build output, hidden
+/// folders, tests, mocks, fixtures or stories (bounded: a huge tree's rest isn't read).
+fn served_source_files(dir: &Path) -> Vec<String> {
+    const MAX: usize = 50_000;
+    let skipped_dir = |name: &str, top: bool| {
+        name.starts_with('.') || name == "node_modules" || (name.starts_with("__") && name.ends_with("__")) || (top && (matches!(name, "test" | "tests" | "e2e" | "fixtures") || (BUILD_DIRS.contains(&name) && name != "lib")))
+    };
+    let skipped_file = |name: &str| [".test.", ".spec.", ".stories.", ".bench.", ".e2e."].iter().any(|m| name.contains(m));
+    let is_code = |name: &str| name.rsplit_once('.').is_some_and(|(_, e)| SOURCE_EXTS.contains(&e)) || name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts");
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
+    while let Some((at, rel)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&at) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(ft) = e.file_type() else { continue };
+            let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            if ft.is_dir() {
+                if !skipped_dir(&name, rel.is_empty()) {
+                    stack.push((e.path(), path));
+                }
+            } else if ft.is_file() && is_code(&name) && !skipped_file(&name) {
+                out.push(path);
+                if out.len() >= MAX {
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// conditions naming one runtime's build rather than what a default consumer (and a type checker) gets
 const ENV_CONDITIONS: &[&str] = &["node", "worker", "workerd", "deno", "bun", "react-server", "edge-light", "edge-routine", "react-native", "electron", "netlify", "server", "ssr"];
 
@@ -1153,7 +1296,7 @@ pub fn pinned_env(ws_config: Option<&Value>, env: &str) -> Option<String> {
     ws_config?.as_object()?.keys().find(|k| k.split('@').next() == Some(env) && k.contains('@')).cloned()
 }
 
-fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec<(String, Value)> {
+fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, ws_config: Option<&Value>, new: bool) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     // a Java build's workspace-root component: legacy's root env (its files are built by its modules' builds)
     if d.source == JAVA_ROOT {
@@ -1162,14 +1305,24 @@ fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec
         return out;
     }
     let pj: Value = fs::read_to_string(root.join(&d.path).join("package.json")).ok().and_then(|s| serde_json::from_str(strip_bom(&s)).ok()).unwrap_or(Value::Null);
-    // (a Python project, a Java module: its core env, built into bitx. Crates keep what they recorded before bitx
-    // had core envs until `cocycles.envs` is on Bit Cloud: switching them now would mark every existing crate
-    // modified and stop their exports)
-    let core = crate::core_envs::all()
-        .into_iter()
-        .find(|e| e.toolchain().name() == d.source && e.toolchain() != crate::toolchain::Toolchain::Cargo)
-        .map(|e| crate::core_envs::env_id(e.toolchain()));
-    let env = core.or_else(|| pj["bit"]["env"].as_str().map(String::from)).or_else(|| {
+    let core_t = crate::core_envs::all().into_iter().map(|e| e.toolchain()).find(|t| t.name() == d.source);
+    // a crate, a Python project, a Java module never versioned: its core env, built into bitx, at this bitx's version
+    // (core_envs::implied_env_config). A versioned one is configured as before: a Python project or a Java module its
+    // core env, a crate what it recorded before bitx had core envs - its version's env stays as it was
+    // (not over an env its component.json or a variant aimed at it sets: as before core envs had versions, then)
+    // (an env set elsewhere is left to it: neither the implied env nor the bare core id written over it)
+    let elsewhere = core_t.is_some() && crate::core_envs::env_configured_elsewhere(root, ws_config, id, &d.path);
+    let implied_core = if new && core_t.is_some() && !elsewhere { Some(crate::core_envs::implied_env_config(root, &root.join(&d.path), true)).filter(|c| !c.is_empty()) } else { None };
+    let core = core_t.filter(|t| *t != crate::toolchain::Toolchain::Cargo && !elsewhere).map(crate::core_envs::env_id);
+    let env = if implied_core.is_some() { None } else { core.or_else(|| pj["bit"]["env"].as_str().map(String::from)) };
+    // one of bitx's env crates (an env isn't its own env): Bit's empty env, which adds nothing to it - not the Node env
+    // a crate fell back to, whose dev packages (`@types/jest`, `@types/node`) legacy adds to every component on it
+    let env = if crate::core_envs::is_env_component(id) && core_t.is_some() && !elsewhere { env.or_else(|| Some(crate::env_policy::EMPTY_ENV.to_string())) } else { env };
+    out.extend(implied_core.unwrap_or_default());
+    let env = env.or_else(|| {
+        if out.iter().any(|(k, _)| k == ENVS_ASPECT) {
+            return None;
+        }
         let kind = default_env_kind(root, d)?;
         ws_config?[ENVS_ASPECT]["defaultEnvs"][kind].as_str().map(String::from)
     });
@@ -1179,6 +1332,10 @@ fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec
         let bare = env.split('@').next().unwrap_or(&env).to_string();
         if !crate::env_policy::is_core_env(&bare) {
             out.push((env.clone(), json!({ "__env": true })));
+        } else if bare == crate::env_policy::EMPTY_ENV {
+            // the empty env's own entry, as the Java root records it: a core env only from legacy 2.2.164 - before
+            // it (Ripple's), an env with no entry of its own isn't configured for the component (EnvNotConfiguredForComponent)
+            out.push((bare.clone(), json!({})));
         }
         out.push((ENVS_ASPECT.to_string(), json!({ "env": bare })));
     }
@@ -1332,14 +1489,17 @@ fn package_at(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, p
 
 fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
     let version = l["version"].as_str().filter(|v| !v.is_empty())?;
-    if l["exported"].as_bool() != Some(true) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
+    // (an exported one, or one `bitx delete` marked - tagged here, not exported yet: its deletion is snapped and
+    // exported with its versions, as in a .bitmap workspace; one git alone shows gone, never exported, is forgotten)
+    let marked = l["config"]["teambit.component/remove"]["removed"] == true;
+    if (l["exported"].as_bool() != Some(true) && !marked) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
         return None;
     }
     let id = l["id"].as_str()?;
     let (scope, name) = id.split_once('/')?;
     let mut value = Map::new();
     value.insert("name".into(), json!(name));
-    value.insert("scope".into(), json!(scope));
+    value.insert(if l["exported"].as_bool() == Some(true) { "scope" } else { "defaultScope" }.into(), json!(scope));
     value.insert("version".into(), json!(version));
     value.insert("mainFile".into(), json!(l["mainFile"].as_str().unwrap_or("index.ts")));
     value.insert("rootDir".into(), json!(path));
@@ -1414,7 +1574,7 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<
         // (the lane's head; a package the lane doesn't have is on main's version - bit.lock's: a recovery of a
         // deletion released on main, which the lane snaps - when `bitx recover` marked it so (`removed: false`),
         // not an old entry checked out with its directory)
-        let marked = l["config"]["teambit.component/remove"]["removed"] == false;
+        let marked = crate::workspace::bitmap::is_recovery_marker(&l["config"]["teambit.component/remove"]);
         let at = lane.head_of(&cid).cloned().or_else(|| {
             let v = l["version"].as_str().filter(|v| !v.is_empty() && marked)?;
             crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
@@ -1446,9 +1606,35 @@ pub fn uncertain_gone(root: &Path, ws_config: Option<&Value>) -> Vec<(String, St
     out
 }
 
+/// `discover`, plus the tracked paths (`tracked`) it didn't find that a core env's manifest declares: outside a git
+/// repository Python projects aren't searched for (a walk of a home folder), but one bit.lock tracks is still a
+/// Python project - not an npm package with an `index.ts` it doesn't have.
+fn discover_tracked(root: &Path, ws_config: Option<&Value>, tracked: &[&String]) -> Result<Vec<Discovered>> {
+    let mut discovered = discover(root, ws_config)?;
+    let known: HashSet<String> = discovered.iter().map(|d| d.path.clone()).collect();
+    let envs: Vec<&'static dyn crate::core_envs::CoreEnv> = crate::core_envs::all().into_iter().filter(|e| crate::toolchain::enabled_in_config(ws_config, e.toolchain())).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for path in tracked.iter().filter(|p| !known.contains(p.as_str()) && root.join(p.as_str()).is_dir()) {
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
+        for env in &envs {
+            // (a folder with a package.json is npm's, unless a crate: as discovery decides)
+            if !env.discovers_before_npm() && root.join(path.as_str()).join("package.json").is_file() {
+                continue;
+            }
+            if let Some(d) = env.component(root, path)? {
+                discovered.push(d);
+                break;
+            }
+        }
+    }
+    Ok(discovered)
+}
+
 pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config: Option<&Value>) -> Result<BitMap> {
     let mut lock = read_lock(root)?;
-    let discovered = discover(root, ws_config)?;
+    let discovered = discover_tracked(root, ws_config, &lock.keys().collect::<Vec<_>>())?;
     // tracked paths whose directory is gone: moved (the entry goes with the package), deleted (soft-removed, legacy
     // `bit delete`), or uncertain (left out here, bit.lock keeps it)
     // (a directory with only what git ignores left in it - a package manager's node_modules - is gone too)
@@ -1563,7 +1749,9 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     // what the package's own manifest implies (its package name, its env), as component config
     for d in &discovered {
         let Some(e) = entries.get_mut(&d.path) else { continue };
-        let implied = implied_config(root, d, ws_config);
+        let new = e.value["version"].as_str().is_none_or(|v| v.is_empty()) && e.value["scope"].as_str().is_none_or(|v| v.is_empty());
+        let new = new && !crate::core_envs::is_env_component(&e.id());
+        let implied = implied_config(root, d, &e.id(), ws_config, new);
         if implied.is_empty() {
             continue;
         }
@@ -1602,11 +1790,11 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
         .map(|l| l.components.into_keys().collect())
         .unwrap_or_default();
     let lane_has = |id: &crate::models::ComponentId| lane_components.contains(id);
-    let discovered = discover(root, ws_config)?;
     let lock = read_lock(root)?;
     let mut paths: Vec<&String> = lock.keys().collect();
     let entry_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     paths.extend(entry_dirs.iter());
+    let discovered = discover_tracked(root, ws_config, &paths)?;
     let absent = super::gone::absent(root, &paths);
     let mut components = Map::new();
     let mut sorted: Vec<&BitMapEntry> = bitmap.entries.iter().collect();
@@ -1623,7 +1811,7 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
         let implied: Vec<(String, Value)> = discovered
             .iter()
             .find(|d| d.path == e.root_dir())
-            .map(|d| implied_config(root, d, ws_config))
+            .map(|d| implied_config(root, d, &e.id(), ws_config, e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id())))
             .unwrap_or_default()
             .into_iter()
             .map(|(k, mut v)| {
@@ -1725,6 +1913,11 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
 pub fn current_lane(scope_path: &Path) -> Option<String> {
     let id = read_state(scope_path).ok()?["lane"]["id"].clone();
     Some(format!("{}/{}", id["scope"].as_str()?, id["name"].as_str()?))
+}
+
+/// Where a manifest-mode workspace keeps its local state (the current lane) in its scope.
+pub fn state_path(scope_path: &Path) -> PathBuf {
+    scope_path.join(STATE)
 }
 
 fn read_state(scope_path: &Path) -> Result<Value> {
@@ -2101,5 +2294,36 @@ mod tests {
         let core = again.entries.iter().find(|e| e.root_dir() == "crates/core").unwrap();
         assert_eq!((core.id().to_string(), core.version()), ("teambit.bitx/bitx/core".to_string(), "abc"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// a wildcard subpath serves each source file its build output is: `"./*": "./dist/esm/*"` serves `src/types.ts`
+    /// as `./types.js` (the @modelcontextprotocol/sdk layout), a `*.js` pattern names it without the extension, a
+    /// pattern into source matches the files themselves, `typesVersions` serves the same - and an explicit subpath, a
+    /// `null` exclusion, tests and fixtures aren't listed
+    #[test]
+    fn wildcard_subpaths_are_expanded_to_the_source_files_they_serve() {
+        let case = |files: &[&str], pj: Value| {
+            let dir = std::env::temp_dir().join(format!("bitx-wildcard-{}", uuid::Uuid::new_v4().simple()));
+            for f in files {
+                let p = dir.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "export const x = 1;\n").unwrap();
+            }
+            let got = npm_wildcard_entries(&dir, &pj);
+            fs::remove_dir_all(&dir).ok();
+            got
+        };
+        let pair = |s: &str, f: &str| (s.to_string(), f.to_string());
+        let mcp = ["src/types.ts", "src/server/index.ts", "src/shared/auth.ts", "src/server/index.test.ts", "src/__fixtures__/x.ts", "src/internal/secret.ts", "src/types.d.ts", "test/a.ts", "dist/esm/types.js"];
+        let exports = json!({ ".": { "import": "./dist/esm/index.js" }, "./server": { "import": "./dist/esm/server/index.js" }, "./*": { "import": "./dist/esm/*", "require": "./dist/cjs/*" }, "./internal/*": null });
+        assert_eq!(
+            case(&mcp, json!({ "exports": exports })),
+            vec![pair("./server/index.js", "src/server/index.ts"), pair("./shared/auth.js", "src/shared/auth.ts"), pair("./types.js", "src/types.ts")],
+            "a source file outranks its declaration; tests, fixtures, build output and what's excluded aren't served"
+        );
+        assert_eq!(case(&mcp[..3], json!({ "typesVersions": { "*": { "*": ["./dist/esm/*"] } } })), vec![pair("./server/index.js", "src/server/index.ts"), pair("./shared/auth.js", "src/shared/auth.ts"), pair("./types.js", "src/types.ts")]);
+        assert_eq!(case(&["src/locale/en.ts", "src/locale/fr.mts"], json!({ "exports": { "./locale/*": "./dist/locale/*.js" } })), vec![pair("./locale/en", "src/locale/en.ts")]);
+        assert_eq!(case(&["lib/a.ts", "lib/b/c.tsx"], json!({ "exports": { "./*": "./lib/*.ts", "./b/c": "./lib/b/c.tsx" } })), vec![pair("./a", "lib/a.ts")], "a pattern into source; an explicit subpath isn't listed again");
+        assert!(case(&["src/index.ts"], json!({ "exports": { ".": "./dist/index.js", "./sub": "./dist/sub.js" } })).is_empty(), "no wildcard: nothing");
     }
 }

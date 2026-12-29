@@ -1,7 +1,9 @@
 // bitx's guard on Bit's dependencies cache, appended to every script that loads Bit's runtime on a workspace (bitx run,
 // env get, the build pipeline host, the env data probes): guardDependenciesCache(<bit package dir>) before loadBit.
+// fetchMissingSources(<bit package dir>) before loadBit: a local Version's missing files fetched as Bit loads it.
 // Also what those scripts and the env host share for old aspect envs: shimBabelCreateTask() before loadBit, and the
-// Babel plugin and preset names such an env passes (`resolveBabelName`, `withEnvBabelNames`).
+// Babel plugin and preset names such an env passes (`resolveBabelName`, `withEnvBabelNames`), and
+// tolerateChownRefusal() first, for a sandbox that runs as root but may not chown.
 /**
  * Bit's dependencies cache (`.bit/cache/components/deps`) is kept per workspace, not per Bit version: any Bit that
  * loads the workspace writes it, splitting each component's imports between its own core aspects and component
@@ -105,6 +107,129 @@ function refuseScopeCapsulesOffline(bitDir) {
       return original.call(this, capsulesDir, capsuleList, ...rest);
     };
   } catch {}
+}
+
+/**
+ * A Version in the local scope whose files (Source objects) aren't there: Bit loads a component's files with its
+ * Version and, the Version being local, fetches nothing - "failed loading file … The Source object is missing from the
+ * local scope", and the command fails (an env bitx 0.1.0-beta.5 moved to its latest wrote its Version alone; every
+ * `bitx run` of an app on that env failed). The files missing are fetched from the component's scope, once per
+ * component version, and the load is tried again. Before loadBit; any other error is Bit's as it was.
+ */
+function fetchMissingSources(bitDir) {
+  const path = require('path');
+  let Scope;
+  try {
+    const scopeDir = path.dirname(require.resolve('@teambit/scope/package.json', { paths: [bitDir] }));
+    Scope = require(require.resolve('@teambit/legacy.scope', { paths: [scopeDir] })).Scope;
+  } catch {
+    return;
+  }
+  const proto = Scope && Scope.prototype;
+  if (!proto || proto.__bitxFetchesMissingSources) return;
+  proto.__bitxFetchesMissingSources = true;
+  const tried = new Set();
+  const missingSources = (err) => /The Source object is missing from the local scope/.test(String((err && err.message) || ''));
+  // whether the files of `id`'s version missing locally came: fetched from the component's scope
+  const fetchSources = async (scope, id) => {
+    const key = String(id);
+    if (tried.has(key) || !scope.scopeImporter || !scope.objects) return false;
+    tried.add(key);
+    try {
+      const model = await scope.getModelComponent(id);
+      const version = await model.toComponentVersion(id.version).getVersion(scope.objects);
+      const missing = [];
+      for (const f of (version && version.files) || []) {
+        if (f && f.file && !(await scope.objects.has(f.file))) missing.push(f.file.toString());
+      }
+      const remote = model.scope || id.scope;
+      if (!missing.length || !remote) return false;
+      process.stderr.write(`bitx: ${key}: ${missing.length} of its files missing from the local scope, fetching them from ${remote}\n`);
+      await scope.scopeImporter.importManyObjects({ [remote]: missing }, `${key}'s files, missing from the local scope`);
+      return true;
+    } catch (e) {
+      process.stderr.write(`bitx: fetching ${key}'s missing files failed: ${(e && e.message) || e}\n`);
+      return false;
+    }
+  };
+  for (const name of ['getConsumerComponent', 'getConsumerComponentIfExist']) {
+    const original = proto[name];
+    if (typeof original !== 'function') continue;
+    proto[name] = async function (id) {
+      try {
+        return await original.apply(this, arguments);
+      } catch (err) {
+        if (!missingSources(err) || !id || !(await fetchSources(this, id))) throw err;
+        return original.apply(this, arguments);
+      }
+    };
+  }
+}
+
+/**
+ * A chown the system refuses (EPERM, EINVAL, ENOSYS) taken as done. Bit writes an object over an existing one keeping
+ * its owner: write-file-atomic (legacy.utils' writeFile) and Repository.writeObjectFile chown the temp file to the
+ * existing file's uid and gid. Both ignore a refusal only when the process isn't root, as graceful-fs's chownFix does:
+ * a root process is expected to be able to chown. A sandbox that runs as root without CAP_CHOWN (a container with the
+ * capability dropped, a user namespace, a seccomp filter on chown) refuses it, and the write failed, so `bitx run`
+ * failed writing objects. The file keeps the owner it was written with, which is what a non-root user gets. Any other
+ * error is thrown as it was. Patched: `fs` (its callback, Sync and promises chown, fchown, lchown) before anything
+ * copies them, and the graceful-fs and fs-extra this process already loaded (they copy fs's methods when they load).
+ */
+function tolerateChownRefusal() {
+  const fs = require('fs');
+  const Module = require('module');
+  const WRAPPED = Symbol.for('bitx.tolerateChownRefusal');
+  const refused = (err) => Boolean(err) && (err.code === 'EPERM' || err.code === 'EINVAL' || err.code === 'ENOSYS');
+  const mark = (fn) => {
+    Object.defineProperty(fn, WRAPPED, { value: true });
+    return fn;
+  };
+  // (a callback last, or none: fs-extra's universalified methods return a promise then)
+  const callbackStyle = (original) =>
+    mark(function (...args) {
+      const cb = args[args.length - 1];
+      if (typeof cb === 'function') {
+        args[args.length - 1] = function (err, ...rest) {
+          return cb.call(this, refused(err) ? null : err, ...rest);
+        };
+        return original.apply(this, args);
+      }
+      const out = original.apply(this, args);
+      return out && typeof out.then === 'function' ? out.catch((err) => { if (!refused(err)) throw err; }) : out;
+    });
+  const syncStyle = (original) =>
+    mark(function (...args) {
+      try {
+        return original.apply(this, args);
+      } catch (err) {
+        if (!refused(err)) throw err;
+      }
+    });
+  const promiseStyle = (original) =>
+    mark(function (...args) {
+      return original.apply(this, args).catch((err) => { if (!refused(err)) throw err; });
+    });
+  const patch = (target, promises) => {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+    for (const name of ['chown', 'fchown', 'lchown']) {
+      const keys = promises ? [[name, promiseStyle]] : [[name, callbackStyle], [`${name}Sync`, syncStyle]];
+      for (const [key, wrap] of keys) {
+        const original = target[key];
+        if (typeof original !== 'function' || original[WRAPPED]) continue;
+        try {
+          target[key] = wrap(original);
+        } catch {}
+      }
+    }
+  };
+  patch(fs, false);
+  patch(fs.promises, true);
+  // (graceful-fs and fs-extra loaded before this: their own copies)
+  const copies = /[\\/]node_modules[\\/](graceful-fs[\\/]graceful-fs|fs-extra[\\/]lib[\\/](index|fs[\\/]index))\.js$/;
+  for (const [file, mod] of Object.entries(Module._cache || {})) {
+    if (mod && copies.test(file)) patch(mod.exports, false);
+  }
 }
 
 /**

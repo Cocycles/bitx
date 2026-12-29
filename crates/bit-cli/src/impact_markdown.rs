@@ -42,6 +42,21 @@ pub fn level(r: &Impact) -> Level {
     r.api_changes.values().flatten().map(|c| Level::of(&c.verdict)).max().unwrap_or(Level::None)
 }
 
+/// A consumer's verdict as a level: one that breaks is breaking; one to review, not checked (TypeScript checked none
+/// of it) or unknown (it couldn't be read) is to review - nothing there was shown safe.
+pub fn consumer_level(c: &ConsumerReport) -> Level {
+    match c.verdict() {
+        "breaks" => Level::Breaking,
+        "safe" => Level::None,
+        _ => Level::Review,
+    }
+}
+
+/// The worst of the report's API changes and its consumers' verdicts: what a `--fail-on` policy reads.
+pub fn worst(r: &Impact) -> Level {
+    r.consumers.iter().map(consumer_level).fold(level(r), Level::max)
+}
+
 /// How the report is laid out where it goes.
 pub struct Options<'a> {
     /// a component's Bit Cloud page, when it has one
@@ -415,7 +430,7 @@ fn types_notes(r: &Impact) -> String {
             md.push_str(&format!("> ⚠️ {} with inferred types {} compared: {}\n\n", plural(n, "export"), if n == 1 { "wasn't" } else { "weren't" }, list.join(", ")));
         }
         for (id, why) in &t.partial {
-            md.push_str(&format!("> ⚠️ {}: API {} ({})\n\n", code(bare(id)), bit_core::api::NOT_FULLY_ANALYSED, text(why)));
+            md.push_str(&format!("> ⚠️ {}: API {} ({})\n\n", code(bare(id)), bit_core::api::partial_label(why), text(why)));
         }
     }
     md
@@ -452,6 +467,10 @@ fn consumer(c: &ConsumerReport, o: &Options) -> String {
     if findings.is_empty() {
         let line = if c.imports_nothing() {
             format!("✅ **{name}** doesn't import what changed\n\n")
+        } else if c.unchecked() {
+            // (nothing found, but nothing type-checked: never "safe")
+            let unreached = c.typescript.as_ref().filter(|t| t.ran && !t.unreached.is_empty()).map(|t| format!(" (TypeScript couldn't reach the changed code of {} from it)", t.unreached.iter().map(|u| code(u)).collect::<Vec<_>>().join(", "))).unwrap_or_default();
+            format!("⚠️ **{name}** not checked: {} {}, none of {} type-checked{unreached}\n\n", if c.files_using == 1 { "1 file imports".to_string() } else { format!("{} files import", c.files_using) }, c.the_packages(), if c.files_using == 1 { "it" } else { "them" })
         } else {
             // (TypeScript's files when syntax saw no import: a package reached under another name)
             let n = if c.files_safe > 0 { c.files_safe } else { c.typescript.as_ref().map_or(0, |t| t.checked) };
@@ -720,11 +739,29 @@ mod tests {
     #[test]
     fn one_changed_package_is_said_in_the_singular() {
         let mut r = base(vec![("acme.shop/price", vec![ch("total", "added", FEATURE, None, None, None)])]);
-        let safe = |packages: usize| ConsumerReport { target: "../drone".into(), kind: "repo".into(), files_using: 3, files_safe: 3, packages, ..Default::default() };
+        let checked = Some(bit_core::consumers::ConsumerTypes { ran: true, checked: 3, ..Default::default() });
+        let safe = |packages: usize| ConsumerReport { target: "../drone".into(), kind: "repo".into(), files_using: 3, files_safe: 3, packages, typescript: checked.clone(), ..Default::default() };
         r.consumers = vec![safe(1)];
         assert!(render(&r).contains("is safe: 3 files use the package, none of what changed"), "{}", render(&r));
         r.consumers = vec![safe(2)];
         assert!(render(&r).contains("is safe: 3 files use the packages, none of what changed"), "{}", render(&r));
+    }
+
+    /// nothing found, but TypeScript checked none of it (it didn't run, or reached none of the changed code): "not
+    /// checked", never "safe"
+    #[test]
+    fn a_consumer_nothing_type_checked_is_not_checked_never_safe() {
+        let mut r = base(vec![("acme.shop/price", vec![ch("total", "removed", BREAKING, None, None, Some("export removed"))])]);
+        let unreached = bit_core::consumers::ConsumerTypes { ran: true, checked: 0, unreached: vec!["@acme/shop.price/index.js".into()], ..Default::default() };
+        r.consumers = vec![ConsumerReport { target: "../drone".into(), kind: "repo".into(), files_using: 2, files_safe: 2, packages: 1, typescript: Some(unreached), ..Default::default() }];
+        assert_eq!(r.consumers[0].verdict(), bit_core::consumers::NOT_CHECKED);
+        let md = render(&r);
+        assert!(md.contains("⚠️ **`../drone`** not checked: 2 files import the package, none of them type-checked (TypeScript couldn't reach the changed code of `@acme/shop.price/index.js` from it)"), "{md}");
+        assert!(!md.contains("is safe"), "{md}");
+        let skipped = bit_core::consumers::ConsumerTypes { ran: false, skipped: Some("the TypeScript worker ran out of memory".into()), ..Default::default() };
+        r.consumers = vec![ConsumerReport { target: "../drone".into(), kind: "repo".into(), files_using: 1, files_safe: 1, packages: 1, typescript: Some(skipped), ..Default::default() }];
+        let md = render(&r);
+        assert!(md.contains("TypeScript didn't run (the TypeScript worker ran out of memory)") && md.contains("not checked: 1 file imports the package, none of it type-checked"), "{md}");
     }
 
     #[test]

@@ -10,12 +10,15 @@ const BIT_CMD = process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx';
 
 async function main() {
   const [bitDir, wsRoot, appId, appName, port] = process.argv.slice(2);
+  // (a sandbox running as root that may not chown: Bit's object writes keep working)
+  tolerateChownRefusal();
   process.chdir(wsRoot);
   // Bit loads an env from node_modules/.bit_roots/<env>@<version>/node_modules/<package> (legacy install's
   // per-env roots). bitx installs each env version once, in node_modules/.pnpm: those paths resolve there.
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   redirectAspectCapsules(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);
+  fetchMissingSources(bitDir);
   shimBabelCreateTask();
   skipCompileCascade(bitDir);
   skipStoreInPollingWatch();
@@ -77,8 +80,16 @@ async function main() {
   );
   process.stderr.write(`bitx: ${appName} ready in ${((Date.now() - t0) / 1000).toFixed(1)}s, starting its dev server…\n`);
   logLine(`run: starting ${appName}'s dev server (${took()})`);
-  const instance = await app.run(context);
-  const p = typeof instance === 'number' ? instance : instance && instance.port;
+  const listened = recordListeningPorts();
+  let instance;
+  try {
+    instance = await app.run(context);
+  } finally {
+    listened.stop();
+  }
+  const asked = typeof instance === 'number' ? instance : instance && instance.port;
+  const p = servedPort(asked, listened.ports);
+  if (p !== asked) logLine(`run: ${appName}'s app type asked for port ${asked}; its server listens on ${p} (the port was taken)`);
   logLine(`run: ${appName} ${p ? `is running on port ${p}` : 'started'} (${took()})`);
   if (p) process.stderr.write(`bitx: ${appName} is running on http://localhost:${p} (${((Date.now() - t0) / 1000).toFixed(1)}s)\n`);
   // like legacy `bit run`: the browser opens on the app (unless --no-browser)
@@ -93,6 +104,44 @@ async function main() {
       child.unref();
     } catch {}
   }
+}
+
+/**
+ * The servers this process starts listening with until `stop()`, and the ports of those still listening then: what an
+ * app type's dev server serves on. Vite, its port taken, listens on the next free one - while the app type returns
+ * the port it asked for. (Still listening: Vite probes each port with servers it closes right away, one of them
+ * succeeding on the taken port when only another address family has it.)
+ */
+function recordListeningPorts() {
+  const net = require('net');
+  const listen = net.Server.prototype.listen;
+  const servers = new Set();
+  net.Server.prototype.listen = function (...args) {
+    servers.add(this);
+    return listen.apply(this, args);
+  };
+  const out = { ports: [] };
+  out.stop = () => {
+    net.Server.prototype.listen = listen;
+    for (const s of servers) {
+      try {
+        const a = s.listening && s.address();
+        if (a && typeof a === 'object' && !out.ports.includes(a.port)) out.ports.push(a.port);
+      } catch {}
+    }
+  };
+  return out;
+}
+
+/**
+ * The port the app is served on: the one its app type returned, unless no server of the run listens there and one
+ * does just above it (Vite moving off a taken port: the next free one, a few ports up) - then that one. A server on an
+ * unrelated port (an HMR socket of its own) is never taken for the app's.
+ */
+function servedPort(asked, ports) {
+  if (!asked || ports.includes(asked)) return asked;
+  const moved = ports.filter((p) => p > asked && p <= asked + 100).sort((a, b) => a - b);
+  return moved.length ? moved[0] : asked;
 }
 
 /**
@@ -252,8 +301,8 @@ for (const [sig, code] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) 
 main().catch((err) => {
   const first = String((err && err.message) || err).split('\n')[0];
   logLine(`run: failed: ${first}`);
-  // a request failing on the network's proxy: what to set, not Bit's stack (in bitx.log)
-  const hint = networkHint(err, BIT_CMD);
+  // a request failing on the network's proxy, or refused by bit.cloud: what to do, not Bit's stack (in bitx.log)
+  const hint = networkHint(err, BIT_CMD) || authHint(err, BIT_CMD);
   if (hint) {
     logLine(`run: ${(err && err.stack) || err}`);
     process.stderr.write(`${BIT_CMD} run failed: ${first}\n  hint: ${hint}\n`);

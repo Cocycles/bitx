@@ -10,6 +10,10 @@ const path = require('path');
 const fs = require('fs');
 const readline = require('readline');
 
+// (deps_cache_guard.js is appended: an env's compiler or linter writing over a file in a sandbox that runs as root but
+// may not chown)
+tolerateChownRefusal();
+
 // Every compiler package (`@teambit/compilation.babel-compiler`, `@teambit/mdx.compilers.mdx-compiler`,
 // `@teambit/typescript.typescript-compiler`) exports its build task from its index, and the task's base
 // (`@teambit/compilation.compiler-task`) requires Bit's core `@teambit/compiler` when it loads - only for the aspect id
@@ -462,7 +466,7 @@ async function buildLints(job) {
  * pipeline can't be read here (a core env's is Bit's own).
  */
 async function buildTasks(job) {
-  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null });
+  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null, description: (t && typeof t.description === 'string' && t.description) || null });
   const noop = new Proxy(function () {}, { get: () => noop, apply: () => noop });
   const context = new Proxy({ envId: job.envId, createLogger: () => logger, getAspect: () => noop }, { get: (t, k) => (k in t ? t[k] : noop) });
   const resolve = (t) => (typeof t.handler === 'function' ? t.handler(context) : t);
@@ -1102,4 +1106,10 @@ rl.on('line', (line) => {
       clearInterval(beat);
     }
   });
+});
+// bitx closes the input when it has every answer it asked for: end once the jobs read are done. An env's linter or
+// compiler leaves handles open (timers, watchers, workers), so waiting for the event loop to drain kept every host
+// alive until bitx killed it 5 s later - on the run's critical path for the last host.
+rl.on('close', () => {
+  queue.then(() => process.exit(0));
 });

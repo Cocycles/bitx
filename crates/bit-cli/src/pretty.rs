@@ -637,6 +637,7 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
     match t {
         "MissingPackagesDependenciesOnFs" => "missing packages",
         "MissingManuallyConfiguredPackages" => "configured packages not installed",
+        "NewerCoreEnv" => "recorded with a newer env than this bitx's (upgrade bitx)",
         "RelativeComponentsAuthored" => "relative import into",
         "UndeclaredDependencies" => "imports undeclared in its manifest",
         "SelfReference" => "imports itself",
@@ -654,6 +655,7 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "MissingDependenciesOnFs" => "imports files that don't exist",
         "UntrackedDependencies" => "imports untracked files",
         "MainFileRemoved" => "main file removed",
+        "ImportedCrateRewriteUnmarked" => "Cargo.toml as an import rewrites it, its import mark lost (bitx import <id> --override)",
         _ => "issue",
     }
 }

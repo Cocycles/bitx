@@ -67,6 +67,8 @@ extern "C" fn on_interrupt(_: libc::c_int) {
         }
         return;
     }
+    // the dev servers got the same Ctrl-C: their exits aren't failures to report
+    bit_core::children::SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     // where it was, in the log
     bit_core::diag::on_signal("Ctrl-C");
     // the dev servers it started go with it (only bitx got the signal when it came from `kill`, not the terminal)
@@ -108,6 +110,7 @@ mod win_ctrl {
             eprintln!("\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next {} export records it. Ctrl-C again to leave anyway", bit_core::program::name());
             return 1; // handled: keep running
         }
+        bit_core::children::SHUTTING_DOWN.store(true, Ordering::SeqCst);
         // (its apps and dev servers got the Ctrl-C too: a moment for their exit hooks, before the job ends them with bitx)
         bit_core::children::wait_for_contained();
         0 // the default: end the process
@@ -199,6 +202,10 @@ fn log_panics() {
     std::panic::set_hook(Box::new(move |info| {
         // its message, where, the backtrace (and, on the main thread, the command's end)
         bit_core::diag::panicked(info);
+        // (one its caller catches - a reader's - is its caller's warning: not a crash)
+        if bit_core::diag::in_caught() {
+            return;
+        }
         print(info);
         let log = bit_core::platform::bitx_dir().join("logs").join("bitx.log");
         eprintln!("bitx crashed: this is a bug. Please report it with {} (or `{BIT} doctor --report`)", log.display());
@@ -372,7 +379,7 @@ mod tests {
     /// aspect's own command) - their `--log` and the value after it are theirs.
     #[test]
     fn a_command_passed_on_keeps_its_log() {
-        for line in ["bit git merge --log", "bit git rev-parse --sq-quote --log 5 foo", "bit aspect my-command --log 5 foo", "bit env update --log x", "bit lane other-cmd --log x"] {
+        for line in ["bit git merge --log", "bit git rev-parse --sq-quote --log 5 foo", "bit aspect my-command --log 5 foo", "bit env other-cmd --log x", "bit lane other-cmd --log x"] {
             assert_eq!(parsed(line), line);
         }
     }

@@ -389,6 +389,27 @@ pub fn env_replace(current: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
+/// `bitx env update [env] [pattern]`: legacy's report - each env's new version with the components moved to it.
+pub fn env_update(env: Option<&str>, pattern: Option<&str>) -> Result<()> {
+    let st = Style::detect();
+    let r = bit_core::env_cmd::update(&workspace()?, &bit_core::remote::Remote::new(), env, pattern)?;
+    if !r.updated.is_empty() {
+        println!(" {} {}", st.green("✓"), st.bold("the following component(s) env has been updated"));
+        for (env, ids) in &r.updated {
+            println!("\n   {}", st.cyan(env));
+            for id in ids {
+                println!("     {id}");
+            }
+        }
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} install (the env's dependencies), then {BIT} snap (or {BIT} tag)")));
+    } else if !r.already_up_to_date.is_empty() {
+        println!(" {} {}", st.green("✓"), st.bold(&format!("all {} component(s) that use this env are already up to date. nothing to update", r.already_up_to_date.len())));
+    } else {
+        println!(" {} {}", st.dim("·"), st.dim(&format!("unable to find any components using env {}", env.unwrap_or("(any)"))));
+    }
+    Ok(())
+}
+
 fn env_report(st: &Style, r: &bit_core::env_cmd::EnvReport, did: &str, unchanged: &str) {
     if r.changed.is_empty() {
         println!(" {} {}", st.dim("·"), st.dim(&format!("nothing to change: {unchanged}")));
@@ -1238,12 +1259,23 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
                 p.finish();
             }
             let r = r?;
-            let changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)> =
-                r.seeds.iter().map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default()))).collect();
+            // (a component whose API wasn't read - its reader stopped - couldn't be compared: said, not "no change")
+            let unread: Vec<(String, String)> = r.types.partial.iter().filter(|(_, why)| why.starts_with(bit_core::api_python::NOT_READ)).map(|(id, why)| (id.clone(), why.clone())).collect();
+            let changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)> = r
+                .seeds
+                .iter()
+                .filter(|id| !unread.iter().any(|(u, _)| *u == id.to_string()))
+                .map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default())))
+                .collect();
+            if !json_out {
+                for (id, why) in &unread {
+                    println!(" {} {}", st.yellow("⚠"), format!("{id}: API not compared - {why}"));
+                }
+            }
             if changes.is_empty() {
                 if json_out {
                     println!("[]");
-                } else {
+                } else if unread.is_empty() {
                     println!(" {} {}", st.dim("·"), st.dim(&format!("no component changed since {label}")));
                 }
                 return Ok(());
@@ -1395,7 +1427,27 @@ fn visible_len(s: &str) -> usize {
     n
 }
 
-pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: bool, markdown: bool, base: Option<&str>, repos: &[String], packages: &[String]) -> Result<()> {
+/// `bitx impact`: the report, then `--fail-on`'s verdict - a policy that fails ends the report with what fails it
+/// (on stderr after `--json` or `--markdown`: their stdout stays the document) and exits 1.
+#[allow(clippy::too_many_arguments)]
+pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: bool, markdown: bool, base: Option<&str>, repos: &[String], packages: &[String], fail_on: crate::ci_cmds::FailOn) -> Result<()> {
+    let r = impact_report(pattern, offline, details, json_out, markdown, base, repos, packages)?;
+    if let Some(line) = fail_on.impact_failing_line(&r) {
+        if json_out || markdown {
+            eprintln!("{line}");
+        } else {
+            println!(" {} {line}", Style::detect().red("✖"));
+        }
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        bit_core::diag::exit(1);
+    }
+    Ok(())
+}
+
+/// The report `bitx impact` prints, and what it measured.
+#[allow(clippy::too_many_arguments)]
+fn impact_report(pattern: Option<&str>, offline: bool, details: bool, json_out: bool, markdown: bool, base: Option<&str>, repos: &[String], packages: &[String]) -> Result<bit_core::impact::Impact> {
     let st = Style::detect();
     // a repository that isn't a Bit workspace but has packages: measured as `bitx init` would see it, with nothing
     // written to the repository (its scope is a temporary one, removed after)
@@ -1430,6 +1482,20 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     };
     prog.finish();
     let mut r = r?;
+    // the versions the changes are measured from that the local scope doesn't have (a fresh clone, --offline): what
+    // changed in those components can't be told - never "nothing changed"
+    if !r.base_missing.is_empty() {
+        let (n, file) = (r.base_missing.len(), if ws.is_manifest_mode() { "bit.lock" } else { ".bitmap" });
+        let shown = if n > 3 { format!("{}, +{} more", r.base_missing[..3].join(", "), n - 3) } else { r.base_missing.join(", ") };
+        let fetch = if offline { bit_core::cmds!("run {BIT} impact without --offline (it fetches them), or {BIT} import first") } else { bit_core::cmds!("{BIT} import fetches them") };
+        let what = format!("the version{s} {file} records for {n} component{s} {are} in the local scope ({shown})", s = if n == 1 { "" } else { "s" }, are = if n == 1 { "isn't" } else { "aren't" });
+        if r.seeds.is_empty() {
+            anyhow::bail!("can't tell what changed: {what} - {fetch}");
+        }
+        if !json_out && !markdown {
+            println!(" {} not measured: {what} - {fetch}", st.yellow("⚠"));
+        }
+    }
     // --repo: what the changes do to each repository named (read, not installed)
     // --package: the same on a published package's tarball
     if !repos.is_empty() || !packages.is_empty() {
@@ -1439,7 +1505,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&r)?);
-        return Ok(());
+        return Ok(r);
     }
     if markdown {
         let links = crate::impact_markdown::cloud_links(&ws);
@@ -1447,7 +1513,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         let next = crate::impact_markdown::tag_previews(&ws, &r);
         let o = crate::impact_markdown::Options { component_url: Some(&links), top, rows: if details { usize::MAX } else { 10 }, next: Some(&next), ..Default::default() };
         print!("{}", crate::impact_markdown::document(&r, &o));
-        return Ok(());
+        return Ok(r);
     }
     // the API couldn't be worked out: said before anything that reads as "no API change"
     if let Some(why) = crate::impact_markdown::api_error(&r) {
@@ -1460,7 +1526,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         } else {
             println!(" {} {}", st.dim("·"), st.dim(bit_core::cmds!("nothing changed (name components: {BIT} impact <pattern>)")));
         }
-        return Ok(());
+        return Ok(r);
     }
     let term = terminal_size::terminal_size().map(|(w, _)| w.0 as usize).unwrap_or(100).clamp(60, 160);
     let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
@@ -1618,7 +1684,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         println!("\n {n}");
     }
     for (id, why) in r.types.iter().flat_map(|t| t.partial.iter()) {
-        println!("\n {} {}", st.yellow("⚠"), format!("{id}: API {} - {why}", bit_core::api::NOT_FULLY_ANALYSED));
+        println!("\n {} {}", st.yellow("⚠"), format!("{id}: API {} - {why}", bit_core::api::partial_label(why)));
     }
     // --repo: each repository named, and where the changes reach its code
     for c in &r.consumers {
@@ -1634,10 +1700,20 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             "breaks" => st.red(&format!("breaks{tier} · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
             "review" => st.yellow(&format!("review · {} to check, in {}", plural(reviews, "use"), plural(files_of("review"), "file"))),
             "unknown" => st.yellow("unknown"),
+            // (nothing found, but nothing type-checked either: never "safe")
+            bit_core::consumers::NOT_CHECKED => st.yellow(&format!("not checked · {} {} {}, none of {} type-checked", plural(c.files_using, "file"), if c.files_using == 1 { "imports" } else { "import" }, c.the_packages(), if c.files_using == 1 { "it" } else { "them" })),
             _ if c.imports_nothing() => st.dim("doesn't import what changed"),
             _ => st.green("safe"),
         };
-        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} {} safely", if findings.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages())) } else { String::new() };
+        // (files with nothing found are "safe" only as far as TypeScript checked them)
+        let typed = c.typescript.as_ref().is_some_and(|t| t.ran && t.checked > 0);
+        let safe = if c.files_safe > 0 && c.verdict() != bit_core::consumers::NOT_CHECKED {
+            let files = if findings.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) };
+            let how = if typed { " safely" } else { ": nothing found by syntax" };
+            st.dim(&format!(" · {files} {} {}{how}", if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages()))
+        } else {
+            String::new()
+        };
         section(&c.kind, String::new(), c.target.clone());
         // the type check failed: said first - what follows is syntax's, and none of it is a "breaks"
         if let Some(t) = c.typescript.as_ref().filter(|t| !t.ran) {
@@ -1657,6 +1733,8 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                 }
             }
             Some(_) => {}
+            // (no TypeScript pass at all - turned off: what the verdict rests on, said)
+            None if c.unchecked() => println!("   {} {}", st.yellow("⚠"), st.yellow("TypeScript didn't run · syntax only: can't tell what breaks")),
             None => {}
         }
         if let Some(t) = &c.types_from {
@@ -1813,7 +1891,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         println!("\n {} {}", st.yellow("!"), st.dim(&format!("bit.cloud wasn't reached ({e}): workspace dependents only")));
     }
     println!();
-    Ok(())
+    Ok(r)
 }
 
 /// `bitx api --diff`: each component's API changes since its current version.
@@ -2024,10 +2102,13 @@ pub(crate) fn default_base(ws: &bit_core::workspace::Workspace) -> Option<(Strin
 }
 
 /// Why the TypeScript pass didn't run, in a reader's terms: the worker's own error (a Node stack, `ENOENT … lstat`)
-/// says the workspace has no TypeScript, which is all that needs saying
+/// says the workspace has no TypeScript, which is all that needs saying (a consumer's - `--repo` - says where it
+/// looked for the repository's own, as is)
 pub(crate) fn typescript_why(w: &str) -> String {
     let lower = w.to_lowercase();
-    if lower.contains("typescript isn't installed") || lower.contains("cannot find module 'typescript'") {
+    if lower.contains("isn't installed for this repository") {
+        w.lines().next().unwrap_or(w).to_string()
+    } else if lower.contains("typescript isn't installed") || lower.contains("cannot find module 'typescript'") {
         "TypeScript isn't installed in the workspace".into()
     } else if lower.contains("node isn't installed") {
         "Node.js isn't installed".into()

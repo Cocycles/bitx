@@ -1239,3 +1239,98 @@ fn env_conflict_manual_writes_the_merge_conflict_file() {
     assert!(conflict.contains("teambit.envs/env"), "{conflict}");
     assert!(conflict.contains("teambit.harmony/aspect"), "{conflict}");
 }
+
+/// comp1 tagged twice - 0.0.1 `v1`, 0.0.2 `v2` (each a map of file → content) - and checked out back to 0.0.1.
+fn at_first_of_two(v1: &[(&str, &str)], v2: &[(&str, &str)]) -> Helper {
+    let h = Helper::with_remote(R);
+    for (f, c) in v1 {
+        h.write(&format!("comp1/{f}"), c);
+    }
+    h.bit("add comp1");
+    h.bit("tag");
+    for (f, c) in v2 {
+        h.write(&format!("comp1/{f}"), c);
+    }
+    h.bit("tag");
+    h.bit("checkout 0.0.1 comp1 -x");
+    h
+}
+
+/// A CRLF working copy merges as legacy merges it: the workspace's file with LF line endings (eol.lf before git
+/// merge-file), so a change on another line merges cleanly instead of conflicting on every line.
+#[test]
+fn a_crlf_working_copy_merges_cleanly_on_checkout_head() {
+    let h = at_first_of_two(&[("index.js", "const a = 1;\nconst b = 2;\nconst c = 3;\n")], &[("index.js", "const a = 1;\nconst b = 2;\nconst c = 30;\n")]);
+    fs::write(h.path("comp1/index.js"), "const a = 10;\r\nconst b = 2;\r\nconst c = 3;\r\n").unwrap();
+    h.bit("checkout head comp1 -x");
+    assert_eq!(fs::read_to_string(h.path("comp1/index.js")).unwrap(), "const a = 10;\nconst b = 2;\nconst c = 30;\n");
+}
+
+/// `ours` with a conflict keeps every file of the component as it is - the target's change to another file too -
+/// and only the version moves (legacy applyVersion: "keep ours" writes nothing).
+#[test]
+fn ours_with_a_conflict_keeps_every_file_of_the_component() {
+    let h = at_first_of_two(&[("index.js", "const a = 1;\n"), ("other.js", "const x = 1;\n")], &[("index.js", "const a = 2;\n"), ("other.js", "const x = 2;\n")]);
+    h.write("comp1/index.js", "const a = 3;\n");
+    h.bit("checkout head comp1 -x --auto-merge-resolve ours");
+    assert_eq!(fs::read_to_string(h.path("comp1/index.js")).unwrap(), "const a = 3;\n");
+    assert_eq!(fs::read_to_string(h.path("comp1/other.js")).unwrap(), "const x = 1;\n", "the target's change to a file without a conflict isn't written either");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+}
+
+/// comp1 at 0.0.1 (index.js, a.js, b.js) with a.js edited locally; 0.0.2 deletes a.js and changes b.js. Not a
+/// conflict (legacy's deletedConflictFiles): b.js is written and the edited a.js is kept, in every mode.
+/// Keeping a.js is bitx's own choice, not parity with legacy's checkout: legacy's checkout deletes it
+/// (removeFilesIfNeeded runs first), legacy's lane merge keeps it; bitx keeps it in both, never losing local work.
+fn at_first_of_two_deleting_a() -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.js", "const i = 1;\n");
+    h.write("comp1/a.js", "const a = 1;\n");
+    h.write("comp1/b.js", "const b = 1;\n");
+    h.bit("add comp1");
+    h.bit("tag");
+    h.remove("comp1/a.js");
+    h.write("comp1/b.js", "const b = 2;\n");
+    h.bit("tag");
+    h.bit("checkout 0.0.1 comp1 -x");
+    assert_eq!(fs::read_to_string(h.path("comp1/a.js")).unwrap(), "const a = 1;\n");
+    h.write("comp1/a.js", "const a = 10;\n");
+    h
+}
+
+fn assert_edited_kept_and_other_written(h: &Helper) {
+    assert_eq!(fs::read_to_string(h.path("comp1/a.js")).unwrap(), "const a = 10;\n", "the locally edited file head deletes is kept (unlike legacy's checkout)");
+    assert_eq!(fs::read_to_string(h.path("comp1/b.js")).unwrap(), "const b = 2;\n", "head's change to another file is written");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+}
+
+#[test]
+fn edited_here_deleted_in_head_proceeds_without_a_strategy() {
+    let h = at_first_of_two_deleting_a();
+    h.bit("checkout head comp1 -x");
+    assert_edited_kept_and_other_written(&h);
+}
+
+#[test]
+fn edited_here_deleted_in_head_with_ours() {
+    let h = at_first_of_two_deleting_a();
+    h.bit("checkout head comp1 -x --auto-merge-resolve ours");
+    assert_edited_kept_and_other_written(&h);
+}
+
+#[test]
+fn edited_here_deleted_in_head_with_theirs() {
+    let h = at_first_of_two_deleting_a();
+    h.bit("checkout head comp1 -x --auto-merge-resolve theirs");
+    assert_edited_kept_and_other_written(&h);
+}
+
+/// The other way round: a file deleted locally that head changes is restored from head (as legacy does).
+#[test]
+fn deleted_here_changed_in_head_is_restored() {
+    let h = at_first_of_two(&[("index.js", "const i = 1;\n"), ("a.js", "const a = 1;\n")], &[("a.js", "const a = 2;\n")]);
+    h.remove("comp1/a.js");
+    h.bit("checkout head comp1 -x");
+    assert_eq!(fs::read_to_string(h.path("comp1/a.js")).unwrap(), "const a = 2;\n");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+}

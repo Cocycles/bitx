@@ -134,7 +134,11 @@ fn diff_lanes(repo: &Repository, remote: &crate::remote::Remote, from: (String, 
     if to_comps.is_empty() {
         bail!("lane \"{to_name}\" is empty, nothing to show");
     }
-    let wanted = |id: &ComponentId| pattern.is_none_or(|p| crate::models::matches_pattern(id, p) || id.to_string() == p || id.name == p);
+    let wanted = |id: &ComponentId| pattern.is_none_or(|p| crate::models::matches_pattern(id, p));
+    // (legacy filterIdsFromPoolIdsByPattern over the "to" components: nothing matching is an error)
+    if let Some(p) = pattern.filter(|_| !to_comps.iter().any(|(id, _)| wanted(id))) {
+        return Err(crate::pattern::no_match(p));
+    }
     let fork_point = from_id.is_none() || to_id.is_none();
 
     let mut report = LaneDiffReport { from: from_name.clone(), to: to_name.clone(), diffs: vec![], heads: vec![], new_in_to: vec![], new_in_from: vec![], unchanged: vec![], failures: vec![] };
@@ -236,6 +240,9 @@ pub fn history_diff(ws: &Workspace, remote: &crate::remote::Remote, lane: Option
     if to_comps.is_empty() {
         bail!("lane-history \"{}\" is empty, nothing to show", to_item.id);
     }
+    if let Some(p) = pattern.filter(|p| !to_comps.iter().any(|(id, _)| crate::models::matches_pattern(id, p))) {
+        return Err(crate::pattern::no_match(p));
+    }
     let from_comps = comps_of(from_item);
     let short_id = |s: &str| s.split('-').next().unwrap_or(s).to_string();
     let (from_label, to_label) = (short_id(&from_item.id), short_id(&to_item.id));
@@ -243,7 +250,7 @@ pub fn history_diff(ws: &Workspace, remote: &crate::remote::Remote, lane: Option
     let mut to_comps = to_comps;
     to_comps.sort_by_key(|(i, _)| i.to_string());
     for (id, to_head) in &to_comps {
-        if pattern.is_some_and(|p| !(crate::models::matches_pattern(id, p) || id.to_string() == p || id.name == p)) {
+        if pattern.is_some_and(|p| !crate::models::matches_pattern(id, p)) {
             continue;
         }
         let Some(from_head) = from_comps.iter().find(|(i, _)| i == id).map(|(_, h)| h.clone()) else {

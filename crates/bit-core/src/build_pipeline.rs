@@ -2508,6 +2508,11 @@ impl std::fmt::Display for PipelineThrew {
             Some((task, Some(env))) => write!(f, "the build pipeline failed: {task} ({env}) threw: {}", self.error),
             Some((task, None)) => write!(f, "the build pipeline failed: {task} threw: {}", self.error),
             None => write!(f, "the build pipeline failed: {}", self.error),
+        }?;
+        // (a scope bit.cloud refused: the login, not a missing scope)
+        match crate::remote::runtime_auth_hint(&self.error) {
+            Some(hint) => write!(f, "\n  hint: {hint}"),
+            None => Ok(()),
         }
     }
 }
@@ -2636,6 +2641,7 @@ fn read_tasks_as_reported(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
                 // (a task bitx didn't run, saying why: an env's tester whose components' own test scripts run instead)
                 skipped: t["notRun"].as_str().map(String::from).or_else(|| pending.then(|| "a task it depends on failed".to_string())),
                 native: t["native"] == true,
+                warnings: Vec::new(),
             }
         })
         .collect()
@@ -2677,6 +2683,10 @@ fn read_result(msg: &Value, capsules: &[Capsule], all: &[Capsule]) -> PipelineRu
                 Artifact { object: Value::Object(object), root: PathBuf::from(a["rootDir"].as_str().unwrap_or_default()), files: a["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() }
             })
             .collect();
+        let mut artifacts: Vec<Artifact> = artifacts;
+        if let Some(junit) = capsules.iter().find(|x| x.id == id).and_then(|cap| written_junit(c, &artifacts, &cap.dir)) {
+            artifacts.push(junit);
+        }
         components.insert(
             id,
             ComponentBuild {
@@ -2690,8 +2700,40 @@ fn read_result(msg: &Value, capsules: &[Capsule], all: &[Capsule]) -> PipelineRu
     PipelineRun { tasks, components, deployed: msg["deployed"] == true }
 }
 
+/// legacy's getJUnitArtifactPath: `<CAPSULE_ARTIFACTS_DIR>/__bit_junit.xml`
+const JUNIT_ARTIFACT: &str = "artifacts/__bit_junit.xml";
+
+/// The junit report the tester task wrote into the component's capsule (`dir`), as its `junit` artifact, when the
+/// tester recorded its tests and the build has no junit artifact: the env's tester task (`defender.tester-task`)
+/// declares the artifact with a `rootDir` that doubles the path, so the builder never finds the file it wrote.
+fn written_junit(c: &Value, artifacts: &[Artifact], dir: &std::path::Path) -> Option<Artifact> {
+    let tested = c["aspectsData"].as_array().into_iter().flatten().any(|d| d["aspectId"] == "teambit.defender/tester" && d["data"]["tests"].is_object());
+    if !tested || artifacts.iter().any(|a| a.object["name"] == "junit") || !dir.join(JUNIT_ARTIFACT).is_file() {
+        return None;
+    }
+    let task = c["pipeline"].as_array().into_iter().flatten().find(|t| t["taskId"] == "teambit.defender/tester").and_then(|t| t["taskName"].as_str()).unwrap_or("TestComponents");
+    let object = serde_json::json!({ "name": "junit", "generatedBy": "teambit.defender/tester", "storage": "default", "task": { "id": "teambit.defender/tester", "name": task } });
+    Some(Artifact { object, root: dir.to_path_buf(), files: vec![JUNIT_ARTIFACT.to_string()] })
+}
+
 #[cfg(test)]
 mod tests {
+    /// A tester that recorded its tests and wrote its junit report into the capsule, without the artifact (the env's
+    /// tester task declares it under a doubled path): the report is the component's junit artifact; with one already,
+    /// or no tests recorded, nothing is added.
+    #[test]
+    fn a_junit_report_the_tester_wrote_is_the_junit_artifact() {
+        let dir = std::env::temp_dir().join(format!("bitx-junit-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("artifacts")).unwrap();
+        std::fs::write(dir.join(super::JUNIT_ARTIFACT), "<testsuites/>").unwrap();
+        let c = serde_json::json!({ "aspectsData": [{ "aspectId": "teambit.defender/tester", "data": { "tests": { "testFiles": [] } } }], "pipeline": [{ "taskId": "teambit.defender/tester", "taskName": "JestTest" }] });
+        let a = super::written_junit(&c, &[], &dir).expect("the junit artifact");
+        assert_eq!((a.object["name"].clone(), a.object["task"]["name"].clone(), a.files.clone()), (serde_json::json!("junit"), serde_json::json!("JestTest"), vec![super::JUNIT_ARTIFACT.to_string()]));
+        assert!(super::written_junit(&c, &[a], &dir).is_none());
+        assert!(super::written_junit(&serde_json::json!({ "aspectsData": [] }), &[], &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A root `@types` package bound to the workspace's copy of another keeps that one from being swapped.
     #[cfg(unix)]
     #[test]
@@ -2856,7 +2898,7 @@ mod tests {
         let capsules = vec![cap("acme.shop/hooks/use-cart", "/caps/hooks.use-cart"), cap("acme.shop/utils/format-price", "/caps/utils.format-price"), cap("acme.shop/ui/tag", "/caps/ui.tag")];
         let err = "/caps/utils.format-price/format-price.ts(13,9): error TS2322: Type 'string' is not assignable to type 'number'.".to_string();
         let own = "/caps/hooks.use-cart/use-cart.ts(1,1): error TS1: own".to_string();
-        let task = |env: &str, components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.compilation/compiler".into(), name: "TypescriptCompile".into(), description: String::new(), env: Some(env.into()), start: 0, end: 0, components, skipped: None, native: false };
+        let task = |env: &str, components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.compilation/compiler".into(), name: "TypescriptCompile".into(), description: String::new(), env: Some(env.into()), start: 0, end: 0, components, skipped: None, native: false, warnings: Vec::new() };
         // the owner's env reports it too: it still fails the other env's component it was filed under, as legacy's
         // builder fails it (typescript-compiler 2.x files it there)
         let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone()]), (id("acme.shop/ui/tag"), vec![])]), task("node", vec![(id("acme.shop/utils/format-price"), vec![err.clone()])])];
@@ -2885,7 +2927,7 @@ mod tests {
         let mdx = |file: &str| format!("message:   × Module build failed (from ./node_modules/.pnpm/@teambit+mdx.modules.mdx-pre-loader@0.0.1/node_modules/@teambit/mdx.modules.mdx-pre-loader/dist/index.js):\n  ╰─▶   × card.docs.mdx:21:2: Unexpected character `!`\nmoduleName: ../caps/ui.card/dist/card.docs.mdx\nmoduleIdentifier: /ws/node_modules/babel-loader/lib/index.js??ruleSet[1].rules[3].use[0]!{file}");
         let err = mdx("/caps/ui.card/dist/card.docs.mdx");
         let other = "Cannot find module 'x'".to_string();
-        let task = |components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: String::new(), env: Some("react".into()), start: 0, end: 0, components, skipped: None, native: false };
+        let task = |components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: String::new(), env: Some("react".into()), start: 0, end: 0, components, skipped: None, native: false, warnings: Vec::new() };
         let mut tasks = vec![task(vec![(id("acme.shop/ui/tag"), vec![err.clone(), other.clone()]), (id("acme.shop/ui/card"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![err.clone()])])];
         bundle_errors_to_their_owner(&mut tasks, &capsules);
         assert_eq!(tasks[0].components, vec![(id("acme.shop/ui/tag"), vec![other.clone()]), (id("acme.shop/ui/card"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![])]);
