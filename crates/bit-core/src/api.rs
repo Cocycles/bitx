@@ -1970,11 +1970,17 @@ const VALUE_MAX: usize = 20_000;
 /// The keys of an object literal (`{ a: 1, b }`, `{…} as const`, `Object.freeze({…})`), each a member; none for
 /// anything else, or an object spreading another (its keys aren't all here).
 fn object_keys(e: &Expr) -> Vec<ApiMember> {
+    object_keys_of(e, false)
+}
+
+/// (`literal`: under `as const` - a key set to a literal has its literal's type: `a: 'x'`)
+fn object_keys_of(e: &Expr, literal: bool) -> Vec<ApiMember> {
+    let object_keys = |e: &Expr| object_keys_of(e, literal);
     let obj = match e {
         Expr::Object(o) => o,
         Expr::TsAs(a) => return object_keys(&a.expr),
         Expr::TsSatisfies(s) => return object_keys(&s.expr),
-        Expr::TsConstAssertion(a) => return object_keys(&a.expr),
+        Expr::TsConstAssertion(a) => return object_keys_of(&a.expr, true),
         Expr::Paren(p) => return object_keys(&p.expr),
         Expr::Call(c) if matches!(&c.callee, Callee::Expr(f) if code(&**f) == "Object.freeze") && c.args.len() == 1 => return object_keys(&c.args[0].expr),
         _ => return Vec::new(),
@@ -1993,7 +1999,15 @@ fn object_keys(e: &Expr) -> Vec<ApiMember> {
             },
         };
         if !out.iter().any(|m: &ApiMember| m.name == name) {
-            out.push(member(name.clone(), "key", name, false));
+            let value = match p {
+                PropOrSpread::Prop(p) if literal => match &**p {
+                    Prop::KeyValue(kv) => const_literal(&kv.value),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let sig = value.map(|v| format!("{name}: {v}")).unwrap_or_else(|| name.clone());
+            out.push(member(name, "key", sig, false));
         }
     }
     out
@@ -2155,6 +2169,9 @@ fn var_init_signature(init: &Expr) -> String {
             format!(": ({}) => {ret}", params.join(", "))
         }
         Expr::TsAs(a) => format!(": {}", code(&*a.type_ann)),
+        // (a literal `as const`: its literal type - `const D = 'a' as const` is `const D: 'a'`, what a parameter
+        // defaulted to it takes)
+        Expr::TsConstAssertion(a) if const_literal(&a.expr).is_some() => format!(": {}", const_literal(&a.expr).unwrap_or_default()),
         Expr::TsSatisfies(s) => format!(" satisfies {}", code(&*s.type_ann)),
         Expr::Lit(l) => format!(" = {}", code(l)),
         Expr::Call(c) => match &c.callee {
@@ -2166,6 +2183,17 @@ fn var_init_signature(init: &Expr) -> String {
         Expr::Ident(i) => format!(" = {}", i.sym),
         Expr::Member(m) if matches!(&*m.obj, Expr::Ident(_)) && matches!(&m.prop, MemberProp::Ident(_)) => format!(" = {}", code(m)),
         other => format!(" = {}", expr_kind(other)),
+    }
+}
+
+/// A literal's text as the type `as const` gives it (`'a'`, `1`, `-1`, `true`): None for anything else.
+fn const_literal(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Lit(Lit::Str(_) | Lit::Num(_) | Lit::Bool(_) | Lit::BigInt(_)) => Some(one_line(&code(e))),
+        Expr::Unary(u) if u.op == UnaryOp::Minus && matches!(&*u.arg, Expr::Lit(Lit::Num(_) | Lit::BigInt(_))) => Some(one_line(&code(e))),
+        Expr::Tpl(t) if t.exprs.is_empty() => Some(one_line(&code(e))),
+        Expr::Paren(p) => const_literal(&p.expr),
+        _ => None,
     }
 }
 
@@ -3485,10 +3513,39 @@ mod tests {
         assert_eq!(readonly_verdict("Inner", "interface", Some("b: number"), Some("readonly b: number"), &received).map(|v| v.0), Some(BREAKING));
         assert_eq!(readonly_verdict("C", "class", Some("readonly a"), Some("a"), &received).map(|v| v.0), Some(COMPATIBLE));
         assert_eq!(readonly_verdict("C", "class", Some("a: number"), Some("readonly a: string"), &received), None);
+        // inside a member's type literal: a received type's breaks, a type consumers make loses nothing; a parameter's
+        // takes more
+        assert_eq!(readonly_verdict("Result", "interface", Some("inner: { v: string }"), Some("inner: { readonly v: string }"), &received).map(|v| v.0), Some(BREAKING));
+        assert_eq!(readonly_verdict("Opts", "interface", Some("inner: { v: string }"), Some("inner: { readonly v: string }"), &received).map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(readonly_verdict("Result", "interface", Some("inner: { readonly v: string }"), Some("inner: { v: string }"), &received).map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(readonly_verdict("Result", "interface", Some("run(x: string[]): void"), Some("run(x: readonly string[]): void"), &received), None);
+        assert_eq!(readonly_verdict("Result", "interface", Some("inner: { v: string }"), Some("inner: { readonly w: string }"), &received), None);
+        assert_eq!(without_readonly("{ readonly a: unreadonly b }"), (1, "{ a: unreadonly b }".to_string()));
         let f = api(&[("index.ts", "export function f(x = 'a' as const) { return x; }\nexport function g(x = 1): number { return x; }\n")]);
         let get = |n: &str| f.iter().find(|i| i.name == n).unwrap();
         assert!(get("f").signature.contains("x?: 'a'") || get("f").signature.contains("x?: \"a\""), "{}", get("f").signature);
         assert!(!result_written(get("f")) && result_written(get("g")));
+    }
+
+    /// a literal `as const` is its literal's type - the constant's, an object's key's - and an index signature added
+    /// to a type consumers hand in is a break, to one they only get a feature
+    #[test]
+    fn const_literals_and_index_signatures_added() {
+        let a = api(&[("index.ts", "export const D = 'a' as const;\nexport const N = -1 as const;\nexport const O = { a: 'x', b: f() } as const;\nexport const P = { a: 'x' };\nexport const W = make() as const;\nfunction f() { return 1; }\nfunction make() { return 1; }\n")]);
+        let get = |n: &str| a.iter().find(|i| i.name == n).unwrap();
+        assert_eq!(get("D").signature, "const D: 'a'");
+        assert_eq!(get("N").signature, "const N: -1");
+        assert_eq!(get("O").members.iter().map(|m| m.signature.as_str()).collect::<Vec<_>>(), vec!["a: 'x'", "b"]);
+        assert_eq!(get("P").members.iter().map(|m| m.signature.as_str()).collect::<Vec<_>>(), vec!["a"]);
+        assert!(!get("W").signature.contains(':'), "{}", get("W").signature);
+        let b = api(&[("index.ts", "export interface Opts { a: number }\nexport interface Inner { b: number }\nexport interface Result { inner: Inner }\nexport function run(o: Opts, cb: (r: Result) => void): Result { return null as any; }\nexport class C { set(x: Inner): void {} }\n")]);
+        let pkg = PackageApi { items: b, ..Default::default() };
+        let (received, passed) = (received_types(&pkg), passed_types(&pkg));
+        assert!(passed.contains("Opts") && passed.contains("Inner") && !passed.contains("Result"), "{passed:?}");
+        assert_eq!(index_added_verdict("Opts", "interface", &received, &passed).map(|v| v.0), Some(BREAKING));
+        assert_eq!(index_added_verdict("Inner", "interface", &received, &passed).map(|v| v.0), Some(BREAKING));
+        assert_eq!(index_added_verdict("Result", "interface", &received, &passed).map(|v| v.0), Some(FEATURE));
+        assert_eq!(index_added_verdict("C", "class", &received, &passed), None);
     }
 
     /// a constant's type as a parameter defaulted to it takes it
@@ -6891,6 +6948,16 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     }
     // `readonly` added to an export's member, or removed (syntax's verdict: TypeScript's assignability ignores it)
     let received = received_types(now);
+    let passed = passed_types(now);
+    for c in out.iter_mut().filter(|c| c.change == "added" && c.kind == "index") {
+        let name = c.name.rsplit_once(':').map(|(_, n)| n).unwrap_or(&c.name).to_string();
+        let Some((owner, _)) = name.split_once('.') else { continue };
+        let kind = all_declarations(before, now).find(|i| i.name == owner).map(|i| i.kind.clone()).unwrap_or_default();
+        if let Some((v, r)) = index_added_verdict(owner, &kind, &received, &passed) {
+            c.verdict = v.into();
+            c.reason = Some(r);
+        }
+    }
     for c in out.iter_mut().filter(|c| c.change == "changed" && c.kind != "entry") {
         let name = c.name.rsplit_once(':').map(|(_, n)| n).unwrap_or(&c.name).to_string();
         let Some((owner, _)) = name.split_once('.') else { continue };
@@ -6957,6 +7024,7 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
     let local_typed_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), typed_words(l))).collect();
     let sealed = sealed_local_classes(before, now);
     let received = received_types(now);
+    let passed = passed_types(now);
     let local_member = |local: &str, member: &str| now.locals.iter().chain(before.locals.iter()).filter(|l| l.name == local).flat_map(|l| l.members.iter()).filter(|m| m.name == member).collect::<Vec<_>>();
     let mut out: Vec<ApiChange> = Vec::new();
     for n in new {
@@ -7031,6 +7099,12 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
             // an object consumers get - stops compiling
             if member.is_some() && c.change == "changed" {
                 if let Some((v, r)) = readonly_verdict(local, local_kind, c.before.as_deref(), c.after.as_deref(), &received) {
+                    verdict = v.into();
+                    why = r;
+                }
+            }
+            if member.is_some() && c.change == "added" && c.kind == "index" {
+                if let Some((v, r)) = index_added_verdict(local, local_kind, &received, &passed) {
                     verdict = v.into();
                     why = r;
                 }
@@ -7110,6 +7184,58 @@ fn received_types(api: &PackageApi) -> HashSet<String> {
     }
 }
 
+/// The types consumers hand to the package: named by a function's, a method's or a constructor's parameters (not a
+/// callback's - what it's passed is received), closed over the members and alias of each.
+fn passed_types(api: &PackageApi) -> HashSet<String> {
+    let all: Vec<&ApiItem> = api.items.iter().chain(api.entries.iter().flat_map(|e| e.items.iter())).chain(api.locals.iter()).collect();
+    let idents = |t: &str| -> Vec<String> { t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect() };
+    let given = |sig: &str| -> Vec<String> {
+        match callable(sig) {
+            Some((_, params, _)) => params.iter().filter(|p| !p.ty.contains("=>")).flat_map(|p| idents(&p.ty)).collect(),
+            None => Vec::new(),
+        }
+    };
+    let mut out: HashSet<String> = HashSet::new();
+    for i in &all {
+        if i.kind == "function" {
+            out.extend(given(&i.signature));
+        }
+        if matches!(i.kind.as_str(), "function" | "class" | "interface") {
+            for m in i.members.iter().filter(|m| matches!(m.kind.as_str(), "overload" | "method" | "constructor" | "setter")) {
+                out.extend(given(&m.signature));
+            }
+        }
+    }
+    loop {
+        let n = out.len();
+        for i in &all {
+            if !matches!(i.kind.as_str(), "interface" | "type") || !out.contains(&i.name) {
+                continue;
+            }
+            for m in i.members.iter().filter(|m| m.kind == "property") {
+                out.extend(m.signature.split_once(':').map(|(_, t)| idents(t)).unwrap_or_default());
+            }
+            out.extend(idents(i.signature.split_once('=').map(|(_, t)| t).unwrap_or("")));
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
+}
+
+/// An index signature added to an interface or a type: one consumers make or hand in (an argument, an object of a
+/// type they declared) no longer fits without one - `class X implements I`, a value of another interface passed for
+/// it; one they only get (`received_types`, never passed in) is a feature, more to read.
+fn index_added_verdict(owner: &str, owner_kind: &str, received: &HashSet<String>, passed: &HashSet<String>) -> Option<(&'static str, String)> {
+    if !matches!(owner_kind, "interface" | "type") {
+        return None;
+    }
+    if received.contains(owner) && !passed.contains(owner) {
+        return Some((FEATURE, format!("an index signature added: consumers only get `{owner}` - more to read")));
+    }
+    Some((BREAKING, format!("an index signature added: a `{owner}` consumers make or hand in without one (a class implementing it, a value of another type) no longer fits")))
+}
+
 /// A member's change that is only `readonly` added or removed (`a: T` → `readonly a: T`, an index signature's too):
 /// added, code writing it - to a class's instances, or an object of a type consumers get (`received_types`) - stops
 /// compiling: breaking; a type only consumers make and hand in (an options object) loses nothing. Removed: nothing.
@@ -7122,7 +7248,24 @@ fn readonly_verdict(owner: &str, owner_kind: &str, before: Option<&str>, after: 
         }
     };
     let ((ro_old, old), (ro_new, new)) = (strip(before?), strip(after?));
-    if old != new || ro_old == ro_new {
+    if old != new {
+        // (or inside the member's type literal - `inner: { v: string }` → `inner: { readonly v: string }`: an object
+        // code gets the member's value of - not inside a parameter's, where `readonly` only takes more)
+        let (n_old, bare_old) = without_readonly(&old);
+        let (n_new, bare_new) = without_readonly(&new);
+        if bare_old != bare_new || n_old == n_new || bare_old.contains('(') {
+            return None;
+        }
+        if n_new < n_old {
+            return Some((COMPATIBLE, "no longer readonly inside: code may now set it".into()));
+        }
+        return if owner_kind == "class" || received.contains(owner) {
+            Some((BREAKING, format!("now readonly inside: code setting it on a `{owner}` it gets no longer compiles")))
+        } else {
+            Some((COMPATIBLE, format!("now readonly inside: consumers only make `{owner}` and hand it in - nothing they write sets it afterwards")))
+        };
+    }
+    if ro_old == ro_new {
         return None;
     }
     if ro_old {
@@ -7133,6 +7276,26 @@ fn readonly_verdict(owner: &str, owner_kind: &str, before: Option<&str>, after: 
     } else {
         Some((COMPATIBLE, format!("now readonly: consumers only make `{owner}` and hand it in - nothing they write sets it afterwards")))
     }
+}
+
+/// A type's text without its `readonly` modifiers, and how many it had.
+fn without_readonly(s: &str) -> (usize, String) {
+    let mut out = String::with_capacity(s.len());
+    let mut count = 0;
+    let mut rest = s;
+    while let Some(at) = rest.find("readonly ") {
+        let before = &rest[..at];
+        let word_start = before.chars().last().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        out.push_str(before);
+        if word_start {
+            count += 1;
+        } else {
+            out.push_str("readonly ");
+        }
+        rest = &rest[at + "readonly ".len()..];
+    }
+    out.push_str(rest);
+    (count, out)
 }
 
 /// Whether an export's result is written out - every function signature's return type, every method's and getter's
@@ -8318,7 +8481,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v22";
+const API_CACHE_VERSION: &str = "v23";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {

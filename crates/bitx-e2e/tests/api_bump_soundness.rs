@@ -1066,6 +1066,8 @@ fn readonly_added_where_consumers_write_is_a_major() {
         ("an options object inside a returned result", "export interface Opts { a: number }\nexport interface Result { opts: Opts }\nexport function run(o: Opts): Result { return { opts: o }; }\n", "export interface Opts { readonly a: number }\nexport interface Result { opts: Opts }\nexport function run(o: Opts): Result { return { opts: o }; }\n", "3.0.0"),
         ("an options object only handed in", "export interface Opts { a: number }\nexport function run(o: Opts): void {}\n", "export interface Opts { readonly a: number }\nexport function run(o: Opts): void {}\n", "2.0.1"),
         ("a class's property no longer readonly", "export class C { readonly a: number = 1; }\n", "export class C { a: number = 1; }\n", "2.0.1"),
+        ("a type literal inside a returned interface", "export interface I { inner: { v: string } }\nexport function get(): I { return { inner: { v: '' } }; }\n", "export interface I { inner: { readonly v: string } }\nexport function get(): I { return { inner: { v: '' } }; }\n", "3.0.0"),
+        ("a type literal inside an options object only handed in", "export interface I { inner: { v: string } }\nexport function run(o: I): void {}\n", "export interface I { inner: { readonly v: string } }\nexport function run(o: I): void {}\n", "2.0.1"),
     ];
     for (what, before, after, want) in cases {
         let (v, out) = bump(before, after);
@@ -1093,6 +1095,37 @@ fn a_default_reaching_an_inferred_result_or_a_const_literal_is_compared() {
     assert_ne!(v, "2.0.1", "an `as const` default, without TypeScript: {out}");
     if let Some((v, out)) = bump_with_typescript(&lit("a"), &lit("b")) {
         assert_eq!(v, "3.0.0", "an `as const` default: {out}");
+    }
+    // an `as const` literal behind a constant: the parameter's type is the literal, read through the constant
+    let behind: &[(&str, &str, &str)] = &[
+        ("a string", "const D = 'a' as const;\nexport function f(x = D): void {}\n", "const D = 'b' as const;\nexport function f(x = D): void {}\n"),
+        ("a number", "const D = 1 as const;\nexport function f(x = D): void {}\n", "const D = 2 as const;\nexport function f(x = D): void {}\n"),
+        ("an object's member", "const D = { a: 'x' } as const;\nexport function f(x = D.a): void {}\n", "const D = { a: 'y' } as const;\nexport function f(x = D.a): void {}\n"),
+    ];
+    for (what, before, after) in behind {
+        let (v, out) = bump(before, after);
+        assert_ne!(v, "2.0.1", "{what} behind a constant, without TypeScript: {out}");
+        if let Some((v, out)) = bump_with_typescript(before, after) {
+            assert_eq!(v, "3.0.0", "{what} behind a constant: {out}");
+        }
+    }
+}
+
+/// An index signature added: to a type consumers make or hand in (an options object, a type they implement), a
+/// value of another type or a class implementing it no longer fits - a major; to a type they only get, more to read -
+/// a minor. With TypeScript and without.
+#[test]
+fn an_index_signature_added_is_a_major_where_consumers_make_the_type() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("an options object handed in", "export interface Opts { a: number }\nexport function run(o: Opts): void {}\n", "export interface Opts { a: number; [k: string]: number }\nexport function run(o: Opts): void {}\n", "3.0.0"),
+        ("a type alias handed in", "export type Opts = { a: number };\nexport function run(o: Opts): void {}\n", "export type Opts = { a: number; [k: string]: number };\nexport function run(o: Opts): void {}\n", "3.0.0"),
+        ("a result only received", "export interface Result { a: number }\nexport function get(): Result { return { a: 1 }; }\n", "export interface Result { a: number; [k: string]: number }\nexport function get(): Result { return { a: 1 }; }\n", "2.1.0"),
+    ];
+    for (what, before, after, want) in cases {
+        let (v, out) = bump(before, after);
+        assert_eq!(v, *want, "{what}, without TypeScript: {out}");
+        let Some((v, out)) = bump_with_typescript(before, after) else { continue };
+        assert_eq!(v, *want, "{what}: {out}");
     }
 }
 
@@ -1122,4 +1155,51 @@ fn a_dependency_class_in_a_providers_tuple_parameter_is_not_a_break_of_the_depen
     assert_eq!(b["logger"]["version"].as_str(), Some("3.0.0"), "{out}");
     assert_ne!(b["store"]["version"].as_str(), Some("3.0.0"), "{out}");
     assert!(!out.contains("code that sets it"), "{out}");
+}
+
+/// A provider taking a long tuple of a dependency's classes - some with private members, some without - when only
+/// methods were added to them: the tuple is compared by its elements, never by the array members it has (`sort`,
+/// `map`, each naming the whole tuple again). With a large type among them too, the walk cut short by its budget
+/// compares no array member either.
+#[test]
+fn a_long_tuple_of_dependency_classes_is_compared_by_its_elements() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let classes = |added: bool| -> String {
+        (0..12)
+            .map(|i| {
+                let private = if i % 2 == 0 { "  private secret = 1;\n" } else { "" };
+                let extra = if added && i % 3 == 0 { "  added(): number { return 1; }\n" } else { "" };
+                format!("export class Dep{i}Main {{\n{private}  getHistory(): string {{ return ''; }}\n{extra}}}\n")
+            })
+            .collect()
+    };
+    let names: Vec<String> = (0..12).map(|i| format!("Dep{i}Main")).collect();
+    let big: String = (0..4200).map(|i| format!("  m{i}: 'v{i}';\n")).collect();
+    for large in [false, true] {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("ui/deps/index.ts", &classes(false));
+        let (tuple, extra) = if large { (format!("{}, Big", names.join(", ")), format!("export interface Big {{\n{big}}}\n")) } else { (names.join(", "), String::new()) };
+        h.write(
+            "ui/store/index.ts",
+            &format!(
+                "import type {{ {} }} from '@my-scope/deps';\n{extra}export class StoreMain {{\n  constructor(private first: Dep0Main) {{}}\n  static async provider([first]: [{tuple}]) {{\n    return new StoreMain(first);\n  }}\n}}\n",
+                names.join(", ")
+            ),
+        );
+        h.bit("add ui/deps");
+        h.bit("add ui/store");
+        h.bit("link");
+        h.bit("tag --ver 2.0.0 -m first --skip-build");
+        h.write("ui/deps/index.ts", &classes(true));
+        let out = h.bit("tag -m changed --skip-build");
+        let b = h.bitmap();
+        assert_eq!(b["deps"]["version"].as_str(), Some("2.1.0"), "large: {large}\n{out}");
+        assert_ne!(b["store"]["version"].as_str(), Some("3.0.0"), "large: {large}\n{out}");
+        assert!(!out.contains("`sort`") && !out.contains("no longer accepted"), "large: {large}\n{out}");
+    }
 }
