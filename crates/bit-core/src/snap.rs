@@ -122,7 +122,7 @@ pub fn floor_recoveries(ws: &Workspace, releases: &mut std::collections::HashMap
     if bitmap.lane_id().is_some() {
         return;
     }
-    for e in bitmap.entries.iter().filter(|e| !e.is_new() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false)) {
+    for e in bitmap.entries.iter().filter(|e| !e.is_new() && e.is_recovery_pending()) {
         let r = releases.entry(e.id().to_string()).or_insert_with(|| "minor".into());
         if r == "patch" {
             *r = "minor".into();
@@ -372,7 +372,7 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
     let mut cleared = false;
     let on_lane = bitmap.lane_id().is_some();
     for e in bitmap.entries.iter_mut().filter(|_| !on_lane) {
-        if !e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false) || e.is_new() || e.next_version().is_some() {
+        if !e.is_recovery_pending() || e.is_new() || e.next_version().is_some() {
             continue;
         }
         // (and its head isn't a deletion past it: a recovery of a version behind a deleted head - bit.lock behind
@@ -451,7 +451,7 @@ fn recovery_history_missing(ws: &Workspace, repo: &Repository) -> Vec<String> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for e in bitmap.entries.iter().filter(|e| !e.is_new() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false)) {
+    for e in bitmap.entries.iter().filter(|e| !e.is_new() && e.is_recovery_pending()) {
         let id = e.id();
         let Some(model) = ModelComponent::load(repo, &id).ok().flatten() else { continue };
         let (Some(at), Some(head)) = (model.resolve(e.version()), model.head().or_else(|| model.latest_tag().map(|(_, h)| h))) else { continue };
@@ -650,7 +650,7 @@ pub fn settle_soft_tags_checked(ws: &Workspace, remote: Option<&crate::remote::R
         let mut models: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| !local(&repo, id, v).0).map(|(id, _)| id.to_string()).collect();
         // (and pending recoveries': their scope's head says whether they were released since)
         if let Some(b) = ws.bitmap().ok().filter(|b| b.lane_id().is_none()) {
-            for e in b.entries.iter().filter(|e| !e.is_new() && !e.id().scope.is_empty() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false)) {
+            for e in b.entries.iter().filter(|e| !e.is_new() && !e.id().scope.is_empty() && e.is_recovery_pending()) {
                 if !models.contains(&e.id().to_string()) {
                     models.push(e.id().to_string());
                 }
@@ -755,33 +755,28 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             Some(_) => crate::models::matches_pattern(&s.id, o),
         }
     };
-    // legacy's component patterns: ids or globs, state filters (`$new`, `$modified`, `$localOnly`, …) and `AND`
-    // between terms (`$modified AND bar/*`)
-    let term_matches = |s: &ComponentStatus, o: &str| -> bool {
-        o.split(" AND ").map(str::trim).filter(|t| !t.is_empty()).all(|t| match t.strip_prefix('$') {
-                    Some(state) => match state {
-                        "new" => s.is_new,
-                        "modified" => s.is_modified() && !s.is_new,
-                        "localOnly" => s.local_only,
-                        "softTagged" => s.soft_tagged,
-                        "codeModified" => s.has_own_changes() && !s.is_new,
-                        _ => false,
-                    },
-                    None => by_id_or_pattern(s, t),
-                })
-    };
-    // comma-separated terms (a union) and `!term` exclusions
-    let wanted = |s: &ComponentStatus| -> bool {
-        if only.is_empty() {
-            return true;
+    // legacy's component patterns (`crate::pattern`, every argument's terms together): ids or globs, state filters
+    // (`$new`, `$modified`, `$localOnly`, …), `AND` between conditions (`$modified AND bar/*`), comma-separated
+    // terms and `!term` exclusions
+    let condition = |s: &ComponentStatus, t: &str| -> bool {
+        match t.strip_prefix('$') {
+            Some(state) => match state {
+                "new" => s.is_new,
+                "modified" => s.is_modified() && !s.is_new,
+                "localOnly" => s.local_only,
+                "softTagged" => s.soft_tagged,
+                "codeModified" => s.has_own_changes() && !s.is_new,
+                _ => false,
+            },
+            None => by_id_or_pattern(s, t),
         }
-        let terms: Vec<&str> = only.iter().flat_map(|o| o.split(',')).map(str::trim).filter(|t| !t.is_empty()).collect();
-        let (excluded, included): (Vec<&str>, Vec<&str>) = terms.into_iter().partition(|t| t.starts_with('!'));
-        (included.is_empty() || included.iter().any(|t| term_matches(s, t))) && !excluded.iter().any(|t| term_matches(s, &t[1..]))
     };
+    let only_pattern = only.join(", ");
+    let only_parsed = crate::pattern::Pattern::parse(&only_pattern);
+    let wanted = |s: &ComponentStatus| -> bool { only.is_empty() || only_parsed.matches_with(|c| Ok(condition(s, c))).unwrap_or(false) };
     // a tag pattern that matches no workspace component is a mistake, not "nothing to tag" (legacy); internal snaps
     // (merges) keep "nothing to snap"
-    if tagging.is_some() && !only.is_empty() && !report.components.iter().any(|s| wanted(s)) {
+    if tagging.is_some() && !only.is_empty() && !report.components.iter().any(&wanted) {
         bail!("no workspace component matches {}", only.join(", "));
     }
     // what legacy tags: new and modified components and, on main, those whose head is a snap
