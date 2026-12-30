@@ -9,11 +9,13 @@ from the bitx binary. You need a JDK, plus Maven or Gradle on your `PATH` if the
 
 A component is a module with its own `pom.xml` or `build.gradle(.kts)`, found from your build:
 
-- **Maven**: the modules a parent's `<modules>` lists, through nested parents. The root parent pom is the build's
-  root component, versioned with its modules (it has nothing of its own to build). An intermediate parent
-  (`<packaging>pom</packaging>`) belongs to the root.
+- **Maven**: the modules a parent's `<modules>` lists, through nested parents. The root parent pom is a component of
+  its own, the build's root: the root pom, `.mvn`, the settings and the shared files the modules build with. It's
+  tagged when its own files change, not with every module, and has nothing of its own to build. An intermediate
+  parent (`<packaging>pom</packaging>`) belongs to the root.
 - **Gradle**: the projects `settings.gradle(.kts)` includes, with their renames and `projectDir`s, including a
-  project that the root build file configures with no build file of its own.
+  project that the root build file configures with no build file of its own. The root (its settings, root build
+  file and the shared build logic) is the build's root component, as with Maven.
 - **A single module**: the repository root is the component.
 
 A Maven module is named after its artifactId, a Gradle project after its `archivesName`, else its project path
@@ -26,19 +28,22 @@ dependencies count as optional, so a cycle through them is allowed, as the build
 In an existing repository:
 
 ```sh
-bitx init       # finds the modules, one component each
-bitx install    # fetches their dependencies through the build
-bitx build      # builds each module's jar on its own
-bitx test       # runs mvn test or gradle test
-bitx tag        # new versions, written into the build files
-bitx export     # sends them to bit.cloud, where its CI builds and tests each version
+bitx init         # finds the modules, one component each
+bitx install      # fetches their dependencies through the build
+bitx build        # builds each module's jar on its own
+bitx test         # runs mvn test or gradle test
+bitx tag --build  # new versions, written into the build files, each built and tested
+bitx export       # sends them to bit.cloud
 ```
+
+bit.cloud's CI doesn't build Java components yet, so build them yourself before the export: `bitx tag --build` runs
+each component's build and stores its jar and test results in the new version. bit.cloud building and testing them
+is coming.
 
 `bitx init` takes the default scope from the git remote (`github.com/apache/kafka` → `apache.kafka`). Without one it's
 `my-scope`: change it with `bitx scope set <owner.scope>` before you export. Exporting needs `bitx login` once.
 
-To work on a lane, run `bitx lane create <name>`, then `bitx snap` and `bitx export`. A lane's versions are built and
-tested the same way.
+To work on a lane, run `bitx lane create <name>`, then `bitx snap --build` and `bitx export`.
 
 An existing bitx workspace takes no Java components until `workspace.jsonc` lists the language, so upgrading bitx
 never turns a stray `pom.xml` into a component. `bitx init` writes this in a new workspace:
@@ -48,6 +53,8 @@ never turns a stray `pom.xml` into a component. `bitx init` writes this in a new
   "languages": ["python", "java"]
 }
 ```
+
+`bitx import` of a Java component and `bitx create` from a Java template add the language to the list for you.
 
 ## What each task runs
 
@@ -87,17 +94,21 @@ Environment variables:
 
 ## Versions
 
-Each component version records the env version that built it (`cocycles.envs/java@1.0.0`). A new component gets the
-version your bitx ships. Once versioned, a component keeps the env version it recorded, so upgrading bitx never
-changes how a version builds, and never marks a component as modified. A version recorded with a newer env than your
-bitx has is reported, with a hint to upgrade bitx.
+Each module's version records the env version it was built with (`cocycles.envs/java@1.0.0`); the build's root
+component records `teambit.harmony/empty-env`, as it has nothing to build. A new component gets the version your bitx
+ships. Once versioned, a component keeps the env version it recorded, so upgrading bitx never marks it as modified.
+bitx builds with the env it ships, whatever version is recorded; today there's one env version, `1.0.0`. A version
+recorded with a newer env than your bitx has is reported, with a hint to upgrade bitx.
 
 To move components to the env version your bitx ships:
 
 ```sh
-bitx env update cocycles.envs/java                   # every component on the env
-bitx env set "services/**" cocycles.envs/java@1.0.0  # the components a pattern matches
+bitx env update cocycles.envs/java                  # every component on the env
+bitx env set "connect/**" cocycles.envs/java@1.0.0  # the components a pattern matches
 ```
+
+A pattern matches component ids (`<scope>/<name>`, or the name alone), not folders: `"connect/**"` takes the Gradle
+projects named `connect/…`, `"<scope>/**"` a whole scope, and a list of names (`"clients, streams"`) just those.
 
 `bitx env list` shows the env versions your components use.
 
@@ -108,6 +119,11 @@ bitx env set "services/**" cocycles.envs/java@1.0.0  # the components a pattern 
   read: the first tag starts from 0.0.1, and says so.
 - A version the root Gradle build sets for every project (`allprojects { version = "…" }`) is read, but a tag
   doesn't rewrite it, and says so.
+- A Maven module that takes its `<version>` from its parent isn't rewritten by a tag: it keeps the parent's, and the
+  tag says so. Give it a `<version>` of its own to version it apart. A parent pom's version moves only when every
+  module taking it moves to that same version.
+- A version in the root `gradle.properties`, shared by the modules, is rewritten only when every module sharing it is
+  tagged to the same version; otherwise it stays, and the tag says so.
 - Gradle `include`s inside an `if`/`else` aren't read.
 - A build that checks license headers on every file (Apache RAT) flags bitx's `workspace.jsonc` and `bit.lock`:
   exclude them in its configuration.

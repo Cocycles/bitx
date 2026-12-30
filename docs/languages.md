@@ -4,8 +4,9 @@ A bitx workspace can hold Python projects, Java (and Kotlin) modules and Rust cr
 component built by its language's own tools — pip or uv, Maven or Gradle, cargo — with nothing extra to install.
 
 > **Alpha.** Components in these languages need bitx: the classic `bit` CLI doesn't support them (JavaScript
-> components work with both). They export to bit.cloud once their env is on its scope (`cocycles.envs`), and Bit
-> Cloud's CI builds and tests each version; until then they're built and versioned locally.
+> components work with both). They export to bit.cloud once their env is on its scope (`cocycles.envs`); until then
+> they're built and versioned locally. bit.cloud's CI doesn't build them yet: build them before the export with
+> `bitx tag --build` (`bitx snap --build` on a lane), which stores each version's artifact and test results.
 
 ## Enable the languages
 
@@ -26,8 +27,8 @@ A component is a package folder, found from the workspace's own manifests:
 
 | Language | Components | Found from |
 |---|---|---|
-| Python | a folder whose `pyproject.toml` declares a project (`[project]` or `[tool.poetry]`) | a uv workspace's `[tool.uv.workspace] members` (and `exclude`); a single-project repo's root; with neither, every project in the repo (each with its own `uv.lock`) |
-| Java, Kotlin | a folder with its own `pom.xml` or `build.gradle(.kts)`, or a project the Gradle settings include (even one the root build file configures, with no build file of its own) | Maven `<modules>` (through nested parents); Gradle `include`s in `settings.gradle(.kts)`, with their renames and `projectDir`s - not those inside an `if`/`else`; a single-module repo's root. The root pom or Gradle root is the build's root component, versioned with its modules (nothing of its own to build); an intermediate Maven parent (`<packaging>pom</packaging>`) belongs to it |
+| Python | a folder whose `pyproject.toml` declares a project (`[project]` or `[tool.poetry]`) | a uv workspace's `[tool.uv.workspace] members` (and `exclude`); a single-project repo's root; with neither, every project git tracks (no `uv.lock` needed), but those under test, fixture or template folders |
+| Java, Kotlin | a folder with its own `pom.xml` or `build.gradle(.kts)`, or a project the Gradle settings include (even one the root build file configures, with no build file of its own) | Maven `<modules>` (through nested parents); Gradle `include`s in `settings.gradle(.kts)`, with their renames and `projectDir`s - not those inside an `if`/`else`; a single-module repo's root. The root pom or Gradle root (with `.mvn`, the settings, shared build logic) is a component of its own, the build's root, tagged when its own files change (nothing of its own to build); an intermediate Maven parent (`<packaging>pom</packaging>`) belongs to it |
 | Rust | a folder whose `Cargo.toml` has `[package]` | the root `Cargo.toml`'s `[workspace] members` (and `exclude`); a single-crate repo's root |
 
 A folder with a `package.json` is an npm package, whatever else it has. Globs in `workspace.jsonc`
@@ -59,11 +60,11 @@ plugin, or a binary-only crate make an app; anything else others import is a lib
 | Command | Python | Java, Kotlin | Rust |
 |---|---|---|---|
 | `bitx status` | kind, version, dependents, issues | same | same |
-| `bitx install` | every project, editable, into the workspace's `.venv`, with its `dev` dependency group and `dev`/`test` extras: `uv sync` in a uv workspace, else `uv pip`, else pip | dependencies fetched by the build (`dependency:go-offline`, each module's `dependencies`) | `cargo fetch` |
+| `bitx install` | every project, editable, into the workspace's `.venv`, with its `dev`, `test` and `tests` dependency groups and extras: `uv sync` in a uv workspace, else `uv pip`, else pip | dependencies fetched by the build (`dependency:go-offline`, each module's `dependencies`) | `cargo fetch` |
 | `bitx compile` | byte-compiles the sources (bytecode outside them); a syntax error fails its own project | `mvn compile` / `gradle classes`; a failure lands on the module whose file it names | `cargo build` |
 | `bitx test` | pytest from `.venv` (`test_*.py`, `*_test.py`) | `mvn test` / `gradle test` | `cargo test` for crates with tests |
 | `bitx tag` | the new version written into `pyproject.toml`, and the `==` / `~=` / Poetry `^` pins other projects have on it | into `pom.xml` / `build.gradle(.kts)` / `gradle.properties`, and literal `<version>` pins between modules | into `Cargo.toml`, and the requirements other crates have on it |
-| `bitx build` | the project's wheel | the module's jar | each crate built on its own |
+| `bitx build` | the project's wheel (none for `[tool.uv] package = false`) | the module's jar | one `cargo build --workspace`, then each crate's `.crate` |
 | `bitx impact` | who uses a changed project, transitively | same | same |
 
 Java commands use the repo's own `./mvnw` / `./gradlew` when it has one, else `mvn` / `gradle` on `PATH`. Installs are
@@ -82,7 +83,8 @@ of implementers; adding one is breaking.
 They come from the manifests: a Python requirement naming another workspace project (and what `uv.lock` lists for
 it, where a build hook computes the dependencies), a Maven `<dependency>` on another module's artifactId (not a
 plugin's), Gradle's `project(":libs:money")` or `projects.libs.money` in a `dependencies` block, a crate's path
-dependency (also through the workspace's own table with `workspace = true`, and the root's `[patch]` paths).
+dependency (also through the workspace's own table with `workspace = true`, and the root's `[patch]` paths, each
+applying as cargo applies it: `[patch.crates-io]` to crates.io dependencies).
 `bitx status` lists dependents, `bitx impact` and `bitx graph` follow them, and a tag takes the dependents of what
 changed along.
 
@@ -110,8 +112,8 @@ folder; a project with no code of its own (a uv workspace's root) is its `pyproj
 
 ## Not yet
 
-- Versions a build plugin sets (Gradle convention plugins), a VCS-derived version (hatch-vcs, setuptools-scm) or one
-  that isn't semver (`2.593-SNAPSHOT`): the first tag starts from 0.0.1 and says so.
+- Versions a build plugin sets (Gradle convention plugins), or one that isn't semver (`2.593-SNAPSHOT`) or PEP 440
+  bitx can say in semver (an epoch, a four-part release): the first tag starts from 0.0.1 and says so.
 - A repo whose build checks license headers on every file (Apache RAT) flags bitx's `workspace.jsonc` and `bit.lock`:
   exclude them in its configuration.
 - Imports of installed third-party packages a Python project doesn't declare aren't reported.

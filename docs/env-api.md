@@ -247,8 +247,8 @@ same descriptor the developer had.
 | What | Where |
 |---|---|
 | Env components | Bit Cloud scopes: source, versions, `env.wasm` / `env.jar` artifacts, access control, which components use them |
-| Core envs | inside bitx (each a crate in the bitx workspace); also published to `teambit.bitx` for docs and extending |
-| The `bit:env` contract and the SDKs | components in the bitx workspace, exported to `teambit.bitx`; packages published to npm (Bit Cloud's registry), PyPI, crates.io and Maven Central |
+| Core envs | inside bitx (each a crate in the bitx workspace); also published to `cocycles.envs` for docs and extending |
+| The `bit:env` contract and the SDKs | components in the bitx workspace, exported to `cocycles.envs`; packages published to npm (Bit Cloud's registry), PyPI, crates.io and Maven Central |
 
 The bitx repo is itself a multi-language workspace: a contract change shows all SDKs affected in `bitx impact`, a tag
 auto-tags them with API verdicts, and Ripple's `bitx sign` builds, tests and publishes each to its registry.

@@ -26,7 +26,7 @@ constant. Envs written outside bitx are a design in progress: see
 | `description` | One line on what the env builds, and with which tools, shown beside its name | `Python projects: uv or pip, pytest, ruff, a wheel` |
 | `manifests` | The files that declare a component, the one a new component gets first | `pyproject.toml` |
 | `services` | The tool each service runs: `installer`, `compiler`, `tester`, `linter`, `formatter` | `uv, else pip`, `python -m compileall`, `pytest`, `ruff`, `ruff format` |
-| `test_patterns` | Test files, as globs relative to a component (none: bitx doesn't run its tests) | `**/test_*.py`, `**/*_test.py` |
+| `test_patterns` | Test files, as globs relative to a component; an empty list when bitx doesn't run the env's tests | `**/test_*.py`, `**/*_test.py` |
 | `dev_patterns` | Files that aren't part of the component's product: tests, their fixtures and config | `**/test_*.py`, `**/*_test.py`, `**/conftest.py`, `tests/**` |
 | `docs` | The component's docs page | `README.md` |
 | `package` | What the component is published as: its `ecosystem` and the build `artifact` | `pypi`, `wheel` |
@@ -58,8 +58,9 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
 ## Versions
 
 An env's version is the version components record. A new component records the env at the version the bitx binary
-ships; a versioned one keeps the version it recorded, so a bitx upgrade never changes how an existing version
-builds. A version recorded with a newer env than the running bitx has is reported.
+ships; a versioned one keeps the version it recorded, so a bitx upgrade never marks it as modified. bitx builds with
+the env it ships, whatever version is recorded. A version recorded with a newer env than the running bitx has is
+reported.
 
 ## Maintainers
 
