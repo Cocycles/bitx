@@ -67,6 +67,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `tag --build` and `snap --build` no longer install Bit's runtime for a Maven or Gradle build's root component
+  (the root pom or Gradle settings). It has nothing of its own to build, as `sign` and `build` already knew. `build`
+  also skips such a root once it's imported into another workspace. If a `--build` can't run at all (its tools or
+  runtime can't be installed), the new versions are now reset, as for a failed build. Before, they were kept and the
+  next export sent them.
+- When Maven's dependency prefetch (`dependency:go-offline`) doesn't complete, bitx prints one note naming what Maven
+  couldn't resolve, not Maven's raw `[ERROR]` lines. The rest of Maven's output still shows as it downloads, and
+  all of it goes to bitx's log.
+- Gradle modules take the version their root build file sets in `allprojects { }` or `subprojects { }` (moshi's
+  `version = "1.15.2"`). Before, they were versioned from 0.0.1 with "no version in the manifest". A tag notes that it
+  doesn't rewrite that shared version, as it does for the root gradle.properties version.
 - Compositions a composition file re-exports (`export { Basic } from './basic'`, `export { Local as Renamed }`,
   `export * as ns from './x'`) are recorded in the tagged or snapped version, under that file, as Bit records them
   (#240); so are `export default function X` and `export abstract class X`. `export const enum` is no longer taken
