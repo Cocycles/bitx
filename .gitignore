@@ -2,3 +2,5 @@ target/
 build/
 node_modules/
 dist/
+/.bit/
+.DS_Store

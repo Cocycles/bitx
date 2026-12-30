@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use crate::deps::core_aspects::is_core_aspect_package;
 use crate::env_policy::{component_policy, core_env_policy, env_jsonc_policy, self_policy, PolicyEntry};
 use crate::deps::detect::component_package_name;
-use crate::deps::{is_builtin, is_relative, package_name, scan_file};
+use crate::deps::{is_builtin, is_relative, package_name, scan_file_checked};
 use crate::models::{ext_id, ComponentId, Version};
 use crate::workspace::files::ComponentFile;
 use crate::workspace::BitMapEntry;
@@ -964,12 +964,19 @@ pub struct FsIssues {
     /// env peers that are components (an env.jsonc peer whose package is a component): (id, version,
     /// the policy's range, package, optional) - recorded in the dependency-resolver data, not hashed
     pub env_peer_components: Vec<(ComponentId, String, String, String, Option<bool>, String)>,
+    /// the packages whose component version the merged config sets (`deps set`, variants, env): a forced policy
+    /// entry with a valid component version - an exact one, a snap, or a range coerced to one; not `*`, `latest`,
+    /// `+` or `-` (legacy's getValidComponentVersion). Legacy's dependenciesWithVersionFromConfig, by package
+    pub version_from_config: BTreeSet<String>,
     pub relative_to_components: BTreeSet<String>,
     /// those relative imports by file: (import source, component)
     pub relative_imports: BTreeMap<String, Vec<(String, String)>>,
     pub self_reference: bool,
     /// the merge-conflict file still has conflict markers for this component (legacy MergeConfigHasConflict)
     pub merge_config_conflict: bool,
+    /// files the dependency detector can't parse (merge conflict markers left in a JS/TS file) → why: legacy's
+    /// ParseErrors, a snap blocker
+    pub parse_errors: BTreeMap<String, String>,
     /// file → its relative imports of a directory of the component itself (`.`, `../..`): legacy's ImportFromDirectory
     pub import_from_directory: BTreeMap<String, Vec<String>>,
     /// an env component importing a component package's non-main file: file → `package/path` (legacy's
@@ -1639,11 +1646,15 @@ pub fn from_filesystem(
             continue;
         }
         let cached = ctx.scan_cache.as_ref().zip(file_hashes.get(&f.relative_path).filter(|h| !h.is_empty()));
-        let specs = match cached {
+        let scanned = match cached {
             Some((cache, hash)) => cache.scan(&f.relative_path, &f.abs, hash),
-            None => std::fs::read_to_string(&f.abs).ok().and_then(|src| scan_file(&f.relative_path, &src)),
+            None => std::fs::read_to_string(&f.abs).ok().and_then(|src| scan_file_checked(&f.relative_path, &src)),
         };
-        let Some(specs) = specs else { continue };
+        let Some((specs, parse_error)) = scanned else { continue };
+        // a file the detector can't parse (conflict markers): legacy's ParseErrors, a snap blocker
+        if let Some(e) = parse_error {
+            issues.parse_errors.insert(f.relative_path.clone(), e);
+        }
         let is_dev = dev.is_match(&f.relative_path);
         let is_ts = f.relative_path.ends_with(".ts") || f.relative_path.ends_with(".tsx");
         let file_dir = match f.relative_path.rsplit_once('/') {
@@ -2249,6 +2260,7 @@ pub fn from_filesystem(
             }
         }
     }
+    issues.version_from_config = forced_exact.keys().map(|p| p.to_string()).collect();
     issues.ordered.policy = policy.clone();
     issues.extensions = final_ext.iter().map(|(k, (cfg, ver))| (k.clone(), cfg.clone(), ver.clone())).collect();
     Ok((c, issues))
