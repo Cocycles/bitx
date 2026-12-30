@@ -125,13 +125,16 @@ fn set_config(entry: &mut BitMapEntry, cfg: Value) -> bool {
     true
 }
 
-/// Workspace components a pattern names: an id, name or directory, else a glob pattern.
-/// The workspace components a pattern names, with legacy's pattern syntax: comma-separated terms (a union),
-/// `!term` exclusions, `AND` between conditions, state filters (`$new`, `$modified`, `$codeModified`, `$softTagged`,
-/// `$localOnly`, `$internal`), `$env:<env id>`, and ids, names or globs (`scope/*`, `**/name`).
+/// The workspace components a pattern names, with legacy's pattern syntax (`crate::pattern`): comma-separated
+/// terms, `!term` exclusions, `AND` between conditions, state filters (`$new`, `$modified`, `$codeModified`,
+/// `$softTagged`, `$localOnly`, `$internal`), `$env:<env id>`, and ids, names, directories or globs (`scope/*`,
+/// `**/name`). Nothing matching is an error (legacy's NoIdMatchPattern for a pattern).
 pub(crate) fn matching(ws: &Workspace, entries: &[BitMapEntry], pattern: &str) -> Result<Vec<ComponentId>> {
     let ids = matching_any(ws, entries, pattern)?;
     if ids.is_empty() {
+        if crate::pattern::is_pattern(pattern) {
+            return Err(crate::pattern::no_match(pattern));
+        }
         bail!("no workspace component matches \"{pattern}\"");
     }
     Ok(ids)
@@ -144,6 +147,13 @@ pub fn matching_any(ws: &Workspace, entries: &[BitMapEntry], pattern: &str) -> R
         return Ok(vec![e.id()]);
     }
     let candidates: Vec<ComponentId> = entries.iter().map(|e| e.id()).collect();
+    filter_ids(ws, entries, &candidates, pattern)
+}
+
+/// The ids of `pool` a pattern matches (`crate::pattern`), its `$` state filters answered by the workspace (a
+/// component it doesn't track has no state, and matches none). An empty list when nothing matches.
+pub fn filter_ids(ws: &Workspace, entries: &[BitMapEntry], pool: &[ComponentId], pattern: &str) -> Result<Vec<ComponentId>> {
+    let pattern = crate::pattern::Pattern::parse(pattern);
     // status only when a state or env filter asks for it
     let status = std::cell::OnceCell::new();
     let st = |id: &ComponentId| -> Result<Option<crate::status::ComponentStatus>> {
@@ -172,39 +182,12 @@ pub fn matching_any(ws: &Workspace, entries: &[BitMapEntry], pattern: &str) -> R
                 _ => bail!("unknown state filter \"{cond}\" (known: $new, $modified, $codeModified, $softTagged, $localOnly, $internal, $env:<id>)"),
             });
         }
-        Ok(*id == ComponentId::parse(cond).0 || id.to_string() == cond || id.name == cond || crate::models::matches_pattern(id, cond))
+        Ok(*id == ComponentId::parse(cond).0 || crate::pattern::matches_condition(id, cond))
     };
-    let term_matches = |id: &ComponentId, term: &str| -> Result<bool> {
-        for cond in term.split(" AND ").map(str::trim).filter(|c| !c.is_empty()) {
-            if !condition(id, cond)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    let terms: Vec<&str> = pattern.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
-    let (excluded, included): (Vec<&str>, Vec<&str>) = terms.into_iter().partition(|t| t.starts_with('!'));
     let mut ids = Vec::new();
-    for id in candidates {
-        let mut hit = included.is_empty();
-        for t in &included {
-            if term_matches(&id, t)? {
-                hit = true;
-                break;
-            }
-        }
-        if !hit {
-            continue;
-        }
-        let mut out = false;
-        for t in &excluded {
-            if term_matches(&id, &t[1..])? {
-                out = true;
-                break;
-            }
-        }
-        if !out {
-            ids.push(id);
+    for id in pool {
+        if pattern.matches_with(|c| condition(id, c))? {
+            ids.push(id.clone());
         }
     }
     Ok(ids)
@@ -230,8 +213,7 @@ fn resolve_id(ws: &Workspace, entries: &[BitMapEntry], s: &str) -> Result<(Compo
 /// error otherwise), a pattern may match none.
 pub fn pattern_ids(ws: &Workspace, pattern: &str) -> Result<Vec<String>> {
     let bitmap = ws.bitmap()?;
-    let is_pattern = pattern.contains(['*', '?', '{', '[', ',', '!', '$']) || pattern.contains(" AND ");
-    if !is_pattern && crate::show::find_entry(ws, &bitmap.entries, pattern).is_none() {
+    if !crate::pattern::is_pattern(pattern) && crate::show::find_entry(ws, &bitmap.entries, pattern).is_none() {
         bail!("component \"{pattern}\" was not found in the workspace");
     }
     let ids = matching_any(ws, &bitmap.entries, pattern)?;
@@ -250,26 +232,26 @@ pub fn pattern_ids(ws: &Workspace, pattern: &str) -> Result<Vec<String>> {
 /// `bitx pattern --remote <pattern>`: the remote scopes' ids it matches - every term starts with its scope
 /// (`scope/**`, `!scope/ns/*`); exclusions apply across them.
 pub fn remote_pattern_ids(remote: &crate::remote::Remote, pattern: &str) -> Result<Vec<String>> {
-    let terms: Vec<&str> = pattern.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
-    let (excluded, included): (Vec<&str>, Vec<&str>) = terms.into_iter().partition(|t| t.starts_with('!'));
+    let parsed = crate::pattern::Pattern::parse(pattern);
     let scope_of = |t: &str| -> Result<String> {
         match t.split_once('/') {
-            Some((s, rest)) if !s.is_empty() && !rest.is_empty() && !s.contains(['*', '?']) => Ok(s.to_string()),
+            Some((s, rest)) if !s.is_empty() && !rest.is_empty() && !s.contains(['*', '?', '{', '[']) => Ok(s.to_string()),
             _ => bail!("the remote pattern \"{t}\" must start with the scope name, e.g. \"scope-name/**\""),
         }
     };
-    for t in included.iter().copied().chain(excluded.iter().map(|t| &t[1..])) {
-        scope_of(t)?;
+    let mut scopes: Vec<String> = Vec::new();
+    for t in &parsed.terms {
+        let scope = scope_of(t.conditions[0])?;
+        if !t.exclude {
+            scopes.push(scope);
+        }
     }
-    let mut scopes: Vec<String> = included.iter().map(|t| scope_of(t)).collect::<Result<_>>()?;
     scopes.sort();
     scopes.dedup();
     let mut out = Vec::new();
     for scope in scopes {
         for (id, _) in remote.list(&scope, None)? {
-            let hit = included.iter().any(|t| crate::models::matches_pattern(&id, t) || id.to_string() == *t);
-            let out_ = excluded.iter().any(|t| crate::models::matches_pattern(&id, &t[1..]) || id.to_string() == t[1..]);
-            if hit && !out_ {
+            if parsed.matches(&id) {
                 out.push(id.to_string());
             }
         }

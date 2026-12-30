@@ -570,6 +570,21 @@ fn gradle_projects_follow_the_settings_and_test_only_cycles_are_allowed() {
     assert!(!v["componentsWithIssues"].to_string().contains("CircularDependencies"), "{v}");
 }
 
+/// A module taking its parent's version: a tag can't write its own, so status shows the version it was tagged at,
+/// not the parent's.
+#[test]
+fn a_module_taking_its_parents_version_shows_its_tag() {
+    let h = maven_workspace();
+    h.bit("tag --skip-build --ignore-issues \"*\" -m first");
+    let lock = h.read("bit.lock");
+    let lock: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+    let tagged = lock["components"]["services/billing"]["version"].as_str().unwrap_or_default().to_string();
+    assert_ne!(tagged, "1.0.0", "billing was tagged");
+    let v = h.status();
+    assert_eq!(unit(&v["units"], "my-scope/billing")["version"].as_str(), Some(tagged.as_str()), "{v}");
+    assert!(h.read("pom.xml").contains("<version>1.0.0</version>"), "the parent keeps its version");
+}
+
 #[test]
 fn a_java_class_resolves_to_its_own_module_when_a_package_is_split() {
     let h = maven_workspace();
@@ -894,4 +909,76 @@ fn install_makes_the_venv_with_the_python_the_project_requires() {
     let out = h.run("install");
     assert!(!out.ok && out.out.contains("Python install failed for 1 project") && out.out.contains(">=9.0 (requires-python of backend)"), "{}", out.out);
     assert!(!out.out.contains("installed into .venv"), "{}", out.out);
+}
+
+#[test]
+fn a_crate_not_in_cargo_lock_yet_records_its_graph() {
+    let Some(env) = rust_env() else {
+        eprintln!("skipped: no Rust toolchain on this machine");
+        return;
+    };
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    // a crate created after the lock was (no cargo command since): the lock doesn't have it
+    h.write("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\" }\n");
+    h.write("crates/cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    let out = h.run_with("tag --skip-build -m first", &env);
+    assert!(out.ok, "{}", out.out);
+    let (_, g) = head_graph(&h, "my-scope/cli");
+    assert_eq!(g["root"], "pkg:cargo/cli", "{g}");
+    assert!(g["manifests"]["Cargo.toml"].as_str().is_some_and(|m| m.contains("name = \"cli\"")), "{g}");
+    assert!(h.read("Cargo.lock").contains("name = \"cli\""));
+}
+
+#[test]
+fn a_soft_tag_never_touches_cargo_lock() {
+    let Some(env) = rust_env() else {
+        eprintln!("skipped: no Rust toolchain on this machine");
+        return;
+    };
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\" }\n");
+    h.write("crates/cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n");
+    let lock = "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n";
+    h.write("Cargo.lock", lock);
+    let out = h.run_with("tag --soft -m first", &env);
+    assert!(out.ok, "{}", out.out);
+    // (the versions a soft tag records may be written into it; cargo never ran on it: no new crate, no header)
+    let after = h.read("Cargo.lock");
+    assert!(!after.contains("name = \"cli\"") && !after.contains("@generated"), "{after}");
+}
+
+#[test]
+fn a_patch_crate_cargo_keeps_unused_never_resolves_the_lock_again() {
+    let Some(env) = rust_env() else {
+        eprintln!("skipped: no Rust toolchain on this machine");
+        return;
+    };
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"patches/shim\"]\nresolver = \"2\"\n\n[patch.crates-io]\nshim = { path = \"patches/shim\" }\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("patches/shim/Cargo.toml", "[package]\nname = \"shim\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("patches/shim/src/lib.rs", "pub fn shim() {}\n");
+    // what cargo writes for a patch nothing uses, without its header: a `cargo metadata` would write the header back
+    let lock = "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n\n[[patch.unused]]\nname = \"shim\"\nversion = \"0.1.0\"\n";
+    h.write("Cargo.lock", lock);
+    let out = h.run_with("tag --skip-build -m first", &env);
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("shim"), "the patch crate is one of the tagged components: {}", out.out);
+    // (the tagged versions are written into it; cargo never ran on it: no header)
+    let after = h.read("Cargo.lock");
+    assert!(after.contains("[[patch.unused]]") && !after.contains("@generated"), "{after}");
 }
