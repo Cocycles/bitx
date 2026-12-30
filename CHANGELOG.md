@@ -51,12 +51,41 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- The builds bitx runs natively - `sign`'s, the crates, Python projects and Java modules of `ci pr/merge --build` and
+  `snap/tag --build`, a snap or tag's build for a `file://` scope - show their tasks' output (the env's tester, the
+  TypeScript compiler's and the preview bundler's warnings, the linter's report of warnings, schema warnings) as it's
+  printed, the way the build through Bit's runtime already shows its tasks': in CI and other redirected output, with
+  `--log` or `BITX_BUILD_OUTPUT=all`. Each task's output is under legacy's task line
+  (`[Tester: JestTest] testing components`, a collapsible group in CI) with its result after it (`✔ [Tester: JestTest]
+  Completed successfully in 1.2s`), and a crate's, Python project's or Java module's build tasks get the same lines.
+  A failed task's output isn't printed again with the failure. The native tasks' output now goes to
+  `~/.bitx/logs/build-output.log` too, the same log as the runtime build's (a sign that builds both ways keeps both).
+  In a terminal without `--log` nothing changes.
 - The line `bitx install` (or a first build, test or lint) shows while it sets up Bit's runtime says
   `setting up Bit's runtime (first time only)`, without a size: most of it is linked from bitx's package store rather
   than downloaded, and it happens once per machine. The docs still give its size on disk (~1 GB).
 
 ### Fixed
 
+- `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
+  this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
+  to date and kept the other version: that version loads as this bitx's, so it looked current.
+- In a bit.lock workspace, a new Python, Java or Rust component set to another version of its core env keeps
+  `teambit.envs/envs` in bit.lock, so it's read with that version alone, not with this bitx's beside it. `env set` to
+  the env then moves it back, where it said "nothing to change: already on it" and kept the other version; a bit.lock
+  an older bitx wrote that way moves back too.
+- A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
+  list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
+  `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in
+  an enclosing Cargo workspace, is left as before: no lock is written or rewritten. `tag --soft` doesn't touch the
+  lock.
+- A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
+  `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
+  request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,
+  in the importing file's directory or the component's root; one that names no local file is still a package (#239).
+- A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
+  of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
+  stalls until the timeout with its output cut short: its output is always read and kept in full.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.
@@ -294,7 +323,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   package is imported into a `.bitmap` workspace with its own package.json and its `exports`; a runtime file reaching
   itself by its package name still is, and so is any other `.bitmap` component's test.
 - A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
-  no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
+  or a PDF with no NUL byte at all and lone CR bytes (#238), no longer has its line endings rewritten when it's
+  tagged or snapped, so an import gives back the same bytes. bitx now decides
   which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),
   so both store the same files with the same hashes. Some files hash differently than with an older bitx, and a
   component tagged with one shows as modified once (tag it again):
@@ -508,16 +538,6 @@ second.
 
 ### Changed
 
-- The builds bitx runs natively - `sign`'s, the crates, Python projects and Java modules of `ci pr/merge --build` and
-  `snap/tag --build`, a snap or tag's build for a `file://` scope - show their tasks' output (the env's tester, the
-  TypeScript compiler's and the preview bundler's warnings, the linter's report of warnings, schema warnings) as it's
-  printed, the way the build through Bit's runtime already shows its tasks': in CI and other redirected output, with
-  `--log` or `BITX_BUILD_OUTPUT=all`. Each task's output is under legacy's task line
-  (`[Tester: JestTest] testing components`, a collapsible group in CI) with its result after it (`✔ [Tester: JestTest]
-  Completed successfully in 1.2s`), and a crate's, Python project's or Java module's build tasks get the same lines.
-  A failed task's output isn't printed again with the failure. The native tasks' output now goes to
-  `~/.bitx/logs/build-output.log` too, the same log as the runtime build's (a sign that builds both ways keeps both).
-  In a terminal without `--log` nothing changes.
 - `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
   system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
 - `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and

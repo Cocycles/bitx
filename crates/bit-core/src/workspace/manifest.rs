@@ -1828,8 +1828,15 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
             if k == "config" {
                 let mut c = v.clone();
                 if let Some(m) = c.as_object_mut() {
+                    // the envs aspect stays when the component configures its implied env at another version
+                    // (`env update cocycles.envs/python@0.9.0`): without it a load implies the shipped version beside it
+                    let implied_env = implied.iter().find(|(k, _)| k == ENVS_ASPECT).and_then(|(_, v)| v["env"].as_str());
+                    let other_version = implied_env.is_some_and(|env| {
+                        let of_env = |k: &String| k.split('@').next() == Some(env) && k.as_str() != env;
+                        implied.iter().any(|(k, _)| of_env(k)) && m.keys().any(|k| of_env(k) && !implied.iter().any(|(ik, _)| ik == k))
+                    });
                     for (ik, iv) in &implied {
-                        if m.get(ik) == Some(iv) {
+                        if m.get(ik) == Some(iv) && !(other_version && ik == ENVS_ASPECT) {
                             m.shift_remove(ik);
                         }
                     }
