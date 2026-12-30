@@ -10,6 +10,8 @@
 //! - **Typed errors** where a caller should react differently (not found, conflict): wrap the original message,
 //!   never rewrite it: `Error::not_found(format!("{e:#}")).hint(..).into()`.
 
+pub mod deps;
+pub mod envs;
 pub mod http;
 pub mod scope;
 pub mod units;
@@ -24,5 +26,8 @@ pub fn app(cwd: PathBuf) -> harmony::Result<App> {
         .with::<scope::Store>()
         .with::<units::Workspace>()
         .with::<units::Lanes>()
+        .with::<envs::Env>()
+        .with::<deps::Deps>()
+        .with::<deps::Install>()
         .build()
 }

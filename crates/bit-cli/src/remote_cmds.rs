@@ -1133,9 +1133,10 @@ pub fn complete_fetch(list: &std::path::Path) -> Result<()> {
 static REQUESTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn add_packages(packages: &[String], peer: bool, prefix: &str) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the install capability (docs/harmony-2.md): the same bit-core call
+    let install = crate::cap_cmd::app()?.get::<bitx_capabilities::deps::Install>()?;
     let st = Style::detect();
-    for (name, range, field) in bit_core::install::add_to_policy(&ws, packages, peer, prefix)? {
+    for bitx_capabilities::deps::Added { name, range, field } in install.add_to_policy(packages, peer, prefix)? {
         REQUESTED.lock().unwrap().push(name.clone());
         println!(" {} {}  {}", st.green("+"), st.bold(&format!("{name} {range}")), st.dim(&format!("workspace.jsonc · {field}")));
     }
@@ -1197,6 +1198,17 @@ pub fn add_missing_packages(prefix: &str, skip_unavailable: bool) -> Result<Vec<
         println!();
     }
     Ok(skipped)
+}
+
+/// The workspace's write lock (docs/harmony-2.md, D1) for a command that installs (install, uninstall, update): `None`
+/// outside a workspace, and in a manifest workspace whose own lifecycle scripts run (no `--ignore-scripts`): a script
+/// may run bitx again (`"prepare": "bitx link"`), and that bitx would wait on this lock until it gave up.
+pub fn install_write_lock(app: &harmony::App, method: &str) -> Result<Option<harmony::WriteLock>> {
+    let Ok(ws) = app.get::<bitx_capabilities::units::Workspace>() else { return Ok(None) };
+    if ws.core().is_manifest_mode() && !bit_core::install::lifecycle::IGNORE_SCRIPTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(None);
+    }
+    Ok(Some(app.lock_writes(method, &harmony::Progress::silent())?))
 }
 
 pub fn install(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, accept_registry_integrity: bool, skip_compile: bool) -> Result<()> {
@@ -4079,18 +4091,22 @@ pub fn run_app(app: Option<&str>, port: Option<u16>, skip_compile: bool) -> Resu
 }
 
 pub fn why(package: &str, all: bool, json_out: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the deps capability (docs/harmony-2.md): the same bit-core call
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let st = Style::detect();
     let started = Instant::now();
-    let w = bit_core::why::why(&ws, package)?;
+    let w = app.get::<bitx_capabilities::deps::Deps>()?.why(bitx_capabilities::deps::WhyInput { package: package.to_string() }, &harmony::Progress::silent())?;
+    let conflicts: Vec<(String, String)> = w.conflicts.iter().map(|c| (c.who.clone(), c.range.clone())).collect();
     if json_out {
         let versions: Vec<_> = w
             .versions
             .iter()
             .map(|v| serde_json::json!({ "version": v.version, "ids": v.ids, "atRoot": v.at_root, "dependents": v.dependents,
-                "components": v.components.iter().map(|(c, chain)| serde_json::json!({ "component": c, "via": chain })).collect::<Vec<_>>() }))
+                "components": v.components.iter().map(|c| serde_json::json!({ "component": c.component, "via": c.via })).collect::<Vec<_>>() }))
             .collect();
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "name": w.name, "peer": w.peer, "conflicts": w.conflicts, "versions": versions }))?);
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "name": w.name, "peer": w.peer, "conflicts": conflicts, "versions": versions }))?);
         return Ok(());
     }
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -4118,10 +4134,10 @@ pub fn why(package: &str, all: bool, json_out: bool) -> Result<()> {
             tags.push(st.yellow(&format!("{} copies (different peers)", v.ids.len())));
         }
         println!("\n {} {}  {}", st.bold(&w.name), st.cyan(&v.version), tags.join(st.dim(" · ").as_str()));
-        let direct = v.components.iter().filter(|(_, c)| c.is_empty()).count();
+        let direct = v.components.iter().filter(|c| c.via.is_empty()).count();
         println!("   {}", st.dim(&format!("{} components use it ({} directly) · {} packages depend on it", v.components.len(), direct, v.dependents)));
         let limit = if all { usize::MAX } else { 6 };
-        for (comp, chain) in v.components.iter().take(limit) {
+        for bitx_capabilities::deps::WhyComponent { component: comp, via: chain } in v.components.iter().take(limit) {
             let via = if chain.is_empty() { st.dim("directly") } else { format!("{} {}", st.dim("via"), chain.iter().map(|c| short(c)).collect::<Vec<_>>().join(&st.dim(" → "))) };
             println!("   {} {}  {}", st.dim("·"), comp, via);
         }
@@ -4129,13 +4145,13 @@ pub fn why(package: &str, all: bool, json_out: bool) -> Result<()> {
             println!("   {}", st.dim(&format!("… {} more (--all)", v.components.len() - limit)));
         }
     }
-    if !w.conflicts.is_empty() {
+    if !conflicts.is_empty() {
         println!("\n {} {}@{} (the workspace's version) is outside what these ask for:", st.yellow("⚠"), w.name, w.peer.clone().unwrap_or_default());
-        for (who, range) in w.conflicts.iter().take(if all { usize::MAX } else { 6 }) {
+        for (who, range) in conflicts.iter().take(if all { usize::MAX } else { 6 }) {
             println!("   {} {} wants {}", st.dim("·"), who, range);
         }
-        if !all && w.conflicts.len() > 6 {
-            println!("   {}", st.dim(&format!("… {} more (--all)", w.conflicts.len() - 6)));
+        if !all && conflicts.len() > 6 {
+            println!("   {}", st.dim(&format!("… {} more (--all)", conflicts.len() - 6)));
         }
     }
     Ok(())
