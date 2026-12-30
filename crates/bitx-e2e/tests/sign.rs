@@ -1710,9 +1710,8 @@ fn sign_lane_without_ids_leaves_out_a_component_deleted_on_the_lane() {
     assert!(!out.contains("comp2"), "the deleted comp2 isn't signed: {out}");
 }
 
-/// A component on main and a lane `dev` with `snaps` snaps of it, exported, its lane head signed and pushed (as
-/// Ripple builds a lane snap): (the case, the bare signer scope, main's head, the lane head).
-fn signed_lane_snaps(snaps: usize) -> (Helper, PathBuf, String, String) {
+/// A component on main and a lane `dev` with `snaps` snaps of it, exported: (the case, main's head, the lane head).
+fn lane_snaps(snaps: usize) -> (Helper, String, String) {
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const answer: number = 1;\n");
     h.bit("add comp1");
@@ -1726,6 +1725,13 @@ fn signed_lane_snaps(snaps: usize) -> (Helper, PathBuf, String, String) {
     }
     export_without_envs(&h);
     let lane_head = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
+    (h, main_head, lane_head)
+}
+
+/// [`lane_snaps`] with the lane head signed and pushed (as Ripple builds a lane snap): (the case, the bare signer
+/// scope, main's head, the lane head).
+fn signed_lane_snaps(snaps: usize) -> (Helper, PathBuf, String, String) {
+    let (h, main_head, lane_head) = lane_snaps(snaps);
     let scope = signer(&h, "signer");
     sign_lane_head(&h, &scope, &lane_head);
     (h, scope, main_head, lane_head)
@@ -1779,19 +1785,7 @@ fn a_squashed_merge_of_a_signed_lane_snap_keeps_its_build_on_export() {
 /// remote's build into the squashed Version instead of replacing it.
 #[test]
 fn a_lane_snap_signed_after_the_merge_keeps_its_build_on_main_export() {
-    let h = Helper::with_remote(R);
-    h.write("comp1/index.ts", "export const answer: number = 1;\n");
-    h.bit("add comp1");
-    h.bit("snap --skip-build -m first");
-    export_without_envs(&h);
-    let main_head = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
-    h.bit("lane create dev");
-    for i in 0..2 {
-        h.write("comp1/index.ts", &format!("export const answer: number = {};\n", i + 2));
-        h.bit(&format!("snap --skip-build -m lane-{i}"));
-    }
-    export_without_envs(&h);
-    let lane_head = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
+    let (h, main_head, lane_head) = lane_snaps(2);
     h.bit("switch main -x");
     h.bit(&format!("lane merge {R}/dev -x"));
     let scope = signer(&h, "signer");
@@ -1816,4 +1810,40 @@ fn a_diverged_merge_of_a_signed_lane_snap_keeps_its_build_on_export() {
     export_without_envs(&h);
     assert_remote_keeps_build(&h, &lane_head);
     assert_eq!(h.json(&format!("cat-component {R}/comp1@{lane_head}"))["buildStatus"], "failed", "the workspace kept the unbuilt Version");
+}
+
+/// Signed, merged (the workspace's copy now has that build, then the squash), then signed again before main's export:
+/// the export doesn't replace the newer build with the workspace's older one (the last `modified` entry decides, as
+/// import does).
+#[test]
+fn a_lane_snap_signed_again_after_the_merge_keeps_its_newer_build_on_main_export() {
+    let (h, _, main_head, lane_head) = signed_lane_snaps(2);
+    h.bit("switch main -x");
+    h.bit(&format!("lane merge {R}/dev -x"));
+    let local = h.json(&format!("cat-component {R}/comp1@{lane_head}"));
+    assert_eq!(local["buildStatus"], "failed", "{local}");
+    let again = signer(&h, "signer2");
+    sign_lane_head(&h, &again, &lane_head);
+    let signs = |v: &Value| v["modified"].as_array().into_iter().flatten().filter(|m| m["message"].as_str().is_some_and(|x| x.starts_with("sign."))).count();
+    let before = signs(&version(&h, &h.root.join(R), &format!("{R}/comp1@{lane_head}")));
+    assert_eq!(before, 2, "the second sign wasn't recorded");
+    export_without_envs(&h);
+    let v = assert_remote_keeps_build(&h, &lane_head);
+    assert_eq!(signs(&v), 2, "the remote lost the newer sign: {v}");
+    assert_eq!(v["parents"], json!([main_head]), "the squash didn't land: {v}");
+}
+
+/// `export --all-versions` on main sends every version, but a lane snap the remote signed after the merge goes as the
+/// remote has it (the workspace takes its build first), never as the workspace's unbuilt copy.
+#[test]
+fn export_all_versions_after_a_merge_keeps_a_signed_lane_snaps_build() {
+    let (h, _, lane_head) = lane_snaps(1);
+    h.bit("switch main -x");
+    h.bit(&format!("lane merge {R}/dev -x"));
+    let scope = signer(&h, "signer");
+    sign_lane_head(&h, &scope, &lane_head);
+    let r = h.run_with("export --all-versions", &[("BITX_EXPORT_BITX_ENVS", "1")]);
+    assert!(r.ok, "bit export --all-versions failed:\n{}", r.out);
+    assert_remote_keeps_build(&h, &lane_head);
+    assert_eq!(h.json(&format!("cat-component {R}/comp1@{lane_head}"))["buildStatus"], "failed", "the export sent the workspace's unbuilt copy");
 }

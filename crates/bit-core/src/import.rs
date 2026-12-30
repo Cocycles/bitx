@@ -2493,13 +2493,26 @@ pub(crate) fn version_unbuilt(v: &Value) -> bool {
     v["buildStatus"].as_str().is_none_or(|s| s == "pending")
 }
 
-/// The Versions among `hashes` the local scope has without a build, asked again from `scope` (legacy's importer
-/// with `reFetchUnBuiltVersion`: a Version whose build is pending may have been built on the remote since - Ripple's
-/// sign). The remote's copy replaces the local one when it's newer by its `modified` log ([`write_version`]), so
-/// a merge, a squash or an export afterwards starts from the signed Version, never from the stale local copy.
-/// Only for versions the remote has (exported ones); a failure to ask leaves the local copies as they are.
+/// A Version the remote may have built (again) since it was fetched: anything but `succeed` or `skipped` - pending,
+/// failed, or none at all (legacy Sources.get with `versionShouldBeBuilt`).
+pub(crate) fn version_not_built_ok(v: &Value) -> bool {
+    !matches!(v["buildStatus"].as_str(), Some("succeed" | "skipped"))
+}
+
+/// The date of a Version's last change (its last `modified` entry, else its log): which of two copies of a Version
+/// is newer, as [`write_version`] decides it.
+pub(crate) fn version_modified_at(v: &Value) -> Option<i64> {
+    version_last_modified(v)
+}
+
+/// The Versions among `hashes` the local scope has without a successful build (pending, failed, none), asked again
+/// from `scope` (legacy's importer with `reFetchUnBuiltVersion`: such a Version may have been built on the remote
+/// since - Ripple's sign). The remote's copy replaces the local one when it's newer by its `modified` log
+/// ([`write_version`]), so a merge, a squash or an export afterwards starts from the signed Version, never from the
+/// stale local copy. Only for versions the remote has (exported ones); a failure to ask leaves the local copies as
+/// they are.
 pub(crate) fn refetch_unbuilt(repo: &Repository, remote: &Remote, scope: &str, lane: Option<&str>, hashes: &[String]) -> usize {
-    let mut unbuilt: Vec<String> = hashes.iter().filter(|h| Version::load(repo, h).ok().flatten().is_some_and(|v| version_unbuilt(&v.value))).cloned().collect();
+    let mut unbuilt: Vec<String> = hashes.iter().filter(|h| Version::load(repo, h).ok().flatten().is_some_and(|v| version_not_built_ok(&v.value))).cloned().collect();
     unbuilt.sort();
     unbuilt.dedup();
     if unbuilt.is_empty() {
