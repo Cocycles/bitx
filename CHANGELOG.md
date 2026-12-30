@@ -61,9 +61,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `require.resolve('@org/scope.lint-config/eslintrc.js')`) no longer fails to load it as an ES module ("module is
   not defined in ES module scope") in a workspace with `"type": "module"`, which `init` writes. As legacy Bit's
   install injects workspace components into their dependents, `install` now gives each workspace env a real copy of
-  the workspace components it depends on, in its linked package's `node_modules`, with the component's own
-  package.json. Before, the env resolved a link to the component's source, whose nearest package.json is the
-  workspace's. `compile` keeps these copies' dist current (#243).
+  the workspace components it runs with (dependencies and peers, not dev dependencies), in its linked package's
+  `node_modules`, with the component's own package.json. Before, the env resolved a link to the component's source,
+  whose nearest package.json is the workspace's. A copy's `dist` links the component's, so the env (its preview
+  mounter, say, with a context provider from that component) and the components it previews load one instance of
+  it, as with legacy's. `install` removes a copy of a component that was removed, ejected or renamed, and lays a copy
+  out again when a source file was replaced (an editor's atomic save) or added since (#243).
 - `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
   this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
   to date and kept the other version: that version loads as this bitx's, so it looked current.
