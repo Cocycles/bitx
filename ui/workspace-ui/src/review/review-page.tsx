@@ -13,6 +13,7 @@ import type { ChangedUnit } from '../api';
 import { Overview } from './overview';
 import { EmptyReview } from './empty-review';
 import { StepDetail } from './step-detail';
+import { SigDiff, ApiName } from './sig-diff';
 import s from './review-page.module.css';
 import { cx } from '../shell/cx';
 
@@ -210,14 +211,9 @@ function UnitReview({ c, reviewed, onToggle }: { c: ChangedUnit; reviewed: boole
               {contract.changes.map((x) => (
                 <div key={x.name + x.change} className="api-change">
                   <span className={`chip ${x.verdict}`}>{x.verdict}</span>
-                  <code>{x.name}</code>
+                  <ApiName name={x.name} />
                   <span className="muted small">{x.reason ?? x.change}</span>
-                  {(x.before || x.after) && (
-                    <div className="sig-diff">
-                      {x.before && <div className="del">− {x.before}</div>}
-                      {x.after && <div className="add">+ {x.after}</div>}
-                    </div>
-                  )}
+                  <SigDiff before={x.before} after={x.after} />
                 </div>
               ))}
             </div>
