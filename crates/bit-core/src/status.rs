@@ -520,7 +520,7 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
         .entries
         .par_iter()
         .filter(|e| lane_id.is_none() || e.is_available_on_current_lane())
-        .map(|entry| component_status(ws, &ctx, repo.as_ref(), refs.as_ref(), lane.as_ref(), &unmerged, &ignore, &cache, entry, &root_dirs, &bitmap.entries))
+        .map(|entry| component_status(ws, &ctx, repo.as_ref(), refs.as_ref(), lane.as_ref(), &unmerged, &ignore, &cache, entry, &root_dirs))
         .collect::<Result<_>>()?;
     components.sort_by(|a, b| a.id.cmp(&b.id));
     lap(&format!("{} components", components.len()));
@@ -990,7 +990,6 @@ fn component_status(
     cache: &StatCache,
     entry: &BitMapEntry,
     root_dirs: &[String],
-    entries: &[BitMapEntry],
 ) -> Result<ComponentStatus> {
     let mut st = ComponentStatus {
         id: entry.id(),
@@ -1135,7 +1134,7 @@ fn component_status(
     st.deprecated = model.deprecated()
         || version.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation") && e["config"]["deprecate"] == true);
 
-    let (on_disk, hashes, file_changes, unmarked) = compare_files(repo, ignore, cache, entry, root_dirs, entries, &version)?;
+    let (on_disk, hashes, file_changes, unmarked) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
     st.file_changes = file_changes;
     st.unmarked_rewrite = unmarked;
     if on_disk.is_empty() {
@@ -1286,7 +1285,7 @@ fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::fil
 /// (and whether it's a crate without the import's mark whose Cargo.toml is exactly as an import rewrites its recorded
 /// one: modified, and a tag/snap blocker until imported again or the issue ignored)
 type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>, bool);
-fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], entries: &[BitMapEntry], version: &Version) -> Result<ComparedFiles> {
+fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], version: &Version) -> Result<ComparedFiles> {
     let prefix = format!("{}/", entry.root_dir());
     let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
     let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
@@ -1309,30 +1308,26 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
         anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running {BIT} import --all-history to fix the corrupted objects", repo.object_path(h).display());
     }
-    // what its version has under a folder another component holds inside its own - a module placed under its parent's
-    // folder, over the copy of it an older parent version recorded - is that component's when that component's own
-    // version has the file too: never read there as the parent's (its files on disk never are). A file only the outer
-    // component recorded stays its own: gone from it now (a component moved inside it), as `diff` shows and a tag
-    // records. (Manifest mode's workspace-root component: every other component's folder.)
-    if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
-        if !ignore.root().join(crate::workspace::BITMAP).is_file() {
-            let inner: Vec<String> = root_dirs.iter().filter(|d| !d.is_empty() && d.as_str() != crate::workspace::files::WORKSPACE_ROOT_DIR).map(|d| format!("{d}/")).collect();
-            if !inner.is_empty() {
-                stored.retain(|p, _| !inner.iter().any(|d| p.starts_with(d.as_str())));
+    // what a build root's version (a Maven, Gradle or Cargo build: its pom.xml, build script or Cargo.toml) has under a
+    // folder another component holds inside its own - a module placed under its parent's folder, over the copy of it
+    // an older parent version recorded - is that component's: never read there as the parent's (its files never are).
+    // Any other component keeps every stored file: one under a component moved inside it reads as gone from it, as
+    // `diff` shows and a tag records. (Manifest mode's workspace-root component: every other component's folder.)
+    {
+        let manifest_mode = !ignore.root().join(crate::workspace::BITMAP).is_file();
+        let inner: Vec<String> = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
+            if manifest_mode {
+                root_dirs.iter().filter(|d| !d.is_empty() && d.as_str() != crate::workspace::files::WORKSPACE_ROOT_DIR).map(|d| format!("{d}/")).collect()
+            } else {
+                Vec::new()
             }
-        }
-    } else {
-        for dir in &nested {
-            let Some(rel) = dir.strip_prefix(&prefix) else { continue };
-            let Some(inner) = entries.iter().find(|e| e.root_dir() == dir.as_str()) else { continue };
-            if inner.version().is_empty() {
-                continue;
-            }
-            let Some(model) = ModelComponent::load(repo, &inner.id())? else { continue };
-            let Some(hash) = model.resolve(inner.version()) else { continue };
-            let Some(inner_version) = Version::load(repo, &hash)? else { continue };
-            let owned: HashSet<String> = inner_version.files().into_iter().map(|f| format!("{rel}/{}", f.relative_path)).collect();
-            stored.retain(|p, _| !owned.contains(p));
+        } else if stored.keys().any(|p| crate::workspace::files::is_build_root_manifest(p)) {
+            nested.iter().filter_map(|d| d.strip_prefix(&prefix).map(|r| format!("{r}/"))).collect()
+        } else {
+            Vec::new()
+        };
+        if !inner.is_empty() {
+            stored.retain(|p, _| !inner.iter().any(|d| p.starts_with(d.as_str())));
         }
     }
     // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
@@ -1436,7 +1431,7 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
             if !ws.root.join(e.root_dir()).is_dir() {
                 return Ok((id, false, false));
             }
-            let (_, _, changes, _) = compare_files(r, &ignore, &cache, e, &root_dirs, &bitmap.entries, &version)?;
+            let (_, _, changes, _) = compare_files(r, &ignore, &cache, e, &root_dirs, &version)?;
             Ok((id, false, !changes.is_empty()))
         })
         .collect::<Result<_>>()?;

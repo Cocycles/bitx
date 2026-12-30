@@ -158,3 +158,27 @@ fn a_file_now_under_a_component_moved_inside_another_reads_as_gone_from_the_oute
     assert!(modified.iter().any(|m| m.ends_with("/ui")), "{status}");
     assert!(modified.iter().any(|m| m.ends_with("/other")), "{status}");
 }
+
+/// The same, the moved component with a file at the path the outer one recorded there: still gone from the outer
+/// one - `status` reports it modified and it can be tagged (only a Maven, Gradle or Cargo build root's version leaves
+/// its modules' folders to them).
+#[test]
+fn a_file_the_moved_component_has_too_still_reads_as_gone_from_the_outer_one() {
+    let h = Helper::new();
+    h.write("comps/ui/index.ts", "export const ui = 1;\n");
+    h.write("comps/ui/sub/a.ts", "export const a = 2;\n");
+    h.bit("add comps/ui");
+    h.bit("tag -m first --skip-build --ignore-issues *");
+    h.write("comps/inner/a.ts", "export const a = 2;\n");
+    h.bit("add comps/inner");
+    h.bit("tag -m two --skip-build --ignore-issues *");
+    fs::remove_file(h.ws.join("comps/ui/sub/a.ts")).unwrap();
+    fs::rename(h.ws.join("comps/inner/a.ts"), h.ws.join("comps/ui/sub/a.ts")).unwrap();
+    fs::remove_dir(h.ws.join("comps/inner")).unwrap();
+    edit_bitmap_entry(&h, "comps/inner", |e| e["rootDir"] = Value::from("comps/ui/sub"));
+    let status: Value = serde_json::from_str(&out(&h, "status --json", &[]).1).unwrap();
+    let modified: Vec<String> = status["modifiedComponents"].as_array().unwrap().iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+    assert!(modified.iter().any(|m| m.ends_with("/ui")), "{status}");
+    let (ok, tagged) = out(&h, "tag -m three --skip-build --ignore-issues *", &[]);
+    assert!(ok && !tagged.contains("nothing to tag"), "{tagged}");
+}

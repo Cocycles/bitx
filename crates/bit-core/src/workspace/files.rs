@@ -823,3 +823,9 @@ mod tests {
         std::fs::remove_dir_all(&java).ok();
     }
 }
+
+/// A path that makes its component a build root when its version has it at its top: a Maven pom, a Gradle build or
+/// settings script, a Cargo manifest.
+pub fn is_build_root_manifest(path: &str) -> bool {
+    matches!(path, "pom.xml" | "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts" | "Cargo.toml")
+}
