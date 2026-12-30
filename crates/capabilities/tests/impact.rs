@@ -28,12 +28,8 @@ fn impact_of_no_changes() {
     assert_eq!(r["laneScope"].is_string(), true);
 }
 
-#[test]
-fn dependents_of_an_unknown_component_fail_with_bit_cores_message() {
-    let (_dir, app) = workspace();
-    let err = app.call("graph.dependents", json!({ "id": "acme.web/nope" }), &Progress::silent()).unwrap_err();
-    assert!(!err.message.is_empty());
-}
+// (no in-process graph.dependents test: bit-core's dependents opens a `Remote`, whose file remotes are read from the
+// process's working directory - the repository's own workspace under `cargo test` - not the workspace given)
 
 #[test]
 fn default_base_is_only_for_unversioned_manifest_workspaces() {
