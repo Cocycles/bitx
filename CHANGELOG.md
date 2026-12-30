@@ -313,7 +313,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   package is imported into a `.bitmap` workspace with its own package.json and its `exports`; a runtime file reaching
   itself by its package name still is, and so is any other `.bitmap` component's test.
 - A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
-  no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
+  or a PDF with no NUL byte at all and lone CR bytes (#238), no longer has its line endings rewritten when it's
+  tagged or snapped, so an import gives back the same bytes. bitx now decides
   which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),
   so both store the same files with the same hashes. Some files hash differently than with an older bitx, and a
   component tagged with one shows as modified once (tag it again):
