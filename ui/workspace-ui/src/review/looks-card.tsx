@@ -26,6 +26,8 @@ export function LooksCard({ c, num }: { c: ChangedUnit; num: number }) {
   const [base, setBase] = useState<BasePreview | null>(null);
   const [names, setNames] = useState<string[]>([]);
   const [name, setName] = useState<string>();
+  // the env's preview server: from the unit's details (a changed unit's summary doesn't carry it)
+  const [server, setServer] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     setBase(null);
@@ -33,6 +35,7 @@ export function LooksCard({ c, num }: { c: ChangedUnit; num: number }) {
     api.unit(c.id).then((u) => {
       if (!live) return;
       const list = u.compositions.map((x) => x.identifier);
+      setServer(u.preview ?? null);
       setNames(list);
       setName(list[0]);
     }, () => {});
@@ -40,9 +43,15 @@ export function LooksCard({ c, num }: { c: ChangedUnit; num: number }) {
       live = false;
     };
   }, [c.id]);
-  if (!c.preview || !names.length || !name) return null;
-  const after = previewUrl(c.preview, c.id, 'compositions', name, theme, c.env);
-  const before = base?.url ? baseCompositionUrl(base.url, name, theme) : null;
+  const srv = server ?? c.preview;
+  if (!srv || !names.length || !name) return null;
+  const after = previewUrl(srv, c.id, 'compositions', name, theme, c.env);
+  const before = base?.url && base.open !== false ? baseCompositionUrl(base.url, name, theme) : null;
+  const pageLink = base?.page ? (
+    <a className="btn" href={base.page} target="_blank" rel="noreferrer">
+      Open {base.version && base.version.length > 12 ? base.version.slice(0, 7) : base.version} on bit.cloud
+    </a>
+  ) : null;
   return (
     <section className="card span2">
       <div className="card-h">
@@ -65,7 +74,18 @@ export function LooksCard({ c, num }: { c: ChangedUnit; num: number }) {
           {before ? (
             <iframe className={s.frame} src={before} title={`${c.id} ${name} before`} sandbox="allow-scripts allow-same-origin" />
           ) : (
-            <div className={s.none}>{!base ? 'Asking bit.cloud for the earlier preview…' : WHY[base.reason ?? ''] ?? `No earlier preview: ${base.reason}`}</div>
+            <div className={s.none}>
+              <div>
+                <p>
+                  {!base
+                    ? 'Asking bit.cloud for the earlier preview…'
+                    : base.url
+                      ? "This scope's previews are private: bit.cloud shows them to a logged-in browser, not inside this page yet."
+                      : (WHY[base.reason ?? ''] ?? `No earlier preview: ${base.reason}`)}
+                </p>
+                {pageLink}
+              </div>
+            </div>
           )}
         </figure>
         <figure className={s.side}>

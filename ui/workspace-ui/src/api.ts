@@ -62,7 +62,7 @@ export type ApiUse = { file: string; line: number; package: string; export: stri
 /** what the API changes do to the units using the changed ones directly - each dependent's code read for uses */
 export type Impact = { checked: number; dependents: { id: string; verdict: 'breaks' | 'review' | 'safe' | 'unknown' | string; uses: ApiUse[]; filesUsing: number }[] };
 /** where bit.cloud serves the review base's built preview, or why there's none */
-export type BasePreview = { version?: string; url?: string; env?: string; reason?: string };
+export type BasePreview = { version?: string; url?: string; env?: string; reason?: string; open?: boolean; page?: string | null };
 export type Changes = { changed: ChangedUnit[]; impacted: string[] };
 export type TypeDecl = { found: boolean; file?: string; line?: number; text?: string; from?: string; unit?: string | null };
 export type HistoryEntry = { hash: string; tag: string | null; message: string; username: string; displayName: string | null; profileImage: string | null; date: string | null; parents: string[]; remote?: boolean };

@@ -670,10 +670,19 @@ fn base_preview(ui: &Ui, snap: &Snapshot, c: &Comp) -> Value {
     match crate::impact::symphony(q, json!({ "scope": c.id.scope, "id": at })) {
         Ok(d) => {
             let server = &d["getHost"]["get"]["server"];
+            // its page on bit.cloud, where a logged-in browser sees it whatever the scope's visibility
+            let cfg = crate::remote::GlobalConfig::load();
+            let page = c.id.scope.split_once('.').map(|(owner, scope)| format!("https://{}/{owner}/{scope}/{}/~compositions?version={version}", cfg.cloud_domain(), c.id.name));
             let v = match server["url"].as_str().filter(|u| u.starts_with("https://")) {
-                Some(url) => json!({ "version": version, "url": url, "env": server["env"] }),
+                // the preview host serves a private scope's previews only with a login an iframe here doesn't have:
+                // asked once without one, so Review says so instead of framing bit.cloud's "not found"
+                Some(url) => {
+                    let agent: crate::platform::HttpAgent = crate::platform::http_agent("ui", |c| c);
+                    let open = agent.get(url).call().is_ok();
+                    json!({ "version": version, "url": url, "env": server["env"], "open": open, "page": page })
+                }
                 None if d["getHost"]["get"].is_null() => json!({ "version": version, "reason": "not on bit.cloud" }),
-                None => json!({ "version": version, "reason": "no built preview" }),
+                None => json!({ "version": version, "reason": "no built preview", "page": page }),
             };
             cache.lock().unwrap().insert(at, v.clone());
             v
