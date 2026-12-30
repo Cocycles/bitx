@@ -232,6 +232,8 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     if let Some(t) = core_toolchain(&app.app_type) {
         return run_core(ws, app, t, port);
     }
+    // (the files of the env and aspect versions Bit loads from the local scope: there before it loads them)
+    crate::version_sources::heal(ws);
     // Bit's framework: the workspace's own (BITX_RUNTIME=full installs it there), else bitx's runtime in ~/.bitx -
     // never a global bit
     crate::install::heal_runtime_links(&ws.root);

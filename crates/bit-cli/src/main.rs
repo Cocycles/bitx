@@ -156,6 +156,9 @@ fn main() {
     if command_name().is_some_and(|c| bit_core::diag::long_running(&c)) {
         bit_core::diag::heartbeat();
     }
+    // in a Bit Cloud cloud workspace (`_WORKSPACE_ID`): the workspace's state before the command, so its end
+    // (`diag::end`, however the command ends) tells Bit Cloud when it changed
+    bit_core::cloud_workspace::begin();
     let r = run();
     // (a failure shows outside any collapsed CI group)
     bit_core::ci_format::end_group();
