@@ -32,16 +32,23 @@ export function UnitsPage({ units, info }: { units: Unit[]; info?: WorkspaceInfo
   const kindCount = (k?: string) => units.filter((u) => matchesQ(u) && (!state || inState(u, state)) && (!k || u.kind === k)).length;
   const stateCount = (s: string) => units.filter((u) => matchesQ(u) && (!kind || u.kind === kind) && inState(u, s)).length;
   const groups = useMemo(() => {
-    const m = new Map<string, Unit[]>();
-    for (const u of shown) {
-      const ns = u.name.includes('/') ? `${u.scope}/${u.name.slice(0, u.name.lastIndexOf('/'))}` : u.scope;
-      m.set(ns, [...(m.get(ns) ?? []), u]);
-    }
-    // namespaces of one or two units are noise: then one list
-    if (m.size > 1 && shown.length / m.size < 3) return [['', [...shown].sort((a, b) => a.id.localeCompare(b.id))] as [string, Unit[]]];
-    // a section of one or two cards leaves the rest of its row empty: small namespaces share one section at the end
+    const by = (key: (u: Unit) => string) => {
+      const m = new Map<string, Unit[]>();
+      for (const u of shown) m.set(key(u), [...(m.get(key(u)) ?? []), u]);
+      return m;
+    };
+    // sections by namespace (scope + folder); when those are mostly one or two units (folders finer than the
+    // workspace's shape, e.g. many scopes of a few units each), by scope - as the sidebar groups - and only when
+    // scopes are that thin too, one list
+    const thin = (m: Map<string, Unit[]>) => m.size > 1 && shown.length / m.size < 3;
+    let m = by((u) => (u.name.includes('/') ? `${u.scope}/${u.name.slice(0, u.name.lastIndexOf('/'))}` : u.scope));
+    if (thin(m)) m = by((u) => u.scope);
+    if (thin(m)) return [['', [...shown].sort((a, b) => a.id.localeCompare(b.id))] as [string, Unit[]]];
+    // a section of one or two cards leaves the rest of its row empty: small groups share one section at the end
     // (each card still names its namespace)
-    const entries = [...m.entries()].sort(([a], [b]) => a.localeCompare(b));
+    const entries = [...m.entries()]
+      .map(([k, l]) => [k, [...l].sort((a, b) => a.id.localeCompare(b.id))] as [string, Unit[]])
+      .sort(([a], [b]) => a.localeCompare(b));
     const small = entries.filter(([, l]) => l.length < SMALL);
     if (small.length < 2) return entries;
     const rest = small.flatMap(([, l]) => l).sort((a, b) => a.id.localeCompare(b.id));
