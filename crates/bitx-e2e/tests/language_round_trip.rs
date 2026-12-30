@@ -296,7 +296,9 @@ fn imported_nested_gradle_projects_build_by_their_project_paths() {
 #[test]
 fn the_wrapper_pinned_gradle_runs_without_writing_into_the_workspace() {
     let home = std::path::PathBuf::from(std::env::var("GRADLE_USER_HOME").unwrap_or_else(|_| format!("{}/.gradle", std::env::var("HOME").unwrap_or_default())));
-    let have = std::fs::read_dir(home.join("wrapper/dists/gradle-9.5.1-bin")).into_iter().flatten().flatten().map(|e| e.path().join("gradle-9.5.1")).find(|d| d.join("bin/gradle").is_file());
+    // (only a distribution the wrapper finished unpacking - it writes the `.ok` marker last: another case's wrapper may
+    // be unpacking one right now)
+    let have = std::fs::read_dir(home.join("wrapper/dists/gradle-9.5.1-bin")).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("gradle-9.5.1-bin.zip.ok").is_file()).map(|d| d.join("gradle-9.5.1")).find(|d| d.join("bin/gradle").is_file());
     let (Some(dist), true, true) = (have, has("gradle"), has("zip")) else {
         eprintln!("skipped: no gradle, zip or Gradle 9.5.1 distribution on this machine");
         return;

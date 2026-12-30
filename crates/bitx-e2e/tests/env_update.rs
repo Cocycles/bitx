@@ -200,6 +200,65 @@ fn update_of_a_bitx_core_env_moves_to_the_version_given_else_this_bitxs() {
     assert_eq!(h.read(".bitmap"), before);
 }
 
+/// Every core env, in a .bitmap and in a bit.lock workspace: named at another version and then alone, the component's
+/// workspace file ends as it began (the version this bitx ships loads for the other one, and still it moves back); so
+/// it does after `env set` to the env, in a bit.lock an older bitx wrote too.
+#[test]
+fn update_back_to_this_bitxs_core_env_leaves_the_workspace_file_as_it_was() {
+    let has = |tool: &str| std::process::Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success());
+    let mut langs = Vec::new();
+    if has_python() {
+        langs.push(("python-lib", "money", "python"));
+    }
+    if has("cargo") {
+        langs.push(("rust-lib", "ledger", "rust"));
+    }
+    if has("mvn") && has("java") {
+        langs.push(("java-lib", "invoices", "java"));
+    }
+    for (template, name, lang) in langs {
+        for manifest_mode in [false, true] {
+            let h = Helper::new();
+            let file = if manifest_mode {
+                h.remove(".bitmap");
+                "bit.lock"
+            } else {
+                ".bitmap"
+            };
+            h.bit(&format!("create {template} {name}"));
+            let before = h.read(file);
+            h.bit(&format!("env update cocycles.envs/{lang}@0.9.0"));
+            assert!(h.read(file).contains(&format!("cocycles.envs/{lang}@0.9.0")), "{lang} manifest mode {manifest_mode}");
+            let out = h.bit(&format!("env update cocycles.envs/{lang}"));
+            assert!(out.contains("env has been updated"), "{lang} manifest mode {manifest_mode}: {out}");
+            assert_eq!(h.read(file), before, "{lang} manifest mode {manifest_mode}");
+
+            // `env set` to the env moves it back as well
+            h.bit(&format!("env update cocycles.envs/{lang}@0.9.0"));
+            let out = h.bit(&format!("env set my-scope/{name} cocycles.envs/{lang}"));
+            assert!(!out.contains("nothing to change"), "{lang} manifest mode {manifest_mode}: {out}");
+            assert_eq!(h.read(file), before, "env set: {lang} manifest mode {manifest_mode}");
+
+            // a bit.lock an older bitx wrote: the other version without the envs aspect
+            if manifest_mode {
+                h.bit(&format!("env update cocycles.envs/{lang}@0.9.0"));
+                let lock = h.read(file);
+                let at = lock.find('{').unwrap();
+                let mut v: serde_json::Value = serde_json::from_str(&lock[at..]).unwrap();
+                for (_, c) in v["components"].as_object_mut().unwrap() {
+                    if let Some(config) = c.get_mut("config").and_then(|c| c.as_object_mut()) {
+                        config.remove(ENVS);
+                    }
+                }
+                h.write(file, &format!("{}{}\n", &lock[..at], serde_json::to_string_pretty(&v).unwrap()));
+                let out = h.bit(&format!("env set my-scope/{name} cocycles.envs/{lang}"));
+                assert!(!out.contains("nothing to change"), "{lang}: {out}");
+                assert_eq!(h.read(file), before, "env set over an older bit.lock: {lang}");
+            }
+        }
+    }
+}
+
 /// Without an env, bitx's core envs are skipped as Bit's are: they move only when named.
 #[test]
 fn update_without_an_env_skips_the_bitx_core_envs() {

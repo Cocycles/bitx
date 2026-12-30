@@ -1105,6 +1105,20 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         }
         return Ok(SnapReport { snapped: soft, lane: lane_id, skipped, manifests, notes });
     }
+    // each language's lock brought up to the workspace's packages (a crate created since the last cargo command isn't
+    // in Cargo.lock): each version's graph is read from it below. After --soft, which records no versions: a soft tag
+    // never touches the lock. (A tag that fails after this keeps the added entries, as a `cargo build` would add them.)
+    let mut refreshed = std::collections::HashSet::new();
+    for c in order.iter().filter(|c| !c.pending_delete) {
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
+        let dir = ws.root.join(e.root_dir());
+        if let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) {
+            let lock_root = env.lock_root(&ws.root, &dir);
+            if refreshed.insert((env.toolchain(), lock_root.clone())) {
+                env.refresh_lock(&lock_root);
+            }
+        }
+    }
 
     // each snapped component's .bitmap entry before the snap (staged-config keeps it for reset)
     let entries_before: HashMap<ComponentId, Value> = bitmap.entries.iter().map(|e| (e.id(), e.value.clone())).collect();

@@ -1286,25 +1286,38 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let mut child = crate::diag::proc::spawn(cmd).with_context(|| format!("running {what}"))?;
     crate::children::register_tree(&child);
     let tracked = crate::diag::proc::track(cmd, child.id());
+    // (the echo is its own thread, fed through a channel: a bitx stderr nobody reads can stall it, never the readers -
+    // the child's pipes are always drained and what's kept is always all of it)
+    let (echo_tx, echo_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let echoer = (echo != Echo::Quiet).then(|| {
+        std::thread::spawn(move || {
+            let mut stderr = std::io::stderr();
+            for chunk in echo_rx {
+                let _ = stderr.write_all(&chunk);
+            }
+        })
+    });
     let read = |mut r: Box<dyn Read + Send>, show: bool| {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let into = buf.clone();
+        let echo = show.then(|| echo_tx.clone());
         let handle = std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             while let Ok(n) = r.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if show {
-                    let _ = std::io::stderr().write_all(&chunk[..n]);
-                }
                 into.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]);
+                if let Some(echo) = &echo {
+                    let _ = echo.send(chunk[..n].to_vec());
+                }
             }
         });
         (buf, handle)
     };
     let out = child.stdout.take().map(|o| read(Box::new(o), echo == Echo::All));
     let err = child.stderr.take().map(|e| read(Box::new(e), echo != Echo::Quiet));
+    drop(echo_tx);
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -1328,6 +1341,14 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let grace = Instant::now();
     while [&out, &err].iter().any(|r| r.as_ref().is_some_and(|(_, h)| !h.is_finished())) && grace.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    // (the echo catches up before bitx says more - for a moment: a stalled stderr waits for no one)
+    if let Some(echoer) = &echoer {
+        let readers_done = [&out, &err].iter().all(|r| r.as_ref().is_none_or(|(_, h)| h.is_finished()));
+        let grace = Instant::now();
+        while readers_done && !echoer.is_finished() && grace.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     type Reader = Option<(Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)>;
     let take = |r: &Reader| r.as_ref().map(|(b, _)| b.lock().unwrap_or_else(|p| p.into_inner()).clone()).unwrap_or_default();
@@ -3868,5 +3889,52 @@ include 'groovy',
         c.args(["-c", "echo nope >&2; exit 3"]);
         let (ok, out) = run_within(&mut c, "the build tool", Echo::Quiet, None).unwrap();
         assert!(!ok && out.contains("nope"), "{out}");
+    }
+
+    /// An echoed run whose echo can't be written (bitx's stderr a pipe nobody reads) still drains the build tool's
+    /// pipes: it returns at its exit with all of its output kept. (Its own process: this one's stderr stays usable.)
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_stderr_doesnt_stall_an_echoed_run() {
+        const CHILD: &str = "BITX_TEST_STALLED_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let started = std::time::Instant::now();
+            let mut c = Command::new("sh");
+            c.args(["-c", "head -c 400000 /dev/zero | tr '\\0' x; echo TAIL-MARK"]);
+            // (no panic here: its message would go to the stalled stderr)
+            match run_within(&mut c, "the build tool", Echo::All, Some(std::time::Duration::from_secs(10))) {
+                Ok((ok, out)) => println!("RESULT ok={ok} kept={} tail={} secs={}", out.len(), out.contains("TAIL-MARK"), started.elapsed().as_secs()),
+                Err(e) => println!("RESULT error: {}", e.to_string().lines().next().unwrap_or_default()),
+            }
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args(["--exact", "java::tests::a_stalled_stderr_doesnt_stall_an_echoed_run", "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // (stderr held open, never read)
+        let _stalled = child.stderr.take();
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+            let _ = tx.send(out);
+        });
+        let out = rx.recv_timeout(std::time::Duration::from_secs(60));
+        let _ = child.kill();
+        let _ = child.wait();
+        let out = out.expect("the run didn't return within 60s");
+        let line = out.lines().find_map(|l| l.find("RESULT ").map(|i| &l[i..])).unwrap_or_else(|| panic!("no result: {out}"));
+        assert!(line.contains("ok=true") && line.contains("tail=true"), "{line}");
+        let kept: usize = line.split("kept=").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap();
+        assert!(kept >= 400_000, "{line}");
+        let secs: u64 = line.split("secs=").nth(1).and_then(|n| n.trim().parse().ok()).unwrap();
+        assert!(secs < 10, "waited on the stalled echo: {line}");
     }
 }
