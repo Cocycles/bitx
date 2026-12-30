@@ -1741,10 +1741,19 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
             hidden_files.extend(ver.files().into_iter().map(|f| f.hash).filter(|f| !f.is_empty() && !repo.has(f)));
         }
     }
+    // (best effort: the lane's own components don't need them, and Bit's runtime fetches them if it loads one)
     if !hidden_files.is_empty() {
-        let got = fetch_hashes(&hidden_files.into_iter().collect::<Vec<_>>())?;
-        object_count += got.len();
-        write_all(&got)?;
+        let n = hidden_files.len();
+        match fetch_hashes(&hidden_files.into_iter().collect::<Vec<_>>()) {
+            Ok(got) => {
+                object_count += got.len();
+                write_all(&got)?;
+                if got.len() < n {
+                    eprintln!("bitx: warning: {} didn't return {} of the {n} files of lane {lane}'s updateDependents", lane.scope, n - got.len());
+                }
+            }
+            Err(e) => eprintln!("bitx: warning: fetching the files of lane {lane}'s updateDependents failed: {e:#}"),
+        }
     }
     let mut pending: Vec<String> = Vec::new();
     if full {
@@ -1912,7 +1921,20 @@ pub fn fetch_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId])
     // files with its Version
     let moved: Vec<(&ComponentId, String)> =
         ids.iter().filter_map(|id| remote_heads.get(&id.object_hash()).filter(|h| !crate::checkout::has_version_and_files(repo, h)).map(|h| (id, h.clone()))).collect();
-    let (moved_objs, failed, moved_err) = fetch_moved_heads(repo, remote, &moved);
+    let (moved_objs, mut failed, mut moved_err) = fetch_moved_heads(repo, remote, &moved);
+    // (a head whose Version is here and whose files its scope didn't return isn't a failed fetch: its history is
+    // local, and a command that doesn't read its files goes on - said, and Bit's runtime asks again if it loads it)
+    let bare: std::collections::HashSet<String> = moved.iter().filter(|(_, h)| repo.has(h)).map(|(id, _)| id.object_hash()).collect();
+    let (lacking_files, still_failed): (Vec<ComponentId>, Vec<ComponentId>) = failed.into_iter().partition(|id| bare.contains(&id.object_hash()));
+    failed = still_failed;
+    if !lacking_files.is_empty() {
+        let why = moved_err.as_ref().map(|e| format!("{e:#}")).unwrap_or_default();
+        eprintln!("bitx: warning: the files of the main head of {} didn't come ({why})", lacking_files.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+        crate::progress::log(&format!("main heads: files of {} heads not returned: {why}", lacking_files.len()));
+        if failed.is_empty() {
+            moved_err = None;
+        }
+    }
     if let Some(e) = moved_err {
         first_err.get_or_insert(e);
     }
@@ -2462,8 +2484,18 @@ pub fn fetch_objects_into(repo: &Repository, remote: &Remote, scope: &str, lane:
     if let Some(l) = lane {
         opts["laneId"] = l.into();
     }
-    let got: Vec<Vec<RawFetched>> =
-        pool.install(|| batches.par_iter().map(|ids| remote.fetch(scope, ids, opts.clone())).collect::<Result<_>>())?;
+    // (the batches that came are written even when another failed: its error is returned after)
+    let results: Vec<Result<Vec<RawFetched>>> = pool.install(|| batches.par_iter().map(|ids| remote.fetch(scope, ids, opts.clone())).collect());
+    let mut first_err = None;
+    let mut got: Vec<Vec<RawFetched>> = Vec::new();
+    for r in results {
+        match r {
+            Ok(objs) => got.push(objs),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
     let mut n = 0;
     for f in got.iter().flatten() {
         // (a Component written only when absent, checked under the lock: a merge on another thread isn't overwritten)
@@ -2477,7 +2509,10 @@ pub fn fetch_objects_into(repo: &Repository, remote: &Remote, scope: &str, lane:
         }
         n += 1;
     }
-    Ok(n)
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(n),
+    }
 }
 
 /// `import <ids> --dependents [--dependents-via <id>]` (legacy): the components on the dependency paths from the

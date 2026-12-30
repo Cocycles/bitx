@@ -148,7 +148,9 @@ function fetchMissingSources(bitDir) {
   const proto = ModelComponent && ModelComponent.prototype;
   if (!proto || typeof proto.toConsumerComponent !== 'function' || proto.__bitxFetchesMissingSources) return;
   proto.__bitxFetchesMissingSources = true;
-  const tried = new Set();
+  // component version → the promise of whether its missing files came: one fetch per version, however many loads of
+  // it fail at once (the aspect loader loads in parallel)
+  const fetches = new Map();
   const missingSources = (err) => /The Source object is missing from the local scope/.test(String((err && err.message) || ''));
   // the legacy scope's importer whose repository is `repo` (each legacy Scope makes one, ScopeComponentsImporter
   // .getInstance, which keeps it per scope name)
@@ -156,24 +158,51 @@ function fetchMissingSources(bitDir) {
     const all = Object.values((ScopeComponentsImporter && ScopeComponentsImporter.instancePerScope) || {}).filter((i) => i && typeof i.importManyObjects === 'function');
     return all.find((i) => i.repo === repo || (i.scope && i.scope.objects === repo)) || (all.length === 1 ? all[0] : undefined);
   };
-  // whether the files of `model`'s `versionStr` missing locally came: fetched from the component's scope
-  const fetchSources = async (model, versionStr, repo) => {
-    const key = `${model.id()}@${versionStr}`;
-    if (tried.has(key) || !repo) return false;
-    tried.add(key);
+  // the workspace's lane (its scope and id), when it's on one: where a lane snap's files are when its component's
+  // scope doesn't have them
+  const laneOf = (importer) => {
+    try {
+      const lane = importer.scope && typeof importer.scope.getCurrentLaneId === 'function' ? importer.scope.getCurrentLaneId() : undefined;
+      return lane && lane.scope && !(typeof lane.isDefault === 'function' && lane.isDefault()) ? lane : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const missingOf = async (model, versionStr, repo) => {
+    const version = await model.toComponentVersion(versionStr).getVersion(repo);
+    const missing = [];
+    for (const f of (version && version.files) || []) {
+      if (f && f.file && !(await repo.has(f.file))) missing.push(f.file.toString());
+    }
+    return missing;
+  };
+  // whether the files of `model`'s `versionStr` missing locally came: fetched from the component's scope, then the
+  // lane's
+  const fetchSources = async (model, versionStr, repo, key) => {
     try {
       const importer = importerOf(repo);
       if (!importer) return false;
-      const version = await model.toComponentVersion(versionStr).getVersion(repo);
-      const missing = [];
-      for (const f of (version && version.files) || []) {
-        if (f && f.file && !(await repo.has(f.file))) missing.push(f.file.toString());
-      }
+      let missing = await missingOf(model, versionStr, repo);
       const remote = model.scope;
       if (!missing.length || !remote) return false;
       process.stderr.write(`bitx: ${key}: ${missing.length} of its files missing from the local scope, fetching them from ${remote}\n`);
-      await importer.importManyObjects({ [remote]: missing }, `${key}'s files, missing from the local scope`);
-      return true;
+      try {
+        await importer.importManyObjects({ [remote]: missing }, `${key}'s files, missing from the local scope`);
+      } catch (e) {
+        process.stderr.write(`bitx: ${remote} didn't return ${key}'s files: ${(e && e.message) || e}\n`);
+      }
+      missing = await missingOf(model, versionStr, repo);
+      const lane = missing.length ? laneOf(importer) : undefined;
+      if (lane && lane.scope !== remote) {
+        process.stderr.write(`bitx: ${key}: fetching its ${missing.length} missing files from lane ${lane.toString()}\n`);
+        try {
+          await importer.importManyObjects({ [lane.scope]: missing }, `${key}'s files, missing from the local scope`);
+        } catch (e) {
+          process.stderr.write(`bitx: ${lane.scope} didn't return ${key}'s files: ${(e && e.message) || e}\n`);
+        }
+        missing = await missingOf(model, versionStr, repo);
+      }
+      return !missing.length;
     } catch (e) {
       process.stderr.write(`bitx: fetching ${key}'s missing files failed: ${(e && e.message) || e}\n`);
       return false;
@@ -184,7 +213,10 @@ function fetchMissingSources(bitDir) {
     try {
       return await original.apply(this, arguments);
     } catch (err) {
-      if (!missingSources(err) || !(await fetchSources(this, versionStr, repository))) throw err;
+      if (!missingSources(err) || !repository) throw err;
+      const key = `${this.id()}@${versionStr}`;
+      if (!fetches.has(key)) fetches.set(key, fetchSources(this, versionStr, repository, key));
+      if (!(await fetches.get(key))) throw err;
       return original.apply(this, arguments);
     }
   };

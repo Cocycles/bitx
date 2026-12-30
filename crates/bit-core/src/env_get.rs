@@ -50,6 +50,11 @@ pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: boo
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("asking the env's services failed:\n{}", err.trim());
     }
+    // (what bitx's own code in the runtime said - a missing file it fetched as Bit loaded a component - passed on)
+    for line in String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.starts_with("bitx: ")) {
+        eprintln!("{line}");
+        crate::progress::log(&format!("env get: {line}"));
+    }
     let v: Value = serde_json::from_slice(&out.stdout).context("reading the env's services")?;
     let services = v["services"]
         .as_array()

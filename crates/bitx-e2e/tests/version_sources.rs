@@ -223,8 +223,17 @@ exports.loadBit = async (ws) => {
     );
 }
 
+/// Whether a case that needs `what` runs: skipped where it's missing, except in CI (`CI` set), where its absence fails
+/// the case instead of passing it unrun.
+fn available(what: &str, here: bool) -> bool {
+    if !here {
+        assert!(std::env::var("CI").map_or(true, |v| v.is_empty() || v == "0" || v == "false"), "CI is set but {what} isn't here: the case would pass without running");
+    }
+    here
+}
+
 fn has_node() -> bool {
-    Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+    available("Node.js", Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()))
 }
 
 /// node-env exported at 0.0.1; a second workspace with an app on it (`env set` at that version), whose local scope
@@ -333,7 +342,7 @@ fn bits_runtime_fetches_an_envs_missing_files_itself_in_the_real_runtime() {
 /// Whether bitx's Bit runtime is installed on this machine (the harness links it into each case's HOME).
 fn real_runtime_installed() -> bool {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from).unwrap_or_default();
-    std::fs::read_dir(home.join(".bitx/runtime")).into_iter().flatten().flatten().any(|e| e.path().join("node_modules/@teambit/bit/dist/load-bit.js").exists())
+    available("bitx's Bit runtime (~/.bitx/runtime)", std::fs::read_dir(home.join(".bitx/runtime")).into_iter().flatten().flatten().any(|e| e.path().join("node_modules/@teambit/bit/dist/load-bit.js").exists()))
 }
 
 /// An env the workspace configures nowhere, only recorded by a workspace component's version (an app imported with
@@ -371,4 +380,59 @@ fn run_fetches_the_missing_files_of_the_env_a_components_version_records() {
     let seen: Value = serde_json::from_str(&w.read("loaded.json")).expect("the stand-in runtime didn't run");
     assert_eq!(seen["error"], Value::Null, "{seen}");
     assert_eq!(seen["asked"], json!([]), "{seen}");
+}
+
+fn remote_object(h: &Helper, hash: &str) -> std::path::PathBuf {
+    h.root.join(R).join("objects").join(&hash[..2]).join(&hash[2..])
+}
+
+/// The env's scope lost its files too: bitx says which version it couldn't complete and the command goes on (Bit's
+/// runtime reports the load). The next run doesn't ask the scope again (a day's backoff) nor say it again.
+#[test]
+fn heal_with_files_gone_from_the_remote_warns() {
+    if !has_node() {
+        return;
+    }
+    let (h, w, files) = app_on_an_env_without_its_files();
+    for f in &files {
+        let _ = std::fs::remove_file(remote_object(&h, f));
+    }
+    stand_in_runtime(&w, &format!("{R}/node-env"), "0.0.1", &files);
+    let r = w.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
+    assert!(!r.out.contains("panicked"), "{}", r.out);
+    assert!(r.out.contains("didn't return them"), "{}", r.out);
+    let again = w.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
+    assert!(!again.out.contains("panicked"), "{}", again.out);
+    assert!(!again.out.contains("fetching them from"), "asked the scope again: {}", again.out);
+}
+
+/// The real runtime's fallback is what fetched the files (its own line, which `env get` passes on), not anything else
+/// `env get` does.
+#[test]
+fn real_runtime_fallback_is_what_fetched() {
+    if !has_node() || !real_runtime_installed() {
+        return;
+    }
+    let (_h, w, files) = app_on_an_env_without_its_files();
+    let r = w.run_with("env get my-app", &[("BITX_BIT_CLOUD", "off"), ("BITX_VERSION_SOURCES", "off")]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains(&format!("{R}/node-env@0.0.1: {} of its files missing from the local scope, fetching them from {R}", files.len())), "{}", r.out);
+}
+
+/// A main head whose Version is here without its files, which its scope lost too: a fetch of the heads says so but
+/// doesn't fail `show --remote` (which doesn't need the files), and the component stays at that head.
+#[test]
+fn head_without_files_remote_lost_files() {
+    let (h, w) = env_moved_on_the_remote();
+    w.bit(&format!("import {R}/node-env@0.0.2 --objects"));
+    let (hash, files) = version_files(&w, &format!("{R}/node-env"), "0.0.2");
+    for f in &files {
+        std::fs::remove_file(object_path(&w, f)).unwrap();
+        let _ = std::fs::remove_file(remote_object(&h, f));
+    }
+    let r = w.run_with(&format!("show {R}/node-env --remote"), &[]);
+    assert!(r.ok, "{}", r.out);
+    assert!(w.run_with("status", &[]).ok);
+    let model = w.json(&format!("cat-component {R}/node-env"));
+    assert_eq!(model["head"], Value::String(hash), "{model}");
 }
