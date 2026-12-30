@@ -629,32 +629,47 @@ pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOption
 
 /// `bitx scope rename <current> <new>` (legacy ScopeRenameCmd): the components renamed, then (like legacy's
 /// renameScope) the workspace's dependencies installed unless `skip_install`, the new packages linked and compiled.
+///
+/// Through the remote-scopes capability (docs/harmony-2.md). The rename alone holds the workspace's write lock: the
+/// install after it is `bitx install` itself, which takes the lock on its own (not re-entrant).
 pub fn scope_rename(old: &str, new: &str, opts: &bit_core::rename::RenameOptions, skip_install: bool) -> Result<()> {
-    let ws = workspace()?;
-    let reports = bit_core::rename::rename_scope(&ws, old, new, opts)?;
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let reports = {
+        let _lock = app.lock_writes("scope.rename", &progress)?;
+        let input = bitx_capabilities::cloud::ScopeRenameInput { from: old.to_string(), to: new.to_string(), refactor: opts.refactor, preserve: opts.preserve, deprecate: opts.deprecate };
+        app.get::<bitx_capabilities::cloud::RemoteScopes>()?.rename(input, &progress)?
+    };
     if !skip_install && !reports.is_empty() {
         if let Err(e) = crate::remote_cmds::install(false, false, false, false, false, true) {
             eprintln!("failed installing dependencies. error: {e:#}. run \"{BIT} install\" to retry.");
         }
     }
-    link_and_compile_renamed(&ws, &reports);
+    link_and_compile_renamed(ws, &reports);
     print_scope_renamed(&format!("replaced \"{old}\" scope with \"{new}\""), &reports, opts.deprecate);
     Ok(())
 }
 
-/// `bitx scope rename-owner <current> <new>` (legacy ScopeRenameOwnerCmd)
+/// `bitx scope rename-owner <current> <new>` (legacy ScopeRenameOwnerCmd), through the remote-scopes capability
+/// under the workspace's write lock (nothing it runs takes the lock again).
 pub fn scope_rename_owner(old: &str, new: &str, refactor: bool) -> Result<()> {
-    let ws = workspace()?;
-    let reports = bit_core::rename::rename_owner(&ws, old, new, refactor)?;
-    link_and_compile_renamed(&ws, &reports);
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let _lock = app.lock_writes("scope.rename-owner", &progress)?;
+    let input = bitx_capabilities::cloud::OwnerRenameInput { from: old.to_string(), to: new.to_string(), refactor };
+    let reports = app.get::<bitx_capabilities::cloud::RemoteScopes>()?.rename_owner(input, &progress)?;
+    link_and_compile_renamed(ws_cap.core(), &reports);
     print_scope_renamed(&format!("replaced \"{old}\" owner with \"{new}\""), &reports, false);
     Ok(())
 }
 
 /// The renamed components' packages linked to node_modules and compiled; a failed compile is reported, the rename
 /// stands (legacy's compileGracefully).
-fn link_and_compile_renamed(ws: &bit_core::workspace::Workspace, reports: &[bit_core::rename::RenameReport]) {
-    let targets: Vec<String> = reports.iter().map(|r| r.target.to_string()).collect();
+fn link_and_compile_renamed(ws: &bit_core::workspace::Workspace, reports: &[bitx_capabilities::cloud::Renamed]) {
+    let targets: Vec<String> = reports.iter().map(|r| r.target.clone()).collect();
     if targets.is_empty() {
         return;
     }
@@ -667,7 +682,7 @@ fn link_and_compile_renamed(ws: &bit_core::workspace::Workspace, reports: &[bit_
 }
 
 /// legacy's renameScopeOutput: the summary, the affected components and the refactored ones
-fn print_scope_renamed(summary: &str, reports: &[bit_core::rename::RenameReport], deprecate: bool) {
+fn print_scope_renamed(summary: &str, reports: &[bitx_capabilities::cloud::Renamed], deprecate: bool) {
     let st = Style::detect();
     println!("{} {}", st.green("✔"), st.green(summary));
     if !reports.is_empty() {
@@ -677,7 +692,7 @@ fn print_scope_renamed(summary: &str, reports: &[bit_core::rename::RenameReport]
             println!("   {} {} {note}-> {}", st.dim("›"), r.source, r.target);
         }
     }
-    let mut refactored: Vec<String> = reports.iter().flat_map(|r| r.refactored.iter().map(|i| i.to_string())).collect();
+    let mut refactored: Vec<String> = reports.iter().flat_map(|r| r.refactored.iter().cloned()).collect();
     refactored.sort();
     refactored.dedup();
     if !refactored.is_empty() {
@@ -690,15 +705,25 @@ fn print_scope_renamed(summary: &str, reports: &[bit_core::rename::RenameReport]
 
 /// `bitx scope fork <original-scope> [new-scope] [pattern]` (legacy ScopeForkCmd): the forks linked, their
 /// dependencies installed unless `skip_install`.
+///
+/// Through the remote-scopes capability (docs/harmony-2.md). The fork and the link hold the workspace's write lock;
+/// the install after them is `bitx install` itself, which takes the lock on its own (not re-entrant).
 pub fn scope_fork(original: &str, new_scope: Option<&str>, pattern: Option<&str>, skip_install: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
-    let reports = bit_core::fork::fork_scope(&ws, &bit_core::remote::Remote::new(), original, new_scope, pattern)?;
-    let targets: Vec<String> = reports.iter().map(|r| r.target.to_string()).collect();
-    if let Err(e) = bit_core::install::link(&ws, &targets, None) {
-        eprintln!("linking the new components: {e:#}");
-    }
-    let into = new_scope.map(String::from).or_else(|| reports.first().map(|r| r.target.scope.clone())).unwrap_or_default();
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let reports = {
+        let _lock = app.lock_writes("scope.fork", &progress)?;
+        let input = bitx_capabilities::cloud::ScopeForkInput { original: original.to_string(), new_scope: new_scope.map(String::from), pattern: pattern.map(String::from) };
+        let reports = app.get::<bitx_capabilities::cloud::RemoteScopes>()?.fork(input, &progress)?;
+        let targets: Vec<String> = reports.iter().map(|r| r.target.clone()).collect();
+        if let Err(e) = bit_core::install::link(ws_cap.core(), &targets, None) {
+            eprintln!("linking the new components: {e:#}");
+        }
+        reports
+    };
+    let into = new_scope.map(String::from).or_else(|| reports.first().map(|r| r.target_scope.clone())).unwrap_or_default();
     println!("{} {}", st.green("✔"), st.green(&format!("forked {} into {}", st.bold(original), st.bold(&into))));
     for r in &reports {
         println!("   {} {}", st.dim("›"), r.target);

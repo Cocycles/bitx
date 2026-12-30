@@ -2968,18 +2968,22 @@ impl Cli {
                 })
             }
             Cmd::Scope(ScopeCmd::Set { scope_name, pattern }) => {
-                let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
+                // through the remote-scopes capability (docs/harmony-2.md), under the workspace's write lock
+                let app = crate::cap_cmd::app()?;
+                let progress = harmony::Progress::silent();
+                let _lock = app.lock_writes("scope.set", &progress)?;
                 let st = crate::pretty::Style::detect();
-                match pattern {
-                    Some(p) => {
-                        let ids = bit_core::scope_set::set_components_scope(&ws, &scope_name, &p)?;
+                let input = bitx_capabilities::cloud::ScopeSetInput { scope: scope_name.clone(), pattern };
+                let set = app.get::<bitx_capabilities::cloud::RemoteScopes>()?.set(input, &progress)?;
+                match (set.components, set.previous_default_scope) {
+                    (Some(ids), _) => {
                         println!(" {} set {} as the default-scope for the following component(s)", st.green("✓"), st.bold(&scope_name));
                         for id in &ids {
                             println!("   {id}");
                         }
                     }
-                    None => {
-                        let old = bit_core::scope_set::set_default_scope(&ws, &scope_name)?;
+                    (None, old) => {
+                        let old = old.unwrap_or_default();
                         println!(" {} set the workspace's default-scope to {}. (previous scope was \"{old}\")", st.green("✓"), st.bold(&scope_name));
                     }
                 }
