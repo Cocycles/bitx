@@ -164,10 +164,14 @@ fn report(changed: &[ComponentId], unchanged: &[ComponentId], verb: &str, unchan
 
 pub fn remove(patterns: &[String], force: bool, track: bool, keep_files: bool, silent: bool) -> Result<()> {
     use std::io::IsTerminal;
-    let ws = workspace()?;
+    // through the units capability (docs/harmony-2.md): the same bit-core plan and removal; the write lock is taken
+    // after the question below (a prompt waiting for a person doesn't hold other writers)
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let units = app.get::<bitx_capabilities::units::Units>()?;
     let st = Style::detect();
-    let opts = bit_core::remove::RemoveOptions { patterns: patterns.to_vec(), force, track, keep_files };
-    let plan = bit_core::remove::plan(&ws, &opts)?;
+    let mut input = bitx_capabilities::units::RemoveUnitsInput { patterns: patterns.to_vec(), force, track, keep_files, plan: None };
+    let plan = units.remove_plan(&input)?;
     for id in &plan.modified {
         println!(" {} {} {}", st.yellow("!"), id, st.dim("is modified: kept (snap or reset it first, or --force)"));
     }
@@ -199,7 +203,9 @@ pub fn remove(patterns: &[String], force: bool, track: bool, keep_files: bool, s
             return Ok(());
         }
     }
-    let r = bit_core::remove::apply(&ws, &plan, &opts)?;
+    let _lock = app.lock_writes("units.remove", &progress)?;
+    input.plan = Some(plan);
+    let r = units.remove(input, &progress)?;
     let what = if r.removed.len() == 1 { r.removed[0].to_string() } else { format!("{} components", r.removed.len()) };
     let mut notes = Vec::new();
     if r.files_deleted > 0 {
@@ -506,8 +512,14 @@ pub fn delete(patterns: &[String], update_main: bool, lane: bool, range: Option<
             return Ok(());
         }
     }
-    let opts = bit_core::remove::DeleteOptions { patterns: patterns.to_vec(), update_main, lane, range, snaps };
-    let r = bit_core::remove::delete(&ws, &opts)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core deletion, under the workspace's write lock
+    // - taken after the question above (a prompt waiting for a person doesn't hold other writers)
+    drop(ws);
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("units.delete", &progress)?;
+    let input = bitx_capabilities::units::DeleteInput { patterns: patterns.to_vec(), update_main, lane, range, snaps };
+    let r = app.get::<bitx_capabilities::units::Units>()?.delete(input, &progress)?.report;
     let mut notes = Vec::new();
     if r.files_deleted > 0 {
         notes.push(format!("{} files deleted", r.files_deleted));
@@ -625,7 +637,13 @@ fn recover_install(st: &Style) {
 pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOptions) -> Result<()> {
     let st = Style::detect();
     let deprecate = opts.deprecate;
-    let r = bit_core::rename::rename(&workspace()?, source, new_name, &opts)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core rename, under the workspace's write lock
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("units.rename", &progress)?;
+    let bit_core::rename::RenameOptions { scope, refactor, preserve, deprecate: _, path } = opts;
+    let input = bitx_capabilities::units::RenameInput { source: source.to_string(), new_name: new_name.to_string(), scope, refactor, preserve, deprecate, path };
+    let r = app.get::<bitx_capabilities::units::Units>()?.rename(input, &progress)?.report;
     println!(" {} {} {} {}", st.green("✓"), st.bold(&r.source.to_string()), st.dim("→"), st.bold(&r.target.to_string()));
     let label = |l: &str| st.dim(&format!("{l:<11}"));
     if r.exported {
@@ -801,8 +819,25 @@ pub fn debug_rebuild(pattern: Option<&str>, details: bool, json_out: bool) -> Re
 
 pub fn fork(source: &str, target: Option<&str>, opts: bit_core::fork::ForkOptions, skip_install: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
-    let reports = bit_core::fork::fork_many(&ws, &bit_core::remote::Remote::new(), source, target, &opts)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core fork, under the workspace's write lock
+    // (only the dispatch calls this: the install below runs under it)
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("units.fork", &progress)?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let input = bitx_capabilities::units::ForkInput {
+        source: source.to_string(),
+        target_name: target.map(String::from),
+        scope: opts.scope.clone(),
+        path: opts.path.clone(),
+        refactor: opts.refactor,
+        preserve: opts.preserve,
+        no_link: opts.no_link,
+        env: opts.env.clone(),
+        skip_config: opts.skip_config,
+    };
+    let reports = app.get::<bitx_capabilities::units::Units>()?.fork(input, &progress)?.reports;
     let any_remote = reports.iter().any(|r| r.remote);
     // like legacy: the new components' packages in node_modules (installing their dependencies is separate)
     let targets: Vec<String> = reports.iter().map(|r| r.target.to_string()).collect();
@@ -836,7 +871,13 @@ fn fork_report(st: &Style, r: &bit_core::fork::ForkReport, opts: &bit_core::fork
 #[allow(clippy::too_many_arguments)]
 pub fn merge(pattern: Option<&str>, strategy: Option<&str>, manual: bool, abort: bool, resolve: bool, no_snap: bool, message: Option<&str>) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
+    // through the units capability (docs/harmony-2.md), under the workspace's write lock (only the dispatch calls
+    // this: the lock is taken once, and --resolve's install runs under it)
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("units.merge", &progress)?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let remote = bit_core::remote::Remote::new();
     if abort && resolve {
         anyhow::bail!("unable to use \"abort\" and \"resolve\" flags together");
@@ -868,8 +909,8 @@ pub fn merge(pattern: Option<&str>, strategy: Option<&str>, manual: bool, abort:
         (None, true) => Some(bit_core::merge::Strategy::Manual),
         _ => None,
     };
-    let opts = bit_core::merge::MergeOptions { pattern: pattern.map(String::from), strategy, no_snap, message: message.map(String::from) };
-    let r = bit_core::merge::merge(&ws, &remote, &opts)?;
+    let input = bitx_capabilities::units::MergeInput { pattern: pattern.map(String::from), strategy: strategy.map(bitx_capabilities::units::MergeStrategy::of), no_snap, message: message.map(String::from) };
+    let r = app.get::<bitx_capabilities::units::Units>()?.merge(input, &progress)?.report;
     if r.components.is_empty() {
         println!(" {} {}", st.green("✓"), st.bold("nothing to merge: no component's history diverged from the remote"));
         return Ok(());

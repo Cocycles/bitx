@@ -19,9 +19,17 @@ pub struct Flags {
 }
 
 pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core export, under the workspace's write lock
+    // (`--check` writes nothing: no lock). Only the dispatch calls this: the lock is taken once - and --eject's
+    // eject below runs under it (pkg_view::eject takes none itself)
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = if opts.check { None } else { Some(app.lock_writes("units.export", &progress)?) };
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let units = app.get::<bitx_capabilities::units::Units>()?;
     if opts.check {
-        return check(&ws, opts);
+        return check(&units, opts);
     }
     let st = Style::detect();
     let started = Instant::now();
@@ -29,11 +37,11 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
     // in CI: the export's output in a group (not with --json: stdout is the document)
     let _group = (!f.json).then(|| bit_core::ci_format::Group::open(bit_core::cmds!("{BIT} export")));
     let prog = (!f.json).then(|| crate::progress_view::Progress::start("export"));
-    let r = bit_core::export::export_with(&ws, &remote, opts);
+    let r = units.export(input(opts), &progress);
     if let Some(p) = prog {
         p.finish();
     }
-    let r = r?;
+    let r = r?.report;
     // like legacy: the exported components' packages in node_modules written again (their scope and version now)
     if !opts.dry_run && !r.nothing_to_export {
         let ids: Vec<String> = r.by_scope.values().flatten().map(|c| c.id.to_string()).collect();
@@ -81,8 +89,8 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
 
 /// `export --check`: the Versions the export would send, validated as bit.cloud validates a Version it stores - no
 /// remote contacted, nothing written. `RESULT: ok, N versions checked`, else each failure and an error.
-fn check(ws: &Workspace, opts: &ExportOptions) -> Result<()> {
-    let r = bit_core::export::export_with(ws, &Remote::new(), opts)?;
+fn check(units: &bitx_capabilities::units::Units, opts: &ExportOptions) -> Result<()> {
+    let r = units.export(input(opts), &harmony::Progress::silent())?.report;
     let check = r.version_check.unwrap_or_default();
     if check.invalid.is_empty() {
         println!("RESULT: ok, {} {} checked", check.checked, if check.checked == 1 { "version" } else { "versions" });
@@ -90,6 +98,22 @@ fn check(ws: &Workspace, opts: &ExportOptions) -> Result<()> {
     }
     println!("{}", check.message("the export would be refused"));
     anyhow::bail!("RESULT: failed, {} of {} versions invalid", check.invalid.len(), check.checked)
+}
+
+/// The units capability's input for a terminal's export options (the dispatch sets only these).
+fn input(opts: &ExportOptions) -> bitx_capabilities::units::ExportInput {
+    bitx_capabilities::units::ExportInput {
+        patterns: opts.patterns.clone(),
+        dry_run: opts.dry_run,
+        all_versions: opts.all_versions,
+        head_only: opts.head_only,
+        fork_lane_new_scope: opts.fork_lane_new_scope,
+        origin_directly: opts.origin_directly,
+        resume: opts.resume.clone(),
+        create_scopes: opts.create_scopes,
+        check: opts.check,
+        ask_create_scope: opts.ask_create_scope,
+    }
 }
 
 fn print_json(r: &ExportReport, ripple_urls: &[String], ejected: Option<serde_json::Value>) -> Result<()> {

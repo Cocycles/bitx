@@ -11,6 +11,14 @@ pub fn app() -> Result<harmony::App> {
     Ok(bitx_capabilities::app(std::env::current_dir()?)?)
 }
 
+/// The workspace's write lock (docs/harmony-2.md, D1) for a writing command, held until the value drops. Outside a
+/// workspace there's nothing to lock and nothing fails. Take it once, where the command is dispatched (or in a
+/// function only the dispatch calls): never in a function another command also calls in-process - the lock isn't
+/// reentrant, so a nested take would wait for itself.
+pub fn lock_writes(method: &str) -> Result<harmony::WriteLock> {
+    Ok(app()?.lock_writes(method, &harmony::Progress::silent())?)
+}
+
 pub fn run(method: Option<&str>, input: Option<&str>) -> Result<()> {
     let app = app()?;
     let result = match method {
