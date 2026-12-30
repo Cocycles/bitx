@@ -720,15 +720,35 @@ fn date_ms(e: &Value) -> i64 {
 
 static CONTRACTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, ApiDiff)>>> = std::sync::OnceLock::new();
 
+/// one computation per unit at a time: Review asks for a unit's contract and, with it, impact asks for the same
+/// comparison - before, each request missed the cache together and ran its own TypeScript check of the same files
+/// (three at once, 8 GB heaps, ~10s each, on a 120-component workspace)
+static COMPUTING: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+
 fn api_diff(ui: &Ui, snap: &Snapshot, c: &Comp) -> ApiDiff {
     let base = review_base(ui, snap, c);
     let sig = format!("{}|{}", base.as_ref().map(|b| b.0.as_str()).unwrap_or(""), c.hashes.values().cloned().collect::<Vec<_>>().join(","));
     let cache = CONTRACTS.get_or_init(Default::default);
-    if let Some((s, v)) = cache.lock().unwrap().get(&c.key()) {
-        if *s == sig {
-            return v.clone();
-        }
+    let cached = || cache.lock().unwrap().get(&c.key()).filter(|(s, _)| *s == sig).map(|(_, v)| v.clone());
+    once_per_key(COMPUTING.get_or_init(Default::default), &c.key(), cached, || compute_api_diff(ui, &base, c, &sig))
+}
+
+/// `compute` for `key` unless `cached` has it - and one at a time per key: a caller that waited for another's turn
+/// takes the answer it cached
+fn once_per_key<T>(turns: &std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>, key: &str, cached: impl Fn() -> Option<T>, compute: impl FnOnce() -> T) -> T {
+    if let Some(v) = cached() {
+        return v;
     }
+    let turn = turns.lock().unwrap().entry(key.to_string()).or_default().clone();
+    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = cached() {
+        return v;
+    }
+    compute()
+}
+
+fn compute_api_diff(ui: &Ui, base: &Option<(String, crate::models::Version)>, c: &Comp, sig: &str) -> ApiDiff {
+    let cache = CONTRACTS.get_or_init(Default::default);
     let v: ApiDiff = match &c.root_dir {
         None => (None, 0, Vec::new()),
         Some(dir) => {
@@ -740,7 +760,7 @@ fn api_diff(ui: &Ui, snap: &Snapshot, c: &Comp) -> ApiDiff {
             }
         }
     };
-    cache.lock().unwrap().insert(c.key(), (sig, v.clone()));
+    cache.lock().unwrap().insert(c.key(), (sig.to_string(), v.clone()));
     v
 }
 
@@ -997,6 +1017,31 @@ pub fn events(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn requests_for_one_unit_compute_its_contract_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let turns = std::sync::Mutex::new(HashMap::new());
+        let cache: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+        let runs = AtomicUsize::new(0);
+        let answers: Vec<u32> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..3)
+                .map(|_| {
+                    s.spawn(|| {
+                        once_per_key(&turns, "my.scope/button", || *cache.lock().unwrap(), || {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            *cache.lock().unwrap() = Some(7);
+                            7
+                        })
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(answers, vec![7, 7, 7]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "three requests at once ran the check {} times", runs.load(Ordering::SeqCst));
+    }
+
     fn req(headers: &[(&str, &str)]) -> Request {
         Request { method: "POST".into(), path: "/api/next/readme".into(), query: String::new(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: Vec::new() }
     }
