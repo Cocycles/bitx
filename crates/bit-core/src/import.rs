@@ -563,7 +563,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 0
             } else {
                 // (every path checked now, as the write did: nothing of a version naming a file outside is written)
-                let files = files_that_land(ws, &ver, &root_dir);
+                let files = files_that_land(ws, &repo, &ver, &root_dir);
                 check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
                 let n = files.len();
                 let before = bitmap_now.entries.iter().find(|e| e.id() == id).cloned();
@@ -1269,13 +1269,14 @@ pub(crate) fn is_workspace_root_version(v: &Version) -> bool {
 /// The files of `ver` a write to `root_dir` lands: never the versioned `.bitmap` (the live map isn't written from
 /// a copy, and one in a sub-directory makes a broken nested workspace); at the workspace root, none a nested
 /// component owns.
-fn files_that_land(ws: &Workspace, ver: &Version, root_dir: &str) -> Vec<crate::models::VersionFile> {
+fn files_that_land(ws: &Workspace, repo: &Repository, ver: &Version, root_dir: &str) -> Vec<crate::models::VersionFile> {
     let nested: Vec<String> = if root_dir == crate::workspace::files::WORKSPACE_ROOT_DIR {
         ws.bitmap().map(|b| b.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| d != crate::workspace::files::WORKSPACE_ROOT_DIR && !d.is_empty()).collect()).unwrap_or_default()
     } else {
         Vec::new()
     };
-    ver.files().into_iter().filter(|f| f.relative_path != ".bitmap" && !nested.iter().any(|d| f.relative_path.starts_with(&format!("{d}/")))).collect()
+    // (never its build members' files: theirs, a version an older bitx tagged recorded them too)
+    crate::workspace::files::without_members_files(repo, ver.files()).into_iter().filter(|f| f.relative_path != ".bitmap" && !nested.iter().any(|d| f.relative_path.starts_with(&format!("{d}/")))).collect()
 }
 
 /// Legacy's guards for a write at the workspace root: only a workspace-root component goes there, and stays there;
@@ -1294,7 +1295,7 @@ fn check_workspace_root_write(ws: &Workspace, repo: &Repository, id: &ComponentI
             ComponentId::new(&id.scope, &id.name)
         );
     }
-    let landing = files_that_land(ws, ver, root);
+    let landing = files_that_land(ws, repo, ver, root);
     let mut in_the_way: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for f in &landing {
         let segs: Vec<&str> = f.relative_path.split('/').collect();
@@ -1333,7 +1334,7 @@ fn check_workspace_root_write(ws: &Workspace, repo: &Repository, id: &ComponentI
 }
 
 pub(crate) fn write_files(ws: &Workspace, repo: &Repository, ver: &Version, root_dir: &str) -> Result<usize> {
-    let files = files_that_land(ws, ver, root_dir);
+    let files = files_that_land(ws, repo, ver, root_dir);
     // (a Version is a scope's data: none of its files is written outside the component's folder - every path is
     // checked before any is written)
     check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
@@ -1516,11 +1517,11 @@ pub fn import_lane(ws: &Workspace, remote: &Remote, lane_id: &str, full: bool) -
         .unwrap_or_else(|| "{scope}/{name}".into());
 
     let t0 = std::time::Instant::now();
-    let FetchedLane { hash: lane_hash, components: comps, objects: object_count, pending, .. } = fetch_lane(&repo, remote, &lane, full, true)?;
+    let FetchedLane { hash: lane_hash, components: lane_comps, objects: object_count, pending, .. } = fetch_lane(&repo, remote, &lane, full, true)?;
     let fetch_ms = t0.elapsed().as_millis();
     let t1 = std::time::Instant::now();
-    // components deleted on the lane stay out of the workspace (legacy)
-    let comps: Vec<(ComponentId, String)> = comps.into_iter().filter(|(_, h)| !head_is_deleted(&repo, h)).collect();
+    // components deleted on the lane stay out of the workspace (legacy); the scope indexes them all (below)
+    let comps: Vec<(ComponentId, String)> = lane_comps.iter().filter(|(_, h)| !head_is_deleted(&repo, h)).cloned().collect();
 
     // 3. files, in parallel, into collision-free dirs
     let bitmap_now = ws.bitmap()?;
@@ -1555,7 +1556,9 @@ pub fn import_lane(ws: &Workspace, remote: &Remote, lane_id: &str, full: bool) -
         .collect::<Result<_>>()?;
 
     // 4. bookkeeping: the lane in the scope (index, remote refs, tracking), then .bitmap with the lane
-    register_lane(&repo, &lane, &lane_hash, &comps)?;
+    // (every component of the lane, deleted ones included, as switch and clone register it: their Component objects
+    // are in the scope now, and legacy's scope index lists every Component object the scope holds)
+    register_lane(&repo, &lane, &lane_hash, &lane_comps)?;
     {
         let mut bitmap = ws.bitmap()?;
         for r in &results {
@@ -1621,7 +1624,7 @@ pub fn register_lane(repo: &Repository, lane: &crate::heads::LaneId, lane_hash: 
 pub struct FetchedLane {
     pub value: Value,
     pub hash: String,
-    /// (component, head on the remote lane), deleted components left out
+    /// (component, head on the remote lane), deleted components (`isDeleted`) included
     pub components: Vec<(ComponentId, String)>,
     pub objects: usize,
     /// objects not needed to work in the workspace, to fetch in the background (lean mode)
@@ -1653,11 +1656,12 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
         write_objects(repo, &lane_only)?;
     }
 
-    let comps: Vec<(ComponentId, String)> = lane_value["components"]
+    // (a deleted component's entry - `isDeleted`, as Bit marks every deletion snapped on a lane - is part of the lane:
+    // its head records the deletion, which checkout, import and merge apply; legacy Lane.toComponentIds keeps it)
+    let mut comps: Vec<(ComponentId, String)> = lane_value["components"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| c["isDeleted"] != true)
         .filter_map(|c| {
             let id = ComponentId::new(c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?);
             Some((id, c["head"].as_str()?.to_string()))
@@ -1733,6 +1737,13 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
         object_count += got.len();
         write_all(&got)?;
     }
+    let deleted: Vec<ComponentId> = lane_value["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["isDeleted"] == true)
+        .filter_map(|c| Some(ComponentId::new(c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?)))
+        .collect();
     let mut pending: Vec<String> = Vec::new();
     if full {
         let batches: Vec<Vec<String>> =
@@ -1781,7 +1792,11 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
         let mut files: Vec<String> = Vec::new();
         let mut later: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (id, head) in &comps {
-            let ver = Version::load(&repo, head)?.ok_or_else(|| anyhow!("{} didn't return {id}@{head}", lane.scope))?;
+            let ver = match Version::load(&repo, head)? {
+                Some(v) => v,
+                None if deleted.contains(id) => continue,
+                None => bail!("{} didn't return {id}@{head}", lane.scope),
+            };
             for f in ver.files() {
                 if !repo.has(&f.hash) {
                     files.push(f.hash);
@@ -1804,6 +1819,15 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
         write_all(&got)?;
         pending = later.into_iter().filter(|h| !repo.has(h)).collect();
     }
+    // a deleted entry whose head the remote didn't serve: left out, as before (nothing of it goes into a workspace,
+    // and with its head missing it can't be told from a live one)
+    comps.retain(|(id, head)| {
+        let unserved = deleted.contains(id) && !repo.has(head);
+        if unserved {
+            crate::progress::debug(&format!("fetch_lane: {} didn't return {id}@{head} (deleted on the lane): left out", lane.scope));
+        }
+        !unserved
+    });
     Ok(FetchedLane { value: lane_value, hash: lane_hash, components: comps, objects: object_count, pending })
 }
 

@@ -663,6 +663,43 @@ pub fn gradle_version(src: &str) -> Option<Spanned> {
     None
 }
 
+/// The version a Gradle root build file sets for every project: `version = "1.15.2"` in an `allprojects { }` or
+/// `subprojects { }` block (moshi's), not in a nested block of it.
+pub fn gradle_shared_version(src: &str) -> Option<String> {
+    let mut depth = 0usize;
+    // the depth the current allprojects/subprojects block's body is at
+    let mut shared: Option<usize> = None;
+    for line in src.lines() {
+        let t = line.trim();
+        if shared.is_none() && depth == 0 && ["allprojects", "subprojects"].iter().any(|b| t.strip_prefix(b).is_some_and(|r| r.trim_start().starts_with('{'))) {
+            shared = Some(1);
+            // (a one-line block, `allprojects { version = "1.0" }`: the statements after its brace)
+            let body = t.split_once('{').map(|(_, b)| b).unwrap_or_default();
+            let body = body.split('}').next().unwrap_or_default();
+            if let Some(v) = body.split(';').find_map(|st| gradle_version(st.trim())) {
+                return Some(v.value);
+            }
+        } else if shared == Some(depth) {
+            if let Some(v) = gradle_version(t) {
+                return Some(v.value);
+            }
+        }
+        for c in t.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if shared.is_some_and(|s| depth < s) {
+                        shared = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 // ---- modules ---------------------------------------------------------------------------------------------------
 
 /// The workspace's build tool: its root's build file.
@@ -976,7 +1013,11 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
     })
     // the root build script's own, then the one version the build's convention plugins set (okhttp's
     // `version = "5.6.0-SNAPSHOT"` in build-logic's base conventions)
-    .or_else(|| gradle_build_file(root).filter(|_| !same_path(root, dir)).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|b| gradle_version(&b)).map(|v| v.value))
+    // (and what its allprojects / subprojects block sets: moshi's `allprojects { version = "1.15.2" }`)
+    .or_else(|| {
+        let b = gradle_build_file(root).filter(|_| !same_path(root, dir)).and_then(|p| std::fs::read_to_string(p).ok())?;
+        gradle_version(&b).map(|v| v.value).or_else(|| gradle_shared_version(&b))
+    })
     .or_else(|| convention_version(root))
 }
 
@@ -1260,6 +1301,8 @@ pub enum Echo {
     Quiet,
     Stderr,
     All,
+    /// all of it but its `[ERROR]` lines (a step whose failure bitx tells in its own words)
+    AllButErrors,
 }
 
 /// How long one run of the build tool may take: `BITX_BUILD_TOOL_TIMEOUT` - minutes, or with a unit (`90s`, `10m`);
@@ -1300,22 +1343,42 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let read = |mut r: Box<dyn Read + Send>, show: bool| {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let into = buf.clone();
-        let echo = show.then(|| echo_tx.clone());
+        let tx = show.then(|| echo_tx.clone());
+        // (filtered: echoed a whole line at a time, Maven's [ERROR] lines held back - bitx says what failed itself)
+        let filter = echo == Echo::AllButErrors;
         let handle = std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
+            let mut line: Vec<u8> = Vec::new();
+            let send = |l: Vec<u8>| {
+                if let Some(tx) = &tx {
+                    if !(filter && l.starts_with(b"[ERROR]")) {
+                        let _ = tx.send(l);
+                    }
+                }
+            };
             while let Ok(n) = r.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
                 into.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]);
-                if let Some(echo) = &echo {
-                    let _ = echo.send(chunk[..n].to_vec());
+                if !filter {
+                    send(chunk[..n].to_vec());
+                    continue;
                 }
+                for &b in &chunk[..n] {
+                    line.push(b);
+                    if b == b'\n' {
+                        send(std::mem::take(&mut line));
+                    }
+                }
+            }
+            if !line.is_empty() {
+                send(line);
             }
         });
         (buf, handle)
     };
-    let out = child.stdout.take().map(|o| read(Box::new(o), echo == Echo::All));
+    let out = child.stdout.take().map(|o| read(Box::new(o), matches!(echo, Echo::All | Echo::AllButErrors)));
     let err = child.stderr.take().map(|e| read(Box::new(e), echo != Echo::Quiet));
     drop(echo_tx);
     let started = Instant::now();
@@ -1356,7 +1419,7 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
     // (in a build: what it showed on the terminal is the running task's output - its log too)
     match echo {
-        Echo::All => crate::build_output::log(&text),
+        Echo::All | Echo::AllButErrors => crate::build_output::log(&text),
         Echo::Stderr => crate::build_output::log(&String::from_utf8_lossy(&stderr)),
         Echo::Quiet => {}
     }
@@ -1455,9 +1518,11 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
     }
     let mut cmd = tool(root, t)?;
     let echo = match t {
+        // (its downloads shown as they come - a first one can take minutes - but not its [ERROR] lines: a prefetch
+        // that doesn't complete is a note)
         BuildTool::Maven => {
             cmd.args(["dependency:go-offline"]);
-            Echo::All
+            Echo::AllButErrors
         }
         // (the dependency reports themselves aren't wanted, the downloads are)
         BuildTool::Gradle => {
@@ -1465,13 +1530,23 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
             Echo::Stderr
         }
     };
-    let (ok, _) = run(&mut cmd, "the build tool", echo)?;
-    // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
-    // SNAPSHOT siblings aren't published anywhere: the prefetch fails where the build itself resolves them.
-    // Compile resolves what it needs, and reports a dependency that really is missing)
+    let (ok, text) = run(&mut cmd, "the build tool", echo)?;
     if !ok && t == BuildTool::Maven {
-        crate::progress::log("java install: Maven's dependency prefetch didn't complete (go-offline asks for the build's own modules); compile resolves the rest");
-        eprintln!(" · Maven's dependency prefetch (go-offline) didn't complete - often only the build's own modules, which aren't published; compile resolves what it needs and says what's missing");
+        crate::progress::log(&format!("java install: mvn dependency:go-offline failed:\n{}", text.lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")));
+        // (what it couldn't get, when Maven says: `com.sun:tools:jar:0`, not the goal's full name)
+        let why = text.lines().find_map(|l| l.strip_prefix("[ERROR] ").map(str::trim).filter(|l| !l.is_empty())).map(|l| {
+            let l = l.split(" -> [Help").next().unwrap_or(l);
+            let l = match l.split_once("could not be resolved: ") {
+                Some((_, rest)) => format!("couldn't resolve {}", rest.split(": Could not").next().unwrap_or(rest).trim_end_matches(':')),
+                None => l.to_string(),
+            };
+            if l.chars().count() > 160 { format!(" ({}…)", l.chars().take(160).collect::<String>()) } else { format!(" ({l})") }
+        });
+        // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
+        // SNAPSHOT siblings aren't published anywhere - and resolves every profile's dependencies: the prefetch
+        // fails where the build itself resolves them. Compile resolves what it needs, and reports a dependency
+        // that really is missing)
+        eprintln!(" · Maven's dependency prefetch (go-offline) didn't complete{} - compile resolves what it needs and says what's missing", why.unwrap_or_default());
         return Ok(Installed::Done);
     }
     if !ok {
@@ -3084,6 +3159,52 @@ pub fn bring_parent(root: &Path, dir: &str, original: &str, files: &[(String, St
     Ok(written)
 }
 
+/// Where an imported Maven module goes when a pom it inherits from is a component of this workspace too
+/// (`components`: the workspace's component folders) - its parent, else the nearest one up its parent chain (an
+/// intermediate aggregator that isn't a component in between, its pom then that component's, laid out with it):
+/// under that component's folder, where it was under it in its own repository (jackson's `datatypes`, its parent the
+/// root pom: `<parent's folder here>/datatypes`) - so its `<relativePath>` (Maven's default `../pom.xml`) reaches the
+/// poms the workspace edits, tags and builds at its components' versions, and not copies of them from the module's
+/// graph (`files`, by their paths in the module's repository, where it was at `original`). None: no such component (by
+/// groupId and artifactId), a parent the recorded build doesn't have, or the module wasn't under its folder.
+/// (the component's folder, the module's)
+pub fn place_under_parent_component(root: &Path, dir: &str, original: &str, files: &[(String, String)], components: &[String]) -> Option<(String, String)> {
+    let coords = |p: &Pom| Some((p.group_id.clone().or_else(|| p.parent_group_id.clone())?, p.artifact_id.clone()?));
+    let dir_n = normalize(dir);
+    let original = normalize(original);
+    let mut src = std::fs::read_to_string(root.join(dir).join(POM)).ok()?;
+    let mut at = original.clone();
+    for _ in 0..16 {
+        let rp = parent_relative_path(&src)?;
+        let mut key = normalize(&format!("{at}/{rp}"));
+        if !key.ends_with(POM) {
+            key = normalize(&format!("{key}/{POM}"));
+        }
+        let (_, parent_src) = files.iter().find(|(k, _)| *k == key)?;
+        let parent = coords(&parse_pom(parent_src)?)?;
+        let own = parse_pom(&src)?;
+        if (own.parent_group_id.clone()?, own.parent_artifact_id.clone()?) != parent {
+            return None;
+        }
+        let parent_original = key.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+        let here = components.iter().map(|c| normalize(c)).find(|c| !c.is_empty() && *c != dir_n && read_pom(&root.join(c)).as_ref().and_then(coords).as_ref() == Some(&parent));
+        if let Some(here) = here {
+            // (the module's folder from that pom's, in its repository: only one under it)
+            let under = if parent_original.is_empty() { Some(original.as_str()) } else { original.strip_prefix(&format!("{parent_original}/")) }?;
+            let under = contained_path(under).filter(|u| u != ".")?;
+            let placed = contained_path(&format!("{here}/{under}"))?;
+            return Some((here, placed));
+        }
+        // (that parent isn't a component: its own parent in turn)
+        if parent_original == at {
+            return None;
+        }
+        src = parent_src.clone();
+        at = parent_original;
+    }
+    None
+}
+
 /// A pom whose `<parent>` has `<relativePath>` set to `relative`.
 fn with_relative_path(src: &str, relative: &str) -> String {
     let (Some(start), Some(end)) = (src.find("<parent>"), src.find("</parent>")) else { return src.to_string() };
@@ -3257,6 +3378,11 @@ include 'groovy',
     #[test]
     fn a_gradle_version_is_its_top_level_one() {
         let src = "plugins {\n    id(\"org.jetbrains.kotlin.jvm\") version \"2.0.0\"\n}\ngroup = \"com.acme\"\nversion = \"1.4.0\"\n";
+        assert_eq!(gradle_shared_version("plugins { id 'java' }\n\nallprojects {\n  group = \"a\"\n  version = \"1.15.2\"\n  repositories {\n    mavenCentral()\n  }\n}\n").as_deref(), Some("1.15.2"));
+        assert_eq!(gradle_shared_version("subprojects {\n  dependencies {\n    version = \"9\"\n  }\n}\n"), None, "not a nested block's");
+        assert_eq!(gradle_shared_version("version = \"1.0\"\n"), None, "a top-level one is gradle_version's");
+        assert_eq!(gradle_shared_version("allprojects { version = \"2.1.0\" }\n").as_deref(), Some("2.1.0"), "a one-line block");
+        assert_eq!(gradle_shared_version("subprojects { group = \"a\"; version = \"3.0\" }\n").as_deref(), Some("3.0"));
         let v = gradle_version(src).unwrap();
         assert_eq!((v.value.as_str(), &src[v.span.0..v.span.1]), ("1.4.0", "1.4.0"));
         assert!(gradle_version("plugins {\n  id 'java'\n}\n").is_none());
@@ -3661,6 +3787,36 @@ include 'groovy',
     }
 
     #[test]
+    fn a_module_goes_under_its_parent_component_as_it_was_under_its_parent() {
+        let d = std::env::temp_dir().join(format!("bitx-java-under-parent-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("r/parent")).unwrap();
+        std::fs::create_dir_all(d.join("r/dt")).unwrap();
+        std::fs::create_dir_all(d.join("r/other")).unwrap();
+        let parent = "<project><groupId>g</groupId><artifactId>p</artifactId><version>1</version><packaging>pom</packaging><modules><module>libs/dt</module></modules></project>";
+        let module = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version><relativePath>../../pom.xml</relativePath></parent><artifactId>dt</artifactId></project>";
+        std::fs::write(d.join("r/parent/pom.xml"), parent).unwrap();
+        std::fs::write(d.join("r/dt/pom.xml"), module).unwrap();
+        std::fs::write(d.join("r/other/pom.xml"), "<project><groupId>g</groupId><artifactId>other</artifactId><version>1</version></project>").unwrap();
+        let files = vec![("pom.xml".to_string(), parent.to_string())];
+        let components = vec!["r/other".to_string(), "r/parent".to_string(), "r/dt".to_string()];
+        assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &files, &components), Some(("r/parent".into(), "r/parent/libs/dt".into())));
+        // the parent not a component here: as before (its pom from the graph)
+        assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &files, &components[..1]), None);
+        // through an intermediate aggregator that isn't a component: under the nearest component up the chain
+        let services = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent><artifactId>services</artifactId><packaging>pom</packaging><modules><module>billing</module></modules></project>";
+        let billing = "<project><parent><groupId>g</groupId><artifactId>services</artifactId><version>1</version></parent><artifactId>billing</artifactId></project>";
+        std::fs::create_dir_all(d.join("r/billing")).unwrap();
+        std::fs::write(d.join("r/billing/pom.xml"), billing).unwrap();
+        let chain = vec![("pom.xml".to_string(), parent.to_string()), ("services/pom.xml".to_string(), services.to_string())];
+        let with_billing = vec!["r/parent".to_string(), "r/billing".to_string()];
+        assert_eq!(place_under_parent_component(&d, "r/billing", "services/billing", &chain, &with_billing), Some(("r/parent".into(), "r/parent/services/billing".into())));
+        // a parent of other coordinates: not it
+        let other = vec![("pom.xml".to_string(), parent.replace("<artifactId>p</artifactId>", "<artifactId>q</artifactId>"))];
+        assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &other, &components), None);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn gradle_tasks_address_projects_by_the_settings_paths_and_scripts_name_any_project() {
         let d = std::env::temp_dir().join(format!("bitx-gradle-paths-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(d.join("acme/moshi_1")).unwrap();
@@ -3792,6 +3948,17 @@ include 'groovy',
         let out = "[ERROR] /w/money/src/main/java/com/acme/Money.java:[3,5] ';' expected\n";
         assert_eq!(failed_modules(root, out, &dirs), vec!["money".to_string()]);
         assert_eq!(failed_modules(root, "BUILD FAILURE\n", &dirs), dirs);
+    }
+
+    /// echoing all but its [ERROR] lines keeps all of the output, each line whole - a last one without a newline too
+    #[cfg(unix)]
+    #[test]
+    fn all_but_errors_keeps_all_of_the_output() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "echo downloading; echo '[ERROR] no such artifact'; printf done"]);
+        let (ok, out) = run_within(&mut c, "the build tool", Echo::AllButErrors, Some(std::time::Duration::from_secs(60))).unwrap();
+        assert!(ok);
+        assert_eq!(out, "downloading\n[ERROR] no such artifact\ndone");
     }
 
     /// A build tool run is done when its process exits, though a process it left running (a daemon) holds its output
