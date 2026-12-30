@@ -258,6 +258,11 @@ impl Registries {
         s
     }
 
+    /// The packages this install downloaded into the store so far (`name@version` → bytes): every pass and step of it.
+    pub fn downloaded(&self) -> HashMap<String, usize> {
+        self.fetched.downloaded()
+    }
+
     /// The packuments this install fetched ([`Packuments`]).
     pub fn packuments(&self) -> &Packuments {
         &self.packuments
@@ -656,6 +661,12 @@ impl FetchedTarballs {
             }
         };
         self.0.lock().unwrap().insert(key, Fetched { accept_published, result });
+    }
+
+    /// The packages this install downloaded into the store - its planning's fetches (to read a manifest, an aspect's
+    /// files) as well as the fetch step's: `name@version` → bytes.
+    fn downloaded(&self) -> HashMap<String, usize> {
+        self.0.lock().unwrap().iter().filter_map(|(k, f)| Some((k.split(' ').next()?.to_string(), f.result.as_ref().ok().map(|(n, _)| *n)?))).collect()
     }
 }
 

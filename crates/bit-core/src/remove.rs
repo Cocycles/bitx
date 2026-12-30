@@ -47,6 +47,8 @@ pub fn plan(ws: &Workspace, opts: &RemoveOptions) -> Result<RemovePlan> {
     let bitmap = ws.bitmap()?;
     let mut ids: BTreeSet<ComponentId> = BTreeSet::new();
     for p in &opts.patterns {
+        // (legacy removes everything but them, behind its prompt)
+        crate::pattern::Pattern::parse(p).refuse_only_excludes()?;
         ids.extend(crate::deprecation::matching(ws, &bitmap.entries, p)?);
     }
     let status = crate::status::status(ws)?;
@@ -263,6 +265,7 @@ pub fn delete(ws: &Workspace, opts: &DeleteOptions) -> Result<DeleteReport> {
     let repo = Repository::open(&ws.scope_path)?;
     let mut ids: BTreeSet<ComponentId> = BTreeSet::new();
     for p in &opts.patterns {
+        crate::pattern::Pattern::parse(p).refuse_only_excludes()?;
         ids.extend(crate::deprecation::matching(ws, &bitmap.entries, p)?);
     }
     let new: Vec<String> = bitmap.entries.iter().filter(|e| ids.contains(&e.id()) && (e.is_new() || e.version().is_empty())).map(|e| e.id().to_string()).collect();
@@ -477,9 +480,10 @@ pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, patt
                 c.insert("teambit.component/remove".into(), json!({ "removed": false }));
             }
         };
-        // a local deletion marker (`bitx delete`); a recovery already marked (`removed: false`) is checked again
-        // below, not undone
-        let marked = e.value["config"]["teambit.component/remove"].is_object() && e.value["config"]["teambit.component/remove"]["removed"] != false;
+        // a local deletion marker (`bitx delete`, a range or snaps too - `removed: false` with them); a recovery
+        // already marked (`removed: false` alone) is checked again below, not undone
+        let remove = &e.value["config"]["teambit.component/remove"];
+        let marked = remove.is_object() && !crate::workspace::bitmap::is_recovery_marker(remove);
         if marked {
             let stored = model.as_ref().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten());
             if let Some(o) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {

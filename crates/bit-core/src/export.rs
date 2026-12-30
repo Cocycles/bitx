@@ -431,10 +431,23 @@ fn remote_tags(remote: &crate::remote::Remote, env: &str) -> Result<Option<Vec<S
     let (scope, name) = env.split_once('/').unwrap_or((env, ""));
     let hash = ComponentId::new(scope, name).object_hash();
     let opts = serde_json::json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true });
-    let got = remote.fetch(scope, std::slice::from_ref(&hash), opts).map_err(|e| format!("{e:#}"))?;
+    let got = remote.fetch(scope, std::slice::from_ref(&hash), opts.clone()).map_err(|e| format!("{e:#}"))?;
     let Some(f) = got.iter().find(|f| f.object.kind == crate::object::ObjectType::Component) else { return Ok(None) };
     let model = crate::models::ModelComponent::from_raw(&f.object).map_err(|e| format!("{e:#}"))?;
-    Ok(Some(model.tags().into_iter().map(|(t, _)| t).collect()))
+    let tags = model.tags();
+    // (a version deleted on its scope isn't one to build with - as import has it: its own Version recording the
+    // deletion, or the head's deletion range taking it in; its Versions and the head fetched in one request)
+    let head = model.head();
+    let mut hashes: Vec<String> = tags.iter().map(|(_, h)| h.clone()).collect();
+    hashes.extend(head.clone().filter(|h| !hashes.contains(h)));
+    let got = if hashes.is_empty() { Vec::new() } else { remote.fetch(scope, &hashes, opts).map_err(|e| format!("{e:#}"))? };
+    let versions: HashMap<String, crate::models::Version> = got.iter().filter(|f| f.object.kind == ObjectType::Version).filter_map(|f| crate::models::Version::from_raw(&f.object).ok()).map(|v| (v.hash.clone(), v)).collect();
+    let range = head
+        .and_then(|h| versions.get(&h))
+        .and_then(|v| v.value["extensions"].as_array()?.iter().find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove")).map(|e| e["config"]["range"].clone()))
+        .and_then(|r| r.as_str().and_then(crate::install::range::Range::parse));
+    let deleted = |t: &str, h: &str| versions.get(h).is_some_and(crate::import::is_deleted) || range.as_ref().zip(crate::semver::Semver::parse(t)).is_some_and(|(r, t)| r.satisfies(&t));
+    Ok(Some(tags.into_iter().filter(|(t, h)| !deleted(t, h)).map(|(t, _)| t).collect()))
 }
 
 pub fn export(ws: &Workspace, remote: &crate::remote::Remote, dry_run: bool) -> Result<ExportReport> {
@@ -581,7 +594,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         }
         let mut selected: BTreeSet<ComponentId> = BTreeSet::new();
         for p in &opts.patterns {
-            if p.contains(['*', '?', '[', '{']) {
+            if crate::pattern::is_pattern(p) {
                 let hits: Vec<&ComponentId> = l.components.keys().filter(|id| crate::models::matches_pattern(id, p)).collect();
                 if hits.is_empty() {
                     bail!("\"{p}\" does not match any component of the current lane");
@@ -610,13 +623,20 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         plans.retain(|p| selected.contains(&p.id));
     } else if !opts.patterns.is_empty() {
         // an id (not a pattern) names a workspace component (legacy MissingBitMapComponent)
-        for p in opts.patterns.iter().filter(|p| !p.contains(['*', '?', '[', '{'])) {
+        for p in opts.patterns.iter().filter(|p| !crate::pattern::is_pattern(p)) {
             let p_id = p.split('@').next().unwrap_or(p);
             if !bitmap.entries.iter().any(|e| e.id().to_string() == p_id || e.name() == p_id) {
                 bail!("error: component \"{p_id}\" was not found on your local workspace.\nplease specify a valid component ID or track the component using '{BIT} create' (see '{BIT} create --help' for more information)");
             }
         }
-        let hit = |id: &ComponentId| opts.patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p);
+        let hit = |id: &ComponentId| opts.patterns.iter().any(|p| crate::models::matches_pattern(id, p));
+        // (legacy's filterComponentsByWildcard: a pattern matching none of the components to export exports nothing,
+        // an error rather than "nothing to export")
+        for p in opts.patterns.iter().filter(|p| crate::pattern::is_pattern(p)) {
+            if !plans.iter().any(|plan| crate::models::matches_pattern(&plan.id, p)) && !bitmap.entries.iter().any(|e| crate::models::matches_pattern(&e.id(), p)) {
+                return Err(crate::pattern::no_match(p));
+            }
+        }
         // the versions left out of the export: (id, their hashes and tags)
         let left_out: Vec<(ComponentId, BTreeSet<String>)> = plans
             .iter()
@@ -823,8 +843,24 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             Target::File(dir) => {
                 throw_for_missing_in_scope_dir(dir, &repo, scope, comps, &seen)?;
                 let required: BTreeSet<String> = comps.iter().flat_map(|p| p.versions.iter()).filter(|v| !remote_has.contains(*v)).filter_map(|v| repo.load(v).ok().flatten()).filter_map(|o| o.json_value().ok()).flat_map(|v| required_refs(&v)).collect();
-                if let Some((_, r)) = missing.iter().find(|(_, r)| required.contains(r)) {
-                    bail!("object {r} a version being exported references is missing locally: nothing was exported");
+                // what a version references but isn't local (it came in by itself, as history does): the target
+                // already having it is enough, else it comes from the component's own scope and goes along (as
+                // verify_against_scopes does for a scope server)
+                let target_repo = Repository::open(dir).ok();
+                let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (s, r) in missing.iter().filter(|(_, r)| required.contains(r) && !target_repo.as_ref().is_some_and(|t| t.has(r))) {
+                    by_scope.entry(s.clone()).or_default().push(r.clone());
+                }
+                for (s, hashes) in &by_scope {
+                    let Ok(got) = remote.fetch_direct(s, hashes, json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true })) else { continue };
+                    crate::remote::check_integrity(&got).context("an object the versions to export reference: nothing was exported")?;
+                    for f in got {
+                        repo.write_compressed(&f.hash, &f.compressed)?;
+                        push(&mut objects, &mut seen, f.hash, f.object.kind, f.compressed);
+                    }
+                }
+                if let Some(r) = by_scope.values().flatten().find(|r| !seen.contains(*r)) {
+                    bail!("object {r} a version being exported references is neither local nor on its component's scope: nothing was exported");
                 }
             }
             _ => verify_against_scopes(remote, &repo, scope, comps, &remote_has, missing, &mut objects, &mut seen)?,
