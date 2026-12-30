@@ -6,7 +6,7 @@ use std::sync::RwLock;
 
 use anyhow::Result;
 
-use super::{is_builtin, is_relative, package_name, scan_file};
+use super::{is_builtin, is_relative, package_name, scan_file, style_file_lookup};
 use crate::models::ComponentId;
 use crate::workspace::files::ComponentFile;
 
@@ -124,8 +124,10 @@ pub fn detect(
             if is_builtin(&spec) {
                 continue;
             }
-            if is_relative(&spec) {
-                let target = normalize(&format!("{file_dir}/{spec}"));
+            // a Sass / Less file's bare `@use 'extends.scss'` of a file next to it (legacy's sass-lookup)
+            let style_target = (!is_relative(&spec)).then(|| style_file_lookup(ws_root, root_dir, &format!("{root_dir}/{}", f.relative_path), &spec)).flatten();
+            if is_relative(&spec) || style_target.is_some() {
+                let target = style_target.unwrap_or_else(|| normalize(&format!("{file_dir}/{spec}")));
                 if let Some(other) = ws.component_at(&format!("{target}/")).or_else(|| ws.component_at(&target)) {
                     if other != own_id {
                         d.relative_to_component.insert((f.relative_path.clone(), other.clone()));
@@ -154,7 +156,6 @@ pub fn detect(
             }
         }
     }
-    let _ = ws_root;
     Ok(d)
 }
 

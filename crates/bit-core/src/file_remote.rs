@@ -150,16 +150,11 @@ pub fn fetch(dir: &Path, scope: &str, ids: &[String], options: &Value) -> Result
     };
     match options["type"].as_str().unwrap_or("component") {
         "object" => {
+            // exactly the objects asked for, as legacy's scope answers (scope-api fetch, `type: 'object'`) and
+            // bit.cloud's importer: a Version comes without its files and graph objects, so fetching history
+            // doesn't bring every old version's edges and dependency graph
             for h in ids {
-                // a Version comes with what it references (its files and graph objects), as with components
-                if push(h, &mut out)? {
-                    // (only a Version is JSON to read: a file's Source is sent as it is)
-                    if let Some(v) = repo.load(h)?.filter(|o| o.kind == crate::object::ObjectType::Version).map(|o| o.json_value()).transpose()? {
-                        for r in version_refs(&v) {
-                            push(&r, &mut out)?;
-                        }
-                    }
-                }
+                push(h, &mut out)?;
             }
         }
         "lane" => {
