@@ -1,6 +1,6 @@
 // bitx's guard on Bit's dependencies cache, appended to every script that loads Bit's runtime on a workspace (bitx run,
 // env get, the build pipeline host, the env data probes): guardDependenciesCache(<bit package dir>) before loadBit.
-// fetchMissingSources(<bit package dir>) before loadBit: a local Version's missing files fetched as Bit loads it.
+// fetchMissingSources(<bit package dir>) before loadBit: a local Version's missing files fetched as Bit loads it (ModelComponent.toConsumerComponent).
 // Also what those scripts and the env host share for old aspect envs: shimBabelCreateTask() before loadBit, and the
 // Babel plugin and preset names such an env passes (`resolveBabelName`, `withEnvBabelNames`), and
 // tolerateChownRefusal() first, for a sandbox that runs as root but may not chown.
@@ -113,57 +113,81 @@ function refuseScopeCapsulesOffline(bitDir) {
  * A Version in the local scope whose files (Source objects) aren't there: Bit loads a component's files with its
  * Version and, the Version being local, fetches nothing - "failed loading file … The Source object is missing from the
  * local scope", and the command fails (an env bitx 0.1.0-beta.5 moved to its latest wrote its Version alone; every
- * `bitx run` of an app on that env failed). The files missing are fetched from the component's scope, once per
- * component version, and the load is tried again. Before loadBit; any other error is Bit's as it was.
+ * `bitx run` of an app on that env failed). bitx fetches the files of the versions it knows Bit will load before it
+ * starts the runtime (version_sources.rs); this is the fallback for any other. Every load of a component's files from
+ * a Version goes through @teambit/objects' ModelComponent.toConsumerComponent (legacy Scope.getConsumerComponent,
+ * ScopeComponentLoader.createStateFromVersion, the aspect loader's scope.getMany, checkout, component-compare), so
+ * that's where it's caught. The files missing are fetched from the component's scope with the importer of the legacy
+ * scope whose repository it was given (ScopeComponentsImporter, one per scope), once per component version, and the
+ * load is tried again once. Before loadBit; any other error is Bit's as it was.
+ * (Resolved from Bit's own package: a package's `package.json` isn't resolvable when its `exports` don't list it,
+ * as @teambit/scope's don't - the hook that asked for it was never installed.)
  */
 function fetchMissingSources(bitDir) {
   const path = require('path');
-  let Scope;
+  const resolveFrom = (request, from) => {
+    for (const base of from) {
+      try {
+        return require.resolve(request, { paths: [base] });
+      } catch {}
+    }
+    return undefined;
+  };
+  let ModelComponent;
+  let ScopeComponentsImporter;
   try {
-    const scopeDir = path.dirname(require.resolve('@teambit/scope/package.json', { paths: [bitDir] }));
-    Scope = require(require.resolve('@teambit/legacy.scope', { paths: [scopeDir] })).Scope;
+    const scopeMain = resolveFrom('@teambit/scope', [bitDir]);
+    const legacyScopeMain = resolveFrom('@teambit/legacy.scope', [scopeMain && path.dirname(scopeMain), bitDir].filter(Boolean));
+    const objectsMain = resolveFrom('@teambit/objects', [legacyScopeMain && path.dirname(legacyScopeMain), scopeMain && path.dirname(scopeMain), bitDir].filter(Boolean));
+    if (!objectsMain) return;
+    ModelComponent = require(objectsMain).ModelComponent;
+    if (legacyScopeMain) ScopeComponentsImporter = require(legacyScopeMain).ScopeComponentsImporter;
   } catch {
     return;
   }
-  const proto = Scope && Scope.prototype;
-  if (!proto || proto.__bitxFetchesMissingSources) return;
+  const proto = ModelComponent && ModelComponent.prototype;
+  if (!proto || typeof proto.toConsumerComponent !== 'function' || proto.__bitxFetchesMissingSources) return;
   proto.__bitxFetchesMissingSources = true;
   const tried = new Set();
   const missingSources = (err) => /The Source object is missing from the local scope/.test(String((err && err.message) || ''));
-  // whether the files of `id`'s version missing locally came: fetched from the component's scope
-  const fetchSources = async (scope, id) => {
-    const key = String(id);
-    if (tried.has(key) || !scope.scopeImporter || !scope.objects) return false;
+  // the legacy scope's importer whose repository is `repo` (each legacy Scope makes one, ScopeComponentsImporter
+  // .getInstance, which keeps it per scope name)
+  const importerOf = (repo) => {
+    const all = Object.values((ScopeComponentsImporter && ScopeComponentsImporter.instancePerScope) || {}).filter((i) => i && typeof i.importManyObjects === 'function');
+    return all.find((i) => i.repo === repo || (i.scope && i.scope.objects === repo)) || (all.length === 1 ? all[0] : undefined);
+  };
+  // whether the files of `model`'s `versionStr` missing locally came: fetched from the component's scope
+  const fetchSources = async (model, versionStr, repo) => {
+    const key = `${model.id()}@${versionStr}`;
+    if (tried.has(key) || !repo) return false;
     tried.add(key);
     try {
-      const model = await scope.getModelComponent(id);
-      const version = await model.toComponentVersion(id.version).getVersion(scope.objects);
+      const importer = importerOf(repo);
+      if (!importer) return false;
+      const version = await model.toComponentVersion(versionStr).getVersion(repo);
       const missing = [];
       for (const f of (version && version.files) || []) {
-        if (f && f.file && !(await scope.objects.has(f.file))) missing.push(f.file.toString());
+        if (f && f.file && !(await repo.has(f.file))) missing.push(f.file.toString());
       }
-      const remote = model.scope || id.scope;
+      const remote = model.scope;
       if (!missing.length || !remote) return false;
       process.stderr.write(`bitx: ${key}: ${missing.length} of its files missing from the local scope, fetching them from ${remote}\n`);
-      await scope.scopeImporter.importManyObjects({ [remote]: missing }, `${key}'s files, missing from the local scope`);
+      await importer.importManyObjects({ [remote]: missing }, `${key}'s files, missing from the local scope`);
       return true;
     } catch (e) {
       process.stderr.write(`bitx: fetching ${key}'s missing files failed: ${(e && e.message) || e}\n`);
       return false;
     }
   };
-  for (const name of ['getConsumerComponent', 'getConsumerComponentIfExist']) {
-    const original = proto[name];
-    if (typeof original !== 'function') continue;
-    proto[name] = async function (id) {
-      try {
-        return await original.apply(this, arguments);
-      } catch (err) {
-        if (!missingSources(err) || !id || !(await fetchSources(this, id))) throw err;
-        return original.apply(this, arguments);
-      }
-    };
-  }
+  const original = proto.toConsumerComponent;
+  proto.toConsumerComponent = async function (versionStr, scopeName, repository) {
+    try {
+      return await original.apply(this, arguments);
+    } catch (err) {
+      if (!missingSources(err) || !(await fetchSources(this, versionStr, repository))) throw err;
+      return original.apply(this, arguments);
+    }
+  };
 }
 
 /**

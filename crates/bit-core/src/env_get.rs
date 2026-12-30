@@ -27,6 +27,8 @@ pub struct EnvInfo {
 pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: bool) -> Result<EnvInfo> {
     let bitmap = ws.bitmap()?;
     let Some(entry) = crate::show::find_entry(ws, &bitmap.entries, pattern) else { bail!("component for env {pattern} was not found") };
+    // (the files of the env and aspect versions Bit loads from the local scope: there before it loads them)
+    crate::version_sources::heal(ws);
     // Bit's framework: the workspace's own, else bitx's runtime in ~/.bitx (as `bitx run` loads it)
     crate::install::heal_runtime_links(&ws.root);
     let mut bit_nm = ws.root.join("node_modules");

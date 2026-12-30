@@ -67,6 +67,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
+  from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
+  added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't
+  allow, so the hook was never installed. bitx now fetches, before it starts Bit's runtime, the missing files of
+  every version the runtime will load from the scope: the envs and aspects that workspace.jsonc, .bitmap and
+  component.json name, the aspects the workspace components' versions record, and what those aspects depend on. As a
+  fallback, Bit's runtime itself fetches files it still finds missing, at the point every scope load goes through
+  (`ModelComponent.toConsumerComponent`). `BITX_VERSION_SOURCES=off` turns the first fetch off.
+- A main head whose Version was already in the local scope without its files (for example, fetched as history by
+  `bitx log` or a merge) is fetched with its files before the component moves to it. A lane's hidden
+  `updateDependents` versions now come with their files too.
 - `bitx status` reports a workspace component pinned as a peer (`deps set <comp> <pkg>@<version> --peer`) as
   PinnedDependencies, as legacy Bit does: the next tag records the pinned version, not the workspace's. Component
   peers weren't looked at, so the pin went unreported. A pin set by a workspace variant is reported right away, not

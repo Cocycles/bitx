@@ -1733,6 +1733,19 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
         object_count += got.len();
         write_all(&got)?;
     }
+    // and their files: they're never checked out, and Bit's runtime loads a lane's updateDependents from the scope
+    // with their files, fetching nothing for a Version that's here ("The Source object is missing")
+    let mut hidden_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for h in lane_value["updateDependents"].as_array().into_iter().flatten().filter_map(|u| u.as_str()?.rsplit_once('@').map(|(_, h)| h.to_string())) {
+        if let Ok(Some(ver)) = Version::load(&repo, &h) {
+            hidden_files.extend(ver.files().into_iter().map(|f| f.hash).filter(|f| !f.is_empty() && !repo.has(f)));
+        }
+    }
+    if !hidden_files.is_empty() {
+        let got = fetch_hashes(&hidden_files.into_iter().collect::<Vec<_>>())?;
+        object_count += got.len();
+        write_all(&got)?;
+    }
     let mut pending: Vec<String> = Vec::new();
     if full {
         let batches: Vec<Vec<String>> =
@@ -1894,8 +1907,11 @@ pub fn fetch_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId])
     // a head that moved to a version the local scope doesn't have: its Version and VersionHistory first (legacy's
     // fetch always brings them). A ref - or a merged Component's head - at a version of unknown ancestry has the
     // local history look unexported to status, export and reset. One whose fetch failed is left as it was: neither
-    // its Component nor its ref is written
-    let moved: Vec<(&ComponentId, String)> = ids.iter().filter_map(|id| remote_heads.get(&id.object_hash()).filter(|h| !repo.has(h)).map(|h| (id, h.clone()))).collect();
+    // its Component nor its ref is written. A head whose Version is here without its files (fetched as history: `log`,
+    // a merge's compare) is fetched as one that moved too: it becomes the head, and Bit's runtime loads a head's
+    // files with its Version
+    let moved: Vec<(&ComponentId, String)> =
+        ids.iter().filter_map(|id| remote_heads.get(&id.object_hash()).filter(|h| !crate::checkout::has_version_and_files(repo, h)).map(|h| (id, h.clone()))).collect();
     let (moved_objs, failed, moved_err) = fetch_moved_heads(repo, remote, &moved);
     if let Some(e) = moved_err {
         first_err.get_or_insert(e);
