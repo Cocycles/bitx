@@ -202,7 +202,10 @@ pub fn set(ws: &Workspace, remote: &crate::remote::Remote, pattern: &str, env: &
             report.changed.push(id);
             continue;
         }
-        if e.value["config"][ENVS]["env"] == bare.as_str() && e.value["config"].get(&env_cfg).is_some() {
+        // (not when the env is configured at another version too: a bit.lock an older bitx wrote with a core env's
+        // other version is read with the shipped one implied beside it - the other goes)
+        let other_version = e.value["config"].as_object().is_some_and(|c| c.keys().any(|k| k != &env_cfg && k.split('@').next() == Some(bare.as_str()) && k.contains('@')));
+        if e.value["config"][ENVS]["env"] == bare.as_str() && e.value["config"].get(&env_cfg).is_some() && !other_version {
             report.unchanged.push(id);
             continue;
         }
@@ -374,6 +377,8 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
         // the env's keys in the component's own config to replace: a workspace env's versioned ones (stale), any of
         // a remote env's (an unversioned one included - it's never left behind)
         let replaced: Vec<&String> = own_keys.iter().filter(|k| bare_id(k) == bare && (to.is_some() || k.as_str() != bare)).collect();
+        // (the loaded version alone doesn't tell: one of bitx's envs configured at a version this bitx doesn't ship
+        // loads at the shipped one - the component's own config still names the other, and moves)
         let up_to_date = match to {
             // (and its own config names it at that version: a bitx core env configured at another version resolves to
             // the one this bitx runs - crate::fs_version - while its config still names the other)
