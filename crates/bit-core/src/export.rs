@@ -1042,7 +1042,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     }
     // the export is final: no more merge-abort (last-merged is a directory) nor staged snaps
     let _ = fs::remove_file(repo.path.join("staged-snaps"));
-    crate::cascade::clear(&repo);
+    crate::cascade::clear(&repo, lane_id.as_ref());
     let _ = fs::remove_dir_all(repo.path.join("last-merged"));
     Ok(report)
 }

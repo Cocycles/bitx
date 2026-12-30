@@ -63,6 +63,8 @@ pub struct LaneMergeReport {
     pub squashed: usize,
     /// (component, why it wasn't merged): legitimately skipped
     pub skipped: Vec<(ComponentId, String)>,
+    /// what the user should know about: the skipped components that keep the lane from being merged into main
+    pub warnings: Vec<String>,
     /// workspace.jsonc dependency policy changes from the merged dependencies
     pub workspace_deps: crate::config_merge::WorkspaceDepsUpdate,
     /// with `defer_snap`: the components to snap now
@@ -204,7 +206,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     let status = crate::status::status(ws)?;
     let unmerged = Unmerged::load(&repo)?;
     let mut failures: Vec<String> = Vec::new();
-    let mut report = LaneMergeReport { other: other_name.clone(), current: current_name.clone(), components: vec![], added: vec![], removed: vec![], snapped: vec![], snap_skipped: None, squashed: 0, skipped: vec![], workspace_deps: Default::default(), pending_snap: vec![], changed_workspace: false };
+    let mut report = LaneMergeReport { other: other_name.clone(), current: current_name.clone(), components: vec![], added: vec![], removed: vec![], snapped: vec![], snap_skipped: None, squashed: 0, skipped: vec![], warnings: vec![], workspace_deps: Default::default(), pending_snap: vec![], changed_workspace: false };
     let mut plans: Vec<crate::merge::Plan> = Vec::new();
     // (id, current head, other head, common snap, target-only count)
     let mut fast_forward: Vec<(ComponentId, String, String, Option<String>, usize)> = Vec::new();
@@ -217,6 +219,8 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     let mut new_comps: Vec<(ComponentId, String)> = Vec::new();
     // components the other side deleted: they leave the workspace, and the merge snap records the deletion
     let mut deletions: Vec<(ComponentId, String)> = Vec::new();
+    // the unmerged.json entries of the deletions the lane changed since: their snap is a merge snap
+    let mut deletion_merges: Vec<Value> = Vec::new();
     // --update-main deletions merged like any version: the workspace drops them afterwards
     let mut update_main_deletions: Vec<ComponentId> = Vec::new();
     // (legacy filterIdsFromPoolIdsByPattern over the components to merge: nothing matching is an error, not "nothing
@@ -329,8 +333,18 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             update_main_deletions.push(id.clone());
         }
         if other_deleted {
-            match entry {
-                Some(e) if e.value["isAvailableOnCurrentLane"] != false => deletions.push((id.clone(), e.root_dir().to_string())),
+            // legacy merge-status-provider: the deletion comes in for a component of the current lane only - one
+            // that isn't on it (main's, in the workspace; anything, merging into main) is skipped ("soft-removed")
+            let on_current = current_lane.as_ref().is_some_and(|l| l.components.contains_key(id));
+            match (entry, &our_head) {
+                (Some(e), Some(ours)) if on_current && e.value["isAvailableOnCurrentLane"] != false => {
+                    // the lane changed it since: a merge snap of the deletion, both heads its parents (legacy merges
+                    // it as any diverged component, the remove aspect's config coming with the merged config)
+                    if let Some(entry) = deletion_merge_entry(&repo, remote, id, (ours, other_head), &other_id, (&current_name, &other_name), should_squash, &ctx)? {
+                        deletion_merges.push(entry);
+                    }
+                    deletions.push((id.clone(), e.root_dir().to_string()));
+                }
                 _ => report.skipped.push((id.clone(), format!("deleted on {other_name}"))),
             }
             continue;
@@ -457,6 +471,32 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         let loaded = ws_load.current(&repo, e);
         plans.push(crate::merge::plan_merge(&repo, id, e.root_dir(), &labels, other_head, lane_key, &base, &current, &other, opts.strategy, &ctx, loaded.as_ref())?);
     }
+    // main into a lane: the lane's hidden updateDependents take main's changes too (legacy 2.3: they're part of every
+    // merge), merge-snapped from the scope - the ones not in the workspace (the workspace merges those). The ones left
+    // behind main are told: the lane can't be merged into main until they're merged
+    let hidden_merge = match (&other_id, &current_lane) {
+        (None, Some(lane)) => {
+            let in_workspace: HashSet<ComponentId> = bitmap.entries.iter().map(|e| e.id()).collect();
+            let not_now = if opts.no_snap || opts.no_auto_snap { Some("--no-snap") } else if opts.workspace_only { Some("--workspace-only") } else { None };
+            let mut hidden_failures = Vec::new();
+            let failures_to = if not_now.is_some() { &mut hidden_failures } else { &mut failures };
+            let hm = crate::merge_lane_scope::plan_hidden_merge(&repo, remote, lane, opts.skip_fetch, pattern_ids.as_ref(), &in_workspace, &ctx, failures_to)?;
+            let (hm, skipped) = match not_now {
+                Some(flag) => (None, hm.skip_all(&format!("not merged with {flag}"))),
+                None => {
+                    let skipped = hm.skipped.clone();
+                    (Some(hm), skipped)
+                }
+            };
+            for (id, why) in skipped {
+                let why = format!("a hidden updateDependent of the lane, behind main and not merged ({why}): the lane can't be merged into main until it is");
+                report.warnings.push(format!("{id}: {why}"));
+                report.skipped.push((id, why));
+            }
+            hm
+        }
+        _ => None,
+    };
     if !failures.is_empty() {
         bail!("unable to proceed due to the following failures:\n{}", failures.join("\n"));
     }
@@ -580,6 +620,9 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
 
     // diverged: files, unmerged.json entries (squashed into main), the merge-conflict file
     let mut unmerged = Unmerged::load(&repo)?;
+    for e in &deletion_merges {
+        unmerged.add(e.clone())?;
+    }
     let mut any_markers = false;
     let mut configs: Vec<crate::config_merge::ConfigMergeResult> = plans.iter().map(|p| p.config.clone()).collect();
     report.workspace_deps = crate::config_merge::write_outcome(ws, &mut configs)?;
@@ -708,6 +751,15 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     }
     txn.commit(&repo)?;
     unmerged.write(&repo)?;
+    // the hidden updateDependents first: snapping the workspace's components below cascades onto their new heads
+    let hidden_snapped: Vec<(ComponentId, String, bool)> = match hidden_merge {
+        Some(hm) => crate::merge_lane_scope::apply_hidden_merge(&ws.scope_path, remote, hm, opts.message.as_deref(), &who)
+            .map_err(|e| anyhow!("merging main into the lane's hidden updateDependents failed: {e:#}\nthe workspace's part of the merge is written: undo it with \"{BIT} lane merge-abort\""))?
+            .into_iter()
+            .map(|(id, h)| (id, h, true))
+            .collect(),
+        None => vec![],
+    };
 
     // the merge snaps (the deletions too)
     let snap_ids: Vec<String> =
@@ -728,6 +780,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         report.snapped = r.snapped.iter().map(|s| (s.id.clone(), s.hash.clone(), plans.iter().any(|p| p.id == s.id))).collect();
         None
     };
+    report.snapped.extend(hidden_snapped);
     report.changed_workspace = !plans.is_empty() || !co_plans.is_empty() || !deletions.is_empty();
     report.components.sort_by_key(|c| c.id.to_string());
     Ok(report)
@@ -796,6 +849,44 @@ pub(crate) fn squash_version(
     }
     let value = crate::snap::reorder_version(value);
     Ok(Some(RawObject::json(ObjectType::Version, head.to_string(), &value)?))
+}
+
+/// The other side deleted a component the current lane changed since (`ours` and `theirs` diverged): the
+/// unmerged.json entry that makes the snap recording the deletion a merge snap - both heads its parents, `merge
+/// <lane>` its message, the merged config (the remove aspect's included) applied - as legacy merges it like any
+/// diverged component. None when they didn't diverge.
+#[allow(clippy::too_many_arguments)]
+fn deletion_merge_entry(
+    repo: &Repository,
+    remote: &crate::remote::Remote,
+    id: &ComponentId,
+    (ours, theirs): (&str, &str),
+    other_id: &Option<LaneId>,
+    (current_name, other_name): (&str, &str),
+    should_squash: bool,
+    ctx: &crate::merge::MergeContext,
+) -> Result<Option<Value>> {
+    let graph = VersionGraph::load(repo, id)?;
+    let Ok(d) = diverge(&graph, Some(ours), Some(theirs)) else { return Ok(None) };
+    if !d.is_diverged() {
+        return Ok(None);
+    }
+    let Some(common) = graph.common(ours, theirs)? else { return Ok(None) };
+    for h in [ours, theirs, common.as_str()] {
+        let _ = crate::checkout::ensure_version(repo, remote, id, h);
+    }
+    let load = |h: &str| -> Result<Version> { Version::load(repo, h)?.ok_or_else(|| anyhow!("Version {h} of {id} isn't in the local scope")) };
+    let (base, current, other) = (load(&common)?, load(ours)?, load(theirs)?);
+    let (scope, name) = other_id.as_ref().map(|l| (l.scope.clone(), l.name.clone())).unwrap_or_else(|| (id.scope.clone(), "main".into()));
+    let labels = (format!("{ours} ({current_name})"), format!("{theirs} ({other_name})"));
+    let plan = crate::merge::plan_merge(repo, id, "", &labels, theirs, (scope.clone(), name.clone()), &base, &current, &other, Some(Strategy::Manual), ctx, None)?;
+    Ok(Some(json!({
+        "id": { "name": id.name, "scope": id.scope },
+        "head": theirs,
+        "laneId": { "scope": scope, "name": name },
+        "shouldSquash": should_squash,
+        "mergedConfig": Value::Object(plan.config.merged_config()),
+    })))
 }
 
 /// `<scope>/last-merged` (legacy LastMerged): .bitmap, workspace.jsonc, the current lane object, staged-snaps
@@ -1088,6 +1179,9 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Mer
         let lane = Lane::load(&repo, l)?.ok_or_else(|| anyhow!("lane {l} isn't in the local scope"))?;
         let bytes = std::fs::read(dir.join("lane")).map_err(|_| anyhow!("unable to abort the last lane-merge: the lane is missing from {}", dir.display()))?;
         repo.write_compressed(&lane.hash, &bytes)?;
+        // the hidden snaps the merge made are gone with it
+        let hidden: Vec<String> = repo.load_required(&lane.hash)?.json_value()?["updateDependents"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).collect();
+        crate::cascade::keep_only(&repo, l, &hidden)?;
     }
     restore_or_remove(&dir, "staged-snaps", &repo.path.join("staged-snaps"))?;
     // main's heads as they were (a merge into main moved them)

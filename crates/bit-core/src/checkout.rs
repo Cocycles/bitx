@@ -1184,6 +1184,8 @@ pub(crate) fn lane_object_with(repo: &Repository, lane: &Lane, moves: &[(Compone
     if let Some(ud) = v.get_mut("updateDependents").and_then(|u| u.as_array_mut()) {
         ud.retain(|u| !moves.iter().any(|(id, _)| u.as_str().and_then(|x| x.rsplit_once('@')).is_some_and(|(x, _)| x == id.to_string())));
     }
+    // (a head moved to a deletion: its entry `isDeleted`, as legacy's Lane.addComponent)
+    crate::lane::mark_removed_heads(repo, &mut v, &moves.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
     RawObject::json(ObjectType::Lane, lane.hash.clone(), &v)
 }
 

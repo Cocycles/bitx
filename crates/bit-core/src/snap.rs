@@ -1284,9 +1284,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     crate::env_aspects::keep_env_package_json(&mut v);
                     let cfg = p.entry.config().and_then(|c| c.get("teambit.component/remove").cloned()).unwrap_or_else(|| json!({ "removed": true }));
                     let exts = v["extensions"].as_array_mut().ok_or_else(|| anyhow!("Version {parent} has no extensions"))?;
-                    match exts.iter_mut().find(|e| ext_id(e).as_deref() == Some("teambit.component/remove")) {
-                        Some(e) => e["config"] = cfg,
-                        None => exts.push(json!({ "name": "teambit.component/remove", "config": cfg, "data": {} })),
+                    // the merge snap of another side's deletion: the merged config's entry, first (legacy's
+                    // addAspectsFromConfigObject puts the merged config's aspects first)
+                    let merged = unmerged.entry(&p.s.id).and_then(|e| e["mergedConfig"].get("teambit.component/remove").cloned());
+                    match (merged, exts.iter_mut().find(|e| ext_id(e).as_deref() == Some("teambit.component/remove"))) {
+                        (Some(cfg), _) => {
+                            exts.retain(|e| ext_id(e).as_deref() != Some("teambit.component/remove"));
+                            exts.insert(0, json!({ "name": "teambit.component/remove", "config": cfg, "data": {} }));
+                        }
+                        (None, Some(e)) => e["config"] = cfg,
+                        (None, None) => exts.push(json!({ "name": "teambit.component/remove", "config": cfg, "data": {} })),
                     }
                     let files = base.value["files"].as_array().map_or(0, |f| f.len());
                     return Ok(BuiltVersion { v, base, sources: Vec::new(), files });
@@ -2325,6 +2332,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 Some(c) => c["head"] = sn.hash.clone().into(),
                 None => comps.push(json!({ "id": { "scope": sn.id.scope, "name": sn.id.name }, "head": sn.hash })),
             }
+            // a head recording the deletion: the entry is `isDeleted` (legacy Lane.addComponent), else it isn't
+            crate::lane::set_lane_entry_deleted(&mut comps, &sn.id, sn.removed);
         }
         lane_v["components"] = Value::Array(comps.clone());
         // a hidden updateDependent snapped here is a lane component now (legacy promotes it): out of updateDependents
@@ -2608,8 +2617,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let manifest_notes = manifest_edits.notes.clone();
     let t_commit = std::time::Instant::now();
     txn.commit(&repo)?;
-    if let Some((cascades, by)) = &pending_cascades {
-        crate::cascade::record(&repo, cascades, by)?;
+    if let (Some((cascades, by)), Some(lid)) = (&pending_cascades, &lane_id) {
+        crate::cascade::record(&repo, lid, cascades, by)?;
     }
     // the merge snaps consumed their unmerged.json entries
     for id in &merge_snapped {

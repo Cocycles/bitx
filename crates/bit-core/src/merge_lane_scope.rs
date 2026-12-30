@@ -347,7 +347,9 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
         bail!("unable to merge lane \"{from_str}\", you're already at this lane. to get updates, simply run \"{BIT} checkout head\"");
     }
     let to_main = to_id.is_none();
-    let include_update_dependents = to_main;
+    // the lane's hidden updateDependents merge too, into main and when main is merged into the lane (legacy 2.3's
+    // shouldIncludeUpdateDependents: else they stay on main's old head and the lane can't be merged into main)
+    let include_update_dependents = to_main || from_id.is_none();
     let should_squash = to_main && !opts.no_squash;
 
     // 1. legacy resolveMergeContext (fetchCurrent, excludeNonLaneComps)
@@ -361,7 +363,7 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
     let other_lane = match &from_id {
         None => {
             let lane = current_lane.as_ref().expect("merging main goes into a lane");
-            let ids: Vec<ComponentId> = lane_ids(&repo, lane, false)?.into_iter().map(|(id, _)| id).collect();
+            let ids: Vec<ComponentId> = lane_ids(&repo, lane, include_update_dependents)?.into_iter().map(|(id, _)| id).collect();
             crate::progress::phase(format!("fetching main's heads of {} components", ids.len()), 0);
             crate::import::fetch_main_heads(&repo, remote, &ids)?;
             None
@@ -381,7 +383,7 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
         None => {
             let lane = current_lane.as_ref().expect("a lane");
             let mut out = Vec::new();
-            for (id, _) in lane_ids(&repo, lane, false)? {
+            for (id, _) in lane_ids(&repo, lane, include_update_dependents)? {
                 let model = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("component \"{id}\" was not found"))?;
                 // (probably never merged to main)
                 if let Some(h) = model.head() {
@@ -636,6 +638,10 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
             Status::Unchanged { .. } => {}
         }
     }
+    // (a head moved to a deletion: its entry `isDeleted`, as legacy's Lane.addComponent)
+    if let Some(lv) = lane_value.as_mut() {
+        crate::lane::mark_removed_heads(&repo, lv, &succeeded.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+    }
     // the target lane records the merge (legacy mergeSnaps: `merge from "<source>"`), moved or not
     if let (Some(lane), Some(lv)) = (&current_lane, &lane_value) {
         txn.replace_object(crate::lane::history_with_entry(&repo, lane, lv, &who, &format!("merge from \"{from_str}\""))?);
@@ -654,7 +660,7 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
                 Status::Unchanged { .. } => None,
             })
             .collect();
-        let ctx = SnapContext { scope_dir, remote, lane: &lane, updated: &updated, other_lane: from_id.as_ref(), message: opts.snap_message.as_deref(), build: opts.build, partial: opts.partial, who: &who };
+        let ctx = SnapContext { scope_dir, remote, lane: &lane, updated: &updated, other_lane: from_id.as_ref(), message: opts.snap_message.as_deref(), build: opts.build, partial: opts.partial, who: &who, hidden_only: false };
         match snap_merged(&repo, &ctx, &diverged) {
             Ok(snapped) => {
                 for (id, hash) in &snapped.merged {
@@ -921,6 +927,140 @@ fn push(scope_dir: &Path, remote: &Remote, lane: Option<&LaneId>, only: BTreeSet
     Ok(out)
 }
 
+/// A workspace's `lane merge main`: what main brings to the lane's hidden updateDependents (legacy 2.3's
+/// mergeLaneByCLI with shouldIncludeUpdateDependents - else they stay on main's old head and the lane can't be
+/// merged into main: "the following components diverged").
+pub(crate) struct HiddenMerge {
+    lane: LaneId,
+    /// main ahead only: the hidden entry moves to main's head
+    fast_forward: Vec<(ComponentId, String)>,
+    /// diverged: merge-snapped from the scope (parents: the hidden head and main's), kept hidden
+    diverged: Vec<Diverged>,
+    /// behind main but not merged here (why): the lane can't be merged into main until they are
+    pub skipped: Vec<(ComponentId, String)>,
+}
+
+impl HiddenMerge {
+    /// Nothing is merged (--no-snap and the like): what would be is skipped.
+    pub(crate) fn skip_all(mut self, why: &str) -> Vec<(ComponentId, String)> {
+        let ids: Vec<ComponentId> = self.fast_forward.iter().map(|(id, _)| id.clone()).chain(self.diverged.iter().map(|d| d.id.clone())).collect();
+        self.skipped.extend(ids.into_iter().map(|id| (id, why.to_string())));
+        self.skipped
+    }
+}
+
+/// Compares the lane's hidden updateDependents with main's heads, before anything changes - not those in `pattern`
+/// (when given) or in the workspace (`in_workspace`: the workspace's merge takes them). The failures (conflicts a
+/// hidden entry can't be left with, aspects' data both sides changed) are the merge's; the ones left behind main for
+/// another reason are `skipped`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_hidden_merge(
+    repo: &Repository,
+    remote: &Remote,
+    lane: &Lane,
+    skip_fetch: bool,
+    pattern: Option<&HashSet<ComponentId>>,
+    in_workspace: &HashSet<ComponentId>,
+    ctx: &crate::merge::MergeContext,
+    failures: &mut Vec<String>,
+) -> Result<HiddenMerge> {
+    let mut out = HiddenMerge { lane: lane.id.clone(), fast_forward: vec![], diverged: vec![], skipped: vec![] };
+    let mut hidden: Vec<(ComponentId, String)> = lane
+        .update_dependents
+        .iter()
+        .filter(|(id, _)| !lane.components.contains_key(*id) && !in_workspace.contains(*id) && pattern.is_none_or(|p| p.contains(*id)))
+        .map(|(id, h)| (id.clone(), h.clone()))
+        .collect();
+    if hidden.is_empty() {
+        return Ok(out);
+    }
+    hidden.sort_by_key(|(id, _)| id.to_string());
+    if !skip_fetch {
+        let ids: Vec<ComponentId> = hidden.iter().map(|(id, _)| id.clone()).collect();
+        crate::import::fetch_main_heads(repo, remote, &ids)?;
+    }
+    let pairs: Vec<(ComponentId, String, String)> = hidden.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), ModelComponent::load(repo, id).ok().flatten()?.head()?))).collect();
+    if !skip_fetch {
+        crate::lane_merge::prefetch_for_compare(repo, remote, &pairs, Some(&lane.id), None);
+    }
+    for (id, current, main_head) in pairs {
+        let (common, source_only, target_only) = match divergence(repo, &id, Some(&current), &main_head)? {
+            Ok((Some(common), s, t)) => (common, s, t),
+            Ok((None, ..)) | Err(_) => {
+                out.skipped.push((id, "its history and main's have no snap in common".into()));
+                continue;
+            }
+        };
+        if target_only.is_empty() {
+            continue;
+        }
+        let load = |h: &str, l: Option<&LaneId>| ensure_version(repo, remote, &id, h, l);
+        if source_only.is_empty() {
+            // (main deleted it: legacy fast-forwards the entry to the deletion like any head)
+            out.fast_forward.push((id, main_head));
+            continue;
+        }
+        let (base, cur, oth) = (load(&common, Some(&lane.id))?, load(&current, Some(&lane.id))?, load(&main_head, None)?);
+        if is_removed(&cur) || is_removed(&oth) {
+            out.skipped.push((id, format!("deleted on {}", if is_removed(&cur) { "the lane" } else { "main" })));
+            continue;
+        }
+        let labels = (format!("{current} ({})", lane.id), format!("{main_head} ({DEFAULT_LANE})"));
+        let plan = crate::merge::plan_merge(repo, &id, "", &labels, &main_head, (id.scope.clone(), DEFAULT_LANE.into()), &base, &cur, &oth, Some(crate::merge::Strategy::Manual), ctx, None)?;
+        if !plan.conflicts.is_empty() || plan.config.has_conflicts() {
+            failures.push(format!("{id} - a hidden updateDependent of the lane, it conflicts with main (merge it from a workspace that has it: {BIT} import it, then {BIT} lane merge main)"));
+            continue;
+        }
+        let data: Vec<String> = data_conflicts(&base, &cur, &oth).into_iter().map(|(aspect, why)| format!("{aspect}: {why}")).collect();
+        if !data.is_empty() {
+            failures.push(format!("{id} - a hidden updateDependent of the lane, the data of these aspects changed on both sides: {}", data.join(", ")));
+            continue;
+        }
+        out.diverged.push(Diverged { id, current, other: main_head, base, cur, oth, plan });
+    }
+    Ok(out)
+}
+
+/// Applies a HiddenMerge to the lane (in the scope at `scope_dir`): the diverged entries merge-snapped (the hidden
+/// updateDependents depending on them snapped along), then the fast-forwarded ones moved, all of them staying hidden.
+/// Each is recorded as a hidden snap made here (`cascade`), not exported yet: a fetch keeps it and `reset` undoes it.
+/// Returns the new heads.
+pub(crate) fn apply_hidden_merge(scope_dir: &Path, remote: &Remote, hm: HiddenMerge, message: Option<&str>, who: &crate::lane::Identity) -> Result<Vec<(ComponentId, String)>> {
+    if hm.fast_forward.is_empty() && hm.diverged.is_empty() {
+        return Ok(vec![]);
+    }
+    let repo = Repository::open(scope_dir)?;
+    let lane = Lane::load(&repo, &hm.lane)?.ok_or_else(|| anyhow!("the lane {} vanished", hm.lane))?;
+    let before = lane.update_dependents.clone();
+    let mut moved: Vec<(ComponentId, String)> = Vec::new();
+    // two writes, each recorded (`cascade`) before it commits and forgotten when it fails: whatever fails, what's on
+    // the lane is recorded, so `reset` and `lane merge-abort` undo it. The merge snaps first (snap_merged records them
+    // with `hidden_only`): nothing of the lane changes when they fail
+    if !hm.diverged.is_empty() {
+        let updated: Vec<(ComponentId, String)> = hm.fast_forward.iter().cloned().chain(hm.diverged.iter().map(|d| (d.id.clone(), d.current.clone()))).collect();
+        let ctx = SnapContext { scope_dir, remote, lane: &lane, updated: &updated, other_lane: None, message, build: false, partial: false, who, hidden_only: true };
+        let snapped = snap_merged(&repo, &ctx, &hm.diverged)?;
+        moved.extend(snapped.merged);
+        moved.extend(snapped.auto);
+    }
+    if !hm.fast_forward.is_empty() {
+        let mut lv = repo.load_required(&lane.hash)?.json_value()?;
+        for (id, head) in &hm.fast_forward {
+            add_to_lane(&mut lv, id, head, true);
+        }
+        let mut txn = Transaction::new();
+        txn.replace_object(RawObject::json(ObjectType::Lane, lane.hash.clone(), &lv)?);
+        let cascades: Vec<(String, String, String)> = hm.fast_forward.iter().filter_map(|(id, h)| Some((id.to_string(), h.clone(), before.get(id)?.clone()))).collect();
+        crate::cascade::record(&repo, &hm.lane, &cascades, &[])?;
+        if let Err(e) = txn.commit(&repo) {
+            crate::cascade::forget(&repo, &cascades.iter().map(|(_, h, _)| h.clone()).collect::<Vec<_>>());
+            return Err(e);
+        }
+        moved.extend(hm.fast_forward.iter().cloned());
+    }
+    Ok(moved)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The merge snaps from the scope (legacy merging: MergeStatusProvider.getComponentMergeStatus + mergeDependencies,
 // applyVersion + prepareScopeComponentForMergeSnap + setLaneVersionsOfDeps, then snapping.snapFromScope with the
@@ -951,6 +1091,8 @@ struct SnapContext<'a> {
     build: bool,
     partial: bool,
     who: &'a crate::lane::Identity,
+    /// only the lane's hidden updateDependents are snapped along (a workspace's merge: it snaps its own components)
+    hidden_only: bool,
 }
 
 struct Snapped {
@@ -961,6 +1103,8 @@ struct Snapped {
 const DEP_RESOLVER: &str = "teambit.dependencies/dependency-resolver";
 const BUILDER: &str = "teambit.pipelines/builder";
 const ENVS: &str = "teambit.envs/envs";
+/// aspects a Version records the config of, never data
+const CONFIG_ONLY_ASPECTS: [&str; 1] = ["teambit.component/remove"];
 
 /// legacy ExtensionDataEntry.stringId: a core aspect's name, else the id with its version
 fn string_id(e: &Value) -> String {
@@ -1026,9 +1170,19 @@ fn merge_extensions_data(base: &Version, cur: &Version, oth: &Version) -> (Vec<V
         conflicts.push((sid, "conflicted in data since base-version".into()));
     }
     for o in &oe {
-        if find_ext(&ce, &ext_id(o).unwrap_or_default()).is_none() {
-            conflicts.push((string_id(o), "missing in current".into()));
+        let bare = ext_id(o).unwrap_or_default();
+        if find_ext(&ce, &bare).is_some() {
+            continue;
         }
+        // a config-only aspect added on the other side only (main deleting a component adds teambit.component/remove):
+        // a one-sided change, there's no data for the aspect to calculate. Any other (an env main set) legacy
+        // calculates again with the aspect loaded, which a bare scope doesn't do
+        let no_data = o.get("data").is_none_or(|d| d.is_null() || d.as_object().is_some_and(|m| m.is_empty()));
+        if find_ext(&be, &bare).is_none() && no_data && CONFIG_ONLY_ASPECTS.contains(&bare.as_str()) {
+            ce.push(o.clone());
+            continue;
+        }
+        conflicts.push((string_id(o), "missing in current".into()));
     }
     (ce, conflicts)
 }
@@ -1100,6 +1254,47 @@ fn merge_value<T: Clone>(base: Option<&T>, cur: Option<&T>, oth: Option<&T>, eq:
         return cur.cloned();
     }
     cur.cloned()
+}
+
+/// The Version's `overrides` (the forced policy entries - `deps set`, the env's), 3-way merged per entry: legacy's
+/// snapFromScope calculates them again from the merged policy (policy.toLegacyDepsOverrides, its key order), so an
+/// entry only one side added, changed or removed is the merge's.
+fn merge_overrides(base: &Version, cur: &Version, oth: &Version) -> Value {
+    let empty = Map::new();
+    let of = |v: &Version| v.value["overrides"].as_object().cloned().unwrap_or_default();
+    let (b, c, o) = (of(base), of(cur), of(oth));
+    let mut keys: Vec<String> = ["dependencies", "devDependencies", "peerDependencies"].iter().map(|k| k.to_string()).collect();
+    for k in c.keys().chain(o.keys()) {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    let mut out = Map::new();
+    for k in keys {
+        let (bk, ck, ok) = (b.get(&k), c.get(&k), o.get(&k));
+        let objects = [bk, ck, ok].iter().all(|x| x.is_none_or(|x| x.is_object()));
+        if !objects {
+            if let Some(v) = merge_value(bk, ck, ok, &|x: &Value, y: &Value| x == y) {
+                out.insert(k, v);
+            }
+            continue;
+        }
+        let side = |x: Option<&Value>| x.and_then(|x| x.as_object()).cloned().unwrap_or_else(|| empty.clone());
+        let (bm, cm, om) = (side(bk), side(ck), side(ok));
+        let mut inner = Map::new();
+        for n in cm.keys().chain(om.keys()) {
+            if inner.contains_key(n) {
+                continue;
+            }
+            if let Some(v) = merge_value(bm.get(n), cm.get(n), om.get(n), &|x: &Value, y: &Value| x == y) {
+                inner.insert(n.clone(), v);
+            }
+        }
+        if !inner.is_empty() {
+            out.insert(k, Value::Object(inner));
+        }
+    }
+    Value::Object(out)
 }
 
 /// legacy mergeDependencies (manual strategy): the resolved dependencies of the sides, 3-way merged per dependency
@@ -1386,6 +1581,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
             }
             v[field] = Value::Object(m);
         }
+        v["overrides"] = merge_overrides(&d.base, &d.cur, &d.oth);
         // the merged config (legacy addAspectsFromConfigObject) and the auto-detected versions it sets
         let exts: Vec<Value> = v["extensions"].as_array().cloned().unwrap_or_default();
         let (exts, auto) = apply_merged_config(exts, d.plan.config.merged_config());
@@ -1445,7 +1641,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
     // getLaneAutoTagIdsFromScope / getAutoTagInfoFromComponents)
     let mut candidates: Vec<(ComponentId, String, Version)> = Vec::new();
     for (id, head) in &lane_ids_all {
-        if merged_ids.contains(id) {
+        if merged_ids.contains(id) || (ctx.hidden_only && ctx.lane.components.contains_key(id)) {
             continue;
         }
         let v = ensure_version(repo, ctx.remote, id, head, Some(&ctx.lane.id))?;
@@ -1500,7 +1696,18 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
     }
     let edges = crate::from_scope::flatten(repo, &mut planned)?;
     let mut undo = crate::from_scope::Undo::default();
-    crate::from_scope::write_versions(repo, &planned, edges, Some(ctx.lane), false, &mut undo)?;
+    // (a workspace's hidden merge: each snap recorded as made here before it's written, forgotten if the write fails -
+    // see apply_hidden_merge)
+    let recorded: Vec<(String, String, String)> = if ctx.hidden_only {
+        planned.iter().filter_map(|p| Some((p.id.to_string(), p.hash.clone(), ctx.lane.update_dependents.get(&p.id)?.clone()))).collect()
+    } else {
+        vec![]
+    };
+    crate::cascade::record(repo, &ctx.lane.id, &recorded, &[])?;
+    if let Err(e) = crate::from_scope::write_versions(repo, &planned, edges, Some(ctx.lane), false, &mut undo) {
+        crate::cascade::forget(repo, &recorded.iter().map(|(_, h, _)| h.clone()).collect::<Vec<_>>());
+        return Err(e);
+    }
     // --build: the merge snaps built as sign builds them; a failed build saves none of them (legacy throws before
     // persisting)
     if ctx.build {

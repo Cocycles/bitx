@@ -213,6 +213,7 @@ mod lane_merge_legacy;
 mod lane_merge_perf;
 mod lane_multiple_scopes_legacy;
 mod lane_snapping_legacy;
+mod lane_update_from_main_parity;
 mod lanes;
 mod lanes_with_issues_legacy;
 mod language_round_trip;

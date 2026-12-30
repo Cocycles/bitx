@@ -90,6 +90,35 @@ pub fn now_ms() -> String {
         .unwrap_or_default()
 }
 
+/// legacy Version.isRemoved: the Version (its JSON) records the component's deletion.
+pub(crate) fn version_removes(v: &Value) -> bool {
+    v["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true)
+}
+
+/// legacy Lane.addComponent's `isDeleted: version.isRemoved()`: the lane entry of `id` (in the Lane's `components`)
+/// marked deleted when its new head records the deletion, unmarked otherwise.
+pub(crate) fn set_lane_entry_deleted(comps: &mut [Value], id: &ComponentId, deleted: bool) {
+    for c in comps.iter_mut().filter(|c| c["id"]["scope"] == id.scope.as_str() && c["id"]["name"] == id.name.as_str()) {
+        let Some(o) = c.as_object_mut() else { continue };
+        if deleted {
+            o.insert("isDeleted".into(), true.into());
+        } else {
+            o.shift_remove("isDeleted");
+        }
+    }
+}
+
+/// `set_lane_entry_deleted` for the entries of `ids` in a Lane object's `components`, by their heads (a head missing
+/// locally leaves its entry as is).
+pub(crate) fn mark_removed_heads(repo: &Repository, lane_v: &mut Value, ids: &[ComponentId]) {
+    let Some(comps) = lane_v["components"].as_array_mut() else { return };
+    for id in ids {
+        let Some(head) = comps.iter().find(|c| c["id"]["scope"] == id.scope.as_str() && c["id"]["name"] == id.name.as_str()).and_then(|c| c["head"].as_str().map(String::from)) else { continue };
+        let Ok(Some(v)) = crate::models::Version::load(repo, &head) else { continue };
+        set_lane_entry_deleted(comps, id, version_removes(&v.value));
+    }
+}
+
 /// The lane's LaneHistory with one more entry: `message`, by `who`, recording the heads of `lane_v` (the Lane
 /// object as it's being written) - legacy LaneHistory.addHistory.
 pub(crate) fn history_with_entry(repo: &Repository, lane: &Lane, lane_v: &Value, who: &Identity, message: &str) -> Result<RawObject> {
