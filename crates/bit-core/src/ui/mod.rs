@@ -534,10 +534,10 @@ pub fn start(ws: Workspace, host: std::net::IpAddr, port: Option<u16>, next: boo
     watch_and_serve(ui, listener, on_url, url)
 }
 
-/// The URL the UI is opened at: `localhost` when this machine reaches it so (a loopback or every-interface
-/// listener) - writes are accepted from a loopback host only - else the address it listens on.
+/// The URL the UI is opened at: `localhost` when that reaches it (127.0.0.1, or every interface), else the address it
+/// listens on (`--host 127.0.0.2`, `::1`, a network address).
 fn url_of(addr: std::net::SocketAddr) -> String {
-    if server::is_loopback(addr.ip()) || addr.ip().is_unspecified() {
+    if addr.ip() == server::DEFAULT_HOST || addr.ip().is_unspecified() {
         format!("http://localhost:{}", addr.port())
     } else {
         format!("http://{addr}")
@@ -621,4 +621,26 @@ fn watch_and_serve(ui: Arc<Ui>, listener: std::net::TcpListener, mut on_url: imp
     });
     on_url(&url);
     server::serve(listener, Arc::new(App(ui)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_url_printed() {
+        let url = |a: &str| super::url_of(a.parse().unwrap());
+        assert_eq!(url("127.0.0.1:3000"), "http://localhost:3000");
+        assert_eq!(url("0.0.0.0:3000"), "http://localhost:3000");
+        assert_eq!(url("127.0.0.2:3000"), "http://127.0.0.2:3000");
+        assert_eq!(url("[::1]:3000"), "http://[::1]:3000");
+        assert_eq!(url("192.168.1.20:3000"), "http://192.168.1.20:3000");
+    }
+
+    #[test]
+    fn the_note_on_another_address() {
+        let note = |a: &str, trust| super::open_note_with(a.parse().unwrap(), trust);
+        assert_eq!(note("127.0.0.1:3000", false), None);
+        assert_eq!(note("127.0.0.2:3000", false), None);
+        assert!(note("0.0.0.0:3000", false).is_some_and(|n| n.contains("only from http://localhost:3000")));
+        assert!(note("0.0.0.0:3000", true).is_some_and(|n| n.contains("BITX_START_TRUST_REMOTE_WRITES=1")));
+    }
 }

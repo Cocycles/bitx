@@ -651,16 +651,20 @@ type ApiDiff = (Option<String>, usize, Vec<crate::api::ApiChange>);
 /// A write (run checks, add a README) only from the app's own page on this machine: a connection from another
 /// machine (`start --host`) is refused whatever its headers say, and another site open in the browser can send a
 /// request to localhost, but not one its browser marks same-origin. BITX_START_TRUST_REMOTE_WRITES=1 (a hosted
-/// workspace, reached only through its proxy) lets other machines' connections past the first check, never the second.
+/// workspace, reached only through its proxy - on another machine, or beside it keeping the public name) drops the
+/// first check and lets the page's name be any, never the second.
+///
+/// A connection from this machine is trusted as this machine: a local process (or a tunnel - ssh -R, ngrok, an
+/// editor's port forwarding - that delivers from 127.0.0.1) can send these headers itself, as it can edit the files.
 fn write_allowed(req: &Request) -> bool {
     write_allowed_with(req, server::trust_remote_writes())
 }
 
 fn write_allowed_with(req: &Request, trust_remote: bool) -> bool {
-    if req.from_this_machine() {
-        same_origin(req, false)
+    if trust_remote {
+        same_origin(req, true)
     } else {
-        trust_remote && same_origin(req, true)
+        req.from_this_machine() && same_origin(req, false)
     }
 }
 
@@ -672,8 +676,7 @@ fn write_allowed_with(req: &Request, trust_remote: bool) -> bool {
 /// a write the app made.
 fn same_origin(req: &Request, any_host: bool) -> bool {
     let Some(host) = req.header("Host") else { return false };
-    let name = if host.starts_with('[') { host.split(']').next().map(|h| format!("{h}]")).unwrap_or_default() } else { host.split(':').next().unwrap_or_default().to_string() };
-    if !any_host && !matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+    if !any_host && !server::is_loopback_host(host) {
         return false;
     }
     if let Some(site) = req.header("Sec-Fetch-Site") {
@@ -1075,8 +1078,37 @@ mod tests {
         assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Sec-Fetch-Site", "cross-site")]), true));
         assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Origin", "https://evil.test")]), true));
         assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test")]), true), "a request saying nothing of where it came from");
-        // this machine keeps its own rules: a loopback host only
-        assert!(!super::write_allowed_with(&req(&[("Host", "evil.test:3001"), ("Sec-Fetch-Site", "same-origin")]), true));
+        // a proxy beside it (peer 127.0.0.1) still needs the page's headers
+        assert!(!super::write_allowed_with(&req(&[("Host", "ws-1.example.test")]), true));
+        assert!(!super::write_allowed_with(&req(&[("Host", "ws-1.example.test"), ("Sec-Fetch-Site", "cross-site")]), true));
+    }
+
+    /// Trust mode behind a proxy on the same machine (sidecar / in-pod nginx) that keeps the public Host
+    #[test]
+    fn review_trusted_proxy_on_loopback_keeping_host() {
+        let page = [("Host", "ws-1.example.test"), ("Origin", "https://ws-1.example.test"), ("Sec-Fetch-Site", "same-origin")];
+        assert!(super::write_allowed_with(&req(&page), true), "loopback-peer proxy in trust mode refused");
+        assert!(!super::write_allowed_with(&req(&page), false), "a public name from loopback without trust mode");
+    }
+
+    /// A non-browser client on this machine (or through a local tunnel: peer 127.0.0.1) that sends the page's headers
+    /// itself is accepted - by design: it's this machine, which can edit the workspace's files anyway. Documented in
+    /// `start --help` (tunnels make the UI reachable as if it were local).
+    #[test]
+    fn review_forged_headers_via_local_tunnel() {
+        assert!(super::write_allowed_with(&req(&[("Host", "localhost:3001"), ("Sec-Fetch-Site", "same-origin")]), false));
+        // a loopback address other than 127.0.0.1 is a loopback name too (`--host 127.0.0.2`)
+        assert!(super::write_allowed_with(&req(&[("Host", "127.0.0.2:3001"), ("Origin", "http://127.0.0.2:3001")]), false));
+    }
+
+    /// A same-site sibling (another workspace on the same registrable domain), a null origin, and a duplicated
+    /// Sec-Fetch-Site (the first wins) aren't the page's own
+    #[test]
+    fn review_trusted_same_site_sibling() {
+        let proxy = "10.4.0.12:50000";
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Sec-Fetch-Site", "same-site"), ("Origin", "https://ws-2.example.test")]), true));
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Origin", "null")]), true));
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Site", "same-origin")]), true));
     }
 
 

@@ -311,6 +311,14 @@ fn start_listens_on_this_machine_only_by_default() {
     h.bit("add comp1");
     let s = start(&h);
     assert!(!s.console().contains("--host"), "no note on the default address:\n{}", s.console());
+    // asked as another name (a site its DNS rebinds to 127.0.0.1): nothing, reads included
+    let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    for path in ["/graphql?query=%7Bworkspace%7Bname%7D%7D", "/"] {
+        let (status, body) = s.request_at(lo, "GET", path, "", &[("Host", "evil.test")]).expect("an answer");
+        assert_eq!(status, 403, "{path} as evil.test: {body}");
+    }
+    let (status, _) = s.request_at(lo, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[("Host", "127.0.0.1")]).expect("an answer");
+    assert_eq!(status, 200);
     let Some(ip) = non_loopback_ip() else {
         eprintln!("skipped: this machine has no address but loopback");
         return;
@@ -321,6 +329,10 @@ fn start_listens_on_this_machine_only_by_default() {
     let s = start_with(&h, &["--host", "0.0.0.0"], |s| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string());
     let (status, body) = s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]).unwrap_or_else(|| panic!("no answer on {ip}:{}\n{}", s.port, s.console()));
     assert!(status == 200 && body.contains("\"name\""), "{status} {body}");
+    // asked by its address, as a browser on another machine does; not by another name
+    let by_ip = format!("{ip}:{}", s.port);
+    assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[("Host", by_ip.as_str())]).map(|(s, _)| s), Some(200));
+    assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[("Host", "evil.test")]).map(|(s, _)| s), Some(403));
     assert!(s.console().contains(&format!("listening on 0.0.0.0:{} (--host", s.port)), "{}", s.console());
     drop(s);
     // BITX_START_HOST (a container image's setting): the same, without the flag
@@ -349,9 +361,19 @@ fn start_next_accepts_changes_only_from_this_machine() {
     const NO_UI: &str = "built without its workspace UI";
     let s = start_with(&h, &["--next", "--host", "0.0.0.0"], |s| s.console().contains(NO_UI) || s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
     if s.console().contains(NO_UI) {
+        // (CI's binary carries the app: there this case runs, never skips)
+        assert!(std::env::var("BITX_REQUIRE_UI").map_or(true, |v| v.is_empty() || v == "0"), "BITX_REQUIRE_UI is set but this bitx has no workspace UI");
         eprintln!("skipped: this bitx was built without its workspace UI (scripts/build-ui.sh)");
         return;
     }
+    // asked as another name: not even the reads (who's logged in, a component's files)
+    let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    for path in ["/api/next/me", "/api/next/workspace", "/api/next/file?id=my-scope/comp1&path=index.js"] {
+        let (status, body) = s.request_at(lo, "GET", path, "", &[("Host", "evil.test")]).expect("an answer");
+        assert_eq!(status, 403, "{path} as evil.test: {body}");
+    }
+    let (status, body) = s.request_at(lo, "GET", "/api/next/file?id=my-scope/comp1&path=index.js", "", &[]).expect("an answer");
+    assert!(status == 200 && body.contains("module.exports"), "{status} {body}");
     let origin = format!("http://localhost:{}", s.port);
     let host = format!("localhost:{}", s.port);
     let page = [("Host", host.as_str()), ("Origin", origin.as_str()), ("Sec-Fetch-Site", "same-origin")];
@@ -369,13 +391,17 @@ fn start_next_accepts_changes_only_from_this_machine() {
     // BITX_START_TRUST_REMOTE_WRITES=1 (a proxy the only way in): the page's own writes from another machine pass,
     // under the name it was reached by - a request without the page's headers still doesn't
     let s = start_with_env(&h, &["--next"], &[("BITX_START_HOST", "0.0.0.0"), ("BITX_START_TRUST_REMOTE_WRITES", "1")], |s| s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
-    let host = format!("{ip}:{}", s.port);
-    let origin = format!("http://{host}");
-    let page = [("Host", host.as_str()), ("Origin", origin.as_str()), ("Sec-Fetch-Site", "same-origin")];
-    let (status, body) = s.request_at(ip, "POST", "/api/next/readme", &readme, &page).expect("an answer");
-    assert_eq!(status, 404, "a trusted remote write: {body}");
-    let (status, body) = s.request_at(ip, "POST", "/api/next/readme", &readme, &[("Host", host.as_str())]).expect("an answer");
-    assert_eq!(status, 403, "a remote write without the page's headers: {body}");
+    // the proxy's name: a read, and the page's writes - from another machine, or from a proxy beside it (loopback)
+    let host = "ws-1.example.test";
+    let origin = format!("https://{host}");
+    let page = [("Host", host), ("Origin", origin.as_str()), ("Sec-Fetch-Site", "same-origin")];
+    assert_eq!(s.request_at(ip, "GET", "/api/next/workspace", "", &[("Host", host)]).map(|(s, _)| s), Some(200));
+    for from in [ip, lo] {
+        let (status, body) = s.request_at(from, "POST", "/api/next/readme", &readme, &page).expect("an answer");
+        assert_eq!(status, 404, "a trusted write from {from}: {body}");
+        let (status, body) = s.request_at(from, "POST", "/api/next/readme", &readme, &[("Host", host)]).expect("an answer");
+        assert_eq!(status, 403, "a write from {from} without the page's headers: {body}");
+    }
     assert!(s.console().contains("BITX_START_TRUST_REMOTE_WRITES=1"), "{}", s.console());
 }
 

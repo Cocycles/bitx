@@ -129,20 +129,79 @@ pub fn bind(host: IpAddr, port: Option<u16>) -> Result<TcpListener> {
     }
 }
 
+/// The name in a Host header: without its port and an IPv6 address's brackets, nor a trailing dot (`[::1]:3000` → `::1`)
+pub fn host_name(host: &str) -> &str {
+    let host = host.trim();
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        // (a bare IPv6 address has more than one colon: no port to take off)
+        None if host.matches(':').count() == 1 => host.split(':').next().unwrap_or_default(),
+        None => host,
+    };
+    name.strip_suffix('.').unwrap_or(name)
+}
+
+/// Whether a Host header names this machine's loopback: `localhost` or a loopback address, any port
+pub fn is_loopback_host(host: &str) -> bool {
+    let name = host_name(host);
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(is_loopback)
+}
+
+/// The Host names the UI answers to - every request, reads included: a site whose DNS rebinds its name to 127.0.0.1
+/// sends its own name, so a browser on this machine can't be made to read the workspace for it. A loopback name
+/// always; the address it listens on (`--host` / BITX_START_HOST) - any IP address when that's every interface (an
+/// address names no site to rebind); any name with BITX_START_TRUST_REMOTE_WRITES (the proxy's own name).
+#[derive(Clone, Copy, Debug)]
+pub struct HostPolicy {
+    bound: IpAddr,
+    any: bool,
+}
+
+impl HostPolicy {
+    pub fn new(bound: IpAddr, any: bool) -> HostPolicy {
+        HostPolicy { bound, any }
+    }
+    pub fn allows(&self, host: Option<&str>) -> bool {
+        if self.any {
+            return true;
+        }
+        let Some(host) = host else { return false };
+        if is_loopback_host(host) {
+            return true;
+        }
+        host_name(host).parse::<IpAddr>().is_ok_and(|ip| ip == self.bound || self.bound.is_unspecified())
+    }
+}
+
 pub fn serve(listener: TcpListener, app: Arc<dyn App>) -> ! {
+    let bound = listener.local_addr().map(|a| a.ip()).unwrap_or(DEFAULT_HOST);
+    let hosts = HostPolicy::new(bound, trust_remote_writes());
     for stream in listener.incoming().flatten() {
         let app = app.clone();
         std::thread::spawn(move || {
-            let _ = connection(stream, app);
+            let _ = connection(stream, app, hosts);
         });
     }
     unreachable!("TcpListener::incoming never ends")
 }
 
-fn connection(stream: TcpStream, app: Arc<dyn App>) -> Result<()> {
+/// The answer to a request whose Host the UI doesn't answer to
+fn wrong_host() -> Response {
+    Response::new(403, "text/plain; charset=utf-8", "bitx start answers to localhost, or the address --host gave it")
+}
+
+fn connection(stream: TcpStream, app: Arc<dyn App>, hosts: HostPolicy) -> Result<()> {
     stream.set_nodelay(true).ok();
     // a websocket upgrade is read by tungstenite itself: look at the request without consuming it
-    if let Some(path) = upgrade_path(&stream) {
+    if let Some((path, host)) = upgrade_path(&stream) {
+        if !hosts.allows(host.as_deref()) {
+            let res = wrong_host();
+            let mut stream = stream;
+            let head = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", res.content_type, res.body.len());
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&res.body)?;
+            return Ok(());
+        }
         if let Some(port) = app.ws_proxy(&path) {
             return pipe(stream, port);
         }
@@ -165,6 +224,10 @@ fn connection(stream: TcpStream, app: Arc<dyn App>) -> Result<()> {
     loop {
         let Some(req) = read_request(&mut reader)? else { return Ok(()) };
         let close = req.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+        if !hosts.allows(req.header("Host")) {
+            write_response(&mut writer, &req, &wrong_host(), true)?;
+            return Ok(());
+        }
         if let Some(port) = app.proxy(&req) {
             forward(&mut writer, &req, port)?;
             return Ok(());
@@ -219,14 +282,16 @@ fn pipe(client: TcpStream, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn upgrade_path(stream: &TcpStream) -> Option<String> {
+/// A websocket upgrade's path and Host header (None: not an upgrade)
+fn upgrade_path(stream: &TcpStream) -> Option<(String, Option<String>)> {
     let mut buf = [0u8; 8192];
     let n = stream.peek(&mut buf).ok()?;
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     req.parse(&buf[..n]).ok()?;
     let upgrade = req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("upgrade") && String::from_utf8_lossy(h.value).eq_ignore_ascii_case("websocket"));
-    upgrade.then(|| req.path.unwrap_or("/").split('?').next().unwrap_or("/").to_string())
+    let host = req.headers.iter().find(|h| h.name.eq_ignore_ascii_case("host")).map(|h| String::from_utf8_lossy(h.value).into_owned());
+    upgrade.then(|| (req.path.unwrap_or("/").split('?').next().unwrap_or("/").to_string(), host))
 }
 
 fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
@@ -417,6 +482,88 @@ mod tests {
             assert!(!from(Some(p), &local), "{p}");
         }
         assert!(!from(None, &local), "an unknown peer");
+    }
+
+    /// Other IPv6 spellings that embed 127.x aren't this machine; the mapped loopback in hex is
+    #[test]
+    fn review_embedded_v4_spellings() {
+        for p in ["[::127.0.0.1]:1", "[64:ff9b::7f00:1]:1", "[::ffff:0:7f00:1]:1", "[2002:7f00:1::]:1", "[::ffff:0.0.0.0]:1"] {
+            assert!(!from(Some(p), &[]), "{p}");
+        }
+        assert!(from(Some("[::ffff:7f00:1]:1"), &[]));
+    }
+
+    /// A dual-stack listener sees an IPv4 loopback client as ::ffff:127.0.0.1: still this machine
+    #[test]
+    fn review_dual_stack_peer() {
+        let Ok(l) = TcpListener::bind("[::]:0") else { return };
+        let port = l.local_addr().unwrap().port();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+            s
+        });
+        let (stream, _) = l.accept().unwrap();
+        let req = read_request(&mut BufReader::new(stream)).unwrap().unwrap();
+        drop(client.join());
+        assert!(req.from_this_machine(), "{:?}", req.peer);
+    }
+
+    #[test]
+    fn host_names() {
+        for (h, name) in [("localhost:3000", "localhost"), ("[::1]:3000", "::1"), ("[::1]", "::1"), ("::1", "::1"), ("127.0.0.1", "127.0.0.1"), ("example.test.:80", "example.test"), (" LOCALHOST ", "LOCALHOST")] {
+            assert_eq!(host_name(h), name, "{h}");
+        }
+    }
+
+    /// Every request's Host: a loopback name by default (a rebound site's own name gets nothing, reads included); the
+    /// address `--host` gave, any IP address on every interface; anything when trusting a proxy
+    #[test]
+    fn hosts_the_ui_answers_to() {
+        let default = HostPolicy::new(DEFAULT_HOST, false);
+        for h in ["localhost:3000", "LocalHost", "localhost.:3000", "127.0.0.1:3000", "127.0.0.2", "[::1]:3000", "[::ffff:127.0.0.1]:3000"] {
+            assert!(default.allows(Some(h)), "{h}");
+        }
+        for h in ["evil.test", "evil.test:3000", "localhost.evil.test", "127.0.0.1.nip.io", "192.168.1.20:3000", "0.0.0.0:3000", ""] {
+            assert!(!default.allows(Some(h)), "{h}");
+        }
+        assert!(!default.allows(None), "no Host");
+        let lan = HostPolicy::new("192.168.1.20".parse().unwrap(), false);
+        assert!(lan.allows(Some("192.168.1.20:3000")) && lan.allows(Some("localhost:3000")));
+        assert!(!lan.allows(Some("192.168.1.21:3000")) && !lan.allows(Some("evil.test:3000")));
+        let every = HostPolicy::new("0.0.0.0".parse().unwrap(), false);
+        assert!(every.allows(Some("192.168.1.20:3000")) && every.allows(Some("[fe80::1]:3000")) && every.allows(Some("localhost")));
+        assert!(!every.allows(Some("evil.test:3000")), "a name on every interface");
+        let proxy = HostPolicy::new("0.0.0.0".parse().unwrap(), true);
+        assert!(proxy.allows(Some("ws-1.example.test")) && proxy.allows(None));
+    }
+
+    /// Over a real connection: a request asked as another name gets 403, whatever it asks for
+    #[test]
+    fn a_request_asked_as_another_name_is_refused() {
+        struct Echo;
+        impl App for Echo {
+            fn http(&self, _: &Request) -> Response {
+                Response::new(200, "text/plain", "workspace data")
+            }
+            fn websocket(&self, _: &str, _: tungstenite::WebSocket<TcpStream>) {}
+        }
+        let l = bind(DEFAULT_HOST, None).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hosts = HostPolicy::new(DEFAULT_HOST, false);
+        let ask = |host: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(format!("GET /graphql HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            let (stream, _) = l.accept().unwrap();
+            connection(stream, Arc::new(Echo), hosts).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let ok = ask(&format!("localhost:{port}"));
+        assert!(ok.starts_with("HTTP/1.1 200") && ok.contains("workspace data"), "{ok}");
+        let refused = ask(&format!("evil.test:{port}"));
+        assert!(refused.starts_with("HTTP/1.1 403") && !refused.contains("workspace data"), "{refused}");
     }
 
     /// `--host` wins over BITX_START_HOST, which wins over this machine only

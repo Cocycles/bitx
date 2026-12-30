@@ -163,6 +163,24 @@ pub fn node_proxy(bit: &dyn Fn(&str) -> Option<String>, env: &dyn Fn(&str) -> Op
 const PROXY_PRELOAD_FILE: &str = "https-proxy.cjs";
 const PROXY_PRELOAD: &str = include_str!("proxy_preload.cjs");
 
+/// The preload that keeps a `bitx start` preview's servers on 127.0.0.1 (ui/listen_loopback.cjs): its file name and code.
+const LISTEN_LOOPBACK_PRELOAD_FILE: &str = "listen-loopback.cjs";
+const LISTEN_LOOPBACK_PRELOAD: &str = include_str!("ui/listen_loopback.cjs");
+
+/// `cmd` (a preview's Node process) with the preload that makes a listen on every interface a listen on 127.0.0.1 -
+/// in it, its worker threads and the processes it starts (NODE_OPTIONS, after bitx's own). False: the preload couldn't
+/// be written; the servers then listen where they ask.
+pub fn listen_on_loopback(cmd: &mut std::process::Command) -> bool {
+    let current = std::env::var("NODE_OPTIONS").ok();
+    match with_preload(current.as_deref(), &|| preload_option(LISTEN_LOOPBACK_PRELOAD_FILE, LISTEN_LOOPBACK_PRELOAD)) {
+        Some(options) => {
+            cmd.env("NODE_OPTIONS", options);
+            true
+        }
+        None => false,
+    }
+}
+
 /// `NODE_OPTIONS` that loads the preload (`option`, its `--require`): after the caller's own, or as it is when that
 /// exact option is in it already (a bitx started by a bitx process). None: the preload can't be written - the proxy
 /// then goes nowhere (no preload to take its credentials out of the environment).

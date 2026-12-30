@@ -505,8 +505,8 @@ async function serve() {
   // the port was free when bitx picked it, but another process (another bitx start) can take it before the dev
   // server listens: then the next one in bitx's range, on a fresh dev server - or, outside the range (bitx found it
   // full), whatever port the OS gives
+  // (on 127.0.0.1: bitx starts this process with listen_loopback.cjs preloaded)
   const next = (p) => (p === 0 || p < 3300 || p > 3399 ? 0 : p >= 3399 ? 3300 : p + 1);
-  listenOnLoopback();
   for (let p = port, tries = 0; ; p = next(p), tries++) {
     try {
       const server = await listenOnce(() => preview.getDevServer(devServerContext)(ctx), p);
@@ -533,28 +533,6 @@ function exitWithParent() {
       process.exit(0);
     }
   }, 2000).unref();
-}
-
-// The dev server listens on this machine only: bitx start proxies it (connecting to 127.0.0.1), and `start --host`
-// opens bitx's own port, never these. A listen on a port with no address, or on every interface (`0.0.0.0`, `::`,
-// as a dev server's config may ask), is made a listen on 127.0.0.1; an explicit other address is kept.
-function listenOnLoopback() {
-  const net = require('net');
-  const listen = net.Server.prototype.listen;
-  const any = (h) => h === undefined || h === null || h === '' || h === '0.0.0.0' || h === '::';
-  const isPort = (p) => typeof p === 'number' || (typeof p === 'string' && /^\d+$/.test(p));
-  net.Server.prototype.listen = function (...args) {
-    // listen() / listen(cb): any port
-    if (args.length === 0 || typeof args[0] === 'function') args.unshift(0);
-    if (isPort(args[0]) && (args.length === 1 || typeof args[1] !== 'string' || any(args[1]))) {
-      // listen(port[, host][, backlog][, cb])
-      if (typeof args[1] === 'string' || args[1] === undefined) args[1] = '127.0.0.1';
-      else args.splice(1, 0, '127.0.0.1');
-    } else if (args[0] && typeof args[0] === 'object' && !(args[0] instanceof net.Server) && args[0].path === undefined && args[0].handle === undefined && args[0].fd === undefined && any(args[0].host)) {
-      args[0] = { ...args[0], host: '127.0.0.1' };
-    }
-    return listen.apply(this, args);
-  };
 }
 
 // a dev server listening on `port`; rejects with EADDRINUSE when it's taken - dev servers throw it from a callback

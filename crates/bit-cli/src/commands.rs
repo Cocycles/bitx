@@ -426,10 +426,13 @@ enum Cmd {
         /// the UI server's port
         #[arg(short, long)]
         port: Option<u16>,
-        /// the address to listen on (default: BITX_START_HOST, else 127.0.0.1 - this machine only); 0.0.0.0 or another
-        /// address lets other machines browse the UI. Changes (running checks, adding a README) are still accepted only
-        /// from this machine, unless BITX_START_TRUST_REMOTE_WRITES=1 (where a proxy is the only way in): then from the
-        /// UI's own page on any machine
+        /// the address to listen on (default: BITX_START_HOST, else 127.0.0.1 - localhost); 0.0.0.0 or another address
+        /// lets other machines browse the UI, by that address or localhost. Changes (running checks, adding a README)
+        /// are taken from the UI's page on this machine.
+        ///
+        /// BITX_START_TRUST_REMOTE_WRITES=1, for a UI behind a proxy: the UI answers to any name, and takes changes from
+        /// its own page through the proxy. Only where the port is reachable through an authenticating proxy alone.
+        /// A local tunnel (ssh -R, ngrok, an editor's port forwarding) makes the UI reachable as if it were local
         #[arg(long, value_name = "ADDR")]
         host: Option<std::net::IpAddr>,
         /// don't open a browser when ready
