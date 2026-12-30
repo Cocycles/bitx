@@ -108,7 +108,8 @@ bitx env set "connect/**" cocycles.envs/java@1.0.0  # the components a pattern m
 ```
 
 A pattern matches component ids (`<scope>/<name>`, or the name alone), not folders: `"connect/**"` takes the Gradle
-projects named `connect/…`, `"<scope>/**"` a whole scope, and a list of names (`"clients, streams"`) just those.
+projects named `connect/…`, and a list of names (`"clients, streams"`) just those. `"<scope>/**"` matches the build's
+root component too, and moves it onto the Java env; name the modules instead.
 
 `bitx env list` shows the env versions your components use.
 

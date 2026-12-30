@@ -64,7 +64,7 @@ plugin, or a binary-only crate make an app; anything else others import is a lib
 | `bitx compile` | byte-compiles the sources (bytecode outside them); a syntax error fails its own project | `mvn compile` / `gradle classes`; a failure lands on the module whose file it names | `cargo build` |
 | `bitx test` | pytest from `.venv` (`test_*.py`, `*_test.py`) | `mvn test` / `gradle test` | `cargo test` for crates with tests |
 | `bitx tag` | the new version written into `pyproject.toml`, and the `==` / `~=` / Poetry `^` pins other projects have on it | into `pom.xml` / `build.gradle(.kts)` / `gradle.properties`, and literal `<version>` pins between modules | into `Cargo.toml`, and the requirements other crates have on it |
-| `bitx build` | the project's wheel (none for `[tool.uv] package = false`) | the module's jar | one `cargo build --workspace`, then each crate's `.crate` |
+| `bitx build` | the project's wheel (none for a uv workspace root with `package = false`) | the module's jar | one `cargo build --workspace`, then each crate's `.crate` |
 | `bitx impact` | who uses a changed project, transitively | same | same |
 
 Java commands use the repo's own `./mvnw` / `./gradlew` when it has one, else `mvn` / `gradle` on `PATH`. Installs are

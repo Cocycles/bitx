@@ -17,9 +17,9 @@ A component is a folder whose `Cargo.toml` has a `[package]`, found from your ma
 A component is named after its crate name. Dependencies between components come from the manifests: path
 dependencies, also through the workspace's own table (`workspace = true`) and the root's `[patch]` paths, a patch
 applying as cargo applies it (`[patch.crates-io]` to crates.io dependencies, `[patch."<git url>"]` to that
-repository's). Each version records the components it depends on. Dev
-dependencies count as optional, so a cycle through them is allowed, as cargo allows it. A crate with a `package.json`
-next to it (a napi-rs package) is an npm package, not a Rust component.
+repository's). Each version records the components it depends on. Dev dependencies count as optional, so a cycle
+through them is allowed, as cargo allows it. A crate with a `package.json` next to it (a napi-rs package) is an npm
+package, not a Rust component.
 
 ## Getting started
 
