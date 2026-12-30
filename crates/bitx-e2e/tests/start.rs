@@ -135,7 +135,7 @@ fn start_with_env(h: &Helper, extra: &[&str], envs: &[(&str, &str)], ready: impl
             .env("BITX_BIT_CLOUD", "off")
             .env_remove("BITX_DEBUG")
             .env_remove("BITX_START_HOST")
-            .env_remove("BITX_START_TRUST_REMOTE_WRITES")
+            .env_remove("BITX_START_BEHIND_PROXY")
             .envs(envs.iter().copied())
             .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
             .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
@@ -388,9 +388,9 @@ fn start_next_accepts_changes_only_from_this_machine() {
     let (status, body) = s.request_at("127.0.0.1".parse().unwrap(), "POST", "/api/next/readme", &readme, &page).expect("an answer");
     assert_eq!(status, 404, "{body}");
     drop(s);
-    // BITX_START_TRUST_REMOTE_WRITES=1 (a proxy the only way in): the page's own writes from another machine pass,
-    // under the name it was reached by - a request without the page's headers still doesn't
-    let s = start_with_env(&h, &["--next"], &[("BITX_START_HOST", "0.0.0.0"), ("BITX_START_TRUST_REMOTE_WRITES", "1")], |s| s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
+    // BITX_START_BEHIND_PROXY=1 (a proxy the only way in): the page's own writes from another machine pass, under the
+    // name it was reached by - a request without the page's headers still doesn't
+    let s = start_with_env(&h, &["--next"], &[("BITX_START_HOST", "0.0.0.0"), ("BITX_START_BEHIND_PROXY", "1")], |s| s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
     // the proxy's name: a read, and the page's writes - from another machine, or from a proxy beside it (loopback)
     let host = "ws-1.example.test";
     let origin = format!("https://{host}");
@@ -402,7 +402,7 @@ fn start_next_accepts_changes_only_from_this_machine() {
         let (status, body) = s.request_at(from, "POST", "/api/next/readme", &readme, &[("Host", host)]).expect("an answer");
         assert_eq!(status, 403, "a write from {from} without the page's headers: {body}");
     }
-    assert!(s.console().contains("BITX_START_TRUST_REMOTE_WRITES=1"), "{}", s.console());
+    assert!(s.console().contains("BITX_START_BEHIND_PROXY=1"), "{}", s.console());
 }
 
 #[test]

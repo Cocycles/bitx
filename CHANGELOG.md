@@ -38,9 +38,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 ### Fixed
 
 - `bitx start` (and `start --next`) listens on localhost by default; `--host <addr>` or `BITX_START_HOST` to listen
-  elsewhere (e.g. `0.0.0.0` in a container), which it notes when it starts. `BITX_START_TRUST_REMOTE_WRITES=1` is for a
-  UI served behind an authenticating proxy: it answers to the proxy's name and takes changes from its own page there.
-  The previews' dev servers listen on localhost too: `bitx start` serves them.
+  elsewhere (e.g. `0.0.0.0` in a container), which it notes when it starts. `BITX_START_BEHIND_PROXY=1` is for a UI
+  served behind a proxy, and sets both the names it answers to and where it takes changes from: it answers to any Host
+  name (the proxy's) and takes changes from its own page through the proxy. Use it only where the port is reachable
+  through an authenticating proxy alone. The previews' dev servers listen on localhost too: `bitx start` serves them.
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,

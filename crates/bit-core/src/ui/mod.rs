@@ -547,13 +547,13 @@ fn url_of(addr: std::net::SocketAddr) -> String {
 /// What `start --host` (or BITX_START_HOST) with an address other machines reach means, said once it listens (None:
 /// this machine only)
 fn open_note(addr: std::net::SocketAddr) -> Option<String> {
-    open_note_with(addr, server::trust_remote_writes())
+    open_note_with(addr, server::behind_proxy())
 }
 
-fn open_note_with(addr: std::net::SocketAddr, trust_remote_writes: bool) -> Option<String> {
+fn open_note_with(addr: std::net::SocketAddr, behind_proxy: bool) -> Option<String> {
     (!server::is_loopback(addr.ip())).then(|| {
-        let changes = if trust_remote_writes {
-            format!("from the UI's own page on any machine that reaches it ({}=1)", server::TRUST_REMOTE_WRITES_ENV)
+        let changes = if behind_proxy {
+            format!("from the UI's own page under any name it's reached by ({}=1)", server::BEHIND_PROXY_ENV)
         } else if addr.ip().is_unspecified() {
             format!("only from http://localhost:{} on this machine", addr.port())
         } else {
@@ -641,6 +641,6 @@ mod tests {
         assert_eq!(note("127.0.0.1:3000", false), None);
         assert_eq!(note("127.0.0.2:3000", false), None);
         assert!(note("0.0.0.0:3000", false).is_some_and(|n| n.contains("only from http://localhost:3000")));
-        assert!(note("0.0.0.0:3000", true).is_some_and(|n| n.contains("BITX_START_TRUST_REMOTE_WRITES=1")));
+        assert!(note("0.0.0.0:3000", true).is_some_and(|n| n.contains("BITX_START_BEHIND_PROXY=1")));
     }
 }

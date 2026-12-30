@@ -92,9 +92,10 @@ pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// The environment's listen address, for a start without `--host` (a container image's setting)
 pub const HOST_ENV: &str = "BITX_START_HOST";
-/// `1`: changes are accepted from connections from other machines too (still only from the app's own page) - where a
-/// proxy is the only way in, as in a hosted workspace
-pub const TRUST_REMOTE_WRITES_ENV: &str = "BITX_START_TRUST_REMOTE_WRITES";
+/// `1`: the UI is served behind a proxy (as in a hosted workspace) - it answers to any Host (the proxy's name) and takes
+/// changes from its own page through the proxy, whatever machine the connection comes from. Only for a port reachable
+/// through an authenticating proxy alone.
+pub const BEHIND_PROXY_ENV: &str = "BITX_START_BEHIND_PROXY";
 
 /// The address `start` listens on: `--host`, else BITX_START_HOST (`env`, unset or empty: none), else this machine
 /// only. A BITX_START_HOST that isn't an IP address is an error, as a bad `--host` is.
@@ -108,15 +109,15 @@ pub fn listen_host(flag: Option<IpAddr>, env: Option<&str>) -> Result<IpAddr> {
     }
 }
 
-/// Whether BITX_START_TRUST_REMOTE_WRITES is on (`env`: its value)
-pub fn trust_remote_writes_of(env: Option<&str>) -> bool {
+/// Whether BITX_START_BEHIND_PROXY is on (`env`: its value)
+pub fn behind_proxy_of(env: Option<&str>) -> bool {
     env.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-/// BITX_START_TRUST_REMOTE_WRITES, read once
-pub fn trust_remote_writes() -> bool {
+/// BITX_START_BEHIND_PROXY, read once
+pub fn behind_proxy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| trust_remote_writes_of(std::env::var(TRUST_REMOTE_WRITES_ENV).ok().as_deref()))
+    *ON.get_or_init(|| behind_proxy_of(std::env::var(BEHIND_PROXY_ENV).ok().as_deref()))
 }
 
 /// The UI's listener on `host`: the port asked for (an error when it's taken), else the first free one from 3000
@@ -150,7 +151,7 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// The Host names the UI answers to - every request, reads included: a site whose DNS rebinds its name to 127.0.0.1
 /// sends its own name, so a browser on this machine can't be made to read the workspace for it. A loopback name
 /// always; the address it listens on (`--host` / BITX_START_HOST) - any IP address when that's every interface (an
-/// address names no site to rebind); any name with BITX_START_TRUST_REMOTE_WRITES (the proxy's own name).
+/// address names no site to rebind); any name with BITX_START_BEHIND_PROXY (the proxy's own name).
 #[derive(Clone, Copy, Debug)]
 pub struct HostPolicy {
     bound: IpAddr,
@@ -175,7 +176,7 @@ impl HostPolicy {
 
 pub fn serve(listener: TcpListener, app: Arc<dyn App>) -> ! {
     let bound = listener.local_addr().map(|a| a.ip()).unwrap_or(DEFAULT_HOST);
-    let hosts = HostPolicy::new(bound, trust_remote_writes());
+    let hosts = HostPolicy::new(bound, behind_proxy());
     for stream in listener.incoming().flatten() {
         let app = app.clone();
         std::thread::spawn(move || {
@@ -584,12 +585,12 @@ mod tests {
     }
 
     #[test]
-    fn trust_remote_writes_only_when_set() {
+    fn behind_proxy_only_when_set() {
         for v in ["1", "true", " TRUE "] {
-            assert!(trust_remote_writes_of(Some(v)), "{v:?}");
+            assert!(behind_proxy_of(Some(v)), "{v:?}");
         }
         for v in [None, Some(""), Some("0"), Some("false"), Some("yes please")] {
-            assert!(!trust_remote_writes_of(v), "{v:?}");
+            assert!(!behind_proxy_of(v), "{v:?}");
         }
     }
 

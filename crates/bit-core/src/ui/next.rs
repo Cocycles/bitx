@@ -650,18 +650,18 @@ fn review_base(ui: &Ui, snap: &Snapshot, c: &Comp) -> Option<(String, crate::mod
 type ApiDiff = (Option<String>, usize, Vec<crate::api::ApiChange>);
 /// A write (run checks, add a README) only from the app's own page on this machine: a connection from another
 /// machine (`start --host`) is refused whatever its headers say, and another site open in the browser can send a
-/// request to localhost, but not one its browser marks same-origin. BITX_START_TRUST_REMOTE_WRITES=1 (a hosted
+/// request to localhost, but not one its browser marks same-origin. BITX_START_BEHIND_PROXY=1 (a hosted
 /// workspace, reached only through its proxy - on another machine, or beside it keeping the public name) drops the
 /// first check and lets the page's name be any, never the second.
 ///
 /// A connection from this machine is trusted as this machine: a local process (or a tunnel - ssh -R, ngrok, an
 /// editor's port forwarding - that delivers from 127.0.0.1) can send these headers itself, as it can edit the files.
 fn write_allowed(req: &Request) -> bool {
-    write_allowed_with(req, server::trust_remote_writes())
+    write_allowed_with(req, server::behind_proxy())
 }
 
-fn write_allowed_with(req: &Request, trust_remote: bool) -> bool {
-    if trust_remote {
+fn write_allowed_with(req: &Request, behind_proxy: bool) -> bool {
+    if behind_proxy {
         same_origin(req, true)
     } else {
         req.from_this_machine() && same_origin(req, false)
@@ -1066,10 +1066,10 @@ mod tests {
         assert!(!super::write_allowed_with(&req(&[("Host", "localhost:3001"), ("Origin", "http://evil.test")]), false));
     }
 
-    /// BITX_START_TRUST_REMOTE_WRITES: other machines' connections (a hosted workspace's proxy) get past the peer
+    /// BITX_START_BEHIND_PROXY: other machines' connections (a hosted workspace's proxy) get past the peer
     /// check, under the workspace's own name - never without the app's own page's headers
     #[test]
-    fn trusted_remote_writes_still_need_the_apps_own_page() {
+    fn writes_behind_a_proxy_still_need_the_apps_own_page() {
         let proxy = "10.4.0.12:50000";
         let page = [("Host", "ws-1.example.test"), ("Origin", "https://ws-1.example.test"), ("Sec-Fetch-Site", "same-origin")];
         assert!(super::write_allowed_with(&from(proxy, &page), true));
