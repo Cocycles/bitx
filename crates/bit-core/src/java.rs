@@ -3874,9 +3874,6 @@ include 'groovy',
         assert_eq!(failed_modules(root, "BUILD FAILURE\n", &dirs), dirs);
     }
 
-    /// A build tool run is done when its process exits, though a process it left running (a daemon) holds its output
-    /// pipes; and one that doesn't finish is stopped at the limit, saying so with what it printed.
-    #[cfg(unix)]
     /// echoing all but its [ERROR] lines keeps all of the output, each line whole - a last one without a newline too
     #[cfg(unix)]
     #[test]
@@ -3888,6 +3885,9 @@ include 'groovy',
         assert_eq!(out, "downloading\n[ERROR] no such artifact\ndone");
     }
 
+    /// A build tool run is done when its process exits, though a process it left running (a daemon) holds its output
+    /// pipes; and one that doesn't finish is stopped at the limit, saying so with what it printed.
+    #[cfg(unix)]
     #[test]
     fn a_run_returns_at_its_exit_and_stops_at_the_limit() {
         let started = std::time::Instant::now();
