@@ -145,6 +145,9 @@ pub struct InstallReport {
     /// a package with several versions wasn't in the store when this install was planned: whether it's an aspect (one
     /// copy per workspace) is known with the next planning, once it's fetched
     pub aspects_unplanned: bool,
+    /// versions the packages ask for in place of ones another workspace's overrides had recorded weren't resolved: no
+    /// registry to ask. The next install plans again
+    pub overrides_pending: bool,
     /// planned and installed twice (an env or aspect arrived with the first pass, or a pnpm-lock.yaml was adopted):
     /// `lock_written` and `pruned` are the net effect of both
     pub two_passes: bool,
@@ -213,6 +216,25 @@ struct WsComponent {
 /// every step that asks (planning, peers, layout), so a tie never links the root to a node another step dropped
 fn top_vote(votes: &BTreeMap<String, usize>) -> Option<(&String, &usize)> {
     votes.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+}
+
+/// The first few of `list`, for a message.
+fn some_of(list: &[String]) -> String {
+    let more = list.len().saturating_sub(5);
+    format!("{}{}", list[..list.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
+}
+
+/// `id` and every package resolved for it.
+fn resolved_tree(packages: &BTreeMap<String, resolve::ResolvedPkg>, id: &str) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![id.to_string()];
+    while let Some(id) = stack.pop() {
+        let Some(p) = packages.get(&id) else { continue };
+        if seen.insert(id) {
+            stack.extend(p.deps.iter().cloned());
+        }
+    }
+    seen
 }
 
 /// `name@version(peer@x)(…)` → (`name`, `version`)
@@ -726,6 +748,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // installed that were missing (or imported without a version, which status reads from node_modules)
     let reads_node_modules = status_report.components.iter().any(|st| !st.issues.missing_packages.is_empty() || st.issues.ordered.packages.iter().any(|p| p.version.is_empty()));
     let fingerprint_now = |report: &InstallReport, dirs_relinked: bool| -> Result<String> {
+        if report.overrides_pending {
+            return Ok(String::new());
+        }
         if report.added.is_empty() && !reads_node_modules && !dirs_relinked {
             return fingerprint_with(&inputs);
         }
@@ -1505,7 +1530,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     };
     let env_dir: Option<&dyn Fn(&str, &str) -> Option<PathBuf>> = if plan_only || lockfile_only { None } else { Some(&env_store_dir) };
     let t_envs = Instant::now();
-    let EnvRootPeers { peers: env_peers, supported: env_supported, unplanned: envs_unplanned } = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps, env_dir);
+    let EnvRootPeers { peers: env_peers, supported: env_supported, overrides: mut env_overrides, unplanned: envs_unplanned } = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps, env_dir);
+    // (--lockfile-only plans from the envs that are laid out; what a graph recorded is judged by the envs' overrides
+    // wherever they are, as an install judges it)
+    if lockfile_only && envs_unplanned {
+        env_overrides = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps, Some(&env_store_dir)).overrides;
+    }
+    // (legacy's resolveEnvPeersFromRoot, true unless configured)
+    if ws.config()?.is_some_and(|c| c["teambit.dependencies/dependency-resolver"]["resolveEnvPeersFromRoot"] == false) {
+        env_overrides.clear();
+    }
     crate::progress::log(&format!("install: envs' peers read in {} ms{}", t_envs.elapsed().as_millis(), if envs_unplanned { " (an env not in the store yet)" } else { "" }));
     // (and an env whose components get their peers from its root, unread when this pass planned: EnvRoots)
     if env_rooted.unplanned() {
@@ -2114,9 +2148,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // every planned package in the store before the plan reads their manifests (which peer a package also depends on,
     // whether a declared range allows the workspace's version, whether it's an aspect): the plan is the same on a cold
     // machine as on a warm one, and made once - not corrected by a second planning once the install fetched them. The
-    // install fetches them anyway; one that can't be fetched here is the fetch step's to report
+    // install fetches them anyway; one that can't be fetched here is the fetch step's to report. (--lockfile-only too: a
+    // bit.lock written on a fresh machine is the one an install, or a machine that has them, writes)
     let fetch_planned = |edges: &BTreeMap<String, BTreeSet<String>>, integrity: &BTreeMap<String, String>, foreign: &HashSet<String>| -> Result<()> {
-        let Some(store) = detector_store.as_ref().filter(|_| !plan_only && !lockfile_only) else { return Ok(()) };
+        let Some(store) = detector_store.as_ref().filter(|_| !plan_only) else { return Ok(()) };
         // (each package once, looked up in the store in parallel)
         let bases: BTreeSet<&str> = edges.iter().flat_map(|(n, deps)| std::iter::once(n).chain(deps.iter())).map(|n| peers::split_node_id(n).0).filter(|base| !foreign.contains(*base)).collect();
         let wanted: BTreeSet<(String, String, String)> = bases
@@ -2146,9 +2181,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let bases: BTreeSet<&str> = edges.keys().map(|n| peers::split_node_id(n).0).chain(peer_ranges.keys().map(String::as_str)).collect();
         manifests.preload(bases.iter().filter_map(|b| integrity.get(*b)).map(String::as_str));
     }
-    let pinned_peers = foreign_overrides::restore_peer_ranges(&mut peer_ranges, &|id: &str| integrity.get(id).and_then(|i| manifests.known(i)));
+    let recorded_ranges = frozen.then(|| peer_ranges.clone());
+    // (a version this install gives a package everywhere: the workspace's override, then an env's `override` peer)
+    let everywhere = |name: &str| override_pins.get(name).or_else(|| env_overrides.get(name)).cloned();
+    let mut pinned_peers = foreign_overrides::restore_peer_ranges(&mut peer_ranges, &|id: &str| integrity.get(id).and_then(|i| manifests.known(i)), &everywhere);
     if !plan_only {
-        let outside = {
+        let mut outside = {
             let decided = |dependent: &str, name: &str, range: &str| {
                 let by = parse_node_id(dependent);
                 cache_pkgs.contains_key(dependent)
@@ -2158,11 +2196,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                     || crate::deps::core_aspects::is_core_aspect_package(name)
                     || overrides::find_for_range(&overrides, by.as_ref().map(|(n, v)| (n.as_str(), v.as_str())), name, range).is_some()
             };
-            foreign_overrides::dependencies_outside(&edges, &|id: &str| integrity.get(id).and_then(|i| manifests.known(i)), &|n: &str, d: &str| pnpm_lock::link_name(&aliases, n, d), &decided)
+            foreign_overrides::dependencies_outside(&edges, &|id: &str| integrity.get(id).and_then(|i| manifests.known(i)), &|n: &str, d: &str| pnpm_lock::link_name(&aliases, n, d), &decided, &|name: &str| env_overrides.get(name).cloned())
         };
         // (name, range) → the version for it: bit.lock's (resolved for it by an earlier install), else the highest the
         // install has, else the registry's
-        let asks: BTreeSet<(String, String)> = outside.iter().map(|o| (o.name.clone(), o.range.clone())).collect();
+        let mut asks: BTreeSet<(String, String)> = outside.iter().map(|o| (o.name.clone(), o.range.clone())).collect();
         let highest = |ids: &mut dyn Iterator<Item = &String>, name: &str, r: &range::Range| -> Option<String> {
             ids.filter_map(|id| parse_node_id(peers::split_node_id(id).0).filter(|(n, _)| n == name))
                 .filter_map(|(_, v)| Some((crate::semver::Semver::parse(&v)?, v)))
@@ -2174,6 +2212,25 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let mut to_resolve: Vec<(String, String)> = Vec::new();
         // (the lock's entries are as its overrides left them: with other ones now, resolved again)
         let lock_usable = cached["overrides"].as_object().map_or(cache_overrides.is_empty(), |m| m.len() == cache_overrides.len() && m.iter().all(|(k, v)| cache_overrides.get(k).map(String::as_str) == v.as_str()));
+        // frozen: nothing is resolved. A bit.lock without a version one of them needs (written before this) can't give
+        // what an install would lay out: what the graphs recorded stays, all of it - not some of the changes, a layout no
+        // install makes
+        if let Some(recorded) = recorded_ranges {
+            let missing: Vec<String> = asks
+                .iter()
+                .filter(|(name, spec)| {
+                    range::Range::parse(spec).is_some_and(|r| cached["resolved"].as_object().filter(|_| lock_usable).and_then(|m| highest(&mut m.keys(), name, &r)).or_else(|| highest(&mut integrity.keys(), name, &r)).is_none())
+                })
+                .map(|(name, spec)| format!("{name}@{spec}"))
+                .collect();
+            if !missing.is_empty() {
+                report.config_warnings.push(format!("bit.lock has no {}: installed at the versions the components' dependency graphs recorded. run {BIT} install and commit bit.lock", some_of(&missing)));
+                peer_ranges = recorded;
+                pinned_peers.clear();
+                outside.clear();
+                asks.clear();
+            }
+        }
         for ask in &asks {
             let Some(r) = range::Range::parse(&ask.1) else { continue };
             let locked = cached["resolved"].as_object().filter(|_| lock_usable).and_then(|m| highest(&mut m.keys(), &ask.0, &r));
@@ -2193,8 +2250,6 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 to_resolve.push(ask.clone());
             }
         }
-        // (frozen: nothing is resolved - a bit.lock written before this keeps the graph's version until an install
-        // updates it)
         if !to_resolve.is_empty() && !frozen {
             crate::progress::phase(format!("resolving {} packages from the registry", to_resolve.len()), 0);
             crate::progress::log(&format!("install: recorded in a graph at a version their dependents don't allow, resolving {}", to_resolve.iter().map(|(n, r)| format!("{n}@{r}")).collect::<Vec<_>>().join(", ")));
@@ -2204,11 +2259,36 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                     existing.entry(n).or_default().push((v, id.clone()));
                 }
             }
-            let r = resolve::resolve(&to_resolve, &existing, &prefer, &regs, &Downloader::new(), &age_policy(ws)?, &overrides, &kept_roots(&root_votes))?;
-            if !r.unreachable.is_empty() {
-                report.failures.extend(r.unreachable.iter().map(|f| format!("couldn't resolve {f}")));
-                report.fetch_failed = true;
-                return Ok(report);
+            // (asked twice, briefly, first: a resolve waits a registry out for minutes, for versions the install has a way
+            // without - an offline install shouldn't)
+            let downloader = Downloader::new();
+            let probe = downloader.metadata_tries(&regs, &to_resolve[0].0, false, 2, std::time::Duration::from_secs(20));
+            let mut r = match probe {
+                Err(e) if !registry::definitive(&format!("{e:#}")) => resolve::Resolution { unreachable: vec![format!("{}: {e:#}", to_resolve[0].0)], ..Default::default() },
+                _ => resolve::resolve(&to_resolve, &existing, &prefer, &regs, &downloader, &age_policy(ws)?, &overrides, &kept_roots(&root_votes))?,
+            };
+            // the ones the registry has whole. The graph's version stays for the others - one it doesn't have, or no
+            // registry to ask (offline: the graphs have a complete install without them) - and is asked for again by the
+            // next install when there was no answer
+            let mut found: BTreeSet<String> = BTreeSet::new();
+            if r.unreachable.is_empty() {
+                r.picked.retain(|(_, _, id)| {
+                    let tree = resolved_tree(&r.packages, id);
+                    let whole = !tree.iter().any(|id| r.incomplete.contains(id));
+                    if whole {
+                        found.extend(tree);
+                    }
+                    whole
+                });
+            } else {
+                r.picked.clear();
+                report.overrides_pending = true;
+            }
+            r.packages.retain(|id, _| found.contains(id));
+            let kept: Vec<String> = to_resolve.iter().filter(|(n, s)| !r.picked.iter().any(|(pn, ps, _)| pn == n && ps == s)).map(|(n, s)| format!("{n}@{s}")).collect();
+            if !kept.is_empty() {
+                let why = if report.overrides_pending { "the registry couldn't be reached. the next install asks for it again" } else { "the registry doesn't have it" };
+                report.config_warnings.push(format!("{} kept at the version a component's dependency graph recorded: {why}", some_of(&kept)));
             }
             let osv = osv::check(&r.packages.values().filter(|p| !regs.scope_packages().owns(&p.name) && !remote::is_remote_version(&p.version)).map(|p| (p.name.clone(), p.version.clone())).collect::<Vec<_>>());
             if !osv.malicious.is_empty() {
@@ -2218,7 +2298,6 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             report.vulnerable.extend(osv.vulnerable);
             report.osv_unavailable = report.osv_unavailable.take().or(osv.unavailable);
             report.held_back.extend(r.held_back.iter().cloned());
-            // (one the registry doesn't have: the graph's version stays)
             crate::progress::log(&format!("install: {} packages looked up on the registry, {} failed", r.packages.len(), r.failed.len()));
             for p in r.packages.values() {
                 let mut v = json!({ "integrity": p.integrity, "deps": p.deps, "hasBin": p.has_bin });
@@ -2235,15 +2314,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                     }
                 }
                 adopt_locked(&p.id, &v, &mut integrity, &mut bins, &mut foreign, &mut edges, &mut aliases, &mut peer_ranges, &mut recorded_peers);
-                if !r.incomplete.contains(&p.id) {
-                    cache_pkgs.insert(p.id.clone(), v);
-                }
+                cache_pkgs.insert(p.id.clone(), v);
             }
             for (name, range, id) in &r.picked {
                 target_of.insert((name.clone(), range.clone()), id.clone());
             }
             report.resolved += r.packages.len();
-            lock_changed = true;
+            lock_changed |= !r.packages.is_empty();
         }
         // (lockfile only: nothing is fetched, so on a fresh machine some manifests aren't there to judge by - what bit.lock
         // has for those packages' dependencies stays in it)
@@ -2296,6 +2373,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             for (name, raw) in root_wanted.iter().map(|(n, r)| (n.as_str(), r.as_str())).chain(declared) {
                 asked.entry(name).or_default().extend(range::Range::parse(raw));
             }
+            // (a peer a component imports itself with nothing declaring it: the version detected is the one it gets, a use
+            // as any other. Not a package that has the peer: detected from the graph, it's what's in question)
+            let declared_names: HashSet<&str> = asked.keys().copied().collect();
+            let peer_names: HashSet<&str> = pinned_peers.iter().map(|(_, peer)| peer.as_str()).collect();
+            for p in status_report.components.iter().flat_map(|st| &st.issues.ordered.packages).filter(|p| p.source == "auto" && !p.version.is_empty()) {
+                if peer_names.contains(p.name.as_str()) && !declared_names.contains(p.name.as_str()) {
+                    asked.entry(p.name.as_str()).or_default().extend(range::Range::parse(&p.version));
+                }
+            }
             let pinned_names: HashSet<&str> = pinned_peers.iter().flat_map(|(pkg, peer)| [pkg.rsplit_once('@').map_or(pkg.as_str(), |(n, _)| n), peer.as_str()]).collect();
             let kept_vote = |name: &str, id: &str| {
                 !pinned_names.contains(name)
@@ -2315,7 +2401,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
             let at_root = |name: &str| root_votes.get(name).is_some_and(|v| v.keys().any(|id| kept_vote(name, id))) || ws_packages.contains_key(name);
             let provided = |name: &str| asked.contains_key(name) || ws_packages.contains_key(name);
-            let settled = foreign_overrides::settle_peers(&mut edges, starts.into_iter().collect(), &pinned_peers, &peer_ranges, &at_root, &provided);
+            let given = |name: &str| root_votes.get(name).and_then(top_vote).filter(|(id, _)| kept_vote(name, id)).and_then(|(id, _)| parse_node_id(peers::split_node_id(id).0)).map(|(_, v)| v);
+            let settled = foreign_overrides::settle_peers(&mut edges, starts.into_iter().collect(), &pinned_peers, &peer_ranges, &at_root, &provided, &given);
             crate::progress::log(&format!("install: {} peer ranges a graph recorded pinned, read from the packages' manifests; {settled} peers settled", pinned_peers.len()));
         }
         fetch_planned(&edges, &integrity, &foreign)?;
@@ -6938,6 +7025,9 @@ fn env_peers_to_root(
     let mut singleton: HashSet<String> = HashSet::new();
     let mut supported: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unplanned = false;
+    // the peers an env marks `override` (whatever the workspace policy has), each version with the envs asking for it
+    let mut overriding: HashSet<String> = HashSet::new();
+    let mut asked: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     for env in &envs {
         // (core envs are Bit's: their peers come with its runtime)
         if crate::env_policy::is_core_env(env) {
@@ -6973,7 +7063,14 @@ fn env_peers_to_root(
         let Some(policy) = policy else { continue };
         for p in policy["peers"].as_array().into_iter().flatten() {
             let (Some(name), Some(version)) = (p["name"].as_str(), p["version"].as_str()) else { continue };
-            if version.is_empty() || version.starts_with('+') || version == "-" || ws_packages.contains_key(name) || root_deps.contains_key(name) || bit_owns_root(name, false) {
+            if version.is_empty() || version.starts_with('+') || version == "-" || ws_packages.contains_key(name) {
+                continue;
+            }
+            asked.entry(name.to_string()).or_default().entry(version.to_string()).or_default().insert(env.clone());
+            if p["override"] == true {
+                overriding.insert(name.to_string());
+            }
+            if root_deps.contains_key(name) || bit_owns_root(name, false) {
                 continue;
             }
             versions.entry(name.to_string()).or_default().entry(version.to_string()).or_default().insert(env.clone());
@@ -6985,12 +7082,17 @@ fn env_peers_to_root(
         }
     }
     let mut out = Vec::new();
+    // the version most envs ask for (ties: the higher one)
+    let most_asked = |by_version: &BTreeMap<String, BTreeSet<String>>| {
+        by_version.iter().max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| crate::semver::Semver::parse(a.0).cmp(&crate::semver::Semver::parse(b.0)))).map(|(v, _)| v.clone())
+    };
+    // (legacy's peerOverrides)
+    let overrides = asked.iter().filter(|(name, _)| overriding.contains(*name)).filter_map(|(name, by_version)| Some((name.clone(), most_asked(by_version)?))).collect();
     for (name, by_version) in versions {
         let chosen = if by_version.len() == 1 {
             by_version.keys().next().cloned()
         } else if singleton.contains(&name) {
-            // the version most envs ask for (ties: the higher one)
-            by_version.iter().max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| crate::semver::Semver::parse(a.0).cmp(&crate::semver::Semver::parse(b.0)))).map(|(v, _)| v.clone())
+            most_asked(&by_version)
         } else {
             None
         };
@@ -6999,7 +7101,7 @@ fn env_peers_to_root(
         }
     }
     supported.retain(|name, _| out.iter().any(|(n, _)| n == name));
-    EnvRootPeers { peers: out, supported, unplanned }
+    EnvRootPeers { peers: out, supported, overrides, unplanned }
 }
 
 /// [`env_peers_to_root`]'s result.
@@ -7008,6 +7110,9 @@ struct EnvRootPeers {
     peers: Vec<(String, String)>,
     /// each of those peers → what every env declaring it supports (its `supportedRange`, else its `version`)
     supported: BTreeMap<String, Vec<String>>,
+    /// the peers an env marks `override: true` → the version every package gets, as legacy passes them to pnpm's
+    /// `overrides` (mergeEnvPeersToRoot's peerOverrides)
+    overrides: BTreeMap<String, String>,
     /// an env a component uses wasn't installed yet (its env.jsonc unread)
     unplanned: bool,
 }

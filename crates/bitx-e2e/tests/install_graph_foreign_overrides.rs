@@ -87,6 +87,8 @@ fn packages() -> Vec<Package> {
     all.push(Package::new("theme", "1.0.0").manifest(json!({ "peerDependencies": { "testing": ">=12.0.0" } })).file("index.js", "module.exports = require('testing').version;\n"));
     // pins the testing library
     all.push(Package::new("topbar", "3.0.0").manifest(json!({ "dependencies": { "testing": "12.0.0" } })).file("index.js", "module.exports = require('testing').version;\n"));
+    // pins the other dom library
+    all.push(Package::new("oldbar", "1.0.0").manifest(json!({ "dependencies": { "domish": "8.0.0" } })).file("index.js", "module.exports = require('domish');\n"));
     all
 }
 
@@ -104,6 +106,15 @@ const COMPS: [(&str, &str, &str); 2] = [("comp1", "ui-env", "11.1.0"), ("comp2",
 /// pnpm records them (the overrides in the packages' own peer ranges) - then moved to a workspace without the
 /// overrides, whose envs give reactish 18.2.0 and testing 13.
 fn tagged_with_overrides() -> Helper {
+    let h = tagged("", COMPS.map(|(_, _, styled)| styled));
+    for (_, env, styled) in COMPS {
+        write_env(&h, env, "18.2.0", styled, "13.0.0", &[]);
+    }
+    h
+}
+
+/// ...the envs as they were there, with these `styled` versions, and `extra` packages the components depend on.
+fn tagged(extra: &str, styled: [&str; 2]) -> Helper {
     let h = Helper::new();
     let reg = h.npm_registry(&[]);
     for p in packages() {
@@ -115,7 +126,7 @@ fn tagged_with_overrides() -> Helper {
     assert!(config.contains(DR), "{config}");
     let config = config.replacen(DR, &format!("{DR}\n    \"rootComponents\": true,"), 1);
     h.write("workspace.jsonc", &config.replacen(DR, &format!("{DR}\n    \"overrides\": {{ \"reactish\": \"18.3.1\", \"testing\": \"16.0.0\", \"domish\": \"10.0.0\" }},"), 1));
-    for (_, env, styled) in COMPS {
+    for ((_, env, _), styled) in COMPS.into_iter().zip(styled) {
         h.write(&format!("{env}/{env}.bit-env.ts"), "export class UiEnv {}\nexport default new UiEnv();\n");
         h.write(&format!("{env}/index.ts"), &format!("export {{ UiEnv }} from './{env}.bit-env';\n"));
         // (its domish a direct dependency there, so the graphs record it as one)
@@ -127,7 +138,7 @@ fn tagged_with_overrides() -> Helper {
         h.write(&format!("{c}/index.spec.js"), "require('testing');\nrequire('user-events');\n");
         h.bit(&format!("add {c}"));
         h.bit(&format!("envs set {c} {env}"));
-        h.bit(&format!("deps set {c} kit@9.0.0 illustrations@1.0.0 topbar@3.0.0 theme@1.0.0"));
+        h.bit(&format!("deps set {c} kit@9.0.0 illustrations@1.0.0 topbar@3.0.0 theme@1.0.0 {extra}"));
     }
     h.bit("install");
     h.bit("tag --skip-build -m first");
@@ -135,9 +146,6 @@ fn tagged_with_overrides() -> Helper {
         assert!(replace_in_objects(&h, from, to) >= 1, "no stored graph records {from}");
     }
     h.write("workspace.jsonc", &config);
-    for (_, env, styled) in COMPS {
-        write_env(&h, env, "18.2.0", styled, "13.0.0", &[]);
-    }
     h.remove("bit.lock");
     h.remove("node_modules");
     h
@@ -193,4 +201,120 @@ fn the_workspaces_own_overrides_still_apply() {
     let out = h.bit("install --verbose");
     check_stack(&h, "own override", &out);
     assert_eq!(node(&h, "comp1", "require('topbar')"), "16.0.0", "{out}");
+}
+
+/// bit.lock as an install from before the graphs were judged left it: what the packages ask for isn't in it.
+fn without_testing_12(h: &Helper) -> String {
+    let src = h.read("bit.lock");
+    let (header, body) = src.split_at(src.find('{').unwrap());
+    let mut lock: Value = serde_json::from_str(body).unwrap();
+    assert!(lock["packages"]["resolved"].as_object_mut().unwrap().remove("testing@12.0.0").is_some(), "{src}");
+    let lock = format!("{header}{}\n", serde_json::to_string_pretty(&lock).unwrap());
+    h.write("bit.lock", &lock);
+    lock
+}
+
+/// No registry to ask for the version a package pins: the install goes on with the graph's, as one that didn't look, and
+/// says so; the next one with a registry asks again.
+#[test]
+fn offline_the_recorded_version_stays_until_a_registry_answers() {
+    let h = tagged_with_overrides();
+    h.bit("install");
+    without_testing_12(&h);
+    let npmrc = h.root.join("home").join(".npmrc");
+    let online = fs::read_to_string(&npmrc).unwrap();
+    // (nothing listens on the discard port)
+    fs::write(&npmrc, "registry=http://127.0.0.1:9/\n").unwrap();
+    for step in ["offline", "offline again"] {
+        let out = h.bit("install");
+        check_stack(&h, step, &out);
+        assert_eq!(node(&h, "comp1", "require('topbar')"), "16.0.0", "({step}) the graph's:\n{out}");
+        assert!(out.contains("testing@12.0.0 kept at the version a component's dependency graph recorded"), "({step}) {out}");
+        assert!(!h.read("bit.lock").contains("\"testing@12.0.0\""), "({step}) {out}");
+    }
+    fs::write(&npmrc, online).unwrap();
+    let out = h.bit("install");
+    check(&h, "online", &out);
+    assert!(h.read("bit.lock").contains("\"testing@12.0.0\""), "{out}");
+}
+
+/// --frozen with a bit.lock that hasn't what the packages ask for: what the graphs recorded, all of it - not the changes
+/// that need no registry alone, a layout no install makes.
+#[test]
+fn frozen_with_an_older_lock_installs_what_the_graphs_recorded() {
+    // (the envs as they were, asking for the same peers: else --frozen wants those resolved whatever the lock has, #279)
+    let h = tagged("oldbar@1.0.0", ["11.1.0"; 2]);
+    let versions = |out: &str| COMPS.map(|(c, _, _)| (node(&h, c, "require('topbar')"), node(&h, c, "require('oldbar')"), out.contains("bit.lock has no testing@12.0.0")));
+    h.bit("install");
+    h.remove("node_modules");
+    let out = h.bit("install --frozen");
+    let asked = ("12.0.0".to_string(), "8.0.0".to_string(), false);
+    assert_eq!(versions(&out), [asked.clone(), asked], "{out}");
+    // (it still has the domish oldbar pins)
+    let lock = without_testing_12(&h);
+    h.remove("node_modules");
+    let out = h.bit("install --frozen");
+    let recorded = ("16.0.0".to_string(), "10.0.0".to_string(), true);
+    assert_eq!(versions(&out), [recorded.clone(), recorded], "{out}");
+    assert_eq!(h.read("bit.lock"), lock, "{out}");
+}
+
+/// An env's `"override": true` peer is the version every package gets, as legacy hands it to pnpm's `overrides`: a
+/// package pinning another isn't given its own.
+#[test]
+fn an_envs_override_peer_decides_over_what_a_package_pins() {
+    for (version, topbar) in [("16.0.0", "16.0.0"), ("13.0.0", "13.0.0")] {
+        let h = tagged_with_overrides();
+        for (_, env, _) in COMPS {
+            let mut env_jsonc: Value = serde_json::from_str(&h.read(&format!("{env}/env.jsonc"))).unwrap();
+            env_jsonc["policy"]["dev"].as_array_mut().unwrap().retain(|p| p["name"] != "testing");
+            env_jsonc["policy"]["peers"].as_array_mut().unwrap().push(json!({ "name": "testing", "version": version, "supportedRange": version, "override": true }));
+            h.write(&format!("{env}/env.jsonc"), &serde_json::to_string_pretty(&env_jsonc).unwrap());
+        }
+        let out = h.bit("install --verbose");
+        check_stack(&h, version, &out);
+        for (c, _, _) in COMPS {
+            assert_eq!(node(&h, c, "require('topbar')"), topbar, "({version}) {c}:\n{out}");
+        }
+        assert!(!h.read("bit.lock").contains("\"testing@12.0.0\""), "({version}) {out}");
+    }
+}
+
+/// `--lockfile-only` writes the same bit.lock on a machine with none of the packages as on one with all of them.
+#[test]
+fn lockfile_only_writes_the_same_lock_with_an_empty_store() {
+    let h = tagged_with_overrides();
+    let installed = {
+        h.bit("install");
+        h.read("bit.lock")
+    };
+    let mut locks = Vec::new();
+    for empty in [false, true] {
+        h.remove("bit.lock");
+        h.remove("node_modules");
+        if empty {
+            // (moved, never removed: it's a link to the real ~/.bitx/store)
+            let bitx = h.root.join("home").join(".bitx");
+            fs::rename(bitx.join("store"), bitx.join("store-before")).unwrap();
+        }
+        h.bit("install --lockfile-only");
+        locks.push(h.read("bit.lock"));
+        assert!(!h.path("node_modules/reactish").exists(), "node_modules is left as it is");
+    }
+    assert!(locks[0].contains("\"testing@12.0.0\"") && installed.contains("\"testing@12.0.0\""), "{}", locks[0]);
+    assert_eq!(locks[0], locks[1]);
+}
+
+/// A package a component imports itself, nothing declaring it, is one the workspace uses: a peer on it stays there.
+#[test]
+fn a_peer_a_component_imports_itself_stays_at_its_version() {
+    let h = tagged_with_overrides();
+    for (c, _, _) in COMPS {
+        h.write(&format!("{c}/dom.js"), "require('domish');\n");
+    }
+    let out = h.bit("install --verbose");
+    for (c, _, _) in COMPS {
+        assert_eq!(node(&h, c, "require('domish')"), "10.0.0", "{c}:\n{out}");
+        assert_eq!(node(&h, c, "require('user-events').dom"), "10.0.0", "{c}: one domish with the component's:\n{out}");
+    }
 }
