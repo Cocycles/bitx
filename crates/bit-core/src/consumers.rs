@@ -819,14 +819,17 @@ struct JudgeDiag {
     /// contextual type, an `unknown`/`any` inferred where typed code had a type
     #[serde(default)]
     erased: bool,
-    /// where it starts in the file (its offset), its message on one line without `import("…")` paths, and the
-    /// statement holding it (`start:end`): for matching it against the old sources' errors (`new_errors`)
+    /// where it starts in the file (its offset), its message on one line without `import("…")` paths, the statement
+    /// holding it and the assignment holding it (a declaration, property, attribute, parameter or JSX element; both
+    /// `start:end`): for matching it against the old sources' errors (`new_errors`)
     #[serde(default)]
     start: usize,
     #[serde(default)]
     norm: String,
     #[serde(default)]
     statement: String,
+    #[serde(default)]
+    node: String,
 }
 
 /// One of the old sources' errors in a consumer's file (the same text in both programs: its offsets compare)
@@ -839,34 +842,77 @@ struct OldError {
     norm: String,
     #[serde(default)]
     statement: String,
+    #[serde(default)]
+    node: String,
 }
 
-/// The codes TypeScript names one failed assignment by, by how it elaborates the two types: the same statement
+/// The codes TypeScript names one failed assignment by, by how it elaborates the two types: the same assignment
 /// failing under one before and another after is the same failure (`new_errors`). Under `exactOptionalPropertyTypes`
 /// TypeScript reports one on the property (2412) or on the declaration (2375).
 const ONE_ASSIGNMENT_FAILURE: &[u32] = &[2322, 2375, 2412, 2719];
 
+/// A call's wrong argument count: "Expected 1-2 arguments, but got 3." (2554), "Expected at least 1 arguments, but
+/// got 0." (2555) - the worker's `node` for one is the call
+const ARGUMENT_COUNT: &[u32] = &[2554, 2555];
+
+/// Whether two `start:end` spans overlap - one holding the other, as a declaration holds its properties
+fn spans_overlap(a: &str, b: &str) -> bool {
+    let span = |s: &str| s.split_once(':').and_then(|(x, y)| Some((x.parse::<usize>().ok()?, y.parse::<usize>().ok()?)));
+    matches!((span(a), span(b)), (Some((a0, a1)), Some((b0, b1))) if a0 < b1 && b0 < a1)
+}
+
 /// The errors now (`now`) that the old sources (`had`) didn't give: the change's. Each old error accounts for at most
 /// one error now, and when which one it is isn't clear the error now stays (a false break over a hidden one):
-/// 1. the same file, position, code and message;
+/// 1. the same file, position and code, whatever the message (it prints the library's types: a union widened, an
+///    optional parameter added reword it);
+///    or a wrong argument count (`ARGUMENT_COUNT`) on the same call passing as many arguments - TypeScript puts an
+///    excess on the first excess argument, which an optional parameter added moves - no more of them now than before;
 /// 2. else the same code and message on another node of the same statement - only when the old sources have at least
 ///    as many of those left in it as there are now;
-/// 3. else a failed assignment named by another code (`ONE_ASSIGNMENT_FAILURE`: TS2412 before, TS2375 after) in the
-///    same statement - only when it's the one such error left in it, now and before.
+/// 3. else a failed assignment named by another code (`ONE_ASSIGNMENT_FAILURE`: TS2412 on the property before, TS2375
+///    on the declaration after) in the same statement, the two on one assignment (one's node holds the other's) -
+///    only when it's the one such error left in the statement, now and before.
 ///
-/// An error with another message (a member now missing) is never one an old error in its file or statement accounts
-/// for (`Cannot find name 'jest'`), nor is one at another place with the same message (another call's).
+/// An error with another message (a member now missing) is never one an old error elsewhere in its file or statement
+/// accounts for (`Cannot find name 'jest'`), nor is one at another place with the same message (another call's).
+/// (The worker settles rule 1 itself, for the files' errors it always had: `consumers_types.js`.)
 fn new_errors(now: Vec<JudgeDiag>, had: &[OldError]) -> Vec<JudgeDiag> {
     let mut taken = vec![false; had.len()];
     let mut old = vec![false; now.len()];
+    let mut at: HashMap<(&str, usize, u32), Vec<usize>> = HashMap::new();
+    for (j, h) in had.iter().enumerate().rev() {
+        at.entry((&h.file, h.start, h.code)).or_default().push(j);
+    }
     for (i, d) in now.iter().enumerate() {
-        if let Some(j) = (0..had.len()).find(|&j| !taken[j] && had[j].file == d.file && had[j].start == d.start && had[j].code == d.code && had[j].norm == d.norm) {
+        if let Some(j) = at.get_mut(&(d.file.as_str(), d.start, d.code)).and_then(Vec::pop) {
             taken[j] = true;
             old[i] = true;
         }
     }
     // (left over, by statement and what they say: the errors now and the old ones, by index)
     type Pairs = (Vec<usize>, Vec<usize>);
+    // a wrong argument count on the same call, passing as many (TypeScript reports an excess on the first excess
+    // argument: an optional parameter added moves it) - no more of them now than before
+    let got = |code: u32, norm: &str| -> Option<String> { norm.rsplit_once("but got ").filter(|_| ARGUMENT_COUNT.contains(&code)).map(|(_, n)| n.to_string()) };
+    let mut count: BTreeMap<(&str, u32, &str, String), Pairs> = BTreeMap::new();
+    for (i, d) in now.iter().enumerate().filter(|(i, d)| !old[*i] && !d.node.is_empty()) {
+        if let Some(n) = got(d.code, &d.norm) {
+            count.entry((&d.file, d.code, &d.node, n)).or_default().0.push(i);
+        }
+    }
+    for (j, h) in had.iter().enumerate().filter(|(j, _)| !taken[*j]) {
+        if let Some(g) = got(h.code, &h.norm).and_then(|n| count.get_mut(&(h.file.as_str(), h.code, h.node.as_str(), n))) {
+            g.1.push(j);
+        }
+    }
+    for (is, js) in count.values() {
+        if is.len() <= js.len() {
+            for (&i, &j) in is.iter().zip(js) {
+                old[i] = true;
+                taken[j] = true;
+            }
+        }
+    }
     let mut same: BTreeMap<(&str, &str, u32, &str), Pairs> = BTreeMap::new();
     for (i, d) in now.iter().enumerate().filter(|(i, d)| !old[*i] && !d.statement.is_empty()) {
         same.entry((&d.file, &d.statement, d.code, &d.norm)).or_default().0.push(i);
@@ -895,7 +941,7 @@ fn new_errors(now: Vec<JudgeDiag>, had: &[OldError]) -> Vec<JudgeDiag> {
     }
     for (is, js) in renamed.values() {
         if let ([i], [j]) = (is.as_slice(), js.as_slice()) {
-            if now[*i].code != had[*j].code {
+            if now[*i].code != had[*j].code && spans_overlap(&now[*i].node, &had[*j].node) {
                 old[*i] = true;
                 taken[*j] = true;
             }
@@ -2388,11 +2434,12 @@ mod tests {
         assert_eq!(judged(vec![wrap], src, "a.tsx"), [(3, "StackProps.wrap".into(), "breaks".into())]);
     }
 
-    /// A TypeScript error in `a.ts` on `line`, at offset `start`, in the statement `statement`: as the worker gives it
-    /// now, and as one of the old sources' errors
+    /// A TypeScript error in `a.ts` on `line`, at offset `start`, in the statement `statement` (its node: its first
+    /// character): as the worker gives it now, and as one of the old sources' errors
     fn ts_error(line: usize, start: usize, code: u32, msg: &str, statement: &str) -> (JudgeDiag, OldError) {
-        let now = JudgeDiag { file: "a.ts".into(), line, code, msg: msg.into(), spec: "pkg".into(), export: String::new(), erased: false, start, norm: msg.into(), statement: statement.into() };
-        let had = OldError { file: "a.ts".into(), start, code, norm: msg.into(), statement: statement.into() };
+        let node = format!("{start}:{}", start + 1);
+        let now = JudgeDiag { file: "a.ts".into(), line, code, msg: msg.into(), spec: "pkg".into(), export: String::new(), erased: false, start, norm: msg.into(), statement: statement.into(), node: node.clone() };
+        let had = OldError { file: "a.ts".into(), start, code, norm: msg.into(), statement: statement.into(), node };
         (now, had)
     }
 
@@ -2439,12 +2486,32 @@ mod tests {
         assert_eq!(kept(vec![now, twin], &had), [(7, 2345)]);
     }
 
-    /// At the same place under the same code with another message ("Expected 2 arguments" where it was 1), it's new
+    /// At the same place under the same code with another message, it's the old error: the message prints the
+    /// library's types, which an additive change rewords ("Expected 1 arguments, but got 3." → "Expected 1-2
+    /// arguments, but got 3." once an optional parameter is added) - one for one
     #[test]
-    fn an_error_at_an_old_errors_place_with_another_message_is_new() {
-        let (now, _) = ts_error(4, 60, 2554, "Expected 2 arguments, but got 0.", "50:70");
-        let (_, had) = ts_error(4, 60, 2554, "Expected 1 arguments, but got 0.", "50:70");
-        assert_eq!(kept(vec![now], &had), [(4, 2554)]);
+    fn an_error_at_an_old_errors_place_under_its_code_is_the_old_one_whatever_its_message() {
+        let (now, _) = ts_error(4, 60, 2554, "Expected 1-2 arguments, but got 3.", "50:70");
+        let (_, had) = ts_error(4, 60, 2554, "Expected 1 arguments, but got 3.", "50:70");
+        assert_eq!(kept(vec![now], &had), []);
+        let (now, _) = ts_error(4, 60, 2554, "Expected 1-2 arguments, but got 3.", "50:70");
+        let (twin, _) = ts_error(4, 60, 2554, "Expected 1-2 arguments, but got 3.", "50:70");
+        assert_eq!(kept(vec![now, twin], &had), [(4, 2554)]);
+    }
+
+    /// `tick(1, 2, 3)` with an optional parameter added: TypeScript puts "Expected 1-2 arguments, but got 3." on the
+    /// first excess argument - `3` now, `2` before - on the same call (the error's node): the old error. Another
+    /// count on that call, or the same count on another call, is new.
+    #[test]
+    fn an_excess_argument_error_that_moved_on_its_call_is_the_old_one() {
+        let on_call = |e: (JudgeDiag, OldError)| (JudgeDiag { node: "50:66".into(), ..e.0 }, OldError { node: "50:66".into(), ..e.1 });
+        let (_, before) = on_call(ts_error(3, 61, 2554, "Expected 1 arguments, but got 3.", "40:67"));
+        let (now, _) = on_call(ts_error(3, 64, 2554, "Expected 1-2 arguments, but got 3.", "40:67"));
+        assert_eq!(kept(vec![now], &before), []);
+        let (fewer, _) = on_call(ts_error(3, 50, 2554, "Expected 2 arguments, but got 1.", "40:67"));
+        assert_eq!(kept(vec![fewer], &before), [(3, 2554)]);
+        let (elsewhere, _) = ts_error(5, 90, 2554, "Expected 1-2 arguments, but got 3.", "80:110");
+        assert_eq!(kept(vec![elsewhere], &before), [(5, 2554)]);
     }
 
     /// TypeScript reports the same failure on another node of the statement (the property rather than the
@@ -2465,8 +2532,10 @@ mod tests {
     /// stay. Another code (a member now missing, TS2741) is never that failure.
     #[test]
     fn a_failed_assignment_renamed_in_its_statement_is_not_the_changes_when_unambiguous() {
+        // (the declaration `hs: Headers = { accept }` at 22..58 holds the property `accept` at 33)
+        let declaration = |e: (JudgeDiag, OldError)| (JudgeDiag { node: "22:58".into(), ..e.0 }, e.1);
         let (_, before) = ts_error(4, 33, 2322, "Type 'number | undefined' is not assignable to type 'string | undefined'.", "20:60");
-        let (after, _) = ts_error(4, 26, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "20:60");
+        let (after, _) = declaration(ts_error(4, 26, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "20:60"));
         assert_eq!(kept(vec![after], &before), []);
         let (after, _) = ts_error(4, 26, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "20:60");
         let (other, _) = ts_error(4, 40, 2719, "Type 'Headers' is not assignable to type 'Headers'. Two different types with this name exist.", "20:60");
@@ -2475,10 +2544,80 @@ mod tests {
         assert_eq!(kept(vec![missing], &before), [(4, 2741)]);
         // (on the property under `exactOptionalPropertyTypes` before, on the declaration after)
         let (_, on_property) = ts_error(4, 33, 2412, "Type 'number | undefined' is not assignable to type 'string | undefined' with 'exactOptionalPropertyTypes: true'.", "20:60");
-        let (after, _) = ts_error(4, 26, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "20:60");
+        let (after, _) = declaration(ts_error(4, 26, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "20:60"));
         assert_eq!(kept(vec![after], &on_property), []);
+        // (another assignment of the statement - a sibling property: new)
+        let (sibling, _) = ts_error(4, 50, 2375, "Type '{ size: number | undefined; }' is not assignable to type 'Props' with 'exactOptionalPropertyTypes: true'.", "20:60");
+        assert_eq!(kept(vec![sibling], &on_property), [(4, 2375)]);
         // (in another statement: new)
         let (elsewhere, _) = ts_error(6, 90, 2375, "Type '{ accept: number | undefined; }' is not assignable to type 'Headers' with 'exactOptionalPropertyTypes: true'.", "80:120");
         assert_eq!(kept(vec![elsewhere], &before), [(6, 2375)]);
+    }
+
+    /// A pre-existing error whose message prints a library type that changed additively (a union widened) - same
+    /// file, position, code; only the printed type differs: the old error
+    #[test]
+    fn a_pre_existing_error_with_a_reworded_message_is_not_new() {
+        let (now, _) = ts_error(3, 40, 2345, "Argument of type '\"x\"' is not assignable to parameter of type '\"a\" | \"b\" | \"c\"'.", "20:60");
+        let (_, had) = ts_error(3, 40, 2345, "Argument of type '\"x\"' is not assignable to parameter of type '\"a\" | \"b\"'.", "20:60");
+        assert_eq!(kept(vec![now], &had), [], "pre-existing error reported as new because its message drifted");
+    }
+
+    /// The same TS2322 at the same position, the target's printed shape changed (an optional property added): the old
+    /// error
+    #[test]
+    fn a_pre_existing_assignment_error_with_a_reworded_message_is_not_new() {
+        let (now, _) = ts_error(3, 40, 2322, "Type 'number' is not assignable to type '{ a: string; b?: string; }'.", "20:60");
+        let (_, had) = ts_error(3, 40, 2322, "Type 'number' is not assignable to type '{ a: string; }'.", "20:60");
+        assert_eq!(kept(vec![now], &had), [], "pre-existing 2322 reported as new because its message drifted");
+    }
+
+    /// One big statement (a JSX tree, a config object): a pre-existing TS2322 doesn't hide a new TS2375 on another
+    /// node far away in it
+    #[test]
+    fn review_rule3_hides_new_assignment_failure_on_another_node_of_a_big_statement() {
+        let (_, old_prop) = ts_error(10, 300, 2322, "Type 'number' is not assignable to type 'string'.", "100:5000");
+        let (old_now, _) = ts_error(10, 300, 2322, "Type 'number' is not assignable to type 'string'.", "100:5000");
+        // the old error is still there (rule 1 takes it) - a new one: kept
+        let (new_far, _) = ts_error(90, 4200, 2375, "Type '{ size: number | undefined; }' is not assignable to type 'Props' with 'exactOptionalPropertyTypes: true'.", "100:5000");
+        assert_eq!(kept(vec![old_now, new_far], &old_prop), [(90, 2375)]);
+        // (the old error's message reworded - still the old error, at its position under its code - and a new 2375
+        // elsewhere: kept)
+        let (drifted, _) = ts_error(10, 300, 2322, "Type 'number' is not assignable to type 'string | undefined'.", "100:5000");
+        let (new_far, _) = ts_error(90, 4200, 2375, "Type '{ size: number | undefined; }' is not assignable to type 'Props' with 'exactOptionalPropertyTypes: true'.", "100:5000");
+        let k = kept(vec![drifted, new_far], &old_prop);
+        assert!(k.contains(&(90, 2375)), "new 2375 hidden: {k:?}");
+    }
+
+    /// The old error disappears (fixed by the change) and a new, unrelated assignment failure under another code
+    /// appears elsewhere in the same statement, on another node: new, not paired with the fixed one
+    #[test]
+    fn review_rule3_pairs_a_fixed_old_error_with_an_unrelated_new_one() {
+        let (_, old_prop) = ts_error(10, 300, 2322, "Type 'number' is not assignable to type 'string'.", "100:5000");
+        let (new_far, _) = ts_error(90, 4200, 2375, "Type '{ size: number | undefined; }' is not assignable to type 'Props' with 'exactOptionalPropertyTypes: true'.", "100:5000");
+        assert_eq!(kept(vec![new_far], &old_prop), [(90, 2375)], "unrelated new failure swallowed by a fixed old one");
+    }
+
+    /// Many files with many errors each, every one pre-existing (types not installed): matched in linear time
+    #[test]
+    fn new_errors_scales() {
+        let (files, per) = (200usize, 250usize);
+        let mut now = Vec::new();
+        let mut had = Vec::new();
+        for f in 0..files {
+            for e in 0..per {
+                let (mut d, mut h) = ts_error(e + 1, e * 10, 7026, "JSX element implicitly has type 'any' because no interface 'JSX.IntrinsicElements' exists.", &format!("{}:{}", e * 10, e * 10 + 5));
+                d.file = format!("src/some/deep/folder/file-{f}.tsx");
+                h.file = d.file.clone();
+                now.push(d);
+                had.push(h);
+            }
+        }
+        let t = std::time::Instant::now();
+        let k = new_errors(now, &had);
+        let ms = t.elapsed().as_millis();
+        eprintln!("new_errors: {} errors now/before -> {} kept in {ms} ms", files * per, k.len());
+        assert!(k.is_empty());
+        assert!(ms < 2000, "{ms} ms for {} errors", files * per);
     }
 }
