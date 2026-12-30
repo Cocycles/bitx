@@ -67,6 +67,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A crate's version records the crates of its workspace it depends on as component dependencies, as Python
+  projects' and Java modules' versions do: a path dependency (directly, through `workspace = true` or a `[patch]`
+  path) on another crate tracked as a component is recorded at the version the same tag gives it, a
+  dev-dependency as a dev dependency; registry crates stay packages in its dependency graph. A crate's tag moves the
+  crates depending on it to its new version, Bit Cloud shows the dependency graph, and importing a crate brings the
+  crates it depends on at their exported versions. Versions recorded none before (`dependencies: []`). A crate
+  tagged then isn't marked modified by the new recording while its files are the ones it recorded; its next tag
+  records them.
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it

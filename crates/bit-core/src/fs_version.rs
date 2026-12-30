@@ -1791,12 +1791,18 @@ pub fn from_filesystem(
         }
     }
 
-    // a Python project's, a Java module's component dependencies: what its manifest declares (optional ones - dev,
-    // test, extras - as dev dependencies). (Crates switch with their env, once `cocycles.envs` is on bit.cloud:
-    // recording them now would mark every existing crate modified - but bitx's env crates, new with their env, record
-    // theirs: the env contract they build on, so importing an env brings it.)
-    let records_manifest_deps = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) != Some(crate::toolchain::Toolchain::Cargo) || crate::core_envs::is_env_component(&id);
-    if core_env_component && records_manifest_deps {
+    // a Python project's, a Java module's, a crate's component dependencies: what its manifest declares (optional ones
+    // - dev, test, extras, Cargo's dev-dependencies - as dev dependencies). A crate's version tagged before bitx
+    // recorded them has none: while its files are the ones it recorded, it reads as it was recorded (no component
+    // dependencies), so the new recording alone never marks it modified - its next tag, of a change, records them.
+    let is_crate = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) == Some(crate::toolchain::Toolchain::Cargo);
+    let recorded_without = is_crate
+        && !crate::core_envs::is_env_component(&id)
+        && !model_c.files.is_empty()
+        && model_c.dependencies.is_empty()
+        && model_c.dev_dependencies.is_empty()
+        && *file_hashes == model_c.files;
+    if core_env_component && !recorded_without {
         for (cid, dev) in crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir) {
             let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).unwrap_or_default();
             if dev {
