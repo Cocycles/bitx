@@ -1366,10 +1366,13 @@ fn inherited_tsconfig_property(dir: &Path, depth: usize) -> Option<String> {
 
 /// The tsconfig an env's source `src` (its main file `main`, in package `dir`) sets on `prop`, overriding its parent's:
 /// `this.<prop> = …`, a class field `<prop> = …`, `[Object.]defineProperty(this, "<prop>", …)` (Babel's
-/// `_defineProperty`, TypeScript's `useDefineForClassFields` output with `value: …`), or a getter `get <prop>()`
-/// returning it - each a path `require.resolve('./…')`, `join(__dirname, …)` or a literal names. Comments don't count.
+/// `_defineProperty` - also on loose mode's `_this` and as transform-runtime's `(0, _defineProperty2.default)` -
+/// and TypeScript's `useDefineForClassFields` output with `value: …`), or a getter `get <prop>()` returning it - each
+/// a path `require.resolve('./…')`, `join(__dirname, …)` or a literal names. Comments and strings don't count.
 fn tsconfig_override(src: &str, prop: &str, main: &Path, dir: &Path) -> Option<PathBuf> {
     let src = without_comments(src);
+    // (the same text with string contents blanked, byte for byte: what's code, and what isn't)
+    let code = blank_strings(&src);
     let found = |rel: &str| {
         let rel = rel.trim_start_matches("./");
         [main.parent()?.join(rel), dir.join(rel)].into_iter().find(|p| p.exists())
@@ -1386,24 +1389,21 @@ fn tsconfig_override(src: &str, prop: &str, main: &Path, dir: &Path) -> Option<P
         if before.ends_with(ident) || after.starts_with(ident) {
             continue;
         }
+        let in_string = code.as_bytes()[at] == b' ';
         let line = before[before.rfind('\n').map(|p| p + 1).unwrap_or(0)..].trim();
         let rest = after.trim_start();
-        let value = if let Some(v) = rest.strip_prefix('=').filter(|v| !v.starts_with('=')) {
-            // `this.x = …`, or a class field `x = …` (TypeScript's modifiers before it) - not a local `const x = …`
+        let value = if in_string {
+            // only as `defineProperty(this, "x", …)`'s name
+            define_property_value(&src, &code, at, from)
+        } else if let Some(v) = rest.strip_prefix('=').filter(|v| !v.starts_with('=')) {
+            // `this.x = …`, or a class field `x = …` (TypeScript's modifiers before it, right in a class body) - not a
+            // local `const x = …` or `x = …`
             let field = line.split_whitespace().all(|w| matches!(w, "public" | "protected" | "private" | "readonly" | "override" | "static"));
-            (line.ends_with("this.") || (field && !line.contains("static"))).then(|| statement(v))
+            (line.ends_with("this.") || (field && !line.contains("static") && in_class_body(&code, at))).then(|| statement(v))
         } else if line.ends_with("get") && rest.starts_with("()") {
             // a getter: what it returns
             let body = &rest[rest.find('{')? + 1..];
             body.find("return").map(|r| statement(&body[r + "return".len()..]))
-        } else if before.strip_suffix('"').or_else(|| before.strip_suffix('\'')).is_some_and(|b| b.ends_with("defineProperty(this, ") || b.ends_with("defineProperty)(this, ")) {
-            // `defineProperty(this, "x", <value>)` or `Object.defineProperty(this, "x", { …, value: <value> })`
-            let args = &after[1..];
-            let args = &args[..args.find("});").or_else(|| args.find(");")).unwrap_or(args.len())];
-            Some(match args.find("value:") {
-                Some(v) => args[v + "value:".len()..].to_string(),
-                None => args.to_string(),
-            })
         } else {
             None
         };
@@ -1452,6 +1452,89 @@ fn without_comments(src: &str) -> String {
         }
     }
     out
+}
+
+/// `src` (comments already gone) with every string and template literal's contents blanked to spaces, the quotes
+/// kept - the same length, so a position in one is the same in the other.
+fn blank_strings(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in src.chars() {
+        match quote {
+            Some(q) if escaped || (c != q && c != '\n') => {
+                escaped = !escaped && c == '\\';
+                out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+            }
+            Some(_) => {
+                quote = None;
+                out.push(c);
+            }
+            None => {
+                if matches!(c, '\'' | '"' | '`') {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Whether position `at` of `code` (strings blanked) is right in a class body: the innermost brace open there is one
+/// a `class …` header opens - not a method's, a function's or a block's.
+fn in_class_body(code: &str, at: usize) -> bool {
+    let b = code.as_bytes();
+    let mut depth = 0usize;
+    for i in (0..at).rev() {
+        match b[i] {
+            b'}' => depth += 1,
+            b'{' if depth > 0 => depth -= 1,
+            b'{' => {
+                let head = &code[..i];
+                let head = &head[head.rfind(['{', '}', ';']).map(|p| p + 1).unwrap_or(0)..];
+                return head.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == "class");
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The value a `defineProperty(this, "<prop>", <value>)` call sets, the name's quotes at `at - 1` and `end` of `src`
+/// (`code`: it with strings blanked): Babel's `_defineProperty(this|_this, …)` or transform-runtime's
+/// `(0, _defineProperty2.default)(this, …)`, its third argument; `Object.defineProperty(this, …, { value: … })`, the
+/// descriptor's `value`. The arguments end where the call's parentheses close.
+fn define_property_value(src: &str, code: &str, at: usize, end: usize) -> Option<String> {
+    let quote = src[..at].chars().next_back().filter(|c| *c == '"' || *c == '\'')?;
+    if !src[end..].starts_with(quote) {
+        return None;
+    }
+    let callee = src[..at - 1].trim_end().strip_suffix(',')?.trim_end();
+    let callee = callee.strip_suffix("this")?;
+    let callee = callee.strip_suffix('_').unwrap_or(callee).trim_end().strip_suffix('(')?.trim_end();
+    let callee = callee.strip_suffix(')').unwrap_or(callee);
+    let callee = callee.strip_suffix(".default").unwrap_or(callee);
+    let name = &callee[callee.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map(|p| p + 1).unwrap_or(0)..];
+    if !name.trim_start_matches('_').starts_with("defineProperty") {
+        return None;
+    }
+    // the rest of the call's arguments, to its closing parenthesis
+    let start = end + 1;
+    let mut depth = 1usize;
+    let close = code[start..].find(|c: char| {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    let (args, args_code) = (&src[start..start + close], &code[start..start + close]);
+    Some(match args_code.find("value:") {
+        Some(v) => args[v + "value:".len()..].to_string(),
+        None => args.to_string(),
+    })
 }
 
 /// What a harmony-style env's compiler setup calls (its core env's compiler, with tsconfig transformers).
@@ -2194,6 +2277,37 @@ mod tests {
             ("local const", "  build() {\n    const tsconfigPath = require.resolve('./config/tsconfig.json');\n    return Pipeline.from([TypescriptTask.from({ tsconfig: tsconfigPath })]);\n  }"),
             ("comparison", "  check() {\n    return this.tsconfigPath == require.resolve('./config/tsconfig.json');\n  }"),
             ("block comment", "  /*\n  tsconfigPath = require.resolve('./config/tsconfig.json');\n  */"),
+        ] {
+            let got = review_inherit(parent, body, None);
+            if got != "es2020" {
+                fails.push(format!("FALSE POSITIVE {what}: {got}"));
+            }
+        }
+        assert!(fails.is_empty(), "{fails:#?}");
+    }
+
+    /// #246: more compiled override shapes (transform-runtime's helper, loose mode's `_this`, a later `value:` past the
+    /// call), and near-misses that aren't overrides (a local's reassignment, a string mentioning it).
+    #[test]
+    fn review2_override_shapes() {
+        let parent = "class BaseEnv {\n  constructor() {\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: this.tsconfigPath,\n    });\n  }\n}\nexports.BaseEnv = BaseEnv;\n";
+        let mut fails = vec![];
+        for (what, body) in [
+            // @babel/plugin-transform-runtime helper
+            ("runtime helper", "  constructor() {\n    super();\n    (0, _defineProperty2.default)(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }"),
+            // Babel field, then later an Object.defineProperty with value: and a `});`
+            ("babel then later value:", "  constructor() {\n    super();\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }\n  meta() {\n    return Object.defineProperty({}, 'x', { value: require.resolve('./other.json') });\n  }"),
+            // Babel loose with _this
+            ("_this", "  constructor() {\n    var _this = super() || this;\n    _defineProperty(_this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }"),
+        ] {
+            let got = review_inherit(parent, body, None);
+            if got != "es6" {
+                fails.push(format!("{what}: {got}"));
+            }
+        }
+        for (what, body) in [
+            ("local reassignment", "  build() {\n    let tsconfigPath;\n    tsconfigPath = require.resolve('./config/tsconfig.json');\n    return tsconfigPath;\n  }"),
+            ("string mention", "  describe() {\n    return \"tsconfigPath = require.resolve('./config/tsconfig.json')\";\n  }"),
         ] {
             let got = review_inherit(parent, body, None);
             if got != "es2020" {
