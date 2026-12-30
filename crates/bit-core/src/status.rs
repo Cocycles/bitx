@@ -174,6 +174,9 @@ impl ComponentStatus {
         if self.issues.merge_config_conflict {
             out.push(("MergeConfigHasConflict", vec![]));
         }
+        if !self.issues.parse_errors.is_empty() {
+            out.push(("ParseErrors", self.issues.parse_errors.iter().map(|(f, e)| format!("{f} -> {e}")).collect()));
+        }
         if let Some(env) = &self.issues.env_without_version {
             out.push(("ExternalEnvWithoutVersion", vec![env.clone()]));
         }

@@ -67,6 +67,64 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
+  snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
+  head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
+  exported the component again. The deletion is now applied as it is for a lane bitx wrote.
+- `compile` of a component on an env that extends another env without a `compiler()` of its own uses the parent's
+  compiler with the parent's tsconfig, as legacy Bit does. Before, the env's own `config/tsconfig.json` (often there
+  only for its build task) was used instead. For example, `"target": "es6"` lowered `async` and `?.`. The env's own
+  tsconfig is used only when the env overrides the property that the inherited compiler reads (`tsconfigPath`, or
+  whichever property the first `compiler()` up the env chain reads). A `compiler()` that names its tsconfig by path
+  ignores any such property, as in legacy (#246).
+- `check-types` no longer reports TS1259 ("can only be default-imported using the 'esModuleInterop' flag") on the
+  files of a component on a core env that the root tsconfig.json doesn't include. With workspace config writing on
+  (`init`'s default), legacy's install writes the tsconfig each core env's workspace config writer names over its
+  components, and its check-types uses those options. bitx's check now does the same: the aspect env's tsconfig for
+  `teambit.harmony/aspect` and `teambit.envs/env`; the React env's `tsconfig.cjs.json` (`module: CommonJS`) for
+  `teambit.react/react` and the envs built on it, `teambit.harmony/node`, `teambit.mdx/mdx` and `teambit.mdx/readme`.
+  With writing off, these files are still checked with TypeScript's defaults (#245).
+- `snap` and `tag` no longer accept a component whose JS/TS file still holds merge conflict markers (`<<<<<<<`,
+  `=======`, `>>>>>>>`, as `lane merge` or `merge --manual` leaves them), which `export` and a merge to main then
+  shipped. As in classic Bit, such a file is a ParseErrors issue: `status` lists it (file and line) and it blocks
+  `snap` and `tag` until the conflict is resolved, or `--ignore-issues ParseErrors`. A file with a line that looks
+  like a marker is parsed to confirm it, so only code counts, as for Bit's parser: not a marker in a string, template
+  literal, comment (a test fixture) or JSX text, nor markdown (a setext `=======` underline), stylesheets or files
+  `@bit-no-check` opts out.
+- `impact --repo`: a type error the consumer already had with the old version no longer hides a new one. Since
+  beta.7 an old error with the same code and message anywhere in the file, or any old error in the same statement,
+  absorbed the new error ("Expected 1 arguments, but got 0." from another call, as with rxjs 7.8.1 → 7.8.2; "Cannot
+  find name 'jest'" swallowing a newly missing required member). An error is now the old version's only when one old
+  error matches it one-to-one: at the same position with the same code (its message may print the library's types
+  differently - a union widened), a wrong argument count on the same call passing as many arguments, the same
+  message on another node of the same statement (no more of them than before), or the same failed assignment
+  (one's node holding the other's), which TypeScript names by another of TS2322 / TS2375 / TS2412 / TS2719 after.
+  When which error is new isn't clear, it's reported.
+- An env whose config requires a file from another workspace component (an ESLint config extending
+  `require.resolve('@org/scope.lint-config/eslintrc.js')`) no longer fails to load it as an ES module ("module is
+  not defined in ES module scope") in a workspace with `"type": "module"`, which `init` writes. As legacy Bit's
+  install injects workspace components into their dependents, `install` now gives each workspace env a real copy of
+  the workspace components it runs with (dependencies and peers, not dev dependencies), in its linked package's
+  `node_modules`, with the component's own package.json. Before, the env resolved a link to the component's source,
+  whose nearest package.json is the workspace's. A copy's `dist` links the component's, so the env (its preview
+  mounter, say, with a context provider from that component) and the components it previews load one instance of
+  it, as with legacy's. `install` removes a copy of a component that was removed, ejected or renamed, and lays a copy
+  out again when a source file was replaced (an editor's atomic save) or added since (#243).
+- `tag --build` and `snap --build` no longer install Bit's runtime for a Maven or Gradle build's root component
+  (the root pom or Gradle settings). It has nothing of its own to build, as `sign` and `build` already knew. `build`
+  also skips such a root once it's imported into another workspace. If a `--build` can't run at all (its tools or
+  runtime can't be installed), the new versions are now reset, as for a failed build. Before, they were kept and the
+  next export sent them.
+- When Maven's dependency prefetch (`dependency:go-offline`) doesn't complete, bitx prints one note naming what Maven
+  couldn't resolve, not Maven's raw `[ERROR]` lines. The rest of Maven's output still shows as it downloads, and
+  all of it goes to bitx's log.
+- Gradle modules take the version their root build file sets in `allprojects { }` or `subprojects { }` (moshi's
+  `version = "1.15.2"`). Before, they were versioned from 0.0.1 with "no version in the manifest". A tag notes that it
+  doesn't rewrite that shared version, as it does for the root gradle.properties version.
+- Compositions a composition file re-exports (`export { Basic } from './basic'`, `export { Local as Renamed }`,
+  `export * as ns from './x'`) are recorded in the tagged or snapped version, under that file, as Bit records them
+  (#240); so are `export default function X` and `export abstract class X`. `export const enum` is no longer taken
+  for a composition named `enum`.
 - `bitx status` reports a workspace component pinned as a peer (`deps set <comp> <pkg>@<version> --peer`) as
   PinnedDependencies, as legacy Bit does: the next tag records the pinned version, not the workspace's. Component
   peers weren't looked at, so the pin went unreported. A pin set by a workspace variant is reported right away, not
@@ -80,6 +138,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `teambit.envs/envs` in bit.lock, so it's read with that version alone, not with this bitx's beside it. `env set` to
   the env then moves it back, where it said "nothing to change: already on it" and kept the other version; a bit.lock
   an older bitx wrote that way moves back too.
+- A crate's test results recorded by `sign` and `build` sometimes listed its tests under no file, or another
+  binary's (the Tests tab showing them unplaced): cargo's announcement of each test binary (on its stderr) and the
+  binary's results (on its stdout) were read from two pipes, in either order. A crate's tests run binary by binary
+  now - cargo lists them with their source files first, the doc tests last - each one's results its own, and every
+  binary runs though one fails.
 - A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
   list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
   `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in

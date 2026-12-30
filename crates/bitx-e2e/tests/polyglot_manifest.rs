@@ -814,6 +814,27 @@ fn a_java_builds_root_component_builds_nothing() {
     let out = h.run("build my-scope/shop");
     assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
     assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
+    // a tag with its build: the module built by Maven, the root by nothing - never Bit's runtime - and kept
+    if std::process::Command::new("mvn").arg("-v").output().is_ok_and(|o| o.status.success()) {
+        let out = h.run("tag --build -m first");
+        assert!(out.ok, "{}", out.out);
+        assert!(!out.out.contains("Bit's runtime") && !out.out.contains("loading Bit"), "{}", out.out);
+        let lock = h.read("bit.lock");
+        let lock: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+        assert!(lock["components"]["."]["version"].as_str().is_some_and(|v| !v.is_empty()), "the root's version kept: {lock}");
+    }
+}
+
+/// A component that only has an aggregator pom beside its own sources (a template, a TypeScript component with no
+/// package.json) isn't a Java build's root: it builds through its env, as before.
+#[test]
+fn a_component_with_an_aggregator_pom_beside_its_sources_still_builds() {
+    let h = Helper::new();
+    h.write("comps/tmpl/index.ts", "export const a = 1;\n");
+    h.write("comps/tmpl/pom.xml", "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>tmpl</artifactId><version>1.0.0</version><packaging>pom</packaging></project>\n");
+    h.bit("add comps/tmpl");
+    let out = h.run("build my-scope/tmpl");
+    assert!(!out.out.contains("nothing to build in tmpl") && !out.out.contains("the Java build's root"), "{}", out.out);
 }
 
 /// A Gradle build's root that is only its settings (no root build file): the workspace-root component, which builds

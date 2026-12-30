@@ -663,6 +663,43 @@ pub fn gradle_version(src: &str) -> Option<Spanned> {
     None
 }
 
+/// The version a Gradle root build file sets for every project: `version = "1.15.2"` in an `allprojects { }` or
+/// `subprojects { }` block (moshi's), not in a nested block of it.
+pub fn gradle_shared_version(src: &str) -> Option<String> {
+    let mut depth = 0usize;
+    // the depth the current allprojects/subprojects block's body is at
+    let mut shared: Option<usize> = None;
+    for line in src.lines() {
+        let t = line.trim();
+        if shared.is_none() && depth == 0 && ["allprojects", "subprojects"].iter().any(|b| t.strip_prefix(b).is_some_and(|r| r.trim_start().starts_with('{'))) {
+            shared = Some(1);
+            // (a one-line block, `allprojects { version = "1.0" }`: the statements after its brace)
+            let body = t.split_once('{').map(|(_, b)| b).unwrap_or_default();
+            let body = body.split('}').next().unwrap_or_default();
+            if let Some(v) = body.split(';').find_map(|st| gradle_version(st.trim())) {
+                return Some(v.value);
+            }
+        } else if shared == Some(depth) {
+            if let Some(v) = gradle_version(t) {
+                return Some(v.value);
+            }
+        }
+        for c in t.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if shared.is_some_and(|s| depth < s) {
+                        shared = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 // ---- modules ---------------------------------------------------------------------------------------------------
 
 /// The workspace's build tool: its root's build file.
@@ -976,7 +1013,11 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
     })
     // the root build script's own, then the one version the build's convention plugins set (okhttp's
     // `version = "5.6.0-SNAPSHOT"` in build-logic's base conventions)
-    .or_else(|| gradle_build_file(root).filter(|_| !same_path(root, dir)).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|b| gradle_version(&b)).map(|v| v.value))
+    // (and what its allprojects / subprojects block sets: moshi's `allprojects { version = "1.15.2" }`)
+    .or_else(|| {
+        let b = gradle_build_file(root).filter(|_| !same_path(root, dir)).and_then(|p| std::fs::read_to_string(p).ok())?;
+        gradle_version(&b).map(|v| v.value).or_else(|| gradle_shared_version(&b))
+    })
     .or_else(|| convention_version(root))
 }
 
@@ -1260,6 +1301,8 @@ pub enum Echo {
     Quiet,
     Stderr,
     All,
+    /// all of it but its `[ERROR]` lines (a step whose failure bitx tells in its own words)
+    AllButErrors,
 }
 
 /// How long one run of the build tool may take: `BITX_BUILD_TOOL_TIMEOUT` - minutes, or with a unit (`90s`, `10m`);
@@ -1300,22 +1343,42 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let read = |mut r: Box<dyn Read + Send>, show: bool| {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let into = buf.clone();
-        let echo = show.then(|| echo_tx.clone());
+        let tx = show.then(|| echo_tx.clone());
+        // (filtered: echoed a whole line at a time, Maven's [ERROR] lines held back - bitx says what failed itself)
+        let filter = echo == Echo::AllButErrors;
         let handle = std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
+            let mut line: Vec<u8> = Vec::new();
+            let send = |l: Vec<u8>| {
+                if let Some(tx) = &tx {
+                    if !(filter && l.starts_with(b"[ERROR]")) {
+                        let _ = tx.send(l);
+                    }
+                }
+            };
             while let Ok(n) = r.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
                 into.lock().unwrap_or_else(|p| p.into_inner()).extend_from_slice(&chunk[..n]);
-                if let Some(echo) = &echo {
-                    let _ = echo.send(chunk[..n].to_vec());
+                if !filter {
+                    send(chunk[..n].to_vec());
+                    continue;
                 }
+                for &b in &chunk[..n] {
+                    line.push(b);
+                    if b == b'\n' {
+                        send(std::mem::take(&mut line));
+                    }
+                }
+            }
+            if !line.is_empty() {
+                send(line);
             }
         });
         (buf, handle)
     };
-    let out = child.stdout.take().map(|o| read(Box::new(o), echo == Echo::All));
+    let out = child.stdout.take().map(|o| read(Box::new(o), matches!(echo, Echo::All | Echo::AllButErrors)));
     let err = child.stderr.take().map(|e| read(Box::new(e), echo != Echo::Quiet));
     drop(echo_tx);
     let started = Instant::now();
@@ -1356,7 +1419,7 @@ fn run_within(cmd: &mut Command, what: &str, echo: Echo, limit: Option<std::time
     let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
     // (in a build: what it showed on the terminal is the running task's output - its log too)
     match echo {
-        Echo::All => crate::build_output::log(&text),
+        Echo::All | Echo::AllButErrors => crate::build_output::log(&text),
         Echo::Stderr => crate::build_output::log(&String::from_utf8_lossy(&stderr)),
         Echo::Quiet => {}
     }
@@ -1455,9 +1518,11 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
     }
     let mut cmd = tool(root, t)?;
     let echo = match t {
+        // (its downloads shown as they come - a first one can take minutes - but not its [ERROR] lines: a prefetch
+        // that doesn't complete is a note)
         BuildTool::Maven => {
             cmd.args(["dependency:go-offline"]);
-            Echo::All
+            Echo::AllButErrors
         }
         // (the dependency reports themselves aren't wanted, the downloads are)
         BuildTool::Gradle => {
@@ -1465,13 +1530,23 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
             Echo::Stderr
         }
     };
-    let (ok, _) = run(&mut cmd, "the build tool", echo)?;
-    // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
-    // SNAPSHOT siblings aren't published anywhere: the prefetch fails where the build itself resolves them.
-    // Compile resolves what it needs, and reports a dependency that really is missing)
+    let (ok, text) = run(&mut cmd, "the build tool", echo)?;
     if !ok && t == BuildTool::Maven {
-        crate::progress::log("java install: Maven's dependency prefetch didn't complete (go-offline asks for the build's own modules); compile resolves the rest");
-        eprintln!(" · Maven's dependency prefetch (go-offline) didn't complete - often only the build's own modules, which aren't published; compile resolves what it needs and says what's missing");
+        crate::progress::log(&format!("java install: mvn dependency:go-offline failed:\n{}", text.lines().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")));
+        // (what it couldn't get, when Maven says: `com.sun:tools:jar:0`, not the goal's full name)
+        let why = text.lines().find_map(|l| l.strip_prefix("[ERROR] ").map(str::trim).filter(|l| !l.is_empty())).map(|l| {
+            let l = l.split(" -> [Help").next().unwrap_or(l);
+            let l = match l.split_once("could not be resolved: ") {
+                Some((_, rest)) => format!("couldn't resolve {}", rest.split(": Could not").next().unwrap_or(rest).trim_end_matches(':')),
+                None => l.to_string(),
+            };
+            if l.chars().count() > 160 { format!(" ({}…)", l.chars().take(160).collect::<String>()) } else { format!(" ({l})") }
+        });
+        // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
+        // SNAPSHOT siblings aren't published anywhere - and resolves every profile's dependencies: the prefetch
+        // fails where the build itself resolves them. Compile resolves what it needs, and reports a dependency
+        // that really is missing)
+        eprintln!(" · Maven's dependency prefetch (go-offline) didn't complete{} - compile resolves what it needs and says what's missing", why.unwrap_or_default());
         return Ok(Installed::Done);
     }
     if !ok {
@@ -3303,6 +3378,11 @@ include 'groovy',
     #[test]
     fn a_gradle_version_is_its_top_level_one() {
         let src = "plugins {\n    id(\"org.jetbrains.kotlin.jvm\") version \"2.0.0\"\n}\ngroup = \"com.acme\"\nversion = \"1.4.0\"\n";
+        assert_eq!(gradle_shared_version("plugins { id 'java' }\n\nallprojects {\n  group = \"a\"\n  version = \"1.15.2\"\n  repositories {\n    mavenCentral()\n  }\n}\n").as_deref(), Some("1.15.2"));
+        assert_eq!(gradle_shared_version("subprojects {\n  dependencies {\n    version = \"9\"\n  }\n}\n"), None, "not a nested block's");
+        assert_eq!(gradle_shared_version("version = \"1.0\"\n"), None, "a top-level one is gradle_version's");
+        assert_eq!(gradle_shared_version("allprojects { version = \"2.1.0\" }\n").as_deref(), Some("2.1.0"), "a one-line block");
+        assert_eq!(gradle_shared_version("subprojects { group = \"a\"; version = \"3.0\" }\n").as_deref(), Some("3.0"));
         let v = gradle_version(src).unwrap();
         assert_eq!((v.value.as_str(), &src[v.span.0..v.span.1]), ("1.4.0", "1.4.0"));
         assert!(gradle_version("plugins {\n  id 'java'\n}\n").is_none());
@@ -3868,6 +3948,17 @@ include 'groovy',
         let out = "[ERROR] /w/money/src/main/java/com/acme/Money.java:[3,5] ';' expected\n";
         assert_eq!(failed_modules(root, out, &dirs), vec!["money".to_string()]);
         assert_eq!(failed_modules(root, "BUILD FAILURE\n", &dirs), dirs);
+    }
+
+    /// echoing all but its [ERROR] lines keeps all of the output, each line whole - a last one without a newline too
+    #[cfg(unix)]
+    #[test]
+    fn all_but_errors_keeps_all_of_the_output() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "echo downloading; echo '[ERROR] no such artifact'; printf done"]);
+        let (ok, out) = run_within(&mut c, "the build tool", Echo::AllButErrors, Some(std::time::Duration::from_secs(60))).unwrap();
+        assert!(ok);
+        assert_eq!(out, "downloading\n[ERROR] no such artifact\ndone");
     }
 
     /// A build tool run is done when its process exits, though a process it left running (a daemon) holds its output
