@@ -168,17 +168,23 @@ const LISTEN_LOOPBACK_PRELOAD_FILE: &str = "listen-loopback.cjs";
 const LISTEN_LOOPBACK_PRELOAD: &str = include_str!("ui/listen_loopback.cjs");
 
 /// `cmd` (a preview's Node process) with the preload that makes a listen on every interface a listen on 127.0.0.1 -
-/// in it, its worker threads and the processes it starts (NODE_OPTIONS, after bitx's own). False: the preload couldn't
-/// be written; the servers then listen where they ask.
-pub fn listen_on_loopback(cmd: &mut std::process::Command) -> bool {
+/// in it, its worker threads and the processes it starts (NODE_OPTIONS, after bitx's own). An error naming the file
+/// when the preload can't be written: the preview isn't started then, rather than started listening where it asks.
+pub fn listen_on_loopback(cmd: &mut std::process::Command) -> anyhow::Result<()> {
+    listen_on_loopback_in(cmd, &crate::platform::bitx_dir())
+}
+
+fn listen_on_loopback_in(cmd: &mut std::process::Command, bitx_dir: &std::path::Path) -> anyhow::Result<()> {
+    let path = preload_path(bitx_dir, LISTEN_LOOPBACK_PRELOAD_FILE);
+    write_preload(&path, LISTEN_LOOPBACK_PRELOAD).map_err(|e| {
+        anyhow::anyhow!("can't write {} ({e}), which keeps the preview's dev server on 127.0.0.1: the preview isn't started without it (make that directory writable)", path.display())
+    })?;
+    let option = require_option(&path.to_string_lossy());
     let current = std::env::var("NODE_OPTIONS").ok();
-    match with_preload(current.as_deref(), &|| preload_option(LISTEN_LOOPBACK_PRELOAD_FILE, LISTEN_LOOPBACK_PRELOAD)) {
-        Some(options) => {
-            cmd.env("NODE_OPTIONS", options);
-            true
-        }
-        None => false,
+    if let Some(options) = with_preload(current.as_deref(), &|| Some(option.clone())) {
+        cmd.env("NODE_OPTIONS", options);
     }
+    Ok(())
 }
 
 /// `NODE_OPTIONS` that loads the preload (`option`, its `--require`): after the caller's own, or as it is when that
@@ -220,16 +226,21 @@ fn punycode_preload() -> Option<String> {
 /// missing or out of date; None when it can't be written.
 fn preload_option(file: &str, code: &str) -> Option<String> {
     let path = preload_path(&crate::platform::bitx_dir(), file);
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(code) {
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        // (another bitx may write it at the same time: written aside, then moved in place)
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, code).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return None;
-        }
-    }
+    write_preload(&path, code).ok()?;
     Some(require_option(&path.to_string_lossy()))
+}
+
+/// The preload file at `path` with `code`, written when missing or out of date
+fn write_preload(path: &std::path::Path, code: &str) -> std::io::Result<()> {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(code) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    // (another bitx may write it at the same time: written aside, then moved in place)
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, code).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// `--require <path>` as `NODE_OPTIONS` reads it: a path with a space or a quote quoted, and inside the quotes `\`
@@ -256,6 +267,30 @@ fn without_punycode_warning(current: Option<&str>, preload: &dyn Fn() -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loopback-listen preload written and required; where it can't be written, an error naming the file and no
+    /// NODE_OPTIONS for the preview (it isn't started)
+    #[test]
+    fn listen_on_loopback_or_no_preview() {
+        let root = std::env::temp_dir().join(format!("bitx-listen-preload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = &root;
+        let mut cmd = std::process::Command::new("node");
+        listen_on_loopback_in(&mut cmd, dir).unwrap();
+        let path = preload_path(dir, LISTEN_LOOPBACK_PRELOAD_FILE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), LISTEN_LOOPBACK_PRELOAD);
+        let options = cmd.get_envs().find(|(k, _)| *k == "NODE_OPTIONS").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        assert!(options.contains(LISTEN_LOOPBACK_PRELOAD_FILE), "{options}");
+        // a ~/.bitx that's a file: nothing can be written under it, whoever runs the test
+        let blocked = dir.join("not-a-dir");
+        std::fs::write(&blocked, "").unwrap();
+        let mut cmd = std::process::Command::new("node");
+        let e = listen_on_loopback_in(&mut cmd, &blocked).unwrap_err().to_string();
+        assert!(e.contains(&preload_path(&blocked, LISTEN_LOOPBACK_PRELOAD_FILE).display().to_string()) && e.contains("isn't started"), "{e}");
+        assert!(cmd.get_envs().all(|(k, _)| k != "NODE_OPTIONS"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn the_prefix_goes_first_once() {
