@@ -993,22 +993,27 @@ fn lint_json(ws: &bit_core::workspace::Workspace, r: &bit_core::defender::Defend
 
 pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix_types: Option<&str>, check: bool, json_out: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
+    // through the quality capability (docs/harmony-2.md): lint is a read; format and `lint --fix` rewrite source
+    // files, so they run under the workspace's write lock (the linters and formatters run in Node, never bitx)
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let writes = if lint { fix } else { !check };
+    let _lock = if writes { Some(app.lock_writes(if lint { "lint.fix" } else { "format.run" }, &harmony::Progress::silent())?) } else { None };
     let started = std::time::Instant::now();
-    let ids = bit_core::defender::select(&ws, pattern, changed)?;
-    if ids.is_empty() {
+    let quality = app.get::<bitx_capabilities::build::Quality>()?;
+    let line = crate::cap_cmd::line(if lint { "lint" } else { "format" });
+    let (pattern, fix_types) = (pattern.map(String::from), fix_types.map(|t| t.split(',').map(|s| s.trim().to_string()).collect()));
+    let r = if lint {
+        quality.lint(bitx_capabilities::build::LintInput { pattern, changed, fix, fix_types }, &line.progress).map(|o| o.core)
+    } else {
+        quality.format(bitx_capabilities::build::FormatInput { pattern, changed, check }, &line.progress).map(|o| o.core)
+    };
+    line.finish();
+    let Some((ids, r)) = r? else {
         println!(" {} {}", st.green("✓"), st.bold(if changed { "no new or modified components" } else { "no components" }));
         return Ok(());
-    }
-    let tool = if lint {
-        bit_core::defender::Tool::Lint { fix, fix_types: fix_types.map(|t| t.split(',').map(|s| s.trim().to_string()).collect()) }
-    } else {
-        bit_core::defender::Tool::Format { check }
     };
-    let prog = crate::progress_view::Progress::start(if lint { "lint" } else { "format" });
-    let r = bit_core::defender::run(&ws, &tool, &ids);
-    prog.finish();
-    let r = r?;
     if lint {
         if json_out {
             bit_core::ci_format::to_stderr();
@@ -1200,17 +1205,18 @@ fn ci_lint_report(ws: &bit_core::workspace::Workspace, r: &bit_core::defender::D
 /// `bitx check-types [pattern] [--unmodified] [--strict] [--json]`
 pub fn check_types(pattern: Option<&str>, unmodified: bool, strict: bool, json_out: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
+    // through the compile capability (docs/harmony-2.md): a read, no write lock
+    let app = crate::cap_cmd::app()?;
+    let compile = app.get::<bitx_capabilities::build::Compile>()?;
     let started = std::time::Instant::now();
-    let ids = bit_core::check_types::select(&ws, pattern, unmodified)?;
-    if ids.is_empty() {
+    let line = crate::cap_cmd::line("check-types");
+    let input = bitx_capabilities::build::TypecheckInput { pattern: pattern.map(String::from), unmodified };
+    let r = compile.typecheck(input, &line.progress);
+    line.finish();
+    let Some(r) = r?.core else {
         println!(" {} {}", st.dim("·"), st.dim(bit_core::cmds!("no new or modified components to check ({BIT} check-types -u checks all, or name them)")));
         return Ok(());
-    }
-    let prog = crate::progress_view::Progress::start("check-types");
-    let r = bit_core::check_types::check(&ws, &ids);
-    prog.finish();
-    let r = r?;
+    };
     if json_out {
         bit_core::ci_format::to_stderr();
     }
@@ -1451,58 +1457,47 @@ fn impact_report(pattern: Option<&str>, offline: bool, details: bool, json_out: 
     let st = Style::detect();
     // a repository that isn't a Bit workspace but has packages: measured as `bitx init` would see it, with nothing
     // written to the repository (its scope is a temporary one, removed after)
-    let (ws, _unmanaged) = match workspace() {
-        Ok(ws) => (ws, None),
+    // through the impact capability (docs/harmony-2.md), a read; outside a workspace (which the capability needs),
+    // the same measurement on the unmanaged repository
+    let app = crate::cap_cmd::app()?;
+    let (managed, unmanaged) = match app.get::<bitx_capabilities::impact::Impact>() {
+        Ok(cap) => (Some((cap, app.get::<bitx_capabilities::units::Workspace>()?)), None),
         Err(e) => {
             let cwd = std::env::current_dir()?;
             let scope = TempDir(std::env::temp_dir().join(format!("bitx-impact-{}", std::process::id())));
             match Workspace::unmanaged(&cwd, &scope.0)? {
-                Some(ws) => (ws, Some(scope)),
-                None => return Err(e),
+                Some(ws) => (None, Some((ws, scope))),
+                None => return Err(e.into()),
             }
         }
     };
+    let ws: &Workspace = match (&managed, &unmanaged) {
+        (Some((_, w)), _) => w.core(),
+        (_, Some((ws, _))) => ws,
+        (None, None) => unreachable!("either the workspace or an unmanaged repository"),
+    };
     let started = std::time::Instant::now();
-    let prog = crate::progress_view::Progress::start("impact");
-    // a workspace from manifests whose packages were never versioned has no last version to compare with: its
-    // changes are measured from where the branch left the default branch
-    let default_base = base.is_none().then(|| default_base(&ws)).flatten();
-    let r = match (base, &default_base) {
-        (Some(b), _) => bit_core::impact::impact_base(&ws, b, pattern, offline),
-        (None, Some((commit, label))) => bit_core::impact::impact_base(&ws, commit, pattern, offline).map(|mut r| {
-            r.base = Some(label.clone());
-            r
-        }),
-        (None, None) => bit_core::impact::impact(&ws, pattern, offline),
+    let line = crate::cap_cmd::line("impact");
+    let input = bitx_capabilities::impact::ImpactInput { pattern: pattern.map(String::from), offline, details, base: base.map(String::from), repos: repos.to_vec(), packages: packages.to_vec() };
+    let r = match &managed {
+        Some((cap, _)) => cap.measure(&input, &line.progress),
+        None => bitx_capabilities::impact::measure(ws, &input, &line.progress),
     };
-    let r = match r {
-        // --details: how each dependent reaches the change, from its own dependency graph
-        Ok(mut r) if details && !offline => bit_core::impact::paths(&ws, &mut r).map(|_| r),
-        other => other,
-    };
-    prog.finish();
+    line.finish();
     let mut r = r?;
     // the versions the changes are measured from that the local scope doesn't have (a fresh clone, --offline): what
     // changed in those components can't be told - never "nothing changed"
-    if !r.base_missing.is_empty() {
-        let (n, file) = (r.base_missing.len(), if ws.is_manifest_mode() { "bit.lock" } else { ".bitmap" });
-        let shown = if n > 3 { format!("{}, +{} more", r.base_missing[..3].join(", "), n - 3) } else { r.base_missing.join(", ") };
-        let fetch = if offline { bit_core::cmds!("run {BIT} impact without --offline (it fetches them), or {BIT} import first") } else { bit_core::cmds!("{BIT} import fetches them") };
-        let what = format!("the version{s} {file} records for {n} component{s} {are} in the local scope ({shown})", s = if n == 1 { "" } else { "s" }, are = if n == 1 { "isn't" } else { "aren't" });
+    if let Some(why) = bitx_capabilities::impact::base_missing(ws, &r, offline) {
         if r.seeds.is_empty() {
-            anyhow::bail!("can't tell what changed: {what} - {fetch}");
+            anyhow::bail!("can't tell what changed: {why}");
         }
         if !json_out && !markdown {
-            println!(" {} not measured: {what} - {fetch}", st.yellow("⚠"));
+            println!(" {} not measured: {why}", st.yellow("⚠"));
         }
     }
     // --repo: what the changes do to each repository named (read, not installed)
     // --package: the same on a published package's tarball
-    if !repos.is_empty() || !packages.is_empty() {
-        let targets = bit_core::consumers::targets_for(&ws, &r.api_changes, &r.seeds, r.base_commit.as_deref());
-        r.consumers = repos.iter().map(|p| bit_core::consumers::check_repo(p, &targets)).collect();
-        r.consumers.extend(packages.iter().map(|p| bit_core::consumers::check_package(&ws.root, p, &targets)));
-    }
+    bitx_capabilities::impact::check_consumers(ws, &mut r, repos, packages);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&r)?);
         return Ok(r);
@@ -2091,14 +2086,7 @@ pub(crate) fn uncompared_note(st: &Style, t: &bit_core::api::TypesPass) -> Optio
 /// `bitx impact` without `--base` in a manifest workspace none of whose packages has a version yet: the merge-base
 /// with the default branch (`origin/HEAD`, else `origin/main`, `main`, `origin/master`, `master`), and how to say it
 pub(crate) fn default_base(ws: &bit_core::workspace::Workspace) -> Option<(String, String)> {
-    if !ws.is_manifest_mode() {
-        return None;
-    }
-    let bitmap = ws.bitmap().ok()?;
-    if bitmap.entries.iter().any(|e| !e.is_new()) {
-        return None;
-    }
-    bit_core::impact::default_branch_base(&ws.root)
+    bitx_capabilities::impact::default_base(ws)
 }
 
 /// Why the TypeScript pass didn't run, in a reader's terms: the worker's own error (a Node stack, `ENOENT … lstat`)

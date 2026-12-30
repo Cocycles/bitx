@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use bit_core::program::BIT;
 use bit_core::platform::Canonical;
 use std::time::Instant;
@@ -2237,79 +2237,23 @@ pub struct TestOptions {
     pub env: Option<String>,
 }
 
-/// The test groups the --env flag keeps: an env group whose env is the given id (with or without its version).
-fn env_filter(groups: Vec<bit_core::test_runner::Group>, env: Option<&str>) -> Vec<bit_core::test_runner::Group> {
-    let Some(env) = env else { return groups };
-    let bare = |s: &str| s.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(i, _)| i.to_string()).unwrap_or_else(|| s.to_string());
-    groups.into_iter().filter(|g| g.label == env || bare(&g.label) == bare(env)).collect()
-}
-
 /// `bitx test --json` (legacy TestCmd.json): the testers' output silenced, and per env run legacy's
 /// `{ data: { components: [{ componentId, results, errors }], errors } }` (`[]` with nothing to test); with --summary
 /// the aggregated totals instead. Exit code 1 when a test failed, as legacy's.
 pub fn test_json(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<()> {
     use serde_json::{json, Value};
-    let ws = Workspace::find(&std::env::current_dir()?)?;
-    let (groups, selected) = bit_core::test_runner::plan_selected(&ws, args, unmodified)?;
-    let groups = env_filter(groups, opts.env.as_deref());
+    // through the test capability (docs/harmony-2.md): the same runs, a read, no write lock
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let input = bitx_capabilities::build::TestInput { patterns: args.to_vec(), unmodified, env: opts.env.clone(), junit: junit.is_some() };
+    let tested = app.get::<bitx_capabilities::build::Test>()?.test(input, &harmony::Progress::silent())?;
+    let bitx_capabilities::build::TestRun { groups, selected, affected, file_results } = tested.core;
     if groups.is_empty() && (selected.is_empty() || !opts.summary) {
         println!("[]");
         return Ok(());
     }
-    if groups.iter().any(|g| matches!(g.runner, bit_core::test_runner::Runner::Jest { .. })) {
-        // (compile errors are the run's: legacy's json shows only the results)
-        let _ = bit_core::compile::compile(&ws, &[], false);
-    }
-    let mut failed = false;
-    let mut out: Vec<Value> = Vec::new();
-    // (summary: per env, its components and the error that kept it from running)
-    let mut env_errors: Vec<Value> = Vec::new();
-    let mut affected: Vec<String> = Vec::new();
-    let mut file_results: Vec<bit_core::test_runner::FileResult> = Vec::new();
-    let results_file = std::env::temp_dir().join(format!("bitx-test-results-{}.json", std::process::id()));
-    for g in &groups {
-        let ids: Vec<String> = g.components.iter().map(|c| c.id.to_string()).collect();
-        if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
-            // (the JSON's message names the env, as before: the human line has it as its label)
-            let message = format!("{}: {why}", g.label);
-            out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": message } }));
-            env_errors.push(json!({ "envId": g.label, "message": message }));
-            affected.extend(ids);
-            continue;
-        }
-        let _ = std::fs::remove_file(&results_file);
-        let ran = bit_core::test_runner::run_legacy_json(&ws, g, junit.is_some().then_some(results_file.as_path()));
-        if junit.is_some() {
-            file_results.extend(std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice::<Vec<bit_core::test_runner::FileResult>>(&b).ok()).unwrap_or_default());
-            let _ = std::fs::remove_file(&results_file);
-        }
-        match ran {
-            Ok((ok, tests, output)) => {
-                failed |= !ok;
-                let components: Vec<Value> = match tests {
-                    Some(t) => t["components"].as_array().cloned().unwrap_or_default(),
-                    // a runner without per-test results (a package's test script, a core env's): each component with
-                    // its pass/fail as one result
-                    None => g
-                        .components
-                        .iter()
-                        .map(|c| {
-                            let errors = if ok { json!([]) } else { json!([{ "message": output.trim() }]) };
-                            json!({ "componentId": c.id.to_string(), "results": { "testFiles": [], "success": ok }, "errors": errors })
-                        })
-                        .collect(),
-                };
-                let errors: Vec<Value> = components.iter().flat_map(|c| c["errors"].as_array().cloned().unwrap_or_default()).collect();
-                out.push(json!({ "data": { "components": components, "errors": errors } }));
-            }
-            Err(e) => {
-                failed = true;
-                out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": format!("{e:#}") } }));
-                env_errors.push(json!({ "envId": g.label, "message": format!("{e:#}") }));
-                affected.extend(ids);
-            }
-        }
-    }
+    let (failed, out, env_errors): (bool, Vec<Value>, Vec<Value>) = (tested.failed, tested.runs, tested.env_errors);
     if let Some(path) = junit {
         std::fs::write(path, bit_core::test_runner::junit_xml(&groups, &file_results, &ws.root))?;
     }
@@ -2379,7 +2323,7 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, 
 pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<bool> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
-    let groups = env_filter(bit_core::test_runner::plan(&ws, args, unmodified)?, opts.env.as_deref());
+    let groups = bitx_capabilities::build::env_filter(bit_core::test_runner::plan(&ws, args, unmodified)?, opts.env.as_deref());
     if groups.is_empty() {
         if args.is_empty() && !unmodified {
             println!(" {} no new or modified components with tests  {}", st.dim("·"), st.dim(bit_core::cmds!("({BIT} test -u tests every component)")));
@@ -3359,13 +3303,16 @@ fn short_version(v: &str) -> &str {
 }
 
 pub fn compile(ids: &[String], force: bool, verbose: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the compile capability (docs/harmony-2.md): a read, no write lock
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let st = Style::detect();
-    let prog = crate::progress_view::Progress::start("compile");
-    bit_core::progress::mark("compile: finding what changed");
-    let r = bit_core::compile::compile(&ws, ids, force);
-    prog.finish();
-    let r = r?;
+    let line = crate::cap_cmd::line("compile");
+    let input = bitx_capabilities::build::CompileInput { ids: ids.to_vec(), force };
+    let r = app.get::<bitx_capabilities::build::Compile>()?.compile(input, &line.progress);
+    line.finish();
+    let r = r?.core;
     let ok = r.errors.is_empty();
     // nothing to do: one line (the breakdown is for when something compiled, or --verbose)
     if r.compiled == 0 && ok && r.unsupported.is_empty() && r.skipped.is_empty() && !verbose {
@@ -3433,8 +3380,22 @@ pub fn sign(ids: &[String], opts: &bit_core::sign::SignOptions, always_succeed: 
     if !without_version.is_empty() {
         eprintln!("{}", st.yellow(&format!("the following component-id(s) don't have a version: {}, as a result, it might sign the wrong version especially when running with lanes", without_version.join(", "))));
     }
-    let scope = std::env::current_dir()?;
-    let result = bit_core::sign::sign(&scope, &Remote::new(), ids, opts);
+    // through the sign capability (docs/harmony-2.md). No workspace write lock: sign runs in a bare scope, and
+    // finding a workspace from there could find (and repair) an enclosing one
+    let app = crate::cap_cmd::app()?;
+    let input = bitx_capabilities::build::SignInput {
+        ids: ids.to_vec(),
+        lane: opts.lane.clone(),
+        push: opts.push,
+        rebuild: opts.rebuild,
+        save_locally: opts.save_locally,
+        original_scope: opts.original_scope,
+        tasks: opts.tasks.clone(),
+        keep_workspace: opts.keep_workspace,
+        reuse_capsules: opts.reuse_capsules,
+        partial: opts.partial,
+    };
+    let result = app.get::<bitx_capabilities::build::Sign>()?.sign(input, &harmony::Progress::silent()).map(|s| s.core);
     let total_ms = started.elapsed().as_millis();
     let code = match &result {
         Ok(Some(r)) if !r.signed.is_empty() => {
@@ -3642,7 +3603,12 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     }
     // the packages whose own test script failed (`<dir> · its test script`), apart from the build's other failures
     let mut script_tests_failed: Vec<String> = Vec::new();
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // the env pipeline through the pipeline capability (docs/harmony-2.md): a read (capsules live outside the
+    // workspace), no write lock
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let pipeline = app.get::<bitx_capabilities::build::Pipeline>()?;
     let st = Style::detect();
     bit_core::progress::mark("build: selecting the components");
     // a pattern wins over --unmodified; neither: the new and modified components, with their dependents
@@ -3823,7 +3789,7 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
         let opts = bit_core::build_pipeline::PipelineOptions { deploy: None, skip_tests, skip_tasks: split_tasks(skip_tasks), tasks: split_tasks(tasks), loose, script_tested: script_tested.to_vec(), load_component_aspects: false };
         // the live line (Bit's progress: loading the envs, building, testing …) until the tasks' results
         let prog = crate::progress_view::Progress::start("build");
-        let report = build_pipeline_in(&ws, &out, &ids, &opts);
+        let report = pipeline.run_in(&out, &ids, &opts, &harmony::Progress::silent());
         prog.finish();
         // a task that threw stops the pipeline (as legacy's): the tasks that completed before it, then the throw
         if let Some(threw) = report.as_ref().err().and_then(|e| e.downcast_ref::<bit_core::build_pipeline::PipelineThrew>()) {
@@ -3959,27 +3925,6 @@ impl BuildTotal {
         parts.push(crate::progress_view::duration(took));
         parts.join(" · ")
     }
-}
-
-/// The build pipeline on workspace components in the workspace's capsules, then the capsules copied to
-/// `out/<component>`; the tasks as they ran.
-fn build_pipeline_in(ws: &Workspace, out: &Path, ids: &[bit_core::models::ComponentId], opts: &bit_core::build_pipeline::PipelineOptions) -> Result<bit_core::local_build::BuildReport> {
-    // (`--reuse-capsules`: the capsules root as the last build left it, its files as they are now)
-    let (build_root, capsules, compile_only) = if bit_core::build_pipeline::reusing() {
-        bit_core::build_pipeline::reuse_root(ws, ids)?
-    } else {
-        let build_root = bit_core::build_pipeline::prepare_root(ws)?;
-        let capsules = bit_core::build_pipeline::workspace_capsules(ws, ids, &build_root.dir)?;
-        let compile_only = bit_core::build_pipeline::link_root_node_modules(ws, &build_root.dir, &capsules)?;
-        bit_core::build_pipeline::record_build(&build_root.dir, &capsules, &compile_only)?;
-        (build_root, capsules, compile_only)
-    };
-    let root = &build_root.dir;
-    let started = Instant::now();
-    let run = bit_core::build_pipeline::run(ws, &capsules, &compile_only, root, opts);
-    // what built, even when a task failed (its output is what there is to look at)
-    bit_core::build_pipeline::mirror_capsules(&capsules, out)?;
-    Ok(bit_core::local_build::BuildReport { tasks: run?.tasks, ms: started.elapsed().as_millis(), ..Default::default() })
 }
 
 /// One watch event, printed (stderr, so an app's own output stays on stdout).

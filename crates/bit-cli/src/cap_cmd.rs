@@ -11,6 +11,39 @@ pub fn app() -> Result<harmony::App> {
     Ok(bitx_capabilities::app(std::env::current_dir()?)?)
 }
 
+/// A capability call's progress drawn as `command`'s progress line ([`crate::progress_view::Progress`]): the line
+/// starts at the call's first step, so what the call does before it (selecting, returning early with nothing to do)
+/// draws nothing, as when the command drew the line itself. The step names are the API's; the line keeps the
+/// command's own label.
+pub struct Line {
+    pub progress: harmony::Progress,
+    view: std::sync::Arc<std::sync::Mutex<Option<crate::progress_view::Progress>>>,
+}
+
+pub fn line(command: &str) -> Line {
+    let view: std::sync::Arc<std::sync::Mutex<Option<crate::progress_view::Progress>>> = Default::default();
+    let (slot, command) = (view.clone(), command.to_string());
+    let progress = harmony::Progress::with_sink(move |_, counts| {
+        if counts.is_none() {
+            let mut v = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if v.is_none() {
+                *v = Some(crate::progress_view::Progress::start(&command));
+            }
+        }
+    });
+    Line { progress, view }
+}
+
+impl Line {
+    /// End the line, when it started.
+    pub fn finish(self) {
+        let view = self.view.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(v) = view {
+            v.finish();
+        }
+    }
+}
+
 pub fn run(method: Option<&str>, input: Option<&str>) -> Result<()> {
     let app = app()?;
     let result = match method {

@@ -64,7 +64,7 @@ fn outside_a_workspace_is_not_found_with_a_hint() {
 #[test]
 fn methods_are_classified() {
     let app = bitx_capabilities::app(std::env::temp_dir()).unwrap();
-    let kinds: Vec<_> = app.methods().into_iter().map(|m| (m.name, m.kind)).collect();
+    let kinds: Vec<_> = app.methods().into_iter().filter(|m| m.capability.starts_with("cocycles.units/")).map(|m| (m.name, m.kind)).collect();
     assert_eq!(
         kinds,
         [
