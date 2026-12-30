@@ -182,7 +182,7 @@ impl App {
 
     /// Every exposed method, sorted by name, plus the built-in `harmony.capabilities`.
     pub fn methods(&self) -> Vec<MethodInfo> {
-        let mut out: Vec<MethodInfo> = self.methods.values().map(|m| m.info.clone()).collect();
+        let mut out: Vec<MethodInfo> = self.methods.values().map(|m| m.described()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }

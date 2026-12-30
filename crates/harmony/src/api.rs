@@ -36,8 +36,19 @@ pub struct MethodInfo {
 }
 
 pub(crate) struct Method {
+    /// `input` and `output` are null here: generated on demand by [`Method::described`], so building an app (every
+    /// command does) costs no schema generation
     pub info: MethodInfo,
     pub handler: Handler,
+    schemas: fn() -> (Value, Value),
+}
+
+impl Method {
+    /// The method's description with its input and output schemas.
+    pub fn described(&self) -> MethodInfo {
+        let (input, output) = (self.schemas)();
+        MethodInfo { input, output, ..self.info.clone() }
+    }
 }
 
 /// Builder passed to [`Capability::api`].
@@ -98,10 +109,11 @@ impl<T: Capability> Api<T> {
                 name: name.to_string(),
                 kind,
                 capability: T::ID,
-                input: schema_of::<I>(),
-                output: schema_of::<O>(),
+                input: Value::Null,
+                output: Value::Null,
             },
             handler,
+            schemas: || (schema_of::<I>(), schema_of::<O>()),
         });
     }
 }
