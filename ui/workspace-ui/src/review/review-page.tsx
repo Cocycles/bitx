@@ -332,14 +332,22 @@ function ImpactCard({ c }: { c: ChangedUnit }) {
     return uses.some((u) => u.verdict === 'breaks') ? 'breaks' : uses.some((u) => u.verdict !== 'safe') || d.verdict === 'unknown' ? 'review' : 'safe';
   };
   const rank: Record<State, number> = { breaks: 0, review: 1, pending: 2, safe: 3 };
-  const rows = users.map((id) => ({ id, state: stateOf(id), also: inReview.has(id) })).sort((a, b) => rank[a.state] - rank[b.state] || a.id.localeCompare(b.id));
+  // breaks first, then the users changed in this review too (they're read together with this one), then the rest
+  const rows = users
+    .map((id) => ({ id, state: stateOf(id), also: inReview.has(id) }))
+    .sort((a, b) => rank[a.state] - rank[b.state] || Number(b.also) - Number(a.also) || a.id.localeCompare(b.id));
+  const together = rows.filter((r) => r.also).length;
+  const added = contract ? contract.changes.filter((x) => x.change === 'added').length : 0;
   const n = (st: State) => rows.filter((r) => r.state === st).length;
   const plural = (k: number, w: string) => `${k} ${w}${k === 1 ? '' : 's'}`;
   const verdict = !users.length ? null : !contract ? (
     <div className="muted">Reading the API to tell whether its {plural(users.length, 'user')} are affected…</div>
   ) : !risky ? (
     <div className="ok-line">
-      <CheckIcon /> Safe for all {plural(users.length, 'user')}: {contract.changes.length ? 'every API change is compatible' : "its public API didn't change"}
+      <CheckIcon />{' '}
+      {!contract.changes.length
+        ? `No API change: its ${plural(users.length, 'user')} see the same API`
+        : `No API break for its ${plural(users.length, 'user')}: ${added === contract.changes.length ? `${plural(added, 'export')} added, nothing removed or changed` : 'every change is compatible'}`}
     </div>
   ) : n('breaks') ? (
     <div className={s.impactBad}>
@@ -371,6 +379,12 @@ function ImpactCard({ c }: { c: ChangedUnit }) {
       ) : (
         <>
           {verdict}
+          <div className="muted small">Types only: what it does at runtime is for Tests and Builds.</div>
+          {together > 0 && (
+            <div className={s.togetherNote}>
+              {together === 1 ? '1 of them is' : `${together} of them are`} changed in this review too: marked <b>also changed</b>, worth reading with this one.
+            </div>
+          )}
           <div className={s.users}>
             {[...groups.entries()].map(([scope, list]) => (
               <div key={scope} className={s.userGroup}>
@@ -378,11 +392,17 @@ function ImpactCard({ c }: { c: ChangedUnit }) {
                   <ScopeIcon scope={scope} /> <span className="mono">{scope}</span>
                 </div>
                 {list.map((r) => (
-                  <Link key={r.id} to={unitPath(r.id)} className={s.user}>
-                    <span className={s.userName}>{r.id.slice(scope.length + 1)}</span>
-                    {r.also && <span className="chip" title="Changed in this review too">changed too</span>}
+                  <div key={r.id} className={s.user}>
+                    <Link to={unitPath(r.id)} className={s.userName}>
+                      {r.id.slice(scope.length + 1)}
+                    </Link>
+                    {r.also && (
+                      <Link to={`/review?unit=${encodeURIComponent(r.id)}`} className={cx('chip link', s.alsoChip)} title={`${r.id} is changed in this review too - open its review`}>
+                        <ReviewIcon size={12} /> also changed
+                      </Link>
+                    )}
                     {r.state !== 'pending' && (risky > 0 || r.state !== 'safe') && <span className={`chip ${chip[r.state]}`}>{label[r.state]}</span>}
-                  </Link>
+                  </div>
                 ))}
               </div>
             ))}
