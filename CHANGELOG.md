@@ -67,6 +67,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `impact --repo`: a type error the consumer already had with the old version no longer hides a new one. Since
+  beta.7 an old error with the same code and message anywhere in the file, or any old error in the same statement,
+  absorbed the new error ("Expected 1 arguments, but got 0." from another call, as with rxjs 7.8.1 → 7.8.2; "Cannot
+  find name 'jest'" swallowing a newly missing required member). An error is now the old version's only when one old
+  error matches it one-to-one: at the same position with the same code (its message may print the library's types
+  differently - a union widened), a wrong argument count on the same call passing as many arguments, the same
+  message on another node of the same statement (no more of them than before), or the same failed assignment
+  (one's node holding the other's), which TypeScript names by another of TS2322 / TS2375 / TS2412 / TS2719 after.
+  When which error is new isn't clear, it's reported.
 - An env whose config requires a file from another workspace component (an ESLint config extending
   `require.resolve('@org/scope.lint-config/eslintrc.js')`) no longer fails to load it as an ES module ("module is
   not defined in ES module scope") in a workspace with `"type": "module"`, which `init` writes. As legacy Bit's
