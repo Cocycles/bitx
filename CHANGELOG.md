@@ -75,6 +75,27 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
+  from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
+  added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't
+  allow, so the hook was never installed. Before it starts Bit's runtime, bitx now fetches the missing files of the
+  envs and aspects that workspace.jsonc, .bitmap and component.json name, and of the env each workspace component's
+  version records. The check is cached in the local scope, so it costs a few milliseconds when nothing changed. A
+  version whose scope doesn't return its files is reported once and not asked again for a day. With `BITX_BIT_CLOUD=off`,
+  scopes on a server aren't asked. As a fallback, Bit's runtime fetches any files it still finds missing, at the point
+  every scope load goes through (`ModelComponent.toConsumerComponent`), from the component's scope and then the lane's.
+  `env get` shows what it fetched. `BITX_VERSION_SOURCES=off` turns off bitx's own check, and `=check` only reports.
+- A main head whose Version was already in the local scope without its files (for example, fetched as history by
+  `bitx log` or a merge) is fetched with its files before the component moves to it. If the scope no longer has those
+  files, `show --remote` and other head fetches no longer fail; the problem is logged to bitx.log. A lane's hidden
+  `updateDependents` versions now come with their files too. If those files can't be fetched, the lane fetch no longer
+  fails; the problem is logged to bitx.log.
+- When fetching objects by hash, the batches that arrive are kept even when another batch fails.
+- `bitx start` (and `start --next`) listens on localhost by default; `--host <addr>` or `BITX_START_HOST` to listen
+  elsewhere (e.g. `0.0.0.0` in a container), which it notes when it starts. `BITX_START_BEHIND_PROXY=1` is for a UI
+  served behind a proxy, and sets both the names it answers to and where it takes changes from: it answers to any Host
+  name (the proxy's) and takes changes from its own page through the proxy. Use it only where the port is reachable
+  through an authenticating proxy alone. The previews' dev servers listen on localhost too: `bitx start` serves them.
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
@@ -163,6 +184,25 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
   of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
   stalls until the timeout with its output cut short: its output is always read and kept in full.
+- A Maven parent pom imported with its modules builds: the modules go under the parent component's folder, where
+  they were under it in their repository, so their `../pom.xml` is the parent component's own pom. They were placed
+  beside it with a copy of the parent from their graphs, which a build at the components' versions didn't rewrite:
+  Maven failed on a non-resolvable parent POM at the parent component's version. A module imported without its parent
+  brings it along the same way, and one under an intermediate aggregator that isn't a component goes under the
+  nearest component up its parent chain, the aggregator's pom laid out with that component. A module that can't go
+  there (its folder taken) stays beside it, and the import says why.
+- The first tag of a manifest-mode workspace's root component (a Maven parent pom, a Gradle root project) records
+  only its own files. It recorded its modules' and projects' files too, before bit.lock listed them. A version tagged
+  so by an earlier bitx imports without them (they're the modules' own), and status doesn't read them as the root's:
+  the files under a root version's declared modules that are components (an intermediate aggregator pom stays the
+  root's), Gradle projects and Cargo member crates (not those its workspace excludes).
+- A root crate's (or any manifest-mode package at the workspace root's) first tag no longer records workspace.jsonc,
+  which its later tags and status leave out: status read it as modified right after that tag.
+- A Java build's root component beside a package.json without a version (the workspace's) is versioned from its pom
+  or Gradle build, and tags write it there, as its modules. It started from 0.0.1, a version apart from the one its
+  repository releases. A package.json with a version, and JS roots, are unchanged. A Maven parent tagged with the
+  modules taking their version from it gets one version with them, the highest of theirs, so the pom is written: a
+  root tagged on its own line before (0.0.x) rejoins its modules, said once, instead of never converging.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.

@@ -76,6 +76,7 @@ pub mod toolchain;
 pub mod core_envs;
 pub mod core_templates;
 pub mod run;
+pub mod version_sources;
 pub mod progress;
 pub mod why;
 pub mod platform;
