@@ -1749,10 +1749,11 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
                 object_count += got.len();
                 write_all(&got)?;
                 if got.len() < n {
-                    eprintln!("bitx: warning: {} didn't return {} of the {n} files of lane {lane}'s updateDependents", lane.scope, n - got.len());
+                    crate::progress::log(&format!("lane fetch: {} didn't return {} of the {n} files of lane {lane}'s updateDependents", lane.scope, n - got.len()));
                 }
             }
-            Err(e) => eprintln!("bitx: warning: fetching the files of lane {lane}'s updateDependents failed: {e:#}"),
+            // (bitx.log only: stderr is a failure to what parses a command's output - Bit Cloud's `import --json`)
+            Err(e) => crate::progress::log(&format!("lane fetch: fetching the files of lane {lane}'s updateDependents failed: {e:#}")),
         }
     }
     let mut pending: Vec<String> = Vec::new();
@@ -1923,14 +1924,14 @@ pub fn fetch_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId])
         ids.iter().filter_map(|id| remote_heads.get(&id.object_hash()).filter(|h| !crate::checkout::has_version_and_files(repo, h)).map(|h| (id, h.clone()))).collect();
     let (moved_objs, mut failed, mut moved_err) = fetch_moved_heads(repo, remote, &moved);
     // (a head whose Version is here and whose files its scope didn't return isn't a failed fetch: its history is
-    // local, and a command that doesn't read its files goes on - said, and Bit's runtime asks again if it loads it)
+    // local, and a command that doesn't read its files goes on - logged, and Bit's runtime asks again if it loads it)
     let bare: std::collections::HashSet<String> = moved.iter().filter(|(_, h)| repo.has(h)).map(|(id, _)| id.object_hash()).collect();
     let (lacking_files, still_failed): (Vec<ComponentId>, Vec<ComponentId>) = failed.into_iter().partition(|id| bare.contains(&id.object_hash()));
     failed = still_failed;
     if !lacking_files.is_empty() {
         let why = moved_err.as_ref().map(|e| format!("{e:#}")).unwrap_or_default();
-        eprintln!("bitx: warning: the files of the main head of {} didn't come ({why})", lacking_files.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
-        crate::progress::log(&format!("main heads: files of {} heads not returned: {why}", lacking_files.len()));
+        // (bitx.log only: stderr is a failure to what parses a command's output - Bit Cloud's `import --json`)
+        crate::progress::log(&format!("main heads: the files of the main head of {} didn't come ({why})", lacking_files.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
         if failed.is_empty() {
             moved_err = None;
         }

@@ -601,7 +601,8 @@ fn a_lanes_update_dependents_come_with_their_files() {
     }
 }
 
-/// Their files are best effort: a scope that lost them doesn't fail the lane's fetch, it's said.
+/// Their files are best effort: a scope that lost them doesn't fail the lane's fetch. It's logged (bitx.log), never on
+/// stderr: what parses a command's output (Bit Cloud's) takes any stderr for a failure.
 #[test]
 fn a_lanes_update_dependents_files_the_scope_lost_dont_fail_its_fetch() {
     let (h, _p, _, comp2) = base_state();
@@ -614,5 +615,5 @@ fn a_lanes_update_dependents_files_the_scope_lost_dont_fail_its_fetch() {
     }
     let r = w.run("lane fetch --all");
     assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains("updateDependents"), "not said: {}", r.out);
+    assert!(!r.out.contains("updateDependents"), "said on the command's output: {}", r.out);
 }

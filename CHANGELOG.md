@@ -79,9 +79,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `env get` shows what it fetched. `BITX_VERSION_SOURCES=off` turns off bitx's own check, and `=check` only reports.
 - A main head whose Version was already in the local scope without its files (for example, fetched as history by
   `bitx log` or a merge) is fetched with its files before the component moves to it. If the scope no longer has those
-  files, `show --remote` and other head fetches print a warning instead of failing. A lane's hidden
-  `updateDependents` versions now come with their files too, and if their files can't be fetched, the lane fetch prints
-  a warning instead of failing.
+  files, `show --remote` and other head fetches no longer fail; the problem is logged to bitx.log. A lane's hidden
+  `updateDependents` versions now come with their files too. If those files can't be fetched, the lane fetch no longer
+  fails; the problem is logged to bitx.log.
 - When fetching objects by hash, the batches that arrive are kept even when another batch fails.
 - `bitx status` reports a workspace component pinned as a peer (`deps set <comp> <pkg>@<version> --peer`) as
   PinnedDependencies, as legacy Bit does: the next tag records the pinned version, not the workspace's. Component

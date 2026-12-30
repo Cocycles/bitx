@@ -341,7 +341,9 @@ fn bits_runtime_fetches_an_envs_missing_files_itself_in_the_real_runtime() {
 
 /// Whether bitx's Bit runtime is installed on this machine (the harness links it into each case's HOME).
 fn real_runtime_installed() -> bool {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from).unwrap_or_default();
+    // (the home bitx itself takes: platform::home_dir, USERPROFILE on Windows)
+    #[allow(deprecated)]
+    let home = std::env::home_dir().unwrap_or_default();
     available("bitx's Bit runtime (~/.bitx/runtime)", std::fs::read_dir(home.join(".bitx/runtime")).into_iter().flatten().flatten().any(|e| e.path().join("node_modules/@teambit/bit/dist/load-bit.js").exists()))
 }
 
@@ -432,6 +434,8 @@ fn head_without_files_remote_lost_files() {
     }
     let r = w.run_with(&format!("show {R}/node-env --remote"), &[]);
     assert!(r.ok, "{}", r.out);
+    // (logged, not on stderr: what parses a command's output takes any stderr for a failure)
+    assert!(!r.out.contains("didn't come"), "{}", r.out);
     assert!(w.run_with("status", &[]).ok);
     let model = w.json(&format!("cat-component {R}/node-env"));
     assert_eq!(model["head"], Value::String(hash), "{model}");

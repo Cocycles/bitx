@@ -59,6 +59,9 @@ pub struct Checked {
     pub complete: BTreeSet<String>,
     /// `id@tag` → its Version's hash (a tag names one Version forever): a Component isn't read to resolve it again
     pub resolved: BTreeMap<String, String>,
+    /// local Components that lack a version asked for (object hash → [`object_stat`]): one that changed (gained the
+    /// tag) invalidates the stamp
+    pub watch: BTreeMap<String, String>,
     /// how many Component and Version objects it read
     pub loads: usize,
 }
@@ -71,6 +74,7 @@ pub struct Cache {
     pub env_of: BTreeMap<String, String>,
     pub complete: BTreeSet<String>,
     pub resolved: BTreeMap<String, String>,
+    pub watch: BTreeMap<String, String>,
     /// Version hash → when (unix seconds) its scope last didn't return its files: not asked again for a day
     pub failed: BTreeMap<String, u64>,
 }
@@ -83,6 +87,12 @@ fn now_secs() -> u64 {
 }
 
 impl Cache {
+    /// Whether its stamp still holds for the workspace's `key`: nothing that was absent is local now, and no Component
+    /// that lacked a version asked for has changed.
+    pub fn holds(&self, key: &str, repo: &Repository) -> bool {
+        !self.key.is_empty() && self.key == key && !self.absent.iter().any(|h| repo.has(h)) && self.watch.iter().all(|(h, stat)| object_stat(repo, h) == *stat)
+    }
+
     fn path(ws: &Workspace) -> PathBuf {
         ws.scope_path.join("cache").join("bitx-version-sources.json")
     }
@@ -97,13 +107,14 @@ impl Cache {
             complete: set("complete"),
             env_of: map("envOf"),
             resolved: map("resolved"),
+            watch: map("watch"),
             failed: v["failed"].as_object().into_iter().flatten().filter_map(|(k, t)| Some((k.clone(), t.as_u64()?))).collect(),
         }
     }
 
     fn write(&self, ws: &Workspace) {
         let p = Self::path(ws);
-        let v = json!({ "key": self.key, "absent": self.absent, "complete": self.complete, "envOf": self.env_of, "resolved": self.resolved, "failed": self.failed });
+        let v = json!({ "key": self.key, "absent": self.absent, "complete": self.complete, "envOf": self.env_of, "resolved": self.resolved, "watch": self.watch, "failed": self.failed });
         let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
         if p.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&tmp, v.to_string()).is_ok() && std::fs::rename(&tmp, &p).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -174,12 +185,18 @@ pub fn inputs(ws: &Workspace, repo: &Repository) -> Inputs {
     // an id configured without a version is checked at its head, which moves with its Component object
     for (id, version) in &configured {
         if version.is_none() {
-            let meta = std::fs::metadata(repo.object_path(&id.object_hash())).ok();
-            let mtime = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
-            add(format!("{id} {mtime} {}", meta.map(|m| m.len()).unwrap_or(0)).as_bytes(), &mut stamp);
+            add(format!("{id} {}", object_stat(repo, &id.object_hash())).as_bytes(), &mut stamp);
         }
     }
     Inputs { key: crate::hash::sha1_hex(&stamp), configured, components }
+}
+
+/// An object file's modification time and size (`0 0` when it isn't there): a Component object is rewritten in place
+/// when it changes (gains a tag, moves its head).
+fn object_stat(repo: &Repository, hash: &str) -> String {
+    let meta = std::fs::metadata(repo.object_path(hash)).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{mtime} {}", meta.map(|m| m.len()).unwrap_or(0))
 }
 
 /// Fetch the files the local scope lacks of the env and aspect versions Bit's runtime will load from it (see the
@@ -194,7 +211,7 @@ pub fn heal(ws: &Workspace) {
     let Ok(repo) = Repository::open(&ws.scope_path) else { return };
     let inputs = inputs(ws, &repo);
     let cache = Cache::read(ws);
-    if !check_only && cache.key == inputs.key && !cache.absent.iter().any(|h| repo.has(h)) {
+    if !check_only && cache.holds(&inputs.key, &repo) {
         crate::progress::log(&format!("version sources: unchanged since every file was there ({:?})", t0.elapsed()));
         return;
     }
@@ -231,7 +248,7 @@ pub fn heal(ws: &Workspace) {
     }
     // (the stamp only when every file is there: otherwise the next run checks again - cheaply, from the cache)
     let key = if left.is_empty() && wait.is_empty() { inputs.key } else { String::new() };
-    Cache { key, absent: checked.absent, env_of: checked.env_of, complete, resolved: checked.resolved, failed }.write(ws);
+    Cache { key, absent: checked.absent, env_of: checked.env_of, complete, resolved: checked.resolved, watch: checked.watch, failed }.write(ws);
 }
 
 /// The configured envs and aspects, and the env each workspace component's version records, that are local without
@@ -275,7 +292,11 @@ pub fn check(repo: &Repository, inputs: &Inputs, cache: &Cache) -> Checked {
             out.absent.insert(id.object_hash());
             continue;
         };
-        let Some(hash) = m.resolve(version) else { continue };
+        // (a tag its Component doesn't have yet: the stamp is good until the Component changes)
+        let Some(hash) = m.resolve(version) else {
+            out.watch.insert(m.hash.clone(), object_stat(repo, &m.hash));
+            continue;
+        };
         loads += 1;
         let Ok(Some(ver)) = Version::load(repo, &hash) else {
             out.absent.insert(hash);
@@ -299,7 +320,10 @@ pub fn check(repo: &Repository, inputs: &Inputs, cache: &Cache) -> Checked {
                     out.absent.insert(id.object_hash());
                     continue;
                 };
-                let Some(h) = m.resolve(version.as_deref().unwrap_or_default()) else { continue };
+                let Some(h) = m.resolve(version.as_deref().unwrap_or_default()) else {
+                    out.watch.insert(m.hash.clone(), object_stat(repo, &m.hash));
+                    continue;
+                };
                 (h.clone(), m.display_version(&h))
             }
         };
@@ -551,6 +575,28 @@ mod tests {
         assert_eq!(cached.absent, core);
     }
 
+    /// A tag configured that its local Component doesn't have yet: the stamp holds until that Component changes (gains
+    /// the tag), then the check runs again.
+    #[test]
+    fn the_stamp_waits_for_a_tag_its_component_lacks() {
+        let (_d, ws, repo, _) = synthetic(2, 2, 2);
+        std::fs::create_dir_all(ws.root.join("comps/0")).unwrap();
+        std::fs::write(ws.root.join("comps/0/component.json"), r#"{ "extensions": { "acme.envs/env@9.9.9": {} } }"#).unwrap();
+        let i = inputs(&ws, &repo);
+        let env = ComponentId::new("acme.envs", "env");
+        let checked = check(&repo, &i, &Cache::default());
+        assert!(checked.watch.contains_key(&env.object_hash()), "{checked:?}");
+        let cache = Cache { key: i.key.clone(), absent: checked.absent, watch: checked.watch, ..Default::default() };
+        assert!(cache.holds(&i.key, &repo));
+        // the env's Component rewritten with the tag (an import of it)
+        let path = repo.object_path(&env.object_hash());
+        let mut m = ModelComponent::load(&repo, &env).unwrap().unwrap().value;
+        m["versions"]["9.9.9"] = Value::String(crate::hash::sha1_hex(b"env-version"));
+        std::fs::remove_file(&path).unwrap();
+        repo.write(&RawObject::json(ObjectType::Component, env.object_hash(), &m).unwrap()).unwrap();
+        assert!(!cache.holds(&i.key, &repo));
+    }
+
     /// The stamp changes with what decides the set checked: .bitmap, workspace.jsonc, a component.json.
     #[test]
     fn the_stamp_follows_the_workspace_config() {
@@ -598,11 +644,11 @@ mod tests {
     fn bench(ws: &Workspace, repo: &Repository) {
         let (inputs1, t_inputs) = timed(|| inputs(ws, repo));
         let (first, t_cold) = timed(|| check(repo, &inputs1, &Cache::default()));
-        let cache = Cache { key: inputs1.key.clone(), absent: first.absent.clone(), env_of: first.env_of.clone(), complete: first.complete.clone(), resolved: first.resolved.clone(), ..Default::default() };
+        let cache = Cache { key: inputs1.key.clone(), absent: first.absent.clone(), env_of: first.env_of.clone(), complete: first.complete.clone(), resolved: first.resolved.clone(), watch: first.watch.clone(), ..Default::default() };
         let (second, t_warm) = timed(|| check(repo, &inputs1, &cache));
         let (hit, t_hit) = timed(|| {
             let i = inputs(ws, repo);
-            i.key == cache.key && !cache.absent.iter().any(|h| repo.has(h))
+            cache.holds(&i.key, repo)
         });
         eprintln!(
             "{} components, {} configured ids, {} env/aspect versions checked, {} lacking, {} absent\n  inputs (the stamp): {t_inputs:?}\n  check, no cache: {t_cold:?}, {} objects read\n  check from the cache (.bitmap changed): {t_warm:?}, {} objects read\n  stamp hit (every run when nothing changed): {t_hit:?} (hit: {hit})",
