@@ -3,6 +3,7 @@
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles.css';
+import './styles/mobile.css';
 import { createRoot } from 'react-dom/client';
 import { App } from './shell/app';
 import { applyTheme } from './shell/theme';

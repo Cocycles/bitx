@@ -47,7 +47,7 @@ export function ReviewPage() {
   if (!changed.length) return <EmptyReview />;
   const done = ordered.filter(isReviewed).length;
   return (
-    <div className={s.page}>
+    <div className={cx(s.page, (current || stepParam) && s.picked)}>
       <nav className={s.list}>
         <div className={s.progress}>
           <div className="eyebrow verify">Review</div>
@@ -102,6 +102,12 @@ export function ReviewPage() {
           ))}
         </div>
       </nav>
+      {/* on a phone the list is its own screen: a picked unit or step comes back to it */}
+      {(current || stepParam) && (
+        <Link to="/review" className={s.back}>
+          ← All changes <span className="muted">{done}/{changed.length} reviewed</span>
+        </Link>
+      )}
       {current ? <UnitReview key={current.id} c={current} reviewed={isReviewed(current)} onToggle={() => toggle(current)} /> : (
         <div className={s.main}>
           {stepParam === 'contract' || stepParam === 'impact' ? <StepDetail step={stepParam} /> : <Overview />}
