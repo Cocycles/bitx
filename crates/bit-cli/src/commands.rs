@@ -3351,6 +3351,8 @@ impl Cli {
             Cmd::Mcp { cmd: Some(McpServerCmd::Rules { editor, print }) } => crate::agents_view::rules(&editor, print),
             // no ids (legacy's importAllComponents): every exported workspace component's latest objects, nothing written
             Cmd::Import { ids, path: None, owner: false, fetch_deps, merge, override_local, all_history, .. } if ids.is_empty() => {
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.import")?;
                 let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
                 // manifest mode: bit.lock's soft tags released since (a release pull request's, a new package's first
                 // release) settled first, as CI's import settles them - at those versions, exported, before the import
@@ -3419,6 +3421,8 @@ impl Cli {
             }
             Cmd::Import { ids, .. } if ids.is_empty() => bail!("the components to import (--path and --owner need them)"),
             Cmd::Import { ids, path, objects, include_deprecated, owner, skip_dependency_installation, override_local, fetch_deps, write_to_empty_dir, track_only, save_in_lane, dependents, dependents_via, all_history, dependencies, merge, write_deps, lane_only, .. } => {
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.import")?;
                 let merge = match merge.as_deref() {
                     None => None,
                     Some("") => Some(bit_core::checkout::Strategy::None),
@@ -3595,7 +3599,11 @@ impl Cli {
                 }
                 crate::remote_cmds::install(false, false, false, false, false, true)
             }
-            Cmd::Eject { pattern, force, skip_dependency_installation, json, keep_files } => crate::pkg_view::eject(&pattern, force, keep_files, skip_dependency_installation, json),
+            Cmd::Eject { pattern, force, skip_dependency_installation, json, keep_files } => {
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.eject")?;
+                crate::pkg_view::eject(&pattern, force, keep_files, skip_dependency_installation, json)
+            }
             Cmd::Artifacts { pattern, aspect, task, files, out_dir } => crate::pkg_view::artifacts(&pattern, aspect.as_deref(), task.as_deref(), files.as_deref(), out_dir.as_deref()),
             Cmd::Revert { pattern, to, skip_dependency_installation, .. } => crate::stash_view::revert(&pattern, &to, skip_dependency_installation),
             Cmd::Stash { cmd } => match cmd {
@@ -3644,6 +3652,8 @@ impl Cli {
             Cmd::Tag { editor: Some(_), .. } => bail!("{BIT} tag --editor isn't in bitx yet: use -m, or --soft then --persist"),
             Cmd::Tag { unmerged: true, .. } => bail!("{BIT} tag --unmerged isn't in bitx yet: complete the merge with {BIT} merge --resolve, then tag"),
             Cmd::Tag { ids, message, ver, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, from_api, unmodified, snapped, skip_auto_tag, ignore_issues, soft, persist, versions_file, ignore_newest_version, detach_head, rebuild_deps_graph, build, skip_build, skip_tests, skip_tasks, loose, ignore_build_errors, .. } => {
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.tag")?;
                 if rebuild_deps_graph {
                     crate::remote_cmds::rebuild_deps(&ids)?;
                 }
@@ -3691,17 +3701,20 @@ impl Cli {
             }
             Cmd::Reset { never_exported: true, force, .. } => crate::remote_cmds::reset_never_exported(force),
             Cmd::Reset { ids, soft: true, .. } => {
-                let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                let (dropped, manifests) = bit_core::reset::reset_soft(&ws, &ids)?;
+                // through the units capability (docs/harmony-2.md), under the workspace's write lock
+                let app = crate::cap_cmd::app()?;
+                let progress = harmony::Progress::silent();
+                let _lock = app.lock_writes("units.reset", &progress)?;
+                let r = app.get::<bitx_capabilities::units::Units>()?.reset(bitx_capabilities::units::ResetInput { ids, soft: true, ..Default::default() }, &progress)?;
                 let st = crate::pretty::Style::detect();
-                if dropped.is_empty() {
+                if r.reset.is_empty() {
                     println!(" {} no soft-tags to reset", st.dim("·"));
                 } else {
-                    println!(" {} {}", st.green("✓"), st.bold(&format!("dropped the soft-tag of {} component{}", dropped.len(), if dropped.len() == 1 { "" } else { "s" })));
-                    for id in &dropped {
-                        println!("   {} {id}", st.dim("·"));
+                    println!(" {} {}", st.green("✓"), st.bold(&format!("dropped the soft-tag of {} component{}", r.reset.len(), if r.reset.len() == 1 { "" } else { "s" })));
+                    for u in &r.reset {
+                        println!("   {} {}", st.dim("·"), u.id);
                     }
-                    crate::remote_cmds::print_reset_files(&st, &manifests);
+                    crate::remote_cmds::print_reset_files(&st, &r.manifests);
                 }
                 Ok(())
             }
@@ -3717,6 +3730,8 @@ impl Cli {
                     _ => bit_core::checkout::Strategy::None,
                 };
                 let opts = bit_core::checkout::Options { to: bit_core::checkout::To::parse(&to)?, patterns, all, strategy, workspace_only };
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.checkout")?;
                 crate::remote_cmds::checkout(&opts, verbose, skip_dependency_installation)?;
                 if include_new_from_scope {
                     crate::remote_cmds::import_new_from_default_scope(skip_dependency_installation)?;
@@ -3754,6 +3769,8 @@ impl Cli {
                     _ => bit_core::checkout::Strategy::None,
                 };
                 let opts = bit_core::switch::SwitchOptions { lane, skip_fetch, fetch, strategy, workspace_only, pattern, alias, scopes: None };
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("lanes.switch")?;
                 crate::switch_view::switch(&opts, verbose, skip_dependency_installation, json, branch)
             }
             Cmd::CheckTypes { pattern, unmodified, strict, json, .. } => crate::component_cmds::check_types(pattern.as_deref(), unmodified, strict, json),

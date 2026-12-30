@@ -416,7 +416,10 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
     if write_to_empty_dir && path.is_some() {
         anyhow::bail!("unable to use --path and --write-to-empty-dir together: --path chooses the directory itself");
     }
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let units = app.get::<bitx_capabilities::units::Units>()?;
     let st = Style::detect();
     let started = Instant::now();
     let remote = Remote::new();
@@ -443,11 +446,25 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
         }
     }
     let prog = crate::progress_view::Progress::start("import");
-    let opts = ImportOptions { path, objects_only: objects, include_deprecated, override_local, write_to_empty_dir, track_only, save_in_lane, merge, missing: Some(Default::default()), ..Default::default() };
-    let imported = do_import(&ws, &remote, &ids, &opts);
+    // through the units capability (docs/harmony-2.md): the same bit-core import. No lock here: `ci`, `recover`
+    // and `checkout` call this too; `import`'s dispatch takes it
+    let input = bitx_capabilities::units::ImportInput {
+        ids,
+        path,
+        objects_only: objects,
+        include_deprecated,
+        override_local,
+        write_to_empty_dir,
+        track_only,
+        save_in_lane,
+        merge: merge.is_some(),
+        merge_strategy: merge.and_then(bitx_capabilities::units::CheckoutStrategy::of),
+        allow_missing: true,
+    };
+    let imported = units.import(input, &harmony::Progress::silent());
     prog.finish();
     let imported = imported?;
-    let missing = opts.missing.map(|m| m.into_inner()).unwrap_or_default();
+    let (missing, imported) = (imported.missing, imported.report);
     if imported.is_empty() && !missing.is_empty() {
         print_missing(&missing, &st);
         return Ok(());
@@ -631,15 +648,16 @@ fn print_workspace_deps(st: &Style, deps: &Option<bit_core::config_merge::Worksp
 }
 
 pub fn checkout(opts: &bit_core::checkout::Options, verbose: bool, skip_install: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core checkout (the write lock: the dispatch's)
+    let app = crate::cap_cmd::app()?;
+    let units = app.get::<bitx_capabilities::units::Units>()?;
     let st = Style::detect();
     let started = Instant::now();
-    let remote = Remote::new();
     // what it's doing while it fetches and writes (it can take a while on a big workspace)
     let prog = crate::progress_view::Progress::start("checkout");
-    let r = bit_core::checkout::checkout_merging_local_config(&ws, &remote, opts);
+    let r = units.checkout(opts.into(), &harmony::Progress::silent());
     prog.finish();
-    let r = r?;
+    let r = r?.report;
     if let Some(e) = &r.fetch_error {
         println!(" {} couldn't fetch from the remote, checked out what the local scope has  {}", st.yellow("!"), st.dim(e.lines().next().unwrap_or("")));
     }
@@ -741,14 +759,16 @@ fn refresh_heads_in_background() {
 }
 
 pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_install: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the lanes capability (docs/harmony-2.md): the same bit-core switch. No lock here: `ci` and `lane
+    // import` call this too; `switch`'s dispatch takes it
+    let app = crate::cap_cmd::app()?;
+    let lanes = app.get::<bitx_capabilities::units::Lanes>()?;
     let st = Style::detect();
     let started = Instant::now();
-    let remote = Remote::new();
     let prog = crate::progress_view::Progress::start("switch");
-    let r = bit_core::switch::switch(&ws, &remote, opts);
+    let r = lanes.switch(opts.into(), &harmony::Progress::silent());
     prog.finish();
-    let r = r?;
+    let r = r?.report;
     let c = &r.checkout;
     if let Some(e) = &c.fetch_error {
         println!(" {} couldn't reach the remote, switched to what the local scope has  {}", st.yellow("!"), st.dim(e.lines().next().unwrap_or("")));
@@ -2694,7 +2714,8 @@ fn test_summary(results: &[(String, usize, Option<bool>, String)], failures: &[b
 }
 
 pub fn reset(ids: &[String], all: bool, head: bool, force: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // (outside a workspace: its error, before the question)
+    Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     // no components named: every component with local snaps, like legacy - after confirming
     let all = all || ids.is_empty() && {
@@ -2712,11 +2733,17 @@ pub fn reset(ids: &[String], all: bool, head: bool, force: bool) -> Result<()> {
         true
     };
     let started = Instant::now();
-    let r = bit_core::reset::reset_with(&ws, ids, all, head, force)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core reset, under the workspace's write lock -
+    // taken after the question above (a prompt waiting for a person doesn't hold other writers)
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("units.reset", &progress)?;
+    let input = bitx_capabilities::units::ResetInput { ids: ids.to_vec(), all, head, force, ..Default::default() };
+    let r = app.get::<bitx_capabilities::units::Units>()?.reset(input, &progress)?;
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("reset {} component{}", r.reset.len(), if r.reset.len() == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())));
-    for (id, from, to) in &r.reset {
-        let to = to.as_deref().map(short_version).unwrap_or("new");
-        println!("   {} {}  {}", st.magenta("↺"), id, st.dim(&format!("{} → {to}", short_version(from))));
+    for u in &r.reset {
+        let to = u.to.as_deref().map(short_version).unwrap_or("new");
+        println!("   {} {}  {}", st.magenta("↺"), u.id, st.dim(&format!("{} → {to}", short_version(&u.from))));
     }
     print_reset_files(&st, &r.manifests);
     Ok(())
@@ -2740,36 +2767,41 @@ pub(crate) fn print_reset_files(st: &Style, m: &bit_core::workspace::tag_manifes
 
 /// `bitx reset --never-exported`: every never-exported component with local snaps goes back to new (no prompt, like legacy).
 pub fn reset_never_exported(force: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the units capability (docs/harmony-2.md), under the workspace's write lock
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("units.reset", &progress)?;
+    let units = app.get::<bitx_capabilities::units::Units>()?;
     let st = Style::detect();
     let started = Instant::now();
-    let r = bit_core::reset::reset_never_exported(&ws, force)?;
+    let r = units.reset(bitx_capabilities::units::ResetInput { never_exported: true, force, ..Default::default() }, &progress)?;
     if r.reset.is_empty() {
         println!(" {} no never-exported component has local snaps", st.dim("·"));
         return Ok(());
     }
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("reset {} never-exported component{}", r.reset.len(), if r.reset.len() == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())));
-    for (id, from, _) in &r.reset {
-        println!("   {} {}  {}", st.magenta("↺"), id, st.dim(&format!("{} → new", short_version(from))));
+    for u in &r.reset {
+        println!("   {} {}  {}", st.magenta("↺"), u.id, st.dim(&format!("{} → new", short_version(&u.from))));
     }
     print_reset_files(&st, &r.manifests);
     Ok(())
 }
 
 pub fn snap(ids: &[String], message: &str, ignore_issues: Option<&str>, unmodified: bool, detach_head: bool, skip_auto_snap: bool, local_build: LocalBuild) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core snap, under the workspace's write lock
+    // (only the dispatch calls this: the lock is taken once)
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("units.snap", &progress)?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let st = Style::detect();
     let started = Instant::now();
     let prog = crate::progress_view::Progress::start("snap");
-    let r = if detach_head {
-        bit_core::snap::snap_detached_with(&ws, message, ids, ignore_issues, unmodified)
-    } else if skip_auto_snap {
-        bit_core::snap::snap_skipping_auto(&ws, message, ids, ignore_issues, unmodified)
-    } else {
-        bit_core::snap::snap_with(&ws, message, ids, ignore_issues, unmodified)
-    };
+    let input = bitx_capabilities::units::SnapInput { ids: ids.to_vec(), message: message.to_string(), ignore_issues: ignore_issues.map(String::from), unmodified, detach_head, skip_auto_snap };
+    let r = app.get::<bitx_capabilities::units::Units>()?.snap(input, &progress);
     prog.finish();
-    let r = r?;
+    let r = r?.report;
     for (id, why) in &r.skipped {
         println!(" {} {}  {}", st.yellow("⚠"), id, st.dim(why));
     }
@@ -3087,7 +3119,11 @@ pub struct ApiBump {
 }
 
 pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bump: ApiBump, local_build: LocalBuild) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core tag (the write lock: the dispatch's)
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let st = Style::detect();
     let started = Instant::now();
     let prog = crate::progress_view::Progress::start("tag");
@@ -3150,9 +3186,9 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         bit_core::snap::floor_recoveries(&ws, &mut m);
         opts.releases = Some(m);
     }
-    let r = bit_core::snap::tag(&ws, message, ids, &opts);
+    let r = app.get::<bitx_capabilities::units::Units>()?.tag(bitx_capabilities::units::TagInput::from_opts(ids, message, &opts), &progress);
     prog.finish();
-    let r = r?;
+    let r = r?.report;
     if r.snapped.is_empty() {
         println!(" {} {}", st.dim("·"), if opts.persist { "no soft-tag found" } else { "nothing to tag" });
         return Ok(());

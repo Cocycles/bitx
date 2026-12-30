@@ -286,8 +286,10 @@ pub struct ImportInput {
     pub track_only: bool,
     /// on a lane: the imported components become part of the lane
     pub save_in_lane: bool,
-    /// merge local changes into the imported versions, conflicts resolved this way
-    pub merge: Option<CheckoutStrategy>,
+    /// a workspace component with local changes moves to the imported version with them merged in
+    pub merge: bool,
+    /// with `merge`: how conflicts resolve (absent: a conflict stops the import)
+    pub merge_strategy: Option<CheckoutStrategy>,
     /// ids the remote doesn't have are listed in `missing` instead of failing the import
     pub allow_missing: bool,
 }
@@ -483,7 +485,7 @@ pub struct ResetUnit {
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct RemoveInput {
+pub struct RemoveUnitsInput {
     /// ids or patterns of the components to stop tracking
     pub patterns: Vec<String>,
     /// remove modified components and ones others import, too
@@ -497,7 +499,7 @@ pub struct RemoveInput {
     pub plan: Option<bit_core::remove::RemovePlan>,
 }
 
-impl RemoveInput {
+impl RemoveUnitsInput {
     fn opts(&self) -> bit_core::remove::RemoveOptions {
         bit_core::remove::RemoveOptions { patterns: self.patterns.clone(), force: self.force, track: self.track, keep_files: self.keep_files }
     }
@@ -793,7 +795,7 @@ impl Units {
             write_to_empty_dir: input.write_to_empty_dir,
             track_only: input.track_only,
             save_in_lane: input.save_in_lane,
-            merge: input.merge.map(|s| CheckoutStrategy::core(Some(s))),
+            merge: input.merge.then(|| CheckoutStrategy::core(input.merge_strategy)),
             missing: input.allow_missing.then(Default::default),
             ..Default::default()
         };
@@ -845,11 +847,11 @@ impl Units {
 
     /// What `remove` would do, before anything changes: the CLI shows it and asks before calling [`Units::remove`]
     /// with it. Internal (not exposed).
-    pub fn remove_plan(&self, input: &RemoveInput) -> anyhow::Result<bit_core::remove::RemovePlan> {
+    pub fn remove_plan(&self, input: &RemoveUnitsInput) -> anyhow::Result<bit_core::remove::RemovePlan> {
         bit_core::remove::plan(self.ws(), &input.opts())
     }
 
-    pub fn remove(&self, mut input: RemoveInput, p: &Progress) -> anyhow::Result<RemovedUnits> {
+    pub fn remove(&self, mut input: RemoveUnitsInput, p: &Progress) -> anyhow::Result<RemovedUnits> {
         p.step("removing")?;
         let plan = match input.plan.take() {
             Some(plan) => plan,
