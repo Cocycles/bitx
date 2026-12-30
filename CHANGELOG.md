@@ -51,12 +51,82 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- The builds bitx runs natively - `sign`'s, the crates, Python projects and Java modules of `ci pr/merge --build` and
+  `snap/tag --build`, a snap or tag's build for a `file://` scope - show their tasks' output (the env's tester, the
+  TypeScript compiler's and the preview bundler's warnings, the linter's report of warnings, schema warnings) as it's
+  printed, the way the build through Bit's runtime already shows its tasks': in CI and other redirected output, with
+  `--log` or `BITX_BUILD_OUTPUT=all`. Each task's output is under legacy's task line
+  (`[Tester: JestTest] testing components`, a collapsible group in CI) with its result after it (`✔ [Tester: JestTest]
+  Completed successfully in 1.2s`), and a crate's, Python project's or Java module's build tasks get the same lines.
+  A failed task's output isn't printed again with the failure. The native tasks' output now goes to
+  `~/.bitx/logs/build-output.log` too, the same log as the runtime build's (a sign that builds both ways keeps both).
+  In a terminal without `--log` nothing changes.
 - The line `bitx install` (or a first build, test or lint) shows while it sets up Bit's runtime says
   `setting up Bit's runtime (first time only)`, without a size: most of it is linked from bitx's package store rather
   than downloaded, and it happens once per machine. The docs still give its size on disk (~1 GB).
 
 ### Fixed
 
+- `compile` of a component on an env that extends another env without a `compiler()` of its own uses the parent's
+  compiler with the parent's tsconfig, as legacy Bit does. Before, the env's own `config/tsconfig.json` (often there
+  only for its build task) was used instead. For example, `"target": "es6"` lowered `async` and `?.`. The env's own
+  tsconfig is used only when the env overrides the property that the inherited compiler reads (`tsconfigPath`, or
+  whichever property the first `compiler()` up the env chain reads). A `compiler()` that names its tsconfig by path
+  ignores any such property, as in legacy (#246).
+- `check-types` no longer reports TS1259 ("can only be default-imported using the 'esModuleInterop' flag") on the
+  files of a component on a core env that the root tsconfig.json doesn't include. With workspace config writing on
+  (`init`'s default), legacy's install writes the tsconfig each core env's workspace config writer names over its
+  components, and its check-types uses those options. bitx's check now does the same: the aspect env's tsconfig for
+  `teambit.harmony/aspect` and `teambit.envs/env`; the React env's `tsconfig.cjs.json` (`module: CommonJS`) for
+  `teambit.react/react` and the envs built on it, `teambit.harmony/node`, `teambit.mdx/mdx` and `teambit.mdx/readme`.
+  With writing off, these files are still checked with TypeScript's defaults (#245).
+- `snap` and `tag` no longer accept a component whose JS/TS file still holds merge conflict markers (`<<<<<<<`,
+  `=======`, `>>>>>>>`, as `lane merge` or `merge --manual` leaves them), which `export` and a merge to main then
+  shipped. As in classic Bit, such a file is a ParseErrors issue: `status` lists it (file and line) and it blocks
+  `snap` and `tag` until the conflict is resolved, or `--ignore-issues ParseErrors`. A file with a line that looks
+  like a marker is parsed to confirm it, so only code counts, as for Bit's parser: not a marker in a string, template
+  literal, comment (a test fixture) or JSX text, nor markdown (a setext `=======` underline), stylesheets or files
+  `@bit-no-check` opts out.
+- `impact --repo`: a type error the consumer already had with the old version no longer hides a new one. Since
+  beta.7 an old error with the same code and message anywhere in the file, or any old error in the same statement,
+  absorbed the new error ("Expected 1 arguments, but got 0." from another call, as with rxjs 7.8.1 → 7.8.2; "Cannot
+  find name 'jest'" swallowing a newly missing required member). An error is now the old version's only when one old
+  error matches it one-to-one: at the same position with the same code (its message may print the library's types
+  differently - a union widened), a wrong argument count on the same call passing as many arguments, the same
+  message on another node of the same statement (no more of them than before), or the same failed assignment
+  (one's node holding the other's), which TypeScript names by another of TS2322 / TS2375 / TS2412 / TS2719 after.
+  When which error is new isn't clear, it's reported.
+- An env whose config requires a file from another workspace component (an ESLint config extending
+  `require.resolve('@org/scope.lint-config/eslintrc.js')`) no longer fails to load it as an ES module ("module is
+  not defined in ES module scope") in a workspace with `"type": "module"`, which `init` writes. As legacy Bit's
+  install injects workspace components into their dependents, `install` now gives each workspace env a real copy of
+  the workspace components it runs with (dependencies and peers, not dev dependencies), in its linked package's
+  `node_modules`, with the component's own package.json. Before, the env resolved a link to the component's source,
+  whose nearest package.json is the workspace's. A copy's `dist` links the component's, so the env (its preview
+  mounter, say, with a context provider from that component) and the components it previews load one instance of
+  it, as with legacy's. `install` removes a copy of a component that was removed, ejected or renamed, and lays a copy
+  out again when a source file was replaced (an editor's atomic save) or added since (#243).
+- `tag --build` and `snap --build` no longer install Bit's runtime for a Maven or Gradle build's root component
+  (the root pom or Gradle settings). It has nothing of its own to build, as `sign` and `build` already knew. `build`
+  also skips such a root once it's imported into another workspace. If a `--build` can't run at all (its tools or
+  runtime can't be installed), the new versions are now reset, as for a failed build. Before, they were kept and the
+  next export sent them.
+- When Maven's dependency prefetch (`dependency:go-offline`) doesn't complete, bitx prints one note naming what Maven
+  couldn't resolve, not Maven's raw `[ERROR]` lines. The rest of Maven's output still shows as it downloads, and
+  all of it goes to bitx's log.
+- Gradle modules take the version their root build file sets in `allprojects { }` or `subprojects { }` (moshi's
+  `version = "1.15.2"`). Before, they were versioned from 0.0.1 with "no version in the manifest". A tag notes that it
+  doesn't rewrite that shared version, as it does for the root gradle.properties version.
+- Compositions a composition file re-exports (`export { Basic } from './basic'`, `export { Local as Renamed }`,
+  `export * as ns from './x'`) are recorded in the tagged or snapped version, under that file, as Bit records them
+  (#240); so are `export default function X` and `export abstract class X`. `export const enum` is no longer taken
+  for a composition named `enum`.
+- `bitx status` reports a workspace component pinned as a peer (`deps set <comp> <pkg>@<version> --peer`) as
+  PinnedDependencies, as legacy Bit does: the next tag records the pinned version, not the workspace's. Component
+  peers weren't looked at, so the pin went unreported. A pin set by a workspace variant is reported right away, not
+  only after the next tag, and a dependency set to `*` or `latest` is no longer reported as pinned (it follows the
+  workspace version). The warning now also names each pinned `package@version`, in legacy's order (`--warnings`,
+  and `--json`'s `data`), instead of just saying there is one. (#247)
 - `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
   this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
   to date and kept the other version: that version loads as this bitx's, so it looked current.
@@ -402,6 +472,30 @@ version this file doesn't describe, and the section becomes the GitHub release's
   are compared. Its signature still reads `u?`, so switching the default to another value is no API change. A string
   enum used as a generic constraint, or wrapped in a returned type other than an array or `Promise` of it
   (`Record<Unit, number>`), also isn't read-only.
+- API verdicts compare index signatures, `readonly` and dependency classes more soundly:
+  - **Index signatures:** a changed value type (`[k: string]: number` → `boolean`, widened or narrowed) is compared
+    through the type's index signatures, so it's a major. Before, it was a patch: "not a member TypeScript sees".
+  - **Index signatures added:** adding one to a type consumers make or pass in is a major, since a class
+    implementing it or a value of another type no longer fits. On a type consumers only get, it stays a minor.
+  - **`readonly` added:** adding `readonly` to a property or index signature is a major when consumers can write to
+    it, meaning a class's instances or an object of a type the package hands out. This includes a type literal nested
+    in such a type. On a type consumers only make and pass in, it's a patch, as `readonly` removed is.
+  - **Defaults:** a constant behind a default no longer counts as "only a default" when the function's return type
+    is inferred. An `as const` literal default is now compared as the literal type, also when it's behind a constant
+    (`const D = 'a' as const`, or a key of an `as const` object).
+  - **Dependency classes:** a dependent that takes a dependency's class with private members, such as a Harmony
+    `provider([logger]: [LoggerMain])`, is no longer made a major by that class losing a method. Callers pass the
+    instance they already have.
+  - **Tuples and library generics:** a tuple is compared element by element, and an array, `Promise`, `Map` or
+    `Set` by its type arguments, only where the whole type no longer fits, so a generic that takes its argument in
+    (`Handler<T> { (x: T): void }`) narrowed is no major. Their own members, such as `sort`, are never compared.
+    Before, a provider taking a long tuple of classes could get a false major from them. A returned tuple's rest
+    element removed is a major.
+  - **No tsconfig above a component:** TypeScript's checks use a current lib instead of its default ES5 one, where
+    `Map`, `Set` and `Iterable` don't resolve. Before, a dependent handing out a `Map` of a dependency's type that
+    lost a field was left to review ("with `any` in it") and got a patch.
+  - **Large components:** when the type walk runs out of budget, a type that may hold a type parameter, a class or a
+    conditional type is left to review. Before, it could get a false major.
 
 ## [0.1.0-beta.7] - 2026-12-28
 
@@ -533,16 +627,6 @@ second.
 
 ### Changed
 
-- The builds bitx runs natively - `sign`'s, the crates, Python projects and Java modules of `ci pr/merge --build` and
-  `snap/tag --build`, a snap or tag's build for a `file://` scope - show their tasks' output (the env's tester, the
-  TypeScript compiler's and the preview bundler's warnings, the linter's report of warnings, schema warnings) as it's
-  printed, the way the build through Bit's runtime already shows its tasks': in CI and other redirected output, with
-  `--log` or `BITX_BUILD_OUTPUT=all`. Each task's output is under legacy's task line
-  (`[Tester: JestTest] testing components`, a collapsible group in CI) with its result after it (`✔ [Tester: JestTest]
-  Completed successfully in 1.2s`), and a crate's, Python project's or Java module's build tasks get the same lines.
-  A failed task's output isn't printed again with the failure. The native tasks' output now goes to
-  `~/.bitx/logs/build-output.log` too, the same log as the runtime build's (a sign that builds both ways keeps both).
-  In a terminal without `--log` nothing changes.
 - `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
   system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
 - `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and
