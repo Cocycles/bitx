@@ -178,14 +178,22 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                         json!(s.issues.relative_imports.iter().map(|(f, list)| (f.clone(), json!(list.iter().map(|(spec, c)| json!({ "importSource": spec, "componentId": c, "relativePath": spec })).collect::<Vec<_>>()))).collect::<serde_json::Map<String, serde_json::Value>>())
                     } else if t == "MissingPackagesDependenciesOnFs" {
                         json!(missing_packages_by_file(&s.issues))
+                    } else if t == "ParseErrors" {
+                        // legacy's shape: { file: message }
+                        json!(s.issues.parse_errors)
                     } else {
                         json!(d)
                     };
                     issue_json(t, data, true)
                 })
                     .chain(s.warnings.iter().map(|t| {
-                        // (legacy: ImportFromDirectory's data is file -> imports; the link/dist warnings' is `true`)
-                        let data = if *t == "ImportFromDirectory" { json!(s.issues.import_from_directory) } else { json!(true) };
+                        // (legacy: ImportFromDirectory's data is file -> imports, PinnedDependencies' package@version;
+                        // the link/dist warnings' is `true`)
+                        let data = match *t {
+                            "ImportFromDirectory" => json!(s.issues.import_from_directory),
+                            "PinnedDependencies" => json!(s.pinned_deps),
+                            _ => json!(true),
+                        };
                         issue_json(t, data, false)
                     }))
                     .collect::<Vec<_>>(),
@@ -409,7 +417,14 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
         if warnings {
             for w in &s.warnings {
                 let (desc, solution) = issue_text(w);
-                r.push_str(&yellow(&format!("\n       {desc}  ({solution})")));
+                if *w == "PinnedDependencies" && !s.pinned_deps.is_empty() {
+                    r.push_str(&yellow(&format!("\n       {desc}  ({solution}): ")));
+                    for d in &s.pinned_deps {
+                        r.push_str(&format!("\n          {d}"));
+                    }
+                } else {
+                    r.push_str(&yellow(&format!("\n       {desc}  ({solution})")));
+                }
             }
         }
         for (t, details) in s.issue_list() {

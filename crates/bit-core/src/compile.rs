@@ -1309,7 +1309,10 @@ fn env_dir_profile(dir: &Path, depth: usize) -> Result<Profile> {
     if let Some(p) = legacy_style_profile(dir) {
         return p;
     }
-    // inherited compiler(): the parent env, with this env's own tsconfig when it ships one (tsconfigPath override)
+    // inherited compiler(): the parent env's, with the tsconfig this env sets on the property the parent's compiler()
+    // reads (`tsconfigPath = require.resolve('./config/tsconfig.json')`) when it overrides it. A `config/tsconfig.json`
+    // alone isn't an override: the parent resolves its own `./config/tsconfig.json`, and the file may be what this
+    // env's build task uses (#246)
     // no compiler() and no env to inherit one from: the env provides no compiler (legacy skips its components)
     let Some(parent) = parent_env_package(&src) else {
         return Ok(Profile { label: "no compiler".into(), kind: CompilerKind::NoCompiler, env_dir: None });
@@ -1322,12 +1325,216 @@ fn env_dir_profile(dir: &Path, depth: usize) -> Result<Profile> {
         env_dir_profile(&parent_dir, depth + 1)?
     };
     if let CompilerKind::Typescript { esm, ts, .. } = &p.kind {
-        if own_tsconfig.exists() {
+        let own = inherited_tsconfig_property(&parent_dir, 0).and_then(|prop| tsconfig_override(&src, &prop, &main, dir));
+        if let Some(own) = own {
             let esm = *esm || src.contains("esm: true");
-            p = Profile { label: format!("typescript ({})", short_path(&own_tsconfig, &name)), kind: CompilerKind::Typescript { options: tsconfig_options(&own_tsconfig)?, esm, ts: ts.clone() }, env_dir: None };
+            p = Profile { label: format!("typescript ({})", short_path(&own, &name)), kind: CompilerKind::Typescript { options: tsconfig_options(&own)?, esm, ts: ts.clone() }, env_dir: None };
         }
     }
     Ok(p)
+}
+
+/// The property the compiler() an env inherits takes its tsconfig from (`tsconfig: this.tsconfigPath`), which an env
+/// extending it overrides to compile with its own: the first compiler() up the env chain from `dir` (an env without
+/// one inherits its parent's). None when that compiler() names its tsconfig with a path (`require.resolve('./…')`): no
+/// property of the child's is read then, as in legacy. `tsconfigPath` (ReactEnv's, NodeEnv's) when the chain can't be
+/// read.
+fn inherited_tsconfig_property(dir: &Path, depth: usize) -> Option<String> {
+    const DEFAULT: &str = "tsconfigPath";
+    let Some(main) = env_main_file(dir) else { return Some(DEFAULT.into()) };
+    let Ok(src) = fs::read_to_string(&main) else { return Some(DEFAULT.into()) };
+    let Some(body) = method_body(&src, "compiler()") else {
+        // no compiler() of its own: its parent's
+        let next = parent_env_package(&src).and_then(|p| resolve_package(dir, &p));
+        return match next {
+            Some(parent) if depth < 6 => inherited_tsconfig_property(&parent, depth + 1),
+            _ => Some(DEFAULT.into()),
+        };
+    };
+    let body = with_this_calls(&src, &body, 3);
+    let Some(at) = body.find("tsconfig:") else { return Some(DEFAULT.into()) };
+    let rest = &body[at + "tsconfig:".len()..];
+    let expr = rest[..rest.find([',', '}', '\n']).unwrap_or(rest.len())].trim();
+    match expr.strip_prefix("this.") {
+        Some(prop) if !prop.is_empty() && prop.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') => Some(prop.to_string()),
+        Some(_) => Some(DEFAULT.into()),
+        // a path the compiler() names itself: nothing of the child's is read
+        None if path_literal(expr).is_some() => None,
+        None => Some(DEFAULT.into()),
+    }
+}
+
+/// The tsconfig an env's source `src` (its main file `main`, in package `dir`) sets on `prop`, overriding its parent's:
+/// `this.<prop> = …`, a class field `<prop> = …`, `[Object.]defineProperty(this, "<prop>", …)` (Babel's
+/// `_defineProperty` - also on loose mode's `_this` and as transform-runtime's `(0, _defineProperty2.default)` -
+/// and TypeScript's `useDefineForClassFields` output with `value: …`), or a getter `get <prop>()` returning it - each
+/// a path `require.resolve('./…')`, `join(__dirname, …)` or a literal names. Comments and strings don't count.
+fn tsconfig_override(src: &str, prop: &str, main: &Path, dir: &Path) -> Option<PathBuf> {
+    let src = without_comments(src);
+    // (the same text with string contents blanked, byte for byte: what's code, and what isn't)
+    let code = blank_strings(&src);
+    let found = |rel: &str| {
+        let rel = rel.trim_start_matches("./");
+        [main.parent()?.join(rel), dir.join(rel)].into_iter().find(|p| p.exists())
+    };
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    // a value up to the end of its statement
+    let statement = |s: &str| s[..s.find([';', '\n']).unwrap_or(s.len())].to_string();
+    let mut from = 0;
+    while let Some(k) = src[from..].find(prop) {
+        let at = from + k;
+        from = at + prop.len();
+        let before = &src[..at];
+        let after = &src[from..];
+        if before.ends_with(ident) || after.starts_with(ident) {
+            continue;
+        }
+        let in_string = code.as_bytes()[at] == b' ';
+        let line = before[before.rfind('\n').map(|p| p + 1).unwrap_or(0)..].trim();
+        let rest = after.trim_start();
+        let value = if in_string {
+            // only as `defineProperty(this, "x", …)`'s name
+            define_property_value(&src, &code, at, from)
+        } else if let Some(v) = rest.strip_prefix('=').filter(|v| !v.starts_with('=')) {
+            // `this.x = …`, or a class field `x = …` (TypeScript's modifiers before it, right in a class body) - not a
+            // local `const x = …` or `x = …`
+            let field = line.split_whitespace().all(|w| matches!(w, "public" | "protected" | "private" | "readonly" | "override" | "static"));
+            (line.ends_with("this.") || (field && !line.contains("static") && in_class_body(&code, at))).then(|| statement(v))
+        } else if line.ends_with("get") && rest.starts_with("()") {
+            // a getter: what it returns
+            let body = &rest[rest.find('{')? + 1..];
+            body.find("return").map(|r| statement(&body[r + "return".len()..]))
+        } else {
+            None
+        };
+        if let Some(p) = value.as_deref().and_then(path_literal).and_then(|rel| found(&rel)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// `src` with its comments blanked (`//` to the line's end, `/* … */`), strings and template literals kept.
+fn without_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+                out.push_str(&src[start..i]);
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let end = src[i + 2..].find("*/").map(|p| i + 2 + p + 2).unwrap_or(b.len());
+                // (newlines kept: a statement after the comment stays on its own line)
+                out.extend(src[i..end].chars().filter(|c| *c == '\n'));
+                i = end;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < b.len() && !matches!(b[i], b'\'' | b'"' | b'`' | b'/') {
+                    i += 1;
+                }
+                out.push_str(&src[start..i]);
+            }
+        }
+    }
+    out
+}
+
+/// `src` (comments already gone) with every string and template literal's contents blanked to spaces, the quotes
+/// kept - the same length, so a position in one is the same in the other.
+fn blank_strings(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in src.chars() {
+        match quote {
+            Some(q) if escaped || (c != q && c != '\n') => {
+                escaped = !escaped && c == '\\';
+                out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+            }
+            Some(_) => {
+                quote = None;
+                out.push(c);
+            }
+            None => {
+                if matches!(c, '\'' | '"' | '`') {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Whether position `at` of `code` (strings blanked) is right in a class body: the innermost brace open there is one
+/// a `class …` header opens - not a method's, a function's or a block's.
+fn in_class_body(code: &str, at: usize) -> bool {
+    let b = code.as_bytes();
+    let mut depth = 0usize;
+    for i in (0..at).rev() {
+        match b[i] {
+            b'}' => depth += 1,
+            b'{' if depth > 0 => depth -= 1,
+            b'{' => {
+                let head = &code[..i];
+                let head = &head[head.rfind(['{', '}', ';']).map(|p| p + 1).unwrap_or(0)..];
+                return head.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == "class");
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The value a `defineProperty(this, "<prop>", <value>)` call sets, the name's quotes at `at - 1` and `end` of `src`
+/// (`code`: it with strings blanked): Babel's `_defineProperty(this|_this, …)` or transform-runtime's
+/// `(0, _defineProperty2.default)(this, …)`, its third argument; `Object.defineProperty(this, …, { value: … })`, the
+/// descriptor's `value`. The arguments end where the call's parentheses close.
+fn define_property_value(src: &str, code: &str, at: usize, end: usize) -> Option<String> {
+    let quote = src[..at].chars().next_back().filter(|c| *c == '"' || *c == '\'')?;
+    if !src[end..].starts_with(quote) {
+        return None;
+    }
+    let callee = src[..at - 1].trim_end().strip_suffix(',')?.trim_end();
+    let callee = callee.strip_suffix("this")?;
+    let callee = callee.strip_suffix('_').unwrap_or(callee).trim_end().strip_suffix('(')?.trim_end();
+    let callee = callee.strip_suffix(')').unwrap_or(callee);
+    let callee = callee.strip_suffix(".default").unwrap_or(callee);
+    let name = &callee[callee.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map(|p| p + 1).unwrap_or(0)..];
+    if !name.trim_start_matches('_').starts_with("defineProperty") {
+        return None;
+    }
+    // the rest of the call's arguments, to its closing parenthesis
+    let start = end + 1;
+    let mut depth = 1usize;
+    let close = code[start..].find(|c: char| {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    let (args, args_code) = (&src[start..start + close], &code[start..start + close]);
+    Some(match args_code.find("value:") {
+        Some(v) => args[v + "value:".len()..].to_string(),
+        None => args.to_string(),
+    })
 }
 
 /// What a harmony-style env's compiler setup calls (its core env's compiler, with tsconfig transformers).
@@ -1766,8 +1973,9 @@ fn path_literal(expr: &str) -> Option<String> {
     if let Some(q) = expr.find("resolve(") {
         return lit(&expr[q + "resolve(".len()..]);
     }
-    if let Some(q) = expr.find("join(") {
-        let args = &expr[q + "join(".len()..];
+    // (`join(…)`, `path.join(…)`, and Babel's `(0, _path().join)(…)`)
+    if let Some((q, len)) = expr.find("join(").map(|q| (q, "join(".len())).or_else(|| expr.find("join)(").map(|q| (q, "join)(".len()))) {
+        let args = &expr[q + len..];
         let parts: Vec<String> = args.split(',').skip(1).map_while(|a| lit(a.trim_end_matches(')'))).collect();
         return (!parts.is_empty()).then(|| parts.join("/"));
     }
@@ -1958,6 +2166,155 @@ mod tests {
             assert!(p.label.contains("tsconfig.base.json"), "{}", p.label);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// #246: an env extending one whose compiler() reads `this.tsconfigPath`, without a compiler() of its own,
+    /// compiles with the parent's tsconfig - its own `config/tsconfig.json` (for its build task, say) isn't the
+    /// compiler's. Only overriding the property (`tsconfigPath = require.resolve('./config/tsconfig.json')`) makes it so.
+    #[test]
+    fn an_inherited_compiler_keeps_the_parent_s_tsconfig_unless_overridden() {
+        let ws = std::env::temp_dir().join(format!("bitx-env-inherit-{}", uuid::Uuid::new_v4().simple()));
+        let parent = ws.join("node_modules/@acme/envs.base-env");
+        std::fs::create_dir_all(parent.join("dist/config")).unwrap();
+        std::fs::write(parent.join("package.json"), r#"{ "name": "@acme/envs.base-env", "version": "1.0.0" }"#).unwrap();
+        std::fs::write(parent.join("dist/config/tsconfig.json"), r#"{ "compilerOptions": { "target": "es2020" } }"#).unwrap();
+        std::fs::write(
+            parent.join("dist/base-env.bit-env.js"),
+            "class BaseEnv {\n  constructor() {\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: this.tsconfigPath,\n    });\n  }\n}\nexports.BaseEnv = BaseEnv;\n",
+        )
+        .unwrap();
+        let child = ws.join("my-env");
+        std::fs::create_dir_all(child.join("dist/config")).unwrap();
+        std::fs::create_dir_all(child.join("config")).unwrap();
+        for f in ["config/tsconfig.json", "dist/config/tsconfig.json"] {
+            std::fs::write(child.join(f), r#"{ "compilerOptions": { "target": "es6" } }"#).unwrap();
+        }
+        let env = |body: &str| {
+            std::fs::write(child.join("dist/my-env.bit-env.js"), format!("import {{ BaseEnv }} from '@acme/envs.base-env';\nexport class MyEnv extends BaseEnv {{\n{body}\n  build() {{\n    return Pipeline.from([TypescriptTask.from({{ tsconfig: require.resolve('./config/tsconfig.json') }})]);\n  }}\n}}\n")).unwrap();
+            let p = super::env_dir_profile(&child, 0).unwrap();
+            let CompilerKind::Typescript { options, .. } = p.kind else { panic!("{}", p.label) };
+            options["target"].as_str().unwrap_or_default().to_string()
+        };
+        assert_eq!(env(""), "es2020");
+        assert_eq!(env("  tsconfigPath = require.resolve('./config/tsconfig.json');"), "es6");
+        assert_eq!(env("  constructor() {\n    super();\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }"), "es6");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A parent env, a child env (compiled dist), and what the child's compiler resolves to.
+    fn review_inherit(parent_env: &str, child_body: &str, grand: Option<&str>) -> String {
+        let ws = std::env::temp_dir().join(format!("bitx-env-review-{}", uuid::Uuid::new_v4().simple()));
+        let mk = |dir: &std::path::Path, pkg: &str, file: &str, src: &str, target: &str| {
+            std::fs::create_dir_all(dir.join("dist/config")).unwrap();
+            std::fs::create_dir_all(dir.join("config")).unwrap();
+            std::fs::write(dir.join("package.json"), format!(r#"{{ "name": "{pkg}", "version": "1.0.0" }}"#)).unwrap();
+            for f in ["config/tsconfig.json", "dist/config/tsconfig.json"] {
+                std::fs::write(dir.join(f), format!(r#"{{ "compilerOptions": {{ "target": "{target}" }} }}"#)).unwrap();
+            }
+            std::fs::write(dir.join("dist").join(file), src).unwrap();
+        };
+        if let Some(g) = grand {
+            mk(&ws.join("node_modules/@acme/envs.grand-env"), "@acme/envs.grand-env", "grand-env.bit-env.js", g, "es2022");
+        }
+        mk(&ws.join("node_modules/@acme/envs.base-env"), "@acme/envs.base-env", "base-env.bit-env.js", parent_env, "es2020");
+        let child = ws.join("my-env");
+        mk(&child, "@acme/envs.my-env", "my-env.bit-env.js", &format!("import {{ BaseEnv }} from '@acme/envs.base-env';\nexport class MyEnv extends BaseEnv {{\n{child_body}\n}}\n"), "es6");
+        let p = super::env_dir_profile(&child, 0).unwrap();
+        let _ = std::fs::remove_dir_all(&ws);
+        let CompilerKind::Typescript { options, .. } = p.kind else { panic!("{}", p.label) };
+        options["target"].as_str().unwrap_or_default().to_string()
+    }
+
+    const REVIEW_CHILD_FIELD: &str = "  constructor() {\n    super();\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }";
+
+    /// #246: the parent's compiler() names its tsconfig with a literal, not a property: the child's `tsconfigPath`
+    /// (every `bit create react-env` template has one) is never read, in legacy - the parent's file compiles.
+    #[test]
+    fn review_parent_literal_tsconfig_ignores_child_field() {
+        let parent = "class BaseEnv {\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: require.resolve('./config/tsconfig.json'),\n    });\n  }\n}\nexports.BaseEnv = BaseEnv;\n";
+        assert_eq!(review_inherit(parent, "", None), "es2020");
+        assert_eq!(review_inherit(parent, REVIEW_CHILD_FIELD, None), "es2020");
+    }
+
+    /// #246: a parent compiler() reading another property (`this.tsconfig`): the child's `tsconfigPath` isn't it.
+    #[test]
+    fn review_parent_other_property() {
+        let parent = "class BaseEnv {\n  constructor() {\n    _defineProperty(this, \"tsconfig\", require.resolve('./config/tsconfig.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: this.tsconfig,\n    });\n  }\n}\nexports.BaseEnv = BaseEnv;\n";
+        assert_eq!(review_inherit(parent, REVIEW_CHILD_FIELD, None), "es2020");
+        assert_eq!(review_inherit(parent, "  constructor() {\n    super();\n    _defineProperty(this, \"tsconfig\", require.resolve('./config/tsconfig.json'));\n  }", None), "es6");
+    }
+
+    /// #246: the property read two levels up (the parent env has no compiler() of its own; the grandparent's reads
+    /// `this.tsconfig`): the child overriding `tsconfig` compiles with its own.
+    #[test]
+    fn review_grandparent_property() {
+        let grand = "class GrandEnv {\n  constructor() {\n    _defineProperty(this, \"tsconfig\", require.resolve('./config/tsconfig.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: this.tsconfig,\n    });\n  }\n}\nexports.GrandEnv = GrandEnv;\n";
+        let parent = "import { GrandEnv } from '@acme/envs.grand-env';\nexport class BaseEnv extends GrandEnv {\n  name = 'base';\n}\n";
+        assert_eq!(review_inherit(parent, "", Some(grand)), "es2022");
+        assert_eq!(review_inherit(parent, "  constructor() {\n    super();\n    _defineProperty(this, \"tsconfig\", require.resolve('./config/tsconfig.json'));\n  }", Some(grand)), "es6");
+    }
+
+    /// #246: overrides in other shapes JS honours: a getter, TypeScript's useDefineForClassFields output.
+    #[test]
+    fn review_override_shapes() {
+        let parent = "class BaseEnv {\n  constructor() {\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: this.tsconfigPath,\n    });\n  }\n}\nexports.BaseEnv = BaseEnv;\n";
+        let mut fails = vec![];
+        for (what, body) in [
+            ("this.x =", "  constructor() {\n    super();\n    this.tsconfigPath = require.resolve('./config/tsconfig.json');\n  }"),
+            ("native field", "  tsconfigPath = require.resolve('./config/tsconfig.json');"),
+            ("esm field", "  tsconfigPath = require.resolve(\"./config/tsconfig.json\");"),
+            ("join", "  constructor() {\n    super();\n    this.tsconfigPath = (0, _path().join)(__dirname, 'config', 'tsconfig.json');\n  }"),
+            ("Object.defineProperty", "  constructor() {\n    super(...arguments);\n    Object.defineProperty(this, \"tsconfigPath\", {\n      enumerable: true,\n      configurable: true,\n      writable: true,\n      value: require.resolve('./config/tsconfig.json')\n    });\n  }"),
+            ("getter", "  get tsconfigPath() {\n    return require.resolve('./config/tsconfig.json');\n  }"),
+        ] {
+            let got = review_inherit(parent, body, None);
+            if got != "es6" {
+                fails.push(format!("{what}: {got}"));
+            }
+        }
+        // not overrides
+        for (what, body) in [
+            ("local const", "  build() {\n    const tsconfigPath = require.resolve('./config/tsconfig.json');\n    return Pipeline.from([TypescriptTask.from({ tsconfig: tsconfigPath })]);\n  }"),
+            ("comparison", "  check() {\n    return this.tsconfigPath == require.resolve('./config/tsconfig.json');\n  }"),
+            ("block comment", "  /*\n  tsconfigPath = require.resolve('./config/tsconfig.json');\n  */"),
+        ] {
+            let got = review_inherit(parent, body, None);
+            if got != "es2020" {
+                fails.push(format!("FALSE POSITIVE {what}: {got}"));
+            }
+        }
+        assert!(fails.is_empty(), "{fails:#?}");
+    }
+
+    /// #246: more compiled override shapes (transform-runtime's helper, loose mode's `_this`, a later `value:` past the
+    /// call), and near-misses that aren't overrides (a local's reassignment, a string mentioning it).
+    #[test]
+    fn review2_override_shapes() {
+        let parent = "class BaseEnv {\n  constructor() {\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: this.tsconfigPath,\n    });\n  }\n}\nexports.BaseEnv = BaseEnv;\n";
+        let mut fails = vec![];
+        for (what, body) in [
+            // @babel/plugin-transform-runtime helper
+            ("runtime helper", "  constructor() {\n    super();\n    (0, _defineProperty2.default)(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }"),
+            // Babel field, then later an Object.defineProperty with value: and a `});`
+            ("babel then later value:", "  constructor() {\n    super();\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }\n  meta() {\n    return Object.defineProperty({}, 'x', { value: require.resolve('./other.json') });\n  }"),
+            // Babel loose with _this
+            ("_this", "  constructor() {\n    var _this = super() || this;\n    _defineProperty(_this, \"tsconfigPath\", require.resolve('./config/tsconfig.json'));\n  }"),
+        ] {
+            let got = review_inherit(parent, body, None);
+            if got != "es6" {
+                fails.push(format!("{what}: {got}"));
+            }
+        }
+        for (what, body) in [
+            ("local reassignment", "  build() {\n    let tsconfigPath;\n    tsconfigPath = require.resolve('./config/tsconfig.json');\n    return tsconfigPath;\n  }"),
+            ("string mention", "  describe() {\n    return \"tsconfigPath = require.resolve('./config/tsconfig.json')\";\n  }"),
+        ] {
+            let got = review_inherit(parent, body, None);
+            if got != "es2020" {
+                fails.push(format!("FALSE POSITIVE {what}: {got}"));
+            }
+        }
+        assert!(fails.is_empty(), "{fails:#?}");
     }
 
     /// An aspect-style env whose provider asks its Babel compiler for a build task (`babelCompiler.createTask()`, a

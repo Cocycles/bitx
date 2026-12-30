@@ -43,6 +43,9 @@ pub struct ComponentStatus {
     pub circular_with: Vec<String>,
     /// dependencies deleted in this workspace or soft-removed in their scope (legacy's RemovedDependencies issue)
     pub removed_deps: Vec<String>,
+    /// workspace components it depends on at a version its config sets, not the workspace's: `package@version`
+    /// (legacy's PinnedDependencies warning data)
+    pub pinned_deps: Vec<String>,
     /// its env, soft-removed in its scope (legacy's RemovedEnv issue)
     pub removed_env: Option<String>,
     /// deleted (`bitx delete`: removed in .bitmap, its files gone) and not yet recorded: the next snap/tag records
@@ -170,6 +173,9 @@ impl ComponentStatus {
         }
         if self.issues.merge_config_conflict {
             out.push(("MergeConfigHasConflict", vec![]));
+        }
+        if !self.issues.parse_errors.is_empty() {
+            out.push(("ParseErrors", self.issues.parse_errors.iter().map(|(f, e)| format!("{f} -> {e}")).collect()));
         }
         if let Some(env) = &self.issues.env_without_version {
             out.push(("ExternalEnvWithoutVersion", vec![env.clone()]));
@@ -1147,8 +1153,11 @@ fn component_status(
 
     // everything else Version.id() hashes: deps, packages, env/extensions, main file (components that
     // exist only on a lane have no main head, and need it as much)
+    // its extension dependencies with their version (`id@version`), for the pinned ones below
+    let extension_deps: Vec<String>;
     {
         let (fs_c, issues) = from_filesystem(ctx, entry, &on_disk, &hashes, &version)?;
+        extension_deps = fs_c.extension_dependencies.iter().cloned().collect();
         st.modified_reasons = Comparable::from_version(&version).diff(&fs_c).into_iter().filter(|r| r != "files").collect();
         st.issues = issues;
         if st.issues.missing_packages_soft && !st.issues.missing_packages.is_empty() {
@@ -1171,6 +1180,10 @@ fn component_status(
     let pkg_dir = ws.root.join("node_modules").join(package_name_of(&version, &st.id));
     let own_toolchain = crate::toolchain::Toolchain::of(&ws.root, &dir).is_some();
     if own_toolchain || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
+        // a version recorded with a core env newer than this bitx's: built with this one's (sign says so too)
+        if crate::snap::env_of(&version.value).is_some_and(|e| crate::core_envs::newer_than_this_bitx(&e).is_some()) {
+            st.warnings.push("NewerCoreEnv");
+        }
     } else {
         // (manifest mode: see the new component's case)
         if !pkg_dir.exists() && !ws.is_manifest_mode() {
@@ -1186,10 +1199,12 @@ fn component_status(
     // a workspace component it depends on at a version its config sets (deps set, variants, env): not the
     // workspace's version - legacy's PinnedDependencies (not a blocker)
     // (legacy filters by workspace.hasId: an external component pinned by the config isn't one)
-    let workspace_deps: Vec<ComponentId> = st.fs_component_deps.iter().filter(|d| ctx.components.contains_key(d)).cloned().collect();
     // (not bitx's env crates: their contract's pin is the policy bitx writes at its workspace version on every tag)
-    if !crate::core_envs::is_env_component(&entry.id()) && has_pinned_dependency(entry, &version, &workspace_deps) {
-        st.warnings.push("PinnedDependencies");
+    if !crate::core_envs::is_env_component(&entry.id()) {
+        st.pinned_deps = pinned_dependencies(ctx, &extension_deps, &st.issues);
+        if !st.pinned_deps.is_empty() {
+            st.warnings.push("PinnedDependencies");
+        }
     }
     // remotely soft-removed: the stored version carries `teambit.component/remove` config removed:true
     let stored_removed = !st.during_merge
@@ -1297,11 +1312,39 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
         };
         hashes.insert(f.relative_path.clone(), h);
     }
+    // (not its build members' files, which a version an older bitx tagged recorded too: never written here)
     let mut stored: HashMap<String, String> =
-        version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
+        crate::workspace::files::without_members_files(repo, version.files()).into_iter().map(|f| (f.relative_path, f.hash)).collect();
     // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
     if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
         anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running {BIT} import --all-history to fix the corrupted objects", repo.object_path(h).display());
+    }
+    // what its version has under a folder its manifests declare a module, project or member crate (a Maven parent's
+    // `<module>`, a Gradle include, a Cargo workspace member) that another component holds inside its own - a module
+    // placed under its parent's folder, over the copy of it an older parent version recorded - is that component's:
+    // never read there as the parent's (its files never are). Any other stored file stays the component's: one under
+    // a component moved inside it reads as gone from it, as `diff` shows and a tag records. (Manifest mode's
+    // workspace-root component: every other component's folder.)
+    {
+        let manifest_mode = !ignore.root().join(crate::workspace::BITMAP).is_file();
+        let inner: Vec<String> = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
+            if manifest_mode {
+                root_dirs.iter().filter(|d| !d.is_empty() && d.as_str() != crate::workspace::files::WORKSPACE_ROOT_DIR).map(|d| format!("{d}/")).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            let inside: Vec<&str> = nested.iter().filter_map(|d| d.strip_prefix(&prefix)).collect();
+            if inside.is_empty() {
+                Vec::new()
+            } else {
+                let declared = crate::workspace::files::declared_module_dirs(repo, &version.files());
+                inside.into_iter().filter(|r| declared.iter().any(|d| d == r)).map(|r| format!("{r}/")).collect()
+            }
+        };
+        if !inner.is_empty() {
+            stored.retain(|p, _| !inner.iter().any(|d| p.starts_with(d.as_str())));
+        }
     }
     // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
     // (a nested map makes a broken nested workspace), so its absence isn't a change
@@ -1442,24 +1485,38 @@ fn compiled_before(ws: &Workspace, pkg: &str) -> bool {
         .is_some_and(|v| v.get(pkg).is_some())
 }
 
-/// Whether one of `deps` (workspace components) has its version set in the component's dependency-resolver config
-/// (.bitmap, else what its version recorded).
-fn has_pinned_dependency(entry: &crate::workspace::BitMapEntry, version: &Version, deps: &[ComponentId]) -> bool {
-    if deps.is_empty() {
-        return false;
+/// The workspace components a component depends on at the version its merged config sets (`deps set`, variants,
+/// env - `issues.version_from_config`), as `package@version` (legacy's getDependenciesWithVersionFromConfig with
+/// workspace.hasId). In legacy's order (getAllDependencies): dependencies, devDependencies, peers - a `deps set
+/// --peer`, an env's or the workspace policy's, which live in the dependency-resolver data, not in the hashed
+/// fields - then extension dependencies (`extension_deps`, `id@version`). Each component once.
+fn pinned_dependencies(ctx: &WorkspaceContext, extension_deps: &[String], issues: &FsIssues) -> Vec<String> {
+    if issues.version_from_config.is_empty() {
+        return Vec::new();
     }
-    let from_bitmap = entry.config().and_then(|c| c.get(crate::fs_version::DEP_RESOLVER_ASPECT)).cloned();
-    let from_version = || {
-        version.value["extensions"].as_array().and_then(|a| a.iter().find(|e| crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).map(|e| e["config"].clone()))
-    };
-    let Some(cfg) = from_bitmap.or_else(from_version) else { return false };
-    deps.iter().any(|d| {
-        let pkg = crate::deps::detect::component_package_name(d);
-        ["dependencies", "devDependencies", "peerDependencies"].iter().any(|f| {
-            let v = &cfg["policy"][*f][&pkg];
-            v.as_str().or(v["version"].as_str()).is_some_and(|v| v != "-" && v != "+")
-        })
-    })
+    let ordered = &issues.ordered.components;
+    // (id, package, version)
+    let runtime = ordered.iter().filter(|d| !d.dev && d.peer_range.is_none()).map(|d| (d.id.clone(), d.package_name.clone(), d.version.clone()));
+    let dev = ordered.iter().filter(|d| d.dev && d.peer_range.is_none()).map(|d| (d.id.clone(), d.package_name.clone(), d.version.clone()));
+    let policy_peers = ordered.iter().filter(|d| d.peer_range.is_some()).map(|d| (d.id.clone(), d.package_name.clone(), d.version.clone()));
+    let peers = issues.env_peer_components.iter().map(|e| (e.0.clone(), e.3.clone(), e.1.clone()));
+    let extensions = extension_deps.iter().map(|d| {
+        let (id, v) = ctx.parse_id(d);
+        let pkg = crate::deps::detect::component_package_name(&id);
+        (id, pkg, v.unwrap_or_default())
+    });
+    let mut seen: Vec<ComponentId> = Vec::new();
+    let mut out = Vec::new();
+    for (id, pkg, v) in runtime.chain(dev).chain(policy_peers).chain(peers).chain(extensions) {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id.clone());
+        if ctx.components.contains_key(&id) && issues.version_from_config.contains(&pkg) {
+            out.push(if v.is_empty() { pkg } else { format!("{pkg}@{v}") });
+        }
+    }
+    out
 }
 
 /// Legacy's description and solution of its issue classes (@teambit/component-issues), as its status --json prints
@@ -1502,6 +1559,7 @@ pub fn issue_text(t: &str) -> (&'static str, &'static str) {
         "MergeConfigHasConflict" => ("components with conflicts in the merged config", "resolve the conflicts in the merge-conflict file at the workspace root, then snap"),
         "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
         "MissingDists" => ("missing dists", "run \"bit compile\""),
+        "NewerCoreEnv" => ("recorded with a newer core env than this bitx's - built with this bitx's own", "upgrade bitx to build it with the env it recorded"),
         "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to the source", "run \"bit link\" to build missing links"),
         "CircularDependencies" => ("circular dependencies", "run `bit deps circular` to get the component-ids participating in the circular"),
         "RemovedDependencies" => ("dependencies used in the code were deleted", "if the dependencies are no longer needed, remove them from the code. otherwise, to get it installed from main run \"bit install <missing dep>\". to undo the delete, run \"bit recover\""),

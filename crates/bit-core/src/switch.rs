@@ -285,11 +285,15 @@ fn plan(
     }
     if !opts.workspace_only {
         if let Some(l) = &lane {
+            // (legacy filterIdsFromPoolIdsByPattern over the lane's components: nothing matching is an error)
+            if let Some(p) = opts.pattern.as_deref().filter(|p| !l.components.keys().any(|id| crate::models::matches_pattern(id, p))) {
+                return Err(crate::pattern::no_match(p));
+            }
             let missing: Vec<(ComponentId, String)> = l
                 .components
                 .iter()
                 .filter(|(id, _)| bitmap.entries.iter().all(|e| e.id() != **id))
-                .filter(|(id, _)| opts.pattern.as_deref().is_none_or(|p| matches_pattern_list(id, p)))
+                .filter(|(id, _)| opts.pattern.as_deref().is_none_or(|p| crate::models::matches_pattern(id, p)))
                 .filter(|(id, _)| opts.scopes.as_ref().is_none_or(|s| s.contains(&id.scope)))
                 // a component deleted on the lane isn't brought into the workspace (legacy)
                 .filter(|(_, h)| !crate::import::head_is_deleted(repo, h))
@@ -301,20 +305,12 @@ fn plan(
                 }
             }
             plans.extend(crate::checkout::plan_new_components(ws, repo, missing, &root_dirs, &mut report)?);
-            let pattern_ok = |id: &ComponentId| opts.pattern.as_deref().is_none_or(|p| matches_pattern_list(id, p));
+            let pattern_ok = |id: &ComponentId| opts.pattern.as_deref().is_none_or(|p| crate::models::matches_pattern(id, p));
             plans.extend(crate::checkout::plan_adopted(ws, repo, bitmap, l, opts.strategy, &root_dirs, &pattern_ok, &mut report)?);
         }
     }
     maybe_stale |= check_stale && plans.iter().any(|p| !p.conflicts.is_empty());
     Ok(Planned { report, lane, lane_moves, remote_heads, plans, unavailable, lane_only, maybe_stale })
-}
-
-/// A component pattern list: comma separated, `!` excludes (like legacy's).
-fn matches_pattern_list(id: &ComponentId, patterns: &str) -> bool {
-    let items: Vec<&str> = patterns.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
-    let hit = |p: &str| crate::models::matches_pattern(id, p) || id.to_string() == p || id.name == p;
-    let (excl, incl): (Vec<&str>, Vec<&str>) = items.iter().partition(|p| p.starts_with('!'));
-    (incl.is_empty() || incl.iter().any(|p| hit(p))) && !excl.iter().any(|p| hit(p[1..].trim()))
 }
 
 /// The remote heads of the current lane and of main, fetched into the local scope (what an offline-first switch

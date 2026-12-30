@@ -1683,3 +1683,29 @@ fn sign_builds_a_python_project_on_the_python_it_requires() {
     assert_eq!(tests["success"], true, "{tests}");
     assert_eq!(tests["testFiles"][0]["pass"], 1, "{tests}");
 }
+
+/// `sign --lane <lane>` without ids signs the lane's components: one deleted on the lane (its entry `isDeleted`, its
+/// head the deletion) has nothing to build and isn't among them.
+#[test]
+fn sign_lane_without_ids_leaves_out_a_component_deleted_on_the_lane() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: number = 42;\n");
+    h.write("comp2/index.ts", "export const other: number = 7;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "export const answer: number = 43;\n");
+    h.write("comp2/index.ts", "export const other: number = 8;\n");
+    h.bit("snap --skip-build -m lane");
+    export_without_envs(&h);
+    h.bit("delete comp2 --silent --lane");
+    h.bit("snap --skip-build -m deleted");
+    export_without_envs(&h);
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign --lane {R}/dev --partial --always-succeed --legacy-output"));
+    assert!(ok, "{out}");
+    assert!(out.contains("comp1"), "comp1 is signed: {out}");
+    assert!(!out.contains("comp2"), "the deleted comp2 isn't signed: {out}");
+}
