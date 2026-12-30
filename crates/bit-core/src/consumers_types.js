@@ -455,16 +455,24 @@ function run(ts, req) {
   // the first excess argument, which moves when the callee takes another optional parameter), else the assignment
   // holding it
   function nodeOf(d) {
-    return d.code === 2554 || d.code === 2555 ? callAt(d.file, d.start) : assignmentAt(d.file, d.start);
+    if (d.code !== 2554 && d.code !== 2555) return assignmentAt(d.file, d.start);
+    const got = /but got (\d+)/.exec(ts.flattenDiagnosticMessageText(d.messageText, ' '));
+    return callAt(d.file, d.start, got ? Number(got[1]) : undefined);
   }
 
-  // the call or `new` whose argument count an error at a position is about: the innermost holding the position (in
-  // `h(f(1))` an error at `f` is f's, never h's)
-  function callAt(sf, pos) {
+  // the call or `new` whose argument count an error at a position is about: the innermost holding the position that
+  // passes as many arguments as the error says it got (`got`) - in `h(f(1))` an error at `f` is f's, never h's; in
+  // `f(1, g())` the excess TypeScript puts on `g()` is f's, never g's. A call spreading an argument passes a count
+  // syntax can't tell: the innermost without a spread that matches, else the innermost call.
+  function callAt(sf, pos, got) {
+    let innermost;
     for (let n = nodeAt(sf, pos); n && n !== sf; n = n.parent) {
-      if (ts.isCallExpression(n) || ts.isNewExpression(n)) return `${n.getStart(sf)}:${n.getEnd()}`;
+      if (!ts.isCallExpression(n) && !ts.isNewExpression(n)) continue;
+      innermost = innermost || n;
+      const args = n.arguments || [];
+      if (got !== undefined && args.length === got && !args.some(ts.isSpreadElement)) return `${n.getStart(sf)}:${n.getEnd()}`;
     }
-    return assignmentAt(sf, pos);
+    return innermost ? `${innermost.getStart(sf)}:${innermost.getEnd()}` : assignmentAt(sf, pos);
   }
 
   // the assignment holding a position, as `start:end` - the declaration, property, attribute, parameter or JSX

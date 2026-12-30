@@ -300,6 +300,21 @@ fn a_pre_existing_arity_error_after_an_optional_parameter_is_added_is_not_a_brea
     assert!(b.is_empty(), "{b:?}");
 }
 
+/// The same as above, but the excess arguments are calls (`tick(1, n(), n())`): TypeScript reports the excess on the
+/// first excess argument, itself a call - the error is `tick`'s (the call passing as many as it says), not that
+/// argument's, which moves with the optional parameter.
+#[test]
+fn review3_pre_existing_arity_error_with_call_arguments_is_not_a_break() {
+    let extra = "export declare function tick(a: number): void;\nexport declare function n(): number;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/tick.ts"), "import { tick, n } from '@acme/fx';\n\nexport const t = () => tick(1, n(), n());\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("tick(a: number)", "tick(a: number, b?: number)")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/tick.ts");
+    assert!(b.is_empty(), "{b:?}");
+}
+
 /// An optional member added to `configure`'s options (additive). The consumer's `configure({ a: 1 })` never
 /// compiled; TypeScript elaborates the same failure. Not a break.
 #[test]
