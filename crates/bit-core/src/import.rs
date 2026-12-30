@@ -1621,7 +1621,7 @@ pub fn register_lane(repo: &Repository, lane: &crate::heads::LaneId, lane_hash: 
 pub struct FetchedLane {
     pub value: Value,
     pub hash: String,
-    /// (component, head on the remote lane), deleted components left out
+    /// (component, head on the remote lane), deleted components (`isDeleted`) included
     pub components: Vec<(ComponentId, String)>,
     pub objects: usize,
     /// objects not needed to work in the workspace, to fetch in the background (lean mode)
@@ -1653,11 +1653,12 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
         write_objects(repo, &lane_only)?;
     }
 
+    // (a deleted component's entry - `isDeleted`, as Bit marks every deletion snapped on a lane - is part of the lane:
+    // its head records the deletion, which checkout, import and merge apply; legacy Lane.toComponentIds keeps it)
     let comps: Vec<(ComponentId, String)> = lane_value["components"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| c["isDeleted"] != true)
         .filter_map(|c| {
             let id = ComponentId::new(c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?);
             Some((id, c["head"].as_str()?.to_string()))

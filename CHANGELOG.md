@@ -67,6 +67,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
+  snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
+  head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
+  exported the component again. The deletion is now applied as it is for a lane bitx wrote.
 - `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
   this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
   to date and kept the other version: that version loads as this bitx's, so it looked current.
