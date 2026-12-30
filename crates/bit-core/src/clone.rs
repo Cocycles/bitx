@@ -226,6 +226,7 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
 
     // 1. as of a lane: set before anything is imported, so the components come at their heads there
     let mut lane_comps: Vec<ComponentId> = Vec::new();
+    let mut lane_deleted: Vec<String> = Vec::new();
     if let Some(l) = &opts.lane {
         let id = LaneId::parse(l).ok_or_else(|| anyhow!("\"{l}\" isn't a lane id (scope/name)"))?;
         let fetched = crate::import::fetch_lane(&repo, &remote, &id, false, true).with_context(|| format!("unable to clone from lane {id}"))?;
@@ -233,7 +234,10 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
         let mut bitmap = ws.bitmap()?;
         bitmap.lane = Some(json!({ "id": { "name": id.name, "scope": id.scope }, "exported": true }));
         ws.write_bitmap(&bitmap)?;
-        lane_comps = fetched.components.into_iter().map(|(c, _)| c).collect();
+        // a component deleted on the lane isn't cloned into the workspace (legacy, as `lane import` and `switch`)
+        let (deleted, live): (Vec<_>, Vec<_>) = fetched.components.into_iter().partition(|(_, h)| crate::import::head_is_deleted(&repo, h));
+        lane_comps = live.into_iter().map(|(c, _)| c).collect();
+        lane_deleted = deleted.into_iter().map(|(c, _)| c.to_string()).collect();
         result.lane = Some(id);
     }
 
@@ -243,7 +247,7 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
             result.kind = CloneKind::Scope;
             result.root = scope.clone();
             let listed = scope_ids(&remote, scope, opts.pattern.as_deref(), &mut result.deprecated).with_context(|| format!("unable to clone scope {scope}"))?;
-            let ids = with_lane_components(listed, &lane_comps, |s| s == scope, opts.pattern.as_deref());
+            let ids = with_lane_components(listed, &lane_comps, &lane_deleted, |s| s == scope, opts.pattern.as_deref());
             if ids.is_empty() {
                 bail!("unable to clone scope {scope}, it has no components{}", pattern_note(opts.pattern.as_deref()));
             }
@@ -265,7 +269,7 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
             }
             let mut ids: Vec<String> = Vec::new();
             for (s, scope_ids) in &mut per_scope {
-                let all = with_lane_components(std::mem::take(scope_ids), &lane_comps, |x| x == s, opts.pattern.as_deref());
+                let all = with_lane_components(std::mem::take(scope_ids), &lane_comps, &lane_deleted, |x| x == s, opts.pattern.as_deref());
                 ids.extend(all.iter().cloned());
                 *scope_ids = all;
             }
@@ -371,8 +375,10 @@ fn scope_ids(remote: &Remote, scope: &str, pattern: Option<&str>, deprecated: &m
     Ok(out)
 }
 
-/// `ids`, with the components of the lane (cloned as of it) in the scopes `in_scope` takes that main doesn't have yet.
-fn with_lane_components(mut ids: Vec<String>, lane: &[ComponentId], in_scope: impl Fn(&str) -> bool, pattern: Option<&str>) -> Vec<String> {
+/// `ids`, with the components of the lane (cloned as of it) in the scopes `in_scope` takes that main doesn't have yet,
+/// and without the ones deleted on the lane (`deleted`).
+fn with_lane_components(mut ids: Vec<String>, lane: &[ComponentId], deleted: &[String], in_scope: impl Fn(&str) -> bool, pattern: Option<&str>) -> Vec<String> {
+    ids.retain(|s| !deleted.contains(s));
     for c in lane {
         let s = c.to_string();
         if in_scope(&c.scope) && pattern.is_none_or(|p| crate::models::matches_pattern(c, p)) && !ids.contains(&s) {

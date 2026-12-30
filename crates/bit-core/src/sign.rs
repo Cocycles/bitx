@@ -170,7 +170,8 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     if let (Some(lane), false) = (lane, opts.original_scope) {
         crate::progress::phase(format!("importing the lane {lane} (the seeders of the sign)"), 0);
         let fetched = crate::import::fetch_lane(repo, remote, lane, true, true).with_context(|| format!("importing the lane {lane}"))?;
-        lane_heads = fetched.components.iter().map(|(id, head)| format!("{id}@{head}")).collect();
+        // (a component deleted on the lane has nothing to build or sign: left out, as before isDeleted entries were kept)
+        lane_heads = fetched.components.iter().filter(|(_, head)| !crate::import::head_is_deleted(repo, head)).map(|(id, head)| format!("{id}@{head}")).collect();
         // seeders the lane doesn't point at (earlier snaps of it): their objects from the lane's scope
         let missing: Vec<String> = ids.iter().filter_map(|s| s.rsplit_once('@').map(|(_, h)| h.to_string())).filter(|h| crate::hash::is_hash(h) && !repo.has(h)).collect();
         if !missing.is_empty() {
