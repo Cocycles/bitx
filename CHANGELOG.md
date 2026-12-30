@@ -57,6 +57,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
+  this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
+  to date and kept the other version: that version loads as this bitx's, so it looked current.
+- In a bit.lock workspace, a new Python, Java or Rust component set to another version of its core env keeps
+  `teambit.envs/envs` in bit.lock, so it's read with that version alone, not with this bitx's beside it. `env set` to
+  the env then moves it back, where it said "nothing to change: already on it" and kept the other version; a bit.lock
+  an older bitx wrote that way moves back too.
 - A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
   list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
   `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in
