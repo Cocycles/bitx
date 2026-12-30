@@ -1316,11 +1316,12 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
         anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running {BIT} import --all-history to fix the corrupted objects", repo.object_path(h).display());
     }
-    // what a build root's version (a Maven, Gradle or Cargo build: its pom.xml, build script or Cargo.toml) has under a
-    // folder another component holds inside its own - a module placed under its parent's folder, over the copy of it
-    // an older parent version recorded - is that component's: never read there as the parent's (its files never are).
-    // Any other component keeps every stored file: one under a component moved inside it reads as gone from it, as
-    // `diff` shows and a tag records. (Manifest mode's workspace-root component: every other component's folder.)
+    // what its version has under a folder its manifests declare a module, project or member crate (a Maven parent's
+    // `<module>`, a Gradle include, a Cargo workspace member) that another component holds inside its own - a module
+    // placed under its parent's folder, over the copy of it an older parent version recorded - is that component's:
+    // never read there as the parent's (its files never are). Any other stored file stays the component's: one under
+    // a component moved inside it reads as gone from it, as `diff` shows and a tag records. (Manifest mode's
+    // workspace-root component: every other component's folder.)
     {
         let manifest_mode = !ignore.root().join(crate::workspace::BITMAP).is_file();
         let inner: Vec<String> = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
@@ -1329,10 +1330,14 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
             } else {
                 Vec::new()
             }
-        } else if stored.keys().any(|p| crate::workspace::files::is_build_root_manifest(p)) {
-            nested.iter().filter_map(|d| d.strip_prefix(&prefix).map(|r| format!("{r}/"))).collect()
         } else {
-            Vec::new()
+            let inside: Vec<&str> = nested.iter().filter_map(|d| d.strip_prefix(&prefix)).collect();
+            if inside.is_empty() {
+                Vec::new()
+            } else {
+                let declared = crate::workspace::files::declared_module_dirs(repo, &version.files());
+                inside.into_iter().filter(|r| declared.iter().any(|d| d == r)).map(|r| format!("{r}/")).collect()
+            }
         };
         if !inner.is_empty() {
             stored.retain(|p, _| !inner.iter().any(|d| p.starts_with(d.as_str())));

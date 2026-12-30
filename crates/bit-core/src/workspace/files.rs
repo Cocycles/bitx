@@ -161,16 +161,29 @@ fn manifest_components_dirs(root: &Path, lock: &std::collections::BTreeMap<Strin
 /// first tag, before bit.lock listed them) recorded their files too; written on import they'd take the folders the
 /// members go in, and status would read them as the root's.
 pub fn without_members_files(repo: &crate::repo::Repository, files: Vec<crate::models::VersionFile>) -> Vec<crate::models::VersionFile> {
-    let dirs = declared_member_dirs(&files, &|p| files.iter().find(|f| f.relative_path == p).and_then(|f| repo.load(&f.hash).ok().flatten()).map(|o| String::from_utf8_lossy(&o.body).to_string()));
+    let dirs = declared_member_dirs(&files, &|p| version_file(repo, &files, p), false);
     if dirs.is_empty() {
         return files;
     }
     files.into_iter().filter(|f| !dirs.iter().any(|d| f.relative_path.starts_with(&format!("{d}/")))).collect()
 }
 
+/// A file of a version, by its path: its text.
+fn version_file(repo: &crate::repo::Repository, files: &[crate::models::VersionFile], path: &str) -> Option<String> {
+    files.iter().find(|f| f.relative_path == path).and_then(|f| repo.load(&f.hash).ok().flatten()).map(|o| String::from_utf8_lossy(&o.body).to_string())
+}
+
+/// The folders a version's root manifests declare as its modules, projects or member crates, each one the version
+/// has files in - a Maven module whose pom in it doesn't parse too ([`declared_member_dirs`]'s `unparsed`): a
+/// component in one of them, inside this one, holds what this version recorded there (status).
+pub fn declared_module_dirs(repo: &crate::repo::Repository, files: &[crate::models::VersionFile]) -> Vec<String> {
+    declared_member_dirs(files, &|p| version_file(repo, files, p), true)
+}
+
 /// The component folders a version's root manifests declare ([`without_members_files`]), each one the version has
-/// files in. `content`: a file of the version by its path.
-fn declared_member_dirs(files: &[crate::models::VersionFile], content: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+/// files in. `content`: a file of the version by its path. `unparsed`: a declared Maven module whose pom doesn't
+/// parse is one too (else it's left out: not known to be a module rather than an aggregator).
+fn declared_member_dirs(files: &[crate::models::VersionFile], content: &dyn Fn(&str) -> Option<String>, unparsed: bool) -> Vec<String> {
     let paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
     let has_under = |d: &str| paths.iter().any(|p| p.starts_with(&format!("{d}/")));
     let clean = |d: &str| crate::java::contained_path(d.trim_end_matches('/')).filter(|d| d != ".");
@@ -190,6 +203,7 @@ fn declared_member_dirs(files: &[crate::models::VersionFile], content: &dyn Fn(&
         match content(&pom_at(&dir)).as_deref().and_then(crate::java::parse_pom) {
             Some(p) if p.packaging == "pom" => todo.extend(p.modules.into_iter().map(|c| (dir.clone(), c))),
             Some(_) => dirs.push(dir),
+            None if unparsed => dirs.push(dir),
             None => {}
         }
     }
@@ -598,7 +612,7 @@ mod tests {
         // (each with files in the version; a member crate: its Cargo.toml; an intermediate aggregator pom stays the
         // root's, its module isn't; an excluded crate stays the root's)
         let files: Vec<_> = files.into_iter().chain([f("services/pom.xml"), f("services/billing/pom.xml"), f("services/billing/B.java"), f("crates/legacy/Cargo.toml"), f("crates/legacy/src/lib.rs")]).collect();
-        assert_eq!(super::declared_member_dirs(&files, &content), ["a", "crates/m", "p/q", "services/billing"]);
+        assert_eq!(super::declared_member_dirs(&files, &content, false), ["a", "crates/m", "p/q", "services/billing"]);
         assert!(super::glob_segments("libs/net-*", "libs/net-http") && !super::glob_segments("libs/*", "libs/a/b"));
     }
 
@@ -822,10 +836,4 @@ mod tests {
         std::fs::remove_dir_all(&js).ok();
         std::fs::remove_dir_all(&java).ok();
     }
-}
-
-/// A path that makes its component a build root when its version has it at its top: a Maven pom, a Gradle build or
-/// settings script, a Cargo manifest.
-pub fn is_build_root_manifest(path: &str) -> bool {
-    matches!(path, "pom.xml" | "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts" | "Cargo.toml")
 }

@@ -182,3 +182,28 @@ fn a_file_the_moved_component_has_too_still_reads_as_gone_from_the_outer_one() {
     let (ok, tagged) = out(&h, "tag -m three --skip-build --ignore-issues *", &[]);
     assert!(ok && !tagged.contains("nothing to tag"), "{tagged}");
 }
+
+/// A component with a Cargo.toml or a pom.xml at its top that declares no module there (a JS wrapper of a native
+/// library): a stale file under a component moved inside it still reads as gone from it - only a folder its
+/// manifests declare a module is left to the component there.
+#[test]
+fn a_manifest_that_declares_no_module_there_leaves_the_outer_ones_stale_file_its_own() {
+    for (manifest, text) in [("Cargo.toml", "[package]\nname = \"ui\"\nversion = \"0.1.0\"\n"), ("pom.xml", "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>ui</artifactId><version>1</version></project>\n")] {
+        let h = Helper::new();
+        h.write("comps/ui/index.ts", "export const ui = 1;\n");
+        h.write(&format!("comps/ui/{manifest}"), text);
+        h.write("comps/ui/sub/old.ts", "export const old = 2;\n");
+        h.bit("add comps/ui");
+        h.bit("tag -m first --skip-build --ignore-issues *");
+        h.write("comps/inner/a.ts", "export const a = 2;\n");
+        h.bit("add comps/inner");
+        h.bit("tag -m two --skip-build --ignore-issues *");
+        fs::remove_file(h.ws.join("comps/ui/sub/old.ts")).unwrap();
+        fs::rename(h.ws.join("comps/inner/a.ts"), h.ws.join("comps/ui/sub/a.ts")).unwrap();
+        fs::remove_dir(h.ws.join("comps/inner")).unwrap();
+        edit_bitmap_entry(&h, "comps/inner", |e| e["rootDir"] = Value::from("comps/ui/sub"));
+        let status: Value = serde_json::from_str(&out(&h, "status --json", &[]).1).unwrap();
+        let modified: Vec<String> = status["modifiedComponents"].as_array().unwrap().iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+        assert!(modified.iter().any(|m| m.ends_with("/ui")), "{manifest}: {status}");
+    }
+}
