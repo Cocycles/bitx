@@ -57,6 +57,25 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
+  this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
+  to date and kept the other version: that version loads as this bitx's, so it looked current.
+- In a bit.lock workspace, a new Python, Java or Rust component set to another version of its core env keeps
+  `teambit.envs/envs` in bit.lock, so it's read with that version alone, not with this bitx's beside it. `env set` to
+  the env then moves it back, where it said "nothing to change: already on it" and kept the other version; a bit.lock
+  an older bitx wrote that way moves back too.
+- A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
+  list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
+  `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in
+  an enclosing Cargo workspace, is left as before: no lock is written or rewritten. `tag --soft` doesn't touch the
+  lock.
+- A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
+  `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
+  request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,
+  in the importing file's directory or the component's root; one that names no local file is still a package (#239).
+- A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
+  of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
+  stalls until the timeout with its output cut short: its output is always read and kept in full.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.
