@@ -4022,10 +4022,10 @@ pub fn watch() -> Result<()> {
 
 /// `bitx run <app> -w`: the app, natively, with component changes recompiled while it runs
 pub fn run_app_watching(app: Option<&str>, port: Option<u16>, skip_compile: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    let (cap_app, apps, ws_cap) = run_capabilities()?;
+    let ws = ws_cap.core();
     let st = Style::detect();
-    let started = Instant::now();
-    let p = bit_core::run::prepare(&ws, app, !skip_compile)?;
+    let (p, started) = prepare_app(&cap_app, &apps, app, skip_compile)?;
     let compiled = match &p.compile {
         Some(r) if !r.errors.is_empty() => format!(" · compile: {} failed", r.errors.len()),
         Some(r) => format!(" · compiled {} ({} up to date)", r.compiled, r.up_to_date),
@@ -4047,18 +4047,36 @@ pub fn run_app_watching(app: Option<&str>, port: Option<u16>, skip_compile: bool
             }
         }
     });
-    let code = bit_core::run::start(&ws, &p.app, port)?;
+    let code = apps.start(&p.app, port)?;
     if code != 0 {
         bit_core::diag::exit(code);
     }
     Ok(())
 }
 
-pub fn run_app(app: Option<&str>, port: Option<u16>, skip_compile: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
-    let st = Style::detect();
+/// `bitx run`'s capabilities (docs/harmony-2.md): app-runtime, and the workspace it runs in.
+fn run_capabilities() -> Result<(harmony::App, std::sync::Arc<bitx_capabilities::apps::Apps>, std::sync::Arc<bitx_capabilities::units::Workspace>)> {
+    let app = crate::cap_cmd::app()?;
+    let ws = app.get::<bitx_capabilities::units::Workspace>()?;
+    let apps = app.get::<bitx_capabilities::apps::Apps>()?;
+    Ok((app, apps, ws))
+}
+
+/// The app resolved and the workspace compiled, under the workspace's write lock (compiling writes `dist`); the lock
+/// is released before the app starts: an app runs for as long as the user keeps it, and may run bitx itself (a
+/// re-entrant write would wait on it). The watcher of `run -w` recompiles without it, as `bitx watch` does. Also when
+/// the preparing started, for "ready in".
+fn prepare_app(app: &harmony::App, apps: &bitx_capabilities::apps::Apps, name: Option<&str>, skip_compile: bool) -> Result<(bit_core::run::Prepared, Instant)> {
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("apps.run", &progress)?;
     let started = Instant::now();
-    let p = bit_core::run::prepare(&ws, app, !skip_compile)?;
+    Ok((apps.prepare(name, !skip_compile, &progress)?, started))
+}
+
+pub fn run_app(app: Option<&str>, port: Option<u16>, skip_compile: bool) -> Result<()> {
+    let (cap_app, apps, _ws) = run_capabilities()?;
+    let st = Style::detect();
+    let (p, started) = prepare_app(&cap_app, &apps, app, skip_compile)?;
     let compiled = match &p.compile {
         Some(r) if !r.errors.is_empty() => format!(" · compile: {} failed", r.errors.len()),
         Some(r) => format!(" · compiled {} ({} up to date)", r.compiled, r.up_to_date),
@@ -4071,7 +4089,7 @@ pub fn run_app(app: Option<&str>, port: Option<u16>, skip_compile: bool) -> Resu
         st.dim(&format!("· {} · {}", p.app.app_type, p.app.id)),
         st.dim(&format!("ready in {} ms{compiled}", started.elapsed().as_millis()))
     );
-    let code = bit_core::run::start(&ws, &p.app, port)?;
+    let code = apps.start(&p.app, port)?;
     if code != 0 {
         bit_core::diag::exit(code);
     }

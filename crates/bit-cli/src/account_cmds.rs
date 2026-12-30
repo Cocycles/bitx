@@ -2,12 +2,20 @@
 
 use anyhow::{bail, Result};
 use bit_core::program::BIT;
+use bitx_capabilities::cloud::Account;
+use bitx_capabilities::scope::{ConfigDelInput, ConfigGetInput, ConfigListInput, ConfigSetInput, Remote};
+use harmony::Progress;
 
 use crate::pretty::Style;
 
+// Through the account and remote capabilities (docs/harmony-2.md): the same bit-core calls. None of these take the
+// workspace's write lock except a config saved in (or deleted from) the workspace: the account, the global config
+// and the credentials are the user's, not the workspace's.
+
 pub fn whoami() -> Result<()> {
     let st = Style::detect();
-    match bit_core::account::whoami()? {
+    let app = crate::cap_cmd::app()?;
+    match app.get::<Account>()?.whoami((), &Progress::silent())?.username {
         Some(u) => println!(" {} logged in as {}", st.green("✓"), st.bold(&u)),
         None => bail!("you're not logged in. run \"{BIT} login\""),
     }
@@ -16,13 +24,15 @@ pub fn whoami() -> Result<()> {
 
 pub fn login(opts: &bit_core::account::LoginOptions) -> Result<()> {
     let st = Style::detect();
+    let app = crate::cap_cmd::app()?;
+    let remote = app.get::<Remote>()?;
     // logged in already: like legacy, a new login only when asked (--refresh-token, or yes to the prompt); the saved
     // token stays until the new one arrives
     if !opts.refresh_token {
-        if let Some(u) = bit_core::account::whoami()? {
+        if let Some(u) = app.get::<Account>()?.whoami((), &Progress::silent())?.username {
             use std::io::IsTerminal;
             println!(" {} already logged in as {}", st.green("✓"), st.bold(&u));
-            let stale_npmrc = !opts.skip_config_update && bit_core::account::npmrc_token_differs();
+            let stale_npmrc = !opts.skip_config_update && remote.npmrc_token_differs();
             if stale_npmrc {
                 println!("   {} ~/.npmrc has another token for bit.cloud's registry - a new login replaces it", st.yellow("!"));
             }
@@ -40,7 +50,7 @@ pub fn login(opts: &bit_core::account::LoginOptions) -> Result<()> {
             }
         }
     }
-    let pending = bit_core::account::start_login(opts)?;
+    let pending = remote.start_login(opts)?;
     let opened = !opts.no_browser && open_browser(&pending.url);
     if opened {
         println!(" {} {}", st.dim("·"), st.dim("finish logging in in the browser that opened"));
@@ -57,7 +67,7 @@ pub fn login(opts: &bit_core::account::LoginOptions) -> Result<()> {
 
 pub fn logout() -> Result<()> {
     let st = Style::detect();
-    bit_core::account::logout()?;
+    crate::cap_cmd::app()?.get::<Remote>()?.logout()?;
     println!(" {} logged out", st.green("✓"));
     Ok(())
 }
@@ -111,19 +121,11 @@ pub fn version(json: bool, verbose: bool, build: bool) -> Result<()> {
     Ok(())
 }
 
-/// The workspace around the current directory, if any: its workspace.jsonc and local scope hold the local configs.
-fn config_workspace() -> Option<bit_core::workspace::Workspace> {
-    bit_core::workspace::Workspace::find(&std::env::current_dir().ok()?).ok()
-}
-
 /// Every config, the local ones over the global; `--origin`: one origin's only, as stored.
 pub fn config_list(origin: Option<&str>, json: bool) -> Result<()> {
-    let ws = config_workspace();
-    let all = match origin {
-        Some(o) => bit_core::account::config_store_list(bit_core::account::ConfigOrigin::parse(o)?, ws.as_ref())?,
-        None => bit_core::account::config_list_layered(ws.as_ref())?,
-    };
-    let all = bit_core::account::config_for_display(all);
+    let input = ConfigListInput { origin: origin.map(String::from) };
+    let list = crate::cap_cmd::app()?.get::<Remote>()?.config_list(input, &Progress::silent())?;
+    let all: Vec<(String, String)> = list.entries.into_iter().map(|e| (e.key, e.value)).collect();
     if json {
         let m: serde_json::Map<String, serde_json::Value> = all.into_iter().map(|(k, v)| (k, v.into())).collect();
         println!("{}", serde_json::to_string_pretty(&m)?);
@@ -139,37 +141,33 @@ pub fn config_list(origin: Option<&str>, json: bool) -> Result<()> {
 /// A config's value (the scope's, else the workspace's, else the global one); a key that isn't set prints
 /// nothing, like legacy's `config get`.
 pub fn config_get(key: &str) -> Result<()> {
-    if let Some(v) = bit_core::account::config_get_layered(key, config_workspace().as_ref())? {
+    // `user.token`: the token bitx authenticates with, wherever it lives (the OS credential store, or the legacy CLI's
+    // config when the store is off) - legacy's `bit config get user.token` prints it (the exposed `config.get` masks it)
+    if let Some(v) = crate::cap_cmd::app()?.get::<Remote>()?.config_get(ConfigGetInput { key: key.to_string() }, &Progress::silent())? {
         println!("{v}");
-    } else if key == "user.token" {
-        // the token bitx authenticates with, wherever it lives (the OS credential store, or the legacy CLI's config
-        // when the store is off) - legacy's `bit config get user.token` prints it
-        if let Some(t) = bit_core::remote::GlobalConfig::load().token() {
-            println!("{t}");
-        }
     }
     Ok(())
 }
 
 /// Saves a config globally, or with `--local` in the local scope's scope.json, `--local-track` in workspace.jsonc.
 pub fn config_set(key: &str, value: &str, local: bool, local_track: bool) -> Result<()> {
-    use bit_core::account::ConfigOrigin;
-    let origin = if local {
-        ConfigOrigin::Scope
-    } else if local_track {
-        ConfigOrigin::Workspace
-    } else {
-        ConfigOrigin::Global
-    };
-    bit_core::account::config_set_in(origin, key, value, config_workspace().as_ref())?;
+    let app = crate::cap_cmd::app()?;
+    let progress = Progress::silent();
+    // (the workspace's write lock only for a config saved in the workspace)
+    let _lock = if local || local_track { Some(app.lock_writes("config.set", &progress)?) } else { None };
+    let input = ConfigSetInput { key: key.to_string(), value: value.to_string(), local, local_track };
+    app.get::<Remote>()?.config_set(input, &progress)?;
     println!(" {} {key} set", Style::detect().green("✓"));
     Ok(())
 }
 
 /// Deletes a config from `--origin`, else from the first origin that has it.
 pub fn config_del(key: &str, origin: Option<&str>) -> Result<()> {
-    let origin = origin.map(bit_core::account::ConfigOrigin::parse).transpose()?;
-    bit_core::account::config_del_in(key, origin, config_workspace().as_ref())?;
+    let app = crate::cap_cmd::app()?;
+    let progress = Progress::silent();
+    // (the workspace's write lock unless only the global config can change)
+    let _lock = if origin != Some("global") { Some(app.lock_writes("config.del", &progress)?) } else { None };
+    app.get::<Remote>()?.config_del(ConfigDelInput { key: key.to_string(), origin: origin.map(String::from) }, &progress)?;
     println!(" {} {key} removed", Style::detect().green("✓"));
     Ok(())
 }
