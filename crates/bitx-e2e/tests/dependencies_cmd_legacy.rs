@@ -253,6 +253,65 @@ fn set_old_version_of_workspace_component_as_peer_is_a_pinned_issue() {
     assert_eq!(pinned_data(&h), vec![format!("@{REMOTE}/comp2@0.0.1")], "{}", h.status());
 }
 
+/// A peer set to a range: legacy coerces `^0.0.1` to 0.0.1 (getValidComponentVersion) and reports it pinned
+#[test]
+fn peer_range_is_pinned_at_coerced_version() {
+    let h = Helper::with_remote(REMOTE);
+    h.populate_in(REMOTE, 2);
+    h.bit("tag");
+    h.bit("tag comp2 --unmodified");
+    h.bit(&format!("deps set comp1 @{REMOTE}/comp2@^0.0.1 --peer"));
+    assert_eq!(pinned_data(&h), vec![format!("@{REMOTE}/comp2@0.0.1")], "{}", h.status());
+}
+
+/// A dependency or a peer set to `*` / `latest` has no version for legacy's getValidComponentVersion: its version
+/// isn't from the config, so legacy reports no PinnedDependencies
+#[test]
+fn star_or_latest_is_not_pinned() {
+    for (v, flag) in [("*", " --peer"), ("latest", " --peer"), ("*", ""), ("*", " --dev")] {
+        let h = Helper::with_remote(REMOTE);
+        h.populate_in(REMOTE, 2);
+        h.bit("tag");
+        h.bit("tag comp2 --unmodified");
+        h.bit(&format!("deps set comp1 @{REMOTE}/comp2@{v}{flag}"));
+        assert_eq!(pinned_data(&h), Vec::<String>::new(), "{v}{flag}: {}", h.status());
+    }
+}
+
+/// Sets comp1's dependency-resolver policy in a workspace variant.
+fn variant_policy(h: &Helper, policy: Value) {
+    let s = h.read("workspace.jsonc");
+    let mut v: Value = serde_json::from_str(&crate::harmony_helpers::strip_jsonc(&s)).unwrap();
+    v["teambit.workspace/variants"] = json!({ "comp1": { DR: { "policy": policy } } });
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+}
+
+/// A dependency or a peer pinned by a variant: legacy reports it before any tag (the merged config, not only
+/// .bitmap's or the recorded version's)
+#[test]
+fn variant_pin_is_pinned_before_tag() {
+    for field in ["peerDependencies", "dependencies"] {
+        let h = Helper::with_remote(REMOTE);
+        h.populate_in(REMOTE, 2);
+        h.bit("tag");
+        h.bit("tag comp2 --unmodified");
+        variant_policy(&h, json!({ field: { format!("@{REMOTE}/comp2"): "0.0.1" } }));
+        assert_eq!(pinned_data(&h), vec![format!("@{REMOTE}/comp2@0.0.1")], "{field}: {}", h.status());
+    }
+}
+
+/// Several pinned dependencies: in legacy's order (getAllDependencies) - dependencies, devDependencies, then peers -
+/// whatever order they were set in
+#[test]
+fn pinned_data_is_in_legacy_order() {
+    let h = Helper::with_remote(REMOTE);
+    h.populate_in(REMOTE, 3);
+    h.bit("tag");
+    h.bit(&format!("deps set comp1 @{REMOTE}/comp2@0.0.1 --peer"));
+    h.bit(&format!("deps set comp1 @{REMOTE}/comp3@0.0.1 --dev"));
+    assert_eq!(pinned_data(&h), vec![format!("@{REMOTE}/comp3@0.0.1"), format!("@{REMOTE}/comp2@0.0.1")], "{}", h.status());
+}
+
 /// `setWorkspaceWithRemoteScope({ addRemoteScopeAsDefaultScope: false })` + `populateComponents(2)`.
 fn remove_component_setup() -> Helper {
     let h = Helper::new();
