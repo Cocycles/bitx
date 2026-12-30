@@ -546,9 +546,10 @@ body.resizing iframe { pointer-events: none; }
 .pkg-name { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 .tree-note.link { color: var(--amber); text-align: left; } .tree-note.link:hover { text-decoration: underline; }
 
-/* gallery: a grid, filled left to right (a multi-column masonry balanced a short group into fewer columns, leaving
-   the rest of the row empty); cards keep their own height - one without a preview isn't stretched to a preview's */
-.cards.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; align-items: start; }
+/* gallery: masonry on a grid (shell/masonry.ts) - 2px rows, each card spans its own height plus the 14px gap, so
+   cards pack like columns but fill left to right (CSS columns balanced a short group into fewer columns, leaving the
+   rest of the row empty; a plain grid gave every card in a row the tallest one's height) */
+.cards.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); column-gap: 14px; row-gap: 0; grid-auto-rows: 2px; align-items: start; }
 .gcard { background: var(--bg1); }
 .gcard-preview { height: auto; aspect-ratio: 4 / 3; }
 .gcard-desc { margin: 2px 0; font-size: 12.5px; line-height: 1.45; color: var(--fg2); display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }

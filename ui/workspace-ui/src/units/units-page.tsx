@@ -1,5 +1,5 @@
 // The workspace: every unit as a card with its live preview, by namespace - the place to browse from.
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { Avatar } from '../shell/avatar';
 import type { Unit, WorkspaceInfo } from '../api';
 import { Link, unitPath } from '../shell/router';
@@ -11,6 +11,7 @@ import { previewUrl } from '../docs/preview';
 import { useTheme } from '../shell/theme';
 import { EnvIcon } from '../components/env-icon';
 import { ScopeIcon } from '../shell/avatar';
+import { useMasonry } from '../shell/masonry';
 
 const STATES = ['code changed', 'deps updated', 'new', 'to export', 'issues'] as const;
 const LIVE = 'bitx.gallery.live';
@@ -121,14 +122,24 @@ export function UnitsPage({ units, info }: { units: Unit[]; info?: WorkspaceInfo
               {ns === 'Other namespaces' ? ns : <><ScopeIcon scope={ns.split('/')[0]!} /> {ns}</>}
             </h2>
           )}
-          <div className="cards gallery">
+          <Gallery>
             {list.map((u) => (
               <UnitCardLive key={u.id} u={u} live={live} />
             ))}
-          </div>
+          </Gallery>
         </section>
       ))}
       {shown.length === 0 && <div className="muted pad">No unit matches.</div>}
+    </div>
+  );
+}
+
+function Gallery({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useMasonry(ref, 14);
+  return (
+    <div ref={ref} className="cards gallery">
+      {children}
     </div>
   );
 }
