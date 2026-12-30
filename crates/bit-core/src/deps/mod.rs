@@ -93,13 +93,37 @@ pub fn scan_file_checked(path: &str, src: &str) -> Option<Scanned> {
 /// JS/TS sources (Babel, typescript-estree), and throws on a marker; its MDX detector is a regex and its CSS-family
 /// ones are tolerant, so markdown (a setext `=======` underline) and stylesheets never raise it, nor does a file
 /// with no detector or one opting out with `@bit-no-check`.
+///
+/// Only a file with a line that looks like a marker ([`scan_js::may_have_conflict_marker`], a cheap pass over its
+/// lines) is parsed, with swc (the syntax by extension, JSX in JS files as Babel's): a marker in a string, a template
+/// literal, a comment or JSX text parses fine, one in code doesn't. The message is swc's (TypeScript's "Merge
+/// conflict marker encountered." for a marker), with legacy's ` (line: N, column: M)`.
 pub fn parse_error(path: &str, src: &str) -> Option<String> {
+    use swc_common::{sync::Lrc, FileName, SourceMap, Spanned};
+    use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
     let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     if !matches!(ext.as_str(), "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts") || src.starts_with("// @bit-no-check") || src.starts_with("/* @bit-no-check") {
         return None;
     }
-    let (line, marker) = scan_js::conflict_marker(src)?;
-    Some(format!("Merge conflict marker \"{marker}\" encountered (line: {line}, column: 1)"))
+    if !scan_js::may_have_conflict_marker(src) {
+        return None;
+    }
+    let syntax = match ext.as_str() {
+        "ts" | "mts" | "cts" => Syntax::Typescript(TsSyntax { decorators: true, dts: path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts"), ..Default::default() }),
+        "tsx" => Syntax::Typescript(TsSyntax { tsx: true, decorators: true, ..Default::default() }),
+        _ => Syntax::Es(EsSyntax { jsx: true, decorators: true, decorators_before_export: true, export_default_from: true, import_attributes: true, explicit_resource_management: true, allow_return_outside_function: true, ..Default::default() }),
+    };
+    let cm: Lrc<SourceMap> = Default::default();
+    let fm = cm.new_source_file(Lrc::new(FileName::Custom(path.to_string())), src.to_string());
+    let mut parser = Parser::new(syntax, StringInput::from(&*fm), None);
+    // a marker is a recoverable error to swc (it skips the line, as TypeScript does): it fails the parse all the same;
+    // other recoverable errors (strict-mode checks Babel doesn't make) don't. The first marker, when there's one.
+    let fatal = parser.parse_program().err();
+    let marker = parser.take_errors().into_iter().find(|e| matches!(e.kind(), swc_ecma_parser::error::SyntaxError::TS1185));
+    let error = marker.or(fatal)?;
+    let pos = cm.lookup_char_pos(error.span().lo);
+    Some(format!("{} (line: {}, column: {})", error.kind().msg(), pos.line, pos.col.0))
 }
 
 /// Which scanner handles a file, by extension.
@@ -480,14 +504,17 @@ mod tests {
     #[test]
     fn conflict_markers_in_code_are_parse_errors() {
         let conflicted = "import a from 'a';\n<<<<<<< ours\nexport const x = 1;\n=======\nexport const x = 2;\n>>>>>>> theirs\n";
-        assert_eq!(super::parse_error("f.ts", conflicted).as_deref(), Some("Merge conflict marker \"<<<<<<<\" encountered (line: 2, column: 1)"));
+        assert_eq!(super::parse_error("f.ts", conflicted).as_deref(), Some("Merge conflict marker encountered. (line: 2, column: 0)"));
         assert!(super::parse_error("f.jsx", conflicted).is_some());
+        assert!(super::parse_error("f.tsx", conflicted).is_some());
         assert_eq!(super::scan_file_checked("f.js", conflicted).unwrap().0, Vec::<String>::new());
-        // diff3's base marker, a lone separator, CRLF
+        // diff3's base marker, a lone separator, CRLF, an indented marker (TypeScript takes any after a line break)
         assert!(super::parse_error("f.mjs", "a;\r\n=======\r\nb;\r\n").is_some());
         assert!(super::parse_error("f.cts", "a;\n||||||| base\nb;\n").is_some());
-        // not markers: in a template literal, a string, a comment; indented; eight characters; prose
-        let fixture = "const file = `x\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n`;\n/*\n=======\n*/\n// <<<<<<< ours\nconst s = '\\\n>>>>>>> theirs';\n  <<<<<<< x\n========\nconst y = a <<<<<<< b;\n";
+        assert!(super::parse_error("f.ts", "a;\n  <<<<<<< ours\nb;\n").is_some());
+        assert!(super::parse_error("f.ts", "a;\n=======x\nb;\n").is_some());
+        // not markers: in a template literal, a string (a line continuation), a comment
+        let fixture = "const file = `x\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n`;\n/*\n=======\n*/\n// <<<<<<< ours\nconst s = '\\\n>>>>>>> theirs';\n";
         assert_eq!(super::parse_error("fixture.spec.ts", fixture), None);
         assert_eq!(super::scan_file_checked("fixture.spec.ts", fixture).unwrap().1, None);
         // files legacy's detector doesn't parse: markdown (a setext heading), stylesheets, others; @bit-no-check
@@ -497,7 +524,78 @@ mod tests {
         assert_eq!(super::parse_error("x.json", conflicted), None);
         assert_eq!(super::parse_error("f.ts", &format!("// @bit-no-check\n{conflicted}")), None);
         // a marker after a template literal on the lines above is still found, on its line
-        assert_eq!(super::parse_error("f.ts", "const t = `a\nb`;\n'x'\n>>>>>>> theirs\n").as_deref(), Some("Merge conflict marker \">>>>>>>\" encountered (line: 4, column: 1)"));
+        assert_eq!(super::parse_error("f.ts", "const t = `a\nb`;\n'x'\n>>>>>>> theirs\n").as_deref(), Some("Merge conflict marker encountered. (line: 4, column: 0)"));
+        // no line that looks like a marker: no parse at all (a syntax error elsewhere isn't legacy's to raise here)
+        assert_eq!(super::parse_error("f.ts", "const = ;\n"), None);
+    }
+
+    // the review's cases (PR #271)
+    const FIX: &str = "`\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n`;\n";
+
+    /// REVIEW: a quote in a regex literal swallows a template's opening backtick on the same line
+    #[test]
+    fn review_regex_quote_then_template_fixture() {
+        let src = format!("const q = /'/; export const t = {FIX}");
+        assert_eq!(super::parse_error("fixture.spec.ts", &src), None);
+    }
+
+    /// REVIEW: a backtick in a regex literal (code escaping templates) inverts template parity
+    #[test]
+    fn review_regex_backtick_then_template_fixture() {
+        let src = format!("export const esc = (s: string) => s.replace(/`/g, '\\\\u0060');\nexport const fixture = {FIX}");
+        assert_eq!(super::parse_error("fixture.spec.ts", &src), None);
+    }
+
+    /// REVIEW: an apostrophe in JSX text before a template on the same line
+    #[test]
+    fn review_jsx_apostrophe_then_template() {
+        // (the template without FIX's trailing `;`: a statement in a JSX expression doesn't parse for legacy either)
+        let src = format!("export const A = () => <p>Don't {{{}}}</p>;\n", FIX.trim_end_matches(";\n"));
+        assert_eq!(super::parse_error("a.tsx", &src), None);
+    }
+
+    /// REVIEW: `=======` as JSX text (valid for Babel in .jsx)
+    #[test]
+    fn review_jsx_text_separator() {
+        assert_eq!(super::parse_error("a.jsx", "export const A = () => <pre>\n=======\n</pre>;\n"), None);
+    }
+
+    /// REVIEW: BOM before @bit-no-check / before a marker
+    #[test]
+    fn review_bom() {
+        assert_eq!(super::parse_error("f.ts", "\u{feff}// @bit-no-check\n<<<<<<< ours\n"), None, "BOM hides @bit-no-check");
+    }
+
+    #[test]
+    fn review_bom_marker_line1() {
+        assert!(super::parse_error("f.ts", "\u{feff}<<<<<<< ours\na;\n=======\n").is_some());
+        assert!(super::parse_error("f.ts", "\u{feff}<<<<<<< ours\na;\n").is_some(), "marker on BOM line 1 missed");
+    }
+
+    /// REVIEW: TS treats `=======` followed by anything (e.g. `========`) as a marker
+    #[test]
+    fn review_eight_equals() {
+        assert!(super::parse_error("f.ts", "a;\n========\nb;\n").is_some(), "8 '=' at col 0 not flagged (TS flags it)");
+    }
+
+    /// REVIEW: cache - fixed file must lose its error; new marker must be seen
+    #[test]
+    fn review_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rv271-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.ts");
+        let cache_path = dir.join("cache.json");
+        std::fs::write(&f, "a;\n<<<<<<< ours\n").unwrap();
+        let c = super::ScanCache::load(cache_path.clone()).unwrap();
+        assert!(c.scan("a.ts", &f, "h1").unwrap().1.is_some());
+        c.save();
+        let c = super::ScanCache::load(cache_path.clone()).unwrap();
+        assert!(c.scan("a.ts", &f, "h1").unwrap().1.is_some(), "cached error lost");
+        std::fs::write(&f, "a;\n").unwrap();
+        assert!(c.scan("a.ts", &f, "h2").unwrap().1.is_none(), "stale error after fix");
+        c.save();
+        let c = super::ScanCache::load(cache_path).unwrap();
+        assert!(c.scan("a.ts", &f, "h2").unwrap().1.is_none());
     }
 
     #[test]

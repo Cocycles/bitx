@@ -80,13 +80,15 @@ fn conflict_markers_are_a_blocking_parse_error() {
 }
 
 /// Not conflict markers to legacy's parser: a markdown setext underline (`=======`, .md isn't parsed - its detector
-/// is a regex), a test fixture holding a conflicted file in a template literal, a stylesheet. `snap` goes through.
+/// is a regex), a test fixture holding a conflicted file in a template literal after a regex with a backtick, `=======` as
+/// JSX text, a stylesheet. `snap` goes through.
 #[test]
 fn markers_in_markdown_strings_and_styles_are_not_parse_errors() {
     let h = Helper::new();
     h.write("comp1/index.ts", "export const x = 1;\n");
     h.write("comp1/comp1.docs.md", "Comp1\n=======\n\nSome docs.\n");
-    h.write("comp1/conflict.spec.ts", "export const conflicted = `a\n<<<<<<< ours\nb\n=======\nc\n>>>>>>> theirs\n`;\n");
+    h.write("comp1/conflict.spec.ts", "export const esc = (s: string) => s.replace(/`/g, '');\nexport const conflicted = `a\n<<<<<<< ours\nb\n=======\nc\n>>>>>>> theirs\n`;\n");
+    h.write("comp1/rule.tsx", "export const Rule = () => <pre>\n=======\n</pre>;\n");
     h.write("comp1/style.css", "<<<<<<< ours\n.a { color: red; }\n=======\n.a { color: blue; }\n>>>>>>> theirs\n");
     h.bit("add comp1");
     let issues = issues_of(&h, "comp1");

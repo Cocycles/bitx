@@ -137,47 +137,15 @@ pub fn scan_js(src: &str) -> Vec<String> {
     out
 }
 
-/// The first merge conflict marker (`<<<<<<< ours`, `|||||||`, `=======`, `>>>>>>> theirs`, as git and `bit merge
-/// --manual` write them: seven of the character at the start of a line, then a space or the line's end) in a JS/TS
-/// source's code, as (1-based line, marker): legacy's parser fails on it (ParseErrors). Not one in a comment, a string
-/// or a template literal (a test fixture holding a conflicted file). One pass over the lines first, so a file
-/// without any (all but a conflicted one) isn't lexed.
-pub fn conflict_marker(src: &str) -> Option<(usize, &'static str)> {
-    fn marker(line: &[u8]) -> Option<&'static str> {
-        let m = match line.first()? {
-            b'<' => "<<<<<<<",
-            b'|' => "|||||||",
-            b'=' => "=======",
-            b'>' => ">>>>>>>",
-            _ => return None,
-        };
-        (line.starts_with(m.as_bytes()) && matches!(line.get(7), None | Some(b' ' | b'\t' | b'\r' | b'\n'))).then_some(m)
-    }
-    if !src.split('\n').any(|l| marker(l.as_bytes()).is_some()) {
-        return None;
-    }
-    let b = src.as_bytes();
-    let mut i = 0;
-    let mut line = 1;
-    // (the lexer jumps over comments, strings and templates: count the lines they hold)
-    let mut counted = 0;
-    while i < b.len() {
-        line += b[counted..i].iter().filter(|c| **c == b'\n').count();
-        counted = i;
-        if i == 0 || b[i - 1] == b'\n' {
-            if let Some(m) = marker(&b[i..]) {
-                return Some((line, m));
-            }
-        }
-        i = match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'/') => memchr(b'\n', &b[i..]).map(|p| i + p).unwrap_or(b.len()),
-            b'/' if b.get(i + 1) == Some(&b'*') => find(b, i + 2, b"*/").map(|p| p + 2).unwrap_or(b.len()),
-            b'\'' | b'"' => skip_string(b, i),
-            b'`' => skip_template(b, i),
-            _ => i + 1,
-        };
-    }
-    None
+/// Whether a line of the source may be a merge conflict marker (`<<<<<<< ours`, `|||||||`, `=======`, `>>>>>>>
+/// theirs`): seven of the character first on the line, after indentation (TypeScript's scanner takes any marker
+/// after a line break; `=======` followed by anything). A cheap gate, no lexing: a line in a string or a comment
+/// passes it too - the caller confirms with a real parse. A file without any (all but a conflicted one) stops here.
+pub fn may_have_conflict_marker(src: &str) -> bool {
+    src.split('\n').any(|line| {
+        let l = line.trim_start_matches([' ', '\t', '\u{feff}']).as_bytes();
+        matches!(l.first(), Some(b'<' | b'|' | b'=' | b'>')) && l.len() >= 7 && l[..7].iter().all(|c| *c == l[0])
+    })
 }
 
 /// CSS / SCSS / Sass / Less: `@import 'x';`, `@use 'x'`, `@forward 'x'`.
