@@ -600,6 +600,20 @@ pub fn uv_workspace(root: &Path) -> Option<(Vec<String>, Vec<String>)> {
     Some((list("members"), list("exclude")))
 }
 
+/// A project uv never packages (`[tool.uv] package = false`: a uv workspace's virtual root): no wheel, nothing to
+/// install of its own - only its dependencies.
+pub fn is_virtual(dir: &Path) -> bool {
+    read_pyproject(dir).and_then(|v| v.get("tool")?.get("uv")?.get("package")?.as_bool()) == Some(false)
+}
+
+/// Whether the project resolves a dependency through its uv workspace (`[tool.uv.sources] x = { workspace = true }`):
+/// uv refuses to build it outside a uv workspace that has `x` as a member.
+pub fn uses_workspace_sources(dir: &Path) -> bool {
+    let Some(v) = read_pyproject(dir) else { return false };
+    let Some(sources) = v.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("sources")).and_then(|s| s.as_table()) else { return false };
+    sources.values().any(|s| s.get("workspace").and_then(|w| w.as_bool()) == Some(true))
+}
+
 // ---- the toolchain ---------------------------------------------------------------------------------------------
 
 fn uv() -> Option<PathBuf> {
@@ -903,7 +917,10 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
         for d in dirs {
             let path = if d == "." { ".".to_string() } else { format!("./{d}") };
             let (extras, dev_groups) = dev_dependencies(&root.join(d));
-            cmd.arg("-e").arg(if extras.is_empty() { path.clone() } else { format!("{path}[{}]", extras.join(",")) });
+            // (a virtual project: its groups, nothing of its own to install)
+            if !is_virtual(&root.join(d)) {
+                cmd.arg("-e").arg(if extras.is_empty() { path.clone() } else { format!("{path}[{}]", extras.join(",")) });
+            }
             for g in dev_groups.iter().filter(|_| groups) {
                 cmd.arg("--group").arg(format!("{path}/{PYPROJECT}:{g}"));
             }
@@ -1316,7 +1333,10 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
         let mut cmd = match &uv {
             Some(uv) => {
                 let mut c = Command::new(uv);
-                c.args(["pip", "install", "--quiet", "--python"]).arg(&python);
+                // (never the projects' `[tool.uv.sources]`: nothing resolves here - every package is the graph's, the
+                // workspace components its folders and wheels - and a `{ workspace = true }` source fails outside the
+                // uv workspace it names, as a build's layout is: a dependency installed from its wheel is no member)
+                c.args(["pip", "install", "--quiet", "--no-sources", "--python"]).arg(&python);
                 c
             }
             None => {
@@ -1353,7 +1373,8 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
     };
     let arg = |d: &str| -> std::ffi::OsString { if d == "." { ".".into() } else { format!("./{d}").into() } };
     let mut locals: Vec<std::ffi::OsString> = Vec::new();
-    for d in local {
+    // (a virtual project - a uv workspace's root - has nothing of its own to install)
+    for d in local.iter().filter(|d| !is_virtual(&root.join(d))) {
         match versions.get(d).filter(|_| git_versioned(d)) {
             Some(v) => {
                 if !pip_env(&["--no-deps", "-e"], &[arg(d)], &git_version_overrides(v))? {

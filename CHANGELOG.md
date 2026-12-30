@@ -67,6 +67,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- uv workspace members (`[tool.uv.sources] x = { workspace = true }`) now build outside their repository. `sign` of
+  members from a bare scope installs them without uv reading their sources (the recorded graph is installed as it
+  is), so each member installs, its tests import the others, and the results are recorded. Before, uv refused to
+  build them ("references a workspace in `tool.uv.sources` … but is not a workspace member") and every test failed
+  with `ModuleNotFoundError`. `import` of such members into a workspace without a uv workspace writes one at its
+  root (`pyproject.toml` with `[tool.uv.workspace] members`), as it writes a Cargo workspace or a root pom; an
+  imported repository root that is a uv workspace itself isn't made a member (uv can't nest workspaces), and its
+  dependency groups (the members' pytest) go to the new root.
+- `build` and `sign` skip the wheel of a uv workspace's virtual root (`[tool.uv] package = false`): it has nothing to
+  package. Before, setuptools built it from the workspace folder and failed on the members' and `node_modules`
+  folders ("Multiple top-level packages discovered in a flat-layout"). Its API schema is no longer read from its
+  `pyproject.toml` as if it were Python ("cannot assign to expression here").
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it

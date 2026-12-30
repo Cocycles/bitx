@@ -773,3 +773,85 @@ fn a_java_root_tagged_on_its_own_line_rejoins_its_modules() {
     assert!(!out.contains("aren't its build's"), "said once:\n{out}");
     assert!(h.read("pom.xml").contains("<version>2.19.3</version>") && h.read("parameter-names/pom.xml").contains("<version>2.19.3</version></parent>"), "{out}");
 }
+
+/// A uv workspace as uv's docs lay one out: a virtual root (`[tool.uv] package = false`, no build system) whose dev
+/// group has pytest, and three members under `packages/`, each depending on the ones before through
+/// `[tool.uv.sources] … = { workspace = true }`, each with its tests. Locked by `uv lock` (None without uv, or when it
+/// can't lock - offline), tagged and exported.
+pub(crate) fn uv_workspace() -> Option<Helper> {
+    if !has("uv") {
+        eprintln!("skipped: no uv on this machine");
+        return None;
+    }
+    let member = |name: &str, deps: &[&str]| {
+        let list: Vec<String> = deps.iter().map(|d| format!("\"{d}\"")).collect();
+        let sources: String = deps.iter().map(|d| format!("{d} = {{ workspace = true }}\n")).collect();
+        let module = name.replace('-', "_");
+        format!("[project]\nname = \"{name}\"\nversion = \"1.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [{}]\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/{module}\"]\n{}", list.join(", "), if sources.is_empty() { String::new() } else { format!("\n[tool.uv.sources]\n{sources}") })
+    };
+    let money = member("acme-money", &[]);
+    let tax = member("acme-tax", &["acme-money"]);
+    let invoice = member("acme-invoice", &["acme-money", "acme-tax"]);
+    let h = repository(&[
+        ("pyproject.toml", "[project]\nname = \"acme-workspace\"\nversion = \"0.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"acme-money\", \"acme-tax\", \"acme-invoice\"]\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n[tool.uv.sources]\nacme-money = { workspace = true }\nacme-tax = { workspace = true }\nacme-invoice = { workspace = true }\n\n[dependency-groups]\ndev = [\"pytest>=7\"]\n"),
+        ("packages/acme-money/pyproject.toml", &money),
+        ("packages/acme-money/src/acme_money/__init__.py", "def cents(amount: str) -> int:\n    units, _, frac = amount.partition('.')\n    return int(units) * 100 + int((frac + '00')[:2])\n"),
+        ("packages/acme-money/tests/test_money.py", "from acme_money import cents\n\n\ndef test_cents():\n    assert cents('1.5') == 150\n"),
+        ("packages/acme-tax/pyproject.toml", &tax),
+        ("packages/acme-tax/src/acme_tax/__init__.py", "from acme_money import cents\n\n\ndef vat(amount: str) -> int:\n    return cents(amount) // 5\n"),
+        ("packages/acme-tax/tests/test_vat.py", "from acme_tax import vat\n\n\ndef test_vat():\n    assert vat('10') == 200\n"),
+        ("packages/acme-invoice/pyproject.toml", &invoice),
+        ("packages/acme-invoice/src/acme_invoice/__init__.py", "from acme_money import cents\nfrom acme_tax import vat\n\n\ndef gross(amount: str) -> int:\n    return cents(amount) + vat(amount)\n"),
+        ("packages/acme-invoice/tests/test_invoice.py", "from acme_invoice import gross\n\n\ndef test_gross():\n    assert gross('10') == 1200\n"),
+        (".gitignore", ".venv/\n__pycache__/\ndist/\n"),
+    ]);
+    // (the root a Python project: no package.json there makes it the JS repository's tooling)
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    let locked = Command::new("uv").args(["lock", "--quiet"]).current_dir(&h.ws).output().unwrap();
+    if !locked.status.success() {
+        eprintln!("skipped: uv can't lock the workspace (offline?): {}", String::from_utf8_lossy(&locked.stderr));
+        return None;
+    }
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "lock"]);
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    Some(h)
+}
+
+/// The uv workspace's members, imported into a fresh workspace (the virtual root with them): they're members of the
+/// uv workspace the import writes around them (none there yet) - the virtual root, a workspace root itself, isn't -
+/// and resolve each other as in their repository: install, build and test pass.
+#[test]
+fn imported_uv_workspace_members_install_build_and_test() {
+    let Some(h) = uv_workspace() else { return };
+    let (b, out) = import_fresh(&h, &["acme-money", "acme-tax", "acme-invoice", "acme-workspace"]);
+    let root = b.read("pyproject.toml");
+    for m in ["acme-money", "acme-tax", "acme-invoice"] {
+        assert!(root.contains(&format!("\"{R}/{m}\"")), "{root}\n{out}");
+    }
+    assert!(!root.contains(&format!("\"{R}/acme-workspace\"")) && root.contains("pytest>=7"), "the root's dev group:\n{root}\n{out}");
+    // each member's pyproject.toml as exported
+    assert_eq!(b.read(&format!("{R}/acme-tax/pyproject.toml")), h.read("packages/acme-tax/pyproject.toml"), "{out}");
+    assert_clean(&b, &out);
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+    let r = b.run("build --unmodified");
+    assert!(r.ok && !r.out.contains("not a workspace member"), "bitx build failed:\n{}\n{out}", r.out);
+    let r = b.run("test --unmodified");
+    assert!(r.ok && r.out.contains("3 spec files") && !r.out.contains("ModuleNotFoundError"), "bitx test failed:\n{}\n{out}", r.out);
+}
+
+/// `bitx build` in the uv workspace: its virtual root (`package = false`) has nothing to package - no wheel built for
+/// it (setuptools would find the members' and bitx's folders at its root) - the members' wheels are.
+#[test]
+fn build_skips_the_wheel_of_a_uv_workspaces_virtual_root() {
+    let Some(h) = uv_workspace() else { return };
+    let r = h.run("install");
+    assert!(r.ok, "bitx install failed:\n{}", r.out);
+    let r = h.run("build --unmodified");
+    assert!(r.ok && !r.out.contains("Multiple top-level packages"), "bitx build failed:\n{}", r.out);
+    assert!(!r.out.contains("cannot assign to expression"), "the root's pyproject.toml read as Python:\n{}", r.out);
+}

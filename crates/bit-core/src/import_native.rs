@@ -191,12 +191,51 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
             }
         }
     }
+    // Python projects: members of the workspace's uv workspace - one made, as a Cargo workspace or a Maven build is,
+    // when a project resolves others through it (`[tool.uv.sources] x = { workspace = true }`: uv refuses to build it
+    // outside one). Not a project that is a uv workspace root itself (a repository's virtual root): uv has no nested
+    // workspaces - its dev groups, its members' test tooling (pytest), go to the root made for them.
+    let (python_members, roots): (Vec<String>, Vec<String>) = python_members.into_iter().partition(|d| crate::python::uv_workspace(&ws.root.join(d)).is_none());
+    let pyproject = ws.root.join(crate::python::PYPROJECT);
+    if !python_members.is_empty() && !pyproject.exists() && python_members.iter().any(|d| crate::python::uses_workspace_sources(&ws.root.join(d))) {
+        fs::write(&pyproject, uv_workspace_root(&ws.root, &roots))?;
+        notes.push("created pyproject.toml, a uv workspace of the Python projects".into());
+    }
     if !python_members.is_empty() && crate::python::uv_workspace(&ws.root).is_some() {
-        if let Some(n) = register_members(&ws.root.join(crate::python::PYPROJECT), "[tool.uv.workspace]", &python_members, "")? {
+        if let Some(n) = register_members(&pyproject, "[tool.uv.workspace]", &python_members, "")? {
             notes.push(n);
         }
     }
     Ok(notes)
+}
+
+/// The pyproject.toml of a uv workspace made for imported Python projects: its members (registered after), and the
+/// dependency groups of the imported projects at `roots` (uv workspace roots of their own repositories, which uv can't
+/// nest), merged: what a workspace root holds for its members - their test tooling - held here.
+fn uv_workspace_root(root: &Path, roots: &[String]) -> String {
+    let mut groups = toml::Table::new();
+    for d in roots {
+        let Some(v) = crate::python::read_pyproject(&root.join(d)) else { continue };
+        for (name, list) in v.get("dependency-groups").and_then(|g| g.as_table()).into_iter().flatten() {
+            let Some(list) = list.as_array() else { continue };
+            let have = groups.entry(name.clone()).or_insert_with(|| toml::Value::Array(Vec::new()));
+            if let Some(have) = have.as_array_mut() {
+                for x in list {
+                    if !have.contains(x) {
+                        have.push(x.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut out = "[tool.uv.workspace]\nmembers = []\n".to_string();
+    if !groups.is_empty() {
+        let mut t = toml::Table::new();
+        t.insert("dependency-groups".into(), toml::Value::Table(groups));
+        out.push('\n');
+        out.push_str(&toml::to_string(&t).unwrap_or_default());
+    }
+    out
 }
 
 /// The imported Maven modules whose parent pom is a component of this workspace (imported with them, or before):
@@ -743,6 +782,27 @@ pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fres
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The uv workspace made for imported Python projects: its members' list, registered into, and the dev groups of
+    /// an imported repository root (a uv workspace itself) merged in
+    #[test]
+    fn a_uv_workspace_made_for_imported_projects_takes_their_roots_dev_groups() {
+        let d = std::env::temp_dir().join(format!("bitx-uv-root-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(d.join("s/root")).unwrap();
+        fs::create_dir_all(d.join("s/money")).unwrap();
+        fs::write(d.join("s/root/pyproject.toml"), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n[dependency-groups]\ndev = [\"pytest>=8\"]\n").unwrap();
+        fs::write(d.join("s/money/pyproject.toml"), "[project]\nname = \"money\"\nversion = \"1.0.0\"\n\n[tool.uv.sources]\ntax = { workspace = true }\n").unwrap();
+        assert!(crate::python::is_virtual(&d.join("s/root")) && !crate::python::is_virtual(&d.join("s/money")));
+        assert!(crate::python::uses_workspace_sources(&d.join("s/money")) && !crate::python::uses_workspace_sources(&d.join("s/root/x")));
+        let src = uv_workspace_root(&d, &["s/root".to_string()]);
+        fs::write(d.join("pyproject.toml"), &src).unwrap();
+        register_members(&d.join("pyproject.toml"), "[tool.uv.workspace]", &["s/money".to_string()], "").unwrap();
+        let t: toml::Table = toml::from_str(&fs::read_to_string(d.join("pyproject.toml")).unwrap()).unwrap();
+        assert_eq!(t["tool"]["uv"]["workspace"]["members"].as_array().unwrap(), &vec![toml::Value::String("s/money".into())], "{src}");
+        assert_eq!(t["dependency-groups"]["dev"].as_array().unwrap(), &vec![toml::Value::String("pytest>=8".into())], "{src}");
+        assert!(t.get("project").is_none(), "{src}");
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_crates_own_manifest_is_edited_as_text_only_where_it_cant_build() {
