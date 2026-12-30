@@ -1159,6 +1159,42 @@ fn merge_abort_after_merging_into_main() {
     assert_clean(&h);
 }
 
+/// merge-abort after a merge into main that squashed the lane's head: the head's Version is back as it was (no
+/// `squashed`, its parents and `modified` log as before), so merging again squashes the lane's real history.
+#[test]
+fn merge_abort_puts_back_the_version_a_squash_rewrote() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: number = 1;\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let main_head = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
+    h.bit("lane create dev");
+    for i in 0..2 {
+        h.write("comp1/index.ts", &format!("export const answer: number = {};\n", i + 2));
+        h.bit(&format!("snap --skip-build -m lane-{i}"));
+    }
+    h.bit("export");
+    let lane_head = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
+    let id = format!("{R}/comp1@{lane_head}");
+    let before = h.json(&format!("cat-component {id}"));
+    let lane_parent = before["parents"].clone();
+    assert!(before["squashed"].is_null(), "{before}");
+    sw(&h, "switch main -x");
+    h.bit(&format!("lane merge {R}/dev -x"));
+    let squashed = h.json(&format!("cat-component {id}"));
+    assert_eq!(squashed["parents"], json!([main_head]), "the merge didn't squash: {squashed}");
+    assert!(squashed["squashed"].is_object(), "{squashed}");
+    h.bit("lane merge-abort --silent");
+    assert_eq!(h.json(&format!("cat-component {id}")), before, "merge-abort left the squash in the Version");
+    assert_eq!(h.bitmap()["comp1"]["version"], main_head.as_str());
+    // merged again: the squash records the lane's own parent, not the first squash's
+    h.bit(&format!("lane merge {R}/dev -x"));
+    let again = h.json(&format!("cat-component {id}"));
+    assert_eq!(again["squashed"]["previousParents"], lane_parent, "{again}");
+    assert_eq!(again["modified"].as_array().map(|m| m.len()), Some(1), "{again}");
+}
+
 // ------------------------------------------------------------------------------------------------------------------
 // remove-lanes.e2e.ts, rename-lane.e2e.ts, lane-management.e2e.ts
 

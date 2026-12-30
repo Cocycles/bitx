@@ -706,6 +706,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     for (path, content) in ws.bitmap_files(&bitmap)? {
         txn.file(path, content);
     }
+    save_replaced_versions(&repo, &txn)?;
     txn.commit(&repo)?;
     unmerged.write(&repo)?;
 
@@ -847,6 +848,31 @@ fn save_last_merged(ws: &Workspace, repo: &Repository, lane: Option<&Lane>) -> R
     Ok(())
 }
 
+/// Into last-merged ([`REPLACED_VERSIONS`]): the Versions and VersionHistories the merge rewrites in place, as they
+/// are now - a squash rewrites the merged head's parents, `squashed` and `modified`, and adds it to the history - so
+/// merge-abort puts them back, and the lane's snap doesn't keep a squash that never happened (a merge again, or the
+/// lane's export, would start from the squashed copy).
+fn save_replaced_versions(repo: &Repository, txn: &Transaction) -> Result<()> {
+    let dir = repo.path.join("last-merged");
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let saved = dir.join(REPLACED_VERSIONS);
+    for o in txn.replacing().filter(|o| matches!(o.kind, ObjectType::Version | ObjectType::VersionHistory)) {
+        if let Some(bytes) = repo.read_compressed(&o.hash)? {
+            std::fs::create_dir_all(&saved)?;
+            let path = saved.join(&o.hash);
+            // (the first copy: the object before this merge touched it)
+            if !path.exists() {
+                std::fs::write(path, bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// last-merged's copies of the Versions and VersionHistories the merge rewrote ([`save_replaced_versions`])
+const REPLACED_VERSIONS: &str = "versions";
 /// last-merged's copy of a manifest-mode workspace's local lane state
 const MANIFEST_STATE: &str = "workspace-state.json";
 /// last-merged's record of a manifest-mode merge's writes: each file it writes or deletes (`files/<n>`: the file as
@@ -1098,6 +1124,15 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Mer
             let _ = std::fs::remove_file(&path);
             repo.write_compressed(&hash, &std::fs::read(e.path())?)?;
         }
+    }
+    // the Versions a squash rewrote, and their histories, as they were
+    for e in std::fs::read_dir(dir.join(REPLACED_VERSIONS)).into_iter().flatten().flatten() {
+        let hash = e.file_name().to_string_lossy().to_string();
+        if !crate::hash::is_hash(&hash) {
+            continue;
+        }
+        let _ = std::fs::remove_file(repo.object_path(&hash));
+        repo.write_compressed(&hash, &std::fs::read(e.path())?)?;
     }
     restore_or_remove(&dir, "staged-config.json", &staged_config_path(&repo, lane_id.as_ref()))?;
     // components the merge added: their directories go

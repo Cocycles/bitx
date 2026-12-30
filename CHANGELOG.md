@@ -67,6 +67,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `lane merge-abort` now puts back the Versions the merge squashed. A merge into main rewrites the lane head's
+  Version in place (its parents, `squashed`, and a `modified` entry), and the abort left that rewrite behind: a
+  second merge then recorded the first squash's parents as the lane's history, and the lane's export could send the
+  squashed copy. The merge now keeps a copy of each Version and history it rewrites, and the abort restores them.
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
