@@ -77,11 +77,18 @@ fn split_bit_name(n: &str) -> (Option<String>, String) {
 /// The `source` of a Java build's workspace-root component.
 pub const JAVA_ROOT: &str = "java-root";
 
-/// Whether the component at `dir` is a Java build's workspace-root component, as `discover` makes one: the root of a
-/// workspace that is only a Java build (`java::is_aggregator_root`: an aggregator pom, Gradle settings), and no
-/// other component - an npm package, a Python project - itself.
-pub fn is_java_root(root: &Path, dir: &str) -> bool {
-    dir == crate::workspace::files::WORKSPACE_ROOT_DIR && !root.join("package.json").is_file() && crate::java::is_aggregator_root(root) && crate::core_envs::for_dir(root, root).is_none()
+/// Whether the component at `dir` (main file `main_file`) is a Java build's root component, as `discover` makes one: an
+/// aggregator pom or Gradle settings (`java::is_aggregator_root`) that is no other component itself - an npm package, a
+/// Python project, a module. At the workspace root, or imported into another workspace (a module's import brings its
+/// parent) - there only when its main file is that build file, as discover records it: a component that merely has an
+/// aggregator pom beside its sources (a template, a TypeScript component without a package.json) builds as before.
+pub fn is_java_root(root: &Path, dir: &str, main_file: &str) -> bool {
+    let d = root.join(dir);
+    let at_root = dir == crate::workspace::files::WORKSPACE_ROOT_DIR || dir.is_empty();
+    (at_root || matches!(main_file, "pom.xml" | "settings.gradle" | "settings.gradle.kts"))
+        && !d.join("package.json").is_file()
+        && crate::java::is_aggregator_root(&d)
+        && crate::core_envs::for_dir(root, &d).is_none()
 }
 
 pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered>> {
@@ -1489,14 +1496,17 @@ fn package_at(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, p
 
 fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
     let version = l["version"].as_str().filter(|v| !v.is_empty())?;
-    if l["exported"].as_bool() != Some(true) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
+    // (an exported one, or one `bitx delete` marked - tagged here, not exported yet: its deletion is snapped and
+    // exported with its versions, as in a .bitmap workspace; one git alone shows gone, never exported, is forgotten)
+    let marked = l["config"]["teambit.component/remove"]["removed"] == true;
+    if (l["exported"].as_bool() != Some(true) && !marked) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
         return None;
     }
     let id = l["id"].as_str()?;
     let (scope, name) = id.split_once('/')?;
     let mut value = Map::new();
     value.insert("name".into(), json!(name));
-    value.insert("scope".into(), json!(scope));
+    value.insert(if l["exported"].as_bool() == Some(true) { "scope" } else { "defaultScope" }.into(), json!(scope));
     value.insert("version".into(), json!(version));
     value.insert("mainFile".into(), json!(l["mainFile"].as_str().unwrap_or("index.ts")));
     value.insert("rootDir".into(), json!(path));
@@ -1571,7 +1581,7 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<
         // (the lane's head; a package the lane doesn't have is on main's version - bit.lock's: a recovery of a
         // deletion released on main, which the lane snaps - when `bitx recover` marked it so (`removed: false`),
         // not an old entry checked out with its directory)
-        let marked = l["config"]["teambit.component/remove"]["removed"] == false;
+        let marked = crate::workspace::bitmap::is_recovery_marker(&l["config"]["teambit.component/remove"]);
         let at = lane.head_of(&cid).cloned().or_else(|| {
             let v = l["version"].as_str().filter(|v| !v.is_empty() && marked)?;
             crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
@@ -1825,8 +1835,15 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
             if k == "config" {
                 let mut c = v.clone();
                 if let Some(m) = c.as_object_mut() {
+                    // the envs aspect stays when the component configures its implied env at another version
+                    // (`env update cocycles.envs/python@0.9.0`): without it a load implies the shipped version beside it
+                    let implied_env = implied.iter().find(|(k, _)| k == ENVS_ASPECT).and_then(|(_, v)| v["env"].as_str());
+                    let other_version = implied_env.is_some_and(|env| {
+                        let of_env = |k: &String| k.split('@').next() == Some(env) && k.as_str() != env;
+                        implied.iter().any(|(k, _)| of_env(k)) && m.keys().any(|k| of_env(k) && !implied.iter().any(|(ik, _)| ik == k))
+                    });
                     for (ik, iv) in &implied {
-                        if m.get(ik) == Some(iv) {
+                        if m.get(ik) == Some(iv) && !(other_version && ik == ENVS_ASPECT) {
                             m.shift_remove(ik);
                         }
                     }
@@ -1923,6 +1940,28 @@ fn read_state(scope_path: &Path) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// A Java build's root: at the workspace root, and imported into a directory of another workspace (a module's import
+    /// brings its parent) - never one of its modules.
+    #[test]
+    fn a_java_builds_root_is_one_wherever_it_sits() {
+        let ws = std::env::temp_dir().join(format!("bitx-java-root-{}", uuid::Uuid::new_v4().simple()));
+        let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>money</module></modules></project>";
+        let module = "<project><modelVersion>4.0.0</modelVersion><parent><groupId>a</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent><artifactId>money</artifactId></project>";
+        for (path, src) in [("pom.xml", parent), ("money/pom.xml", module), ("imported/shop/pom.xml", parent)] {
+            let f = ws.join(path);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, src).unwrap();
+        }
+        std::fs::create_dir_all(ws.join("money/src/main/java")).unwrap();
+        assert!(super::is_java_root(&ws, ".", "pom.xml"));
+        assert!(super::is_java_root(&ws, "imported/shop", "pom.xml"));
+        assert!(!super::is_java_root(&ws, "money", "pom.xml"));
+        // a component with an aggregator pom beside its own main file (a template) isn't one
+        std::fs::write(ws.join("imported/shop/index.ts"), "export {};\n").unwrap();
+        assert!(!super::is_java_root(&ws, "imported/shop", "index.ts"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     /// A Version that records no package name (a legacy-made one): a package of another name than the derived one isn't
     /// taken for the component by its name - the deletion and main-file checks decide. One that records a name, or a
     /// package of the derived name, is.

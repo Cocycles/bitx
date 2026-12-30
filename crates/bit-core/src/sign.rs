@@ -337,7 +337,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         bail!("installing the components' dependencies left {} package{} unresolved - the build can't run without them:\n{}", names.len(), plural(names.len()), lines.join("\n"));
     }
     let thousands = |n: usize| n.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(",");
-    phases.push(("install".into(), t_install.elapsed().as_millis(), format!("{} packages · {} from the cache", thousands(installed.packages), thousands(installed.packages_cached))));
+    phases.push(("install".into(), t_install.elapsed().as_millis(), format!("{} packages · {} from the store · {} downloaded", thousands(installed.packages), thousands(installed.packages_cached), thousands(installed.packages_downloaded))));
     // crates, Python projects, Java modules: built by their core env (compile, tests, the isolated build), not the
     // JavaScript pipeline
     let bitmap = ws.bitmap()?;
@@ -352,7 +352,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     // (a Java build's workspace-root component - its root pom or Gradle settings - has nothing of its own to build:
     // its modules' builds build with it. Not the env pipeline: its env's tasks would refuse the sign)
-    let (_java_roots, js_versions): (Vec<_>, Vec<_>) = js_versions.into_iter().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::workspace::manifest::is_java_root(&ws.root, &d)));
+    let (_java_roots, js_versions): (Vec<_>, Vec<_>) = js_versions.into_iter().partition(|(id, _, _)| bitmap.entries.iter().find(|e| e.id() == *id).is_some_and(|e| crate::workspace::manifest::is_java_root(&ws.root, e.root_dir(), e.main_file())));
     // the components' whole pipelines: those with a task bitx doesn't run natively are built through Bit's runtime -
     // their whole pipeline, as `bitx build` and `ci merge --build` run it. `--partial` builds them natively instead,
     // skipping those tasks (the build recorded as failed: a build that skipped one is never recorded as one)

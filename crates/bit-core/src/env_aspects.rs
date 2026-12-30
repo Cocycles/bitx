@@ -1169,7 +1169,8 @@ fn probe_idle_timeout(root: &Path) -> Option<std::time::Duration> {
     parse_timeout(std::env::var("BITX_ENV_PROBE_TIMEOUT").ok().as_deref(), default)
 }
 
-/// A timeout setting: minutes, or with a unit (`90s`, `10m`); `0` (or less) is none; unset or unreadable: `default`.
+/// A timeout setting: minutes, or with a unit (`90s`, `10m`); `0` (or less), or more than a `Duration` holds, is
+/// none; unset or unreadable: `default`.
 pub(crate) fn parse_timeout(v: Option<&str>, default: std::time::Duration) -> Option<std::time::Duration> {
     let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Some(default) };
     let (num, unit) = match v.strip_suffix('s') {
@@ -1178,7 +1179,7 @@ pub(crate) fn parse_timeout(v: Option<&str>, default: std::time::Duration) -> Op
     };
     match num.trim().parse::<f64>() {
         Ok(n) if n <= 0.0 => None,
-        Ok(n) if n.is_finite() => Some(std::time::Duration::from_secs_f64(n * unit)),
+        Ok(n) if n.is_finite() => std::time::Duration::try_from_secs_f64(n * unit).ok(),
         _ => Some(default),
     }
 }
@@ -2416,5 +2417,11 @@ mod probe_watchdog_tests {
         assert_eq!(parse_timeout(Some("90s"), d), Some(Duration::from_secs(90)));
         assert_eq!(parse_timeout(Some("0"), d), None);
         assert_eq!(parse_timeout(Some("soon"), d), Some(d));
+        // (a number too big for a `Duration` - minutes or seconds - means no limit, not a panic)
+        assert_eq!(parse_timeout(Some("1e18"), d), None);
+        assert_eq!(parse_timeout(Some("99999999999999999999"), d), None);
+        assert_eq!(parse_timeout(Some("1e300s"), d), None);
+        assert_eq!(parse_timeout(Some("1e308"), d), None);
+        assert_eq!(parse_timeout(Some("inf"), d), Some(d));
     }
 }

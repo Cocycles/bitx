@@ -63,7 +63,9 @@ fn release_envs_at(h: &Helper, ver: &dyn Fn(&str) -> String) -> Helper {
     git(&e, &["add", "-A"]);
     git(&e, &["commit", "-qm", "envs"]);
     let at = |lang: &str| format!("cocycles.envs/{lang}@{}", ver(lang));
-    e.bit(&format!("tag {} {} {} {} --skip-build -m envs", at("env"), at("python"), at("java"), at("rust")));
+    let out = e.bit(&format!("tag {} {} {} {} --skip-build -m envs", at("env"), at("python"), at("java"), at("rust")));
+    // (tagged at the versions given: nothing bumped, no first-tag warning)
+    assert!(!out.contains("bumped as a patch"), "{out}");
     for c in ["env", "python", "java", "rust"] {
         let v = head_version(&e, &format!("cocycles.envs/{c}"));
         // an env isn't its own env (nor the contract the rust env's, and the rust env the contract's: a cycle) - a
@@ -185,6 +187,32 @@ fn core_env_apps_through_local_scopes() {
     }
 }
 
+/// A Cargo repository whose root package is its workspace too (ripgrep's layout): `tag --build` lays the crates out
+/// as members of one workspace - the root crate's own `[workspace]` and `[profile]` not a second root - and builds,
+/// tests and keeps them.
+#[test]
+fn a_root_package_that_is_its_cargo_workspace_builds_with_its_tag() {
+    if !has("cargo") {
+        return;
+    }
+    let h = Helper::new();
+    git(&h, &["init", "-q"]);
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    h.write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"crates/core\", version = \"0.1.0\" }\n\n[workspace]\nmembers = [\"crates/core\"]\n\n[profile.release]\ndebug = 1\n");
+    h.write("src/main.rs", "fn main() { println!(\"{}\", core::answer()); }\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn answer() -> u32 { 42 }\n\n#[test]\nfn answers() { assert_eq!(answer(), 42); }\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    let out = h.bit("tag --build -m first");
+    assert!(!out.contains("multiple workspace roots") && !out.contains("✗"), "{out}");
+    assert!(out.contains("built 2 components"), "{out}");
+    assert!(out.contains("my-scope/app  1.0.0 → 1.0.1"), "{out}");
+}
+
 /// The very env version a component records has to be on the env's scope: an older tag of it doesn't do, nor a head
 /// that's a snap (its hash names no version).
 #[test]
@@ -225,6 +253,27 @@ fn a_later_env_version_on_the_scope_doesnt_do() {
     assert!(out.contains(&format!("my-scope/shop-cli (cocycles.envs/python@{})", env_version("python"))), "{out}");
 }
 
+/// The env version recorded, deleted on its scope (`delete --range`): no longer one to build with - the export waits.
+#[test]
+fn an_env_version_deleted_on_its_scope_doesnt_do() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    h.bit("create python-app shop-cli");
+    h.bit("tag --skip-build -m first");
+    release_envs(&h);
+    // (deleted from a workspace that imports it)
+    let d = h.another_workspace("deleter", "cocycles.envs");
+    d.bit("import cocycles.envs/python");
+    d.bit(&format!("delete cocycles.envs/python --silent --range {}", env_version("python")));
+    d.bit("snap --skip-build -m drop");
+    d.bit("export");
+    let out = h.fails("export");
+    assert!(out.contains(&format!("my-scope/shop-cli (cocycles.envs/python@{})", env_version("python"))), "{out}");
+}
+
 /// Manifest mode (a bit.lock workspace): a variant aimed at a new Python project gives it its env - neither the implied
 /// core env nor the bare core id written over it - and its version records that env.
 #[test]
@@ -261,6 +310,25 @@ fn env_set_to_a_bitx_env_records_its_version() {
     h.bit("env set my-scope/money cocycles.envs/python");
     h.bit("tag --skip-build -m first");
     assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+}
+
+/// A component recorded with a core env newer than this bitx's: status warns that it's built with this bitx's own (the
+/// warning didn't block its tag).
+#[test]
+fn a_newer_core_env_than_this_bitxs_is_a_status_warning() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.bit("create python-lib money");
+    // (tagged by a bitx whose Python env is 99.0.0: this bitx records only the version it ships)
+    let r = h.run_with("tag --skip-build -m first", &[("BITX_TEST_CORE_ENV_VERSION", "99.0.0")]);
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(recorded_env(&h, "my-scope/money"), "cocycles.envs/python@99.0.0");
+    let v = h.json("status");
+    assert!(v.to_string().contains("NewerCoreEnv"), "{v}");
+    let out = h.bit("status");
+    assert!(out.contains("newer env than this bitx's"), "{out}");
 }
 
 /// A crate on the Node env (tagged before core envs had versions, or a variant setting it) takes none of the Node env's

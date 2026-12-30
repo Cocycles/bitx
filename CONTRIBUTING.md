@@ -16,12 +16,19 @@ cargo build --release -p bit-cli
 ```
 
 The binary is `target/release/bit` (`bit.exe` on Windows). Its CLI name is `bitx`: the npm package installs it as
-`bitx`, and bvm can install it as `bit`. You can link or copy it under either name:
+`bitx`, and bvm can install it as `bit`. You can link or copy it under either name.
+
+To run your checkout without replacing an installed `bitx`, link it as `bitx-local` (any directory on your `PATH`
+works in place of `~/.local/bin`):
 
 ```sh
-ln -s "$PWD/target/release/bit" ~/.local/bin/bitx
-bitx --version
+ln -sf "$PWD/target/release/bit" ~/.local/bin/bitx-local
+bitx-local --version
 ```
+
+The link points at the build output, so each `cargo build --release -p bit-cli` updates `bitx-local`. For a faster
+edit-and-run loop, link `target/debug/bit` instead and build with `cargo build -p bit-cli`. You can also skip the
+link and run `cargo run -p bit-cli -- <args>`.
 
 Optional features:
 

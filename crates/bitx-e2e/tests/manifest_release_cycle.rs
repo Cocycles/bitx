@@ -185,6 +185,72 @@ fn a_package_a_sparse_checkout_leaves_out_or_never_exported_is_not_deleted() {
     assert_eq!(soft_removed(&h), Vec::<String>::new());
 }
 
+fn removed_at(h: &Helper, id: &str) -> Value {
+    let show = h.json(&format!("show {id}"));
+    show.as_array().into_iter().flatten().find(|s| s["title"] == "removed").map(|s| s["json"]["removed"].clone()).unwrap_or_else(|| panic!("no removed in show {id}: {show}"))
+}
+
+/// `delete --range` in a bit.lock workspace: the deletion of the older version is pending (not taken for `bitx
+/// recover`'s marker and cleared), the next tag records it, and only that version reads deleted.
+#[test]
+fn a_range_deletion_is_recorded_by_the_next_tag() {
+    let h = kitchen();
+    h.bit("tag -m first");
+    let first = lock_components(&h)["packages/sauce"]["version"].as_str().unwrap().to_string();
+    h.write("packages/sauce/index.js", "export const ladle = 4;\n");
+    h.bit("tag -m second");
+    h.bit("export");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "released"]);
+    h.bit(&format!("delete {R}/sauce --silent --range {first}"));
+    assert!(h.path("packages/sauce/index.js").exists(), "a range deletion keeps the files");
+    assert_eq!(modified(&h), vec![format!("{R}/sauce")]);
+    assert!(!h.json("status")["units"].to_string().contains("\"restored\":true"), "not a recovery");
+    let out = h.bit("tag -m range");
+    assert!(out.contains("sauce") && !out.contains("dough"), "{out}");
+    h.bit("export");
+    assert_eq!(removed_at(&h, &format!("{R}/sauce@{first}")), true);
+    assert_eq!(removed_at(&h, &format!("{R}/sauce")), false);
+    assert!(h.bit("tag -m again").contains("nothing to tag"));
+}
+
+/// `recover` undoes a pending `delete --range` in a bit.lock workspace: its marker goes, nothing is left to tag.
+#[test]
+fn recover_undoes_a_pending_range_deletion() {
+    let h = kitchen();
+    h.bit("tag -m first");
+    let first = lock_components(&h)["packages/sauce"]["version"].as_str().unwrap().to_string();
+    h.write("packages/sauce/index.js", "export const ladle = 4;\n");
+    h.bit("tag -m second");
+    h.bit("export");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "released"]);
+    h.bit(&format!("delete {R}/sauce --silent --range {first}"));
+    assert_eq!(modified(&h), vec![format!("{R}/sauce")]);
+    let out = h.bit(&format!("recover {R}/sauce"));
+    assert!(!out.contains("wasn't deleted"), "{out}");
+    assert!(lock_components(&h)["packages/sauce"].get("config").is_none_or(|c| c.get("teambit.component/remove").is_none()), "{}", h.read("bit.lock"));
+    assert_eq!(modified(&h), Vec::<String>::new());
+}
+
+/// `bitx delete` of a package tagged here, not exported yet: its deletion is snapped (as in a .bitmap workspace), not
+/// dropped with its directory - unlike a never-exported package git alone shows gone.
+#[test]
+fn a_delete_of_a_package_tagged_but_not_exported_is_recorded() {
+    let h = kitchen();
+    h.bit("tag -m first");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "tagged"]);
+    h.bit(&format!("delete {R}/sauce --silent"));
+    assert!(!h.path("packages/sauce").exists());
+    assert_eq!(soft_removed(&h), vec![format!("{R}/sauce")]);
+    let out = h.bit("tag -m removal");
+    assert!(out.contains("sauce") && out.contains("(deleted)"), "{out}");
+    assert!(lock_components(&h).get("packages/sauce").is_none(), "{}", h.read("bit.lock"));
+    h.bit("export");
+    assert!(!remote_list(&h).contains(&format!("{R}/sauce")), "{:?}", remote_list(&h));
+}
+
 /// The CI flow on a bare `origin`: a pull request deleting a package snaps the removal on its lane, the merge tags it
 /// on main and exports it (the package marked deleted in its scope), and commits bit.lock without it. The merge
 /// re-tags nothing else, and a second merge run has nothing to tag.

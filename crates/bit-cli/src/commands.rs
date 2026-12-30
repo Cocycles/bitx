@@ -1053,6 +1053,14 @@ enum Cmd {
         /// its tarball from the registry
         #[arg(long, value_name = "NAME")]
         package: Vec<String>,
+        /// exit 1 on: breaking, review (plus unchecked consumers), or never (the default)
+        ///
+        /// breaking: a breaking API change or a consumer that breaks. review: those, a change or consumer to
+        /// review, or a consumer TypeScript checked none of (not-checked) or couldn't read (unknown). An API that
+        /// couldn't be worked out fails either. The report is the same; a final line says what failed (on stderr
+        /// after --json or --markdown).
+        #[arg(long, default_value = "never", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
+        fail_on: crate::ci_cmds::FailOn,
     },
     /// Lint components with their env's linter (ESLint and its config)
     ///
@@ -2466,7 +2474,15 @@ enum EnvCmd {
         #[arg(long)]
         services: Option<String>,
     },
-    /// Any other env command (update, …): not in bitx yet
+    /// Move the components using an env to a newer version of it (env@version; default: its latest on the remote)
+    #[command(after_help = "Examples:\n  bit env update                            every env the components use, to its latest version\n  bit env update scope.org/env '**/ui/**'   the \"ui\" namespace's components on scope.org/env, to its latest\n  bit env update scope.org/env@2.0.0        every component on scope.org/env, to 2.0.0")]
+    Update {
+        /// the env (default: every env the components use); add @version for a specific one
+        env_id: Option<String>,
+        /// the components to update (default: all)
+        pattern: Option<String>,
+    },
+    /// Any other env command: not in bitx yet
     #[command(external_subcommand)]
     Other(Vec<OsString>),
 }
@@ -2878,6 +2894,12 @@ impl Cli {
         // command waits for it to finish (the background work itself already holds the lock)
         if !matches!(self.command, Cmd::RefreshHeads | Cmd::InternalCompleteFetch { .. }) {
             crate::remote_cmds::wait_for_background_refresh();
+        }
+        // the soft tags a merged release pull request released are settled in memory: never a reason to rewrite
+        // bit.lock (a fresh clone's first status would otherwise modify it) - a command that writes it for its own
+        // reasons writes them settled
+        if self.command.settles_lock_in_memory() {
+            bit_core::read_only::settle_in_memory();
         }
         // (`export --check` never contacts a remote nor writes: no lane import, no .bitmap sync)
         if self.command.loads_workspace() && !matches!(self.command, Cmd::Export { check: true, .. }) {
@@ -3444,6 +3466,7 @@ impl Cli {
                 EnvCmd::Replace { current, new } => crate::component_cmds::env_replace(&current, &new),
                 EnvCmd::List { json } => crate::component_cmds::envs(json),
                 EnvCmd::Get { component_name, services } => crate::script_view::env_get(&component_name, services.as_deref()),
+                EnvCmd::Update { env_id, pattern } => crate::component_cmds::env_update(env_id.as_deref(), pattern.as_deref()),
                 EnvCmd::Other(args) => bail!("bitx doesn't have \"env {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             },
             Cmd::SetPeer { id, range } => crate::component_cmds::deps_peer(&id, range.as_deref(), false),
@@ -3730,11 +3753,11 @@ impl Cli {
                 crate::remote_cmds::fetch_pending_objects();
                 crate::component_cmds::api(pattern.as_deref(), unmodified, full, diff, syntax, base.as_deref(), json)
             }
-            Cmd::Impact { pattern, offline, details, json, markdown, base, repo, package } => {
+            Cmd::Impact { pattern, offline, details, json, markdown, base, repo, package, fail_on } => {
                 if !offline {
                     crate::remote_cmds::fetch_pending_objects();
                 }
-                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, markdown, base.as_deref(), &repo, &package)
+                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, markdown, base.as_deref(), &repo, &package, fail_on)
             }
             Cmd::Lint { pattern, changed, fix, fix_type, json } => warn_dangling_global_bit_links().and_then(|_| crate::component_cmds::defender(true, pattern.as_deref(), changed, fix, fix_type.as_deref(), false, json)),
             Cmd::Format { pattern, changed, check, json } => crate::component_cmds::defender(false, pattern.as_deref(), changed, false, None, check, json),
@@ -3811,6 +3834,12 @@ impl Cmd {
                 | Cmd::InternalWarmEnvData
                 | Cmd::External(_)
         )
+    }
+
+    /// Whether bit.lock's released soft tags are settled in memory (bit_core::read_only::settle_in_memory): every
+    /// command but CI's, whose runs settle them on disk and say so (a rerun's release is matched by what it settled)
+    fn settles_lock_in_memory(&self) -> bool {
+        !matches!(self, Cmd::Ci(_))
     }
 }
 
@@ -4339,7 +4368,8 @@ pub enum CiCmd {
         #[arg(long)]
         simulate: bool,
         /// the API change that fails the pull request's check run: breaking (the default), review (a type
-        /// change TypeScript couldn't judge too), or never; the run itself doesn't fail on it
+        /// change TypeScript couldn't judge, or an --impact-repo consumer to review or not checked, too), or never;
+        /// a consumer that breaks is breaking; the run itself doesn't fail on it
         #[arg(long, default_value = "breaking", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
         fail_on: crate::ci_cmds::FailOn,
         /// a repository that uses the workspace's packages (a path or a git URL; repeatable): the pull request's
@@ -4405,7 +4435,8 @@ pub enum CiCmd {
         #[arg(long)]
         simulate: bool,
         /// the API change that fails the pull request's check run: breaking (the default), review (a type
-        /// change TypeScript couldn't judge too), or never; the run itself doesn't fail on it
+        /// change TypeScript couldn't judge, or an --impact-repo consumer to review or not checked, too), or never;
+        /// a consumer that breaks is breaking; the run itself doesn't fail on it
         #[arg(long, default_value = "breaking", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
         fail_on: crate::ci_cmds::FailOn,
         /// a repository that uses the workspace's packages (a path or a git URL; repeatable): the pull request's
