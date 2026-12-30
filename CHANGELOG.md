@@ -67,6 +67,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx start` (and `start --next`) listens on localhost by default; `--host <addr>` or `BITX_START_HOST` to listen
+  elsewhere (e.g. `0.0.0.0` in a container), which it notes when it starts. `BITX_START_BEHIND_PROXY=1` is for a UI
+  served behind a proxy, and sets both the names it answers to and where it takes changes from: it answers to any Host
+  name (the proxy's) and takes changes from its own page through the proxy. Use it only where the port is reachable
+  through an authenticating proxy alone. The previews' dev servers listen on localhost too: `bitx start` serves them.
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
