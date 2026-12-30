@@ -2868,8 +2868,8 @@ fn artifact_file(how: &str, name: &str) -> bool {
 }
 
 /// A crate's `cargo test` (`base`: `test --locked -p <krate>`) run test binary by test binary, so each binary's
-/// results are known to be its own: cargo lists them first (`--no-run --message-format=json`: each test target with
-/// its source file - the ones a plain `cargo test` runs), then each runs on its own (`--lib`, `--bin x`, `--test x`,
+/// results are known to be its own: cargo lists them first (`--no-run --message-format=json-render-diagnostics`: each test target
+/// with its source file, a compile error shown as cargo shows it - the ones a plain `cargo test` runs), then each runs on its own (`--lib`, `--bin x`, `--test x`,
 /// ...), then the doc tests (`--doc`) when its library has them. Their stdout is kept (libtest's report; what a test
 /// writes to stderr isn't its results), each run after the announcement cargo makes for it - never cargo's stderr
 /// and the binaries' stdout read from two pipes, whose lines can come in either order. Whether every step succeeded,
@@ -2877,7 +2877,7 @@ fn artifact_file(how: &str, name: &str) -> bool {
 fn cargo_tests(base: &[String], krate: &str, cargo: &dyn Fn() -> std::process::Command) -> (bool, Vec<(crate::tests_result::Stream, String)>) {
     use crate::tests_result::Stream;
     let mut list = cargo();
-    list.args(base).args(["--no-run", "--message-format=json"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+    list.args(base).args(["--no-run", "--message-format=json-render-diagnostics"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
     let Ok(listed) = list.output() else { return (false, Vec::new()) };
     if !listed.status.success() {
         return (false, Vec::new());
@@ -2917,6 +2917,13 @@ fn cargo_tests(base: &[String], krate: &str, cargo: &dyn Fn() -> std::process::C
     }
     if doc {
         runs.push((vec!["--doc".to_string()], format!("   Doc-tests {krate}")));
+    }
+    // (none listed - a package id this bitx can't read: the plain `cargo test`, as before, its binaries placed by
+    // cargo's announcements; never a step that passes having run nothing)
+    if runs.is_empty() {
+        let mut cmd = cargo();
+        cmd.args(base);
+        return run_teed(cmd, TEED_DRAIN).unwrap_or_default();
     }
     let mut ok = true;
     let mut output: Vec<(Stream, String)> = Vec::new();
