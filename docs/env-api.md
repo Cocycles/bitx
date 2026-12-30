@@ -150,7 +150,7 @@ Built into bitx, nothing to install: `typescript`, `react`, `python`, `java` (Ma
 (builds env components), and the npm default for existing envs. In the bitx repo each is its own crate — a component,
 tagged like any other; its version (`cocycles.envs/python@1.2.0`) is what component versions record, and bitx
 keeps old behaviors available (or warns), so a bitx upgrade never silently changes how a version builds. They're also
-published to the `teambit.bitx` scope, for docs and as the bases custom envs extend; the code runs from the binary.
+published to the `cocycles.envs` scope, for docs and as the bases custom envs extend; the code runs from the binary.
 
 **Releasing a core env** (in place: `crates/envs/{python,java,rust}` on the `bitx-env` contract crate,
 `cocycles.envs/env`). The bitx repo tags the env crate at its crate version (`bitx tag cocycles.envs/python --ver
@@ -413,9 +413,8 @@ The tools themselves (Python, a JDK, Go, cargo) must be on Ripple's machines: th
 ## Compatibility
 
 - Existing envs: unchanged, in bitx and legacy Bit; they get the defaults for the new services.
-- Versions record the env id. Today Python and Java components record `teambit.harmony/node` and its dev
-  dependencies, which is wrong; with built-in envs they record their own. **To verify** with one export to a test
-  scope: bit.cloud and legacy Bit (for users still on it) accept a component whose env isn't a JavaScript aspect.
+- Versions record the env id: Python, Java and Rust components record their built-in env
+  (`cocycles.envs/python@1.0.0`), as Bit records an env's descriptor.
 - No compatibility build for legacy Bit: Ripple runs bitx.
 
 ## Rollout
@@ -435,8 +434,6 @@ The tools themselves (Python, a JDK, Go, cargo) must be on Ripple's machines: th
 
 - Fixed groups: tagging modules that release at one version together (Maven, Jenkins, Kafka, OkHttp), detected from
   a shared parent version or `${revision}`, or configured.
-- Env ids for the built-in envs: most likely the `cocycles` org (`cocycles.envs/python`, …), not final yet. Ids are
-  permanent once versions record them, so they're recorded only once the name is final and the org exists on bit.cloud.
 - The Wasm runtime: an interpreter (wasmi, small) or a compiler (wasmtime, larger, faster). Env code runs rarely, so
   probably the interpreter: to measure.
 - TypeScript to Wasm (`jco`/ComponentizeJS) artifact size and startup.

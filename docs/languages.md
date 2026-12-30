@@ -4,8 +4,8 @@ A bitx workspace can hold Python projects, Java (and Kotlin) modules and Rust cr
 component built by its language's own tools — pip or uv, Maven or Gradle, cargo — with nothing extra to install.
 
 > **Alpha.** Components in these languages need bitx: the classic `bit` CLI doesn't support them (JavaScript
-> components work with both). They export to bit.cloud once their env is on its scope (`cocycles.envs`); until then
-> they're built and versioned locally, and `bitx sign` builds them.
+> components work with both). They export to bit.cloud once their env is on its scope (`cocycles.envs`), and Bit
+> Cloud's CI builds and tests each version; until then they're built and versioned locally.
 
 ## Enable the languages
 
@@ -26,8 +26,8 @@ A component is a package folder, found from the workspace's own manifests:
 
 | Language | Components | Found from |
 |---|---|---|
-| Python | a folder whose `pyproject.toml` declares a project (`[project]` or `[tool.poetry]`) | a uv workspace's `[tool.uv.workspace] members` (and `exclude`); a single-project repo's root |
-| Java, Kotlin | a folder with its own `pom.xml` or `build.gradle(.kts)`, or a project the Gradle settings include (even one the root build file configures, with no build file of its own) | Maven `<modules>` (through nested parents); Gradle `include`s in `settings.gradle(.kts)`, with their renames and `projectDir`s - not those inside an `if`/`else`; a single-module repo's root. A Maven parent (`<packaging>pom</packaging>`) is the workspace, not a component |
+| Python | a folder whose `pyproject.toml` declares a project (`[project]` or `[tool.poetry]`) | a uv workspace's `[tool.uv.workspace] members` (and `exclude`); a single-project repo's root; with neither, every project in the repo (each with its own `uv.lock`) |
+| Java, Kotlin | a folder with its own `pom.xml` or `build.gradle(.kts)`, or a project the Gradle settings include (even one the root build file configures, with no build file of its own) | Maven `<modules>` (through nested parents); Gradle `include`s in `settings.gradle(.kts)`, with their renames and `projectDir`s - not those inside an `if`/`else`; a single-module repo's root. The root pom or Gradle root is the build's root component, versioned with its modules (nothing of its own to build); an intermediate Maven parent (`<packaging>pom</packaging>`) belongs to it |
 | Rust | a folder whose `Cargo.toml` has `[package]` | the root `Cargo.toml`'s `[workspace] members` (and `exclude`); a single-crate repo's root |
 
 A folder with a `package.json` is an npm package, whatever else it has. Globs in `workspace.jsonc`
@@ -110,14 +110,10 @@ folder; a project with no code of its own (a uv workspace's root) is its `pyproj
 
 ## Not yet
 
-- Recording a component's own env and its workspace dependencies on its versions (they record the default `node`
-  env today; the dependency graph is recorded).
 - Versions a build plugin sets (Gradle convention plugins), a VCS-derived version (hatch-vcs, setuptools-scm) or one
   that isn't semver (`2.593-SNAPSHOT`): the first tag starts from 0.0.1 and says so.
 - A repo whose build checks license headers on every file (Apache RAT) flags bitx's `workspace.jsonc` and `bit.lock`:
   exclude them in its configuration.
-- Building a Java module or a crate that takes settings from the repo (a parent POM, workspace inheritance) in
-  `bitx sign`, where there's no repo: see the [env design](env-api.md#packages-the-workspace-and-isolated-builds).
 - Imports of installed third-party packages a Python project doesn't declare aren't reported.
 - Publishing Python and Java packages (PyPI, Maven Central).
 - Go.
