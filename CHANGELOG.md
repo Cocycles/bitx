@@ -8,6 +8,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
+- In a Bit Cloud cloud workspace (`_WORKSPACE_ID` set), bitx tells Bit Cloud when the workspace changed, as legacy
+  Bit's `@teambit/workspaces.workspace-events` plugin did: Bit Cloud's lane badge, component list and status no longer
+  stay stale after `lane create`, `snap`, `export`, `switch` and the like. A command that changed `.bitmap`,
+  `workspace.jsonc`, `bit.lock` or its last export sends one `POST <BIT_CLOUD_API>/cloud-workspaces/api/on-change`
+  when it ends; read-only commands send nothing. `bitx watch`, `start` and `run -w` send one after component changes
+  stop for 5 s. The bit.cloud token goes only to bit.cloud's API (`https://*.bit.cloud`) or a loopback one. The
+  command's output and exit code never change: a failure is logged only, and the command's end waits for it 2 s at
+  most. Outside a cloud workspace nothing is sent.
 - `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
   (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
   pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or
