@@ -185,14 +185,21 @@ fn send(id: &str, why: &str) {
         progress::log_file(&format!("cloud workspace: bit.cloud is off (BITX_BIT_CLOUD=off): {shown} isn't told of the change"));
         return;
     }
-    let token = if trusted {
-        crate::remote::GlobalConfig::load().token()
-    } else {
+    // (no redirects: the token never follows one to another host)
+    let agent = crate::platform::http_agent("cloud-workspace", |c| c.timeout_global(Some(TIMEOUT)).http_status_as_error(false).max_redirects(0));
+    // a loopback target goes direct, never through a proxy (the proxy would see the token over plain http)
+    let loopback = crate::ripple::is_loopback(&url);
+    let plain_http = url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("http:"));
+    let token = if !trusted {
         progress::log_file(&format!("cloud workspace: {API_ENV} {shown} isn't bit.cloud's: the change notice goes without the token"));
         None
+    } else if plain_http && !loopback && agent.proxied(&url) {
+        progress::log_file(&format!("cloud workspace: {shown} is plain http through a proxy: the change notice goes without the token"));
+        None
+    } else {
+        crate::remote::GlobalConfig::load().token()
     };
-    let agent = crate::platform::http_agent("cloud-workspace", |c| c.timeout_global(Some(TIMEOUT)).http_status_as_error(false));
-    let mut req = agent.post(&url).header("content-type", "application/json");
+    let mut req = if loopback { agent.direct().post(&url) } else { agent.post(&url) }.header("content-type", "application/json");
     if let Some(t) = token.filter(|t| !t.is_empty()) {
         req = req.header("authorization", format!("Bearer {t}"));
     }

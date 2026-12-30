@@ -254,6 +254,52 @@ fn a_hung_bit_cloud_holds_the_command_two_seconds_at_most() {
     assert_eq!(cloud.on_change().len(), 1, "{:?}", cloud.requests());
 }
 
+/// A loopback `BIT_CLOUD_API` (plain http) with a proxy in the environment and no `NO_PROXY`: the notice goes to it
+/// directly, never through the proxy - which would see the token in the clear.
+#[test]
+fn a_loopback_api_is_never_reached_through_a_proxy() {
+    let h = Helper::new();
+    login(&h);
+    let cloud = Cloud::start(Mode::Ok);
+    let proxy = Cloud::start(Mode::Ok);
+    let mut c = h.command_with("lane create x", &[("_WORKSPACE_ID", WORKSPACE_ID), ("BIT_CLOUD_API", &cloud.url)]);
+    for k in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY"] {
+        c.env(k, &proxy.url);
+    }
+    let out = c.env("NO_PROXY", "").env("no_proxy", "").stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(proxy.requests().is_empty(), "the proxy saw: {:?}", proxy.requests());
+    let got = cloud.on_change();
+    assert_eq!(got.len(), 1, "{:?}", cloud.requests());
+    assert_notice(&got[0], true);
+}
+
+/// A trusted API answering with a redirect to another host: not followed, so the token never goes there.
+#[test]
+fn a_redirect_is_not_followed() {
+    let h = Helper::new();
+    login(&h);
+    let other = Cloud::start(Mode::Ok);
+    // ("localhost": another host than the API's 127.0.0.1)
+    let target = format!("{}{ON_CHANGE}", other.url.replace("127.0.0.1", "localhost"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let mut out = conn.try_clone().unwrap();
+            let mut reader = BufReader::new(conn);
+            if let Some((_, headers)) = read_head(&mut reader) {
+                let mut body = vec![0; headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
+                let _ = reader.read_exact(&mut body);
+                let _ = out.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: {target}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes());
+            }
+        }
+    });
+    let (out, _) = run_in_cloud(&h, "lane create x", &api);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(other.requests().is_empty(), "the redirect was followed: {:?}", other.requests());
+}
+
 /// A `BIT_CLOUD_API` that isn't bit.cloud's (nor this machine) gets the notice without the token. (It's reached
 /// through the stand-in as the proxy: bitx's network settings apply to the notice too.)
 #[test]
