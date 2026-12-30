@@ -83,6 +83,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in
   an enclosing Cargo workspace, is left as before: no lock is written or rewritten. `tag --soft` doesn't touch the
   lock.
+- Updating a lane with main (`lane merge main`, and `_merge-lane main <lane>` from a bare scope, Bit Cloud's "update
+  lane") now matches Bit 2.3:
+  - The lane's hidden updateDependents take main's changes too: merge-snapped (parents: the hidden head and main's)
+    and kept hidden, or moved to main's head when the lane didn't change them. They used to stay on main's old head,
+    so merging the lane into main afterwards failed ("the following components diverged").
+  - From a bare scope, a merge snap keeps the `overrides` of a dependency policy main set (`deps set`). Without them,
+    every workspace importing the updated lane saw the component modified.
+  - Main deleting a component the lane changed: in a workspace, the snap recording the deletion is a merge snap (both
+    heads its parents, "merge <scope>/main" its message, the lane entry `isDeleted`); from a bare scope, the update
+    is no longer refused as "the data of these aspects changed on both sides … teambit.component/remove: missing in
+    current" (an aspect only main added is a one-sided change).
+  - Main deleting a component that isn't on the lane (main's, in the workspace) is skipped as soft-removed. It used to
+    be removed from the workspace and left as a pending deletion `status` kept reporting and `snap` never recorded.
 - A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
   `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
   request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,

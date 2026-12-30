@@ -261,7 +261,6 @@ fn scenario13() -> (Helper, Helper, String, String) {
 /// merge; should descend from main`s advanced head (proper 3-way merge); cascaded comp2 must absorb main-side content
 /// (file ref equals main`s); comp2 must stay in lane.updateDependents, NOT be promoted to lane.components
 #[test]
-#[ignore = "bitx missing: workspace `lane merge main` doesn't merge main's advance into the lane's hidden updateDependents (after the merge and export comp2's entry keeps the seeded hash; legacy: a new merge snap with parents [lane cascade, main head] and main's file content)"]
 fn scenario13_lane_merge_main_refreshes_update_dependents() {
     let (h, _w, comp2_initial, comp2_main) = scenario13();
     let lane = remote_lane(&h);

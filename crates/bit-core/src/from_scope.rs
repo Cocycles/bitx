@@ -443,6 +443,7 @@ pub(crate) fn write_versions(repo: &Repository, planned: &[Planned], edges: Vec<
                     Some(c) => c["head"] = json!(p.hash),
                     None => comps.push(json!({ "id": { "scope": p.id.scope, "name": p.id.name }, "head": p.hash })),
                 }
+                crate::lane::set_lane_entry_deleted(comps, &p.id, crate::lane::version_removes(&p.value));
             }
             txn.replace_object(RawObject::json(ObjectType::Lane, l.hash.clone(), &lv)?);
         }

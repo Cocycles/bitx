@@ -1284,9 +1284,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     crate::env_aspects::keep_env_package_json(&mut v);
                     let cfg = p.entry.config().and_then(|c| c.get("teambit.component/remove").cloned()).unwrap_or_else(|| json!({ "removed": true }));
                     let exts = v["extensions"].as_array_mut().ok_or_else(|| anyhow!("Version {parent} has no extensions"))?;
-                    match exts.iter_mut().find(|e| ext_id(e).as_deref() == Some("teambit.component/remove")) {
-                        Some(e) => e["config"] = cfg,
-                        None => exts.push(json!({ "name": "teambit.component/remove", "config": cfg, "data": {} })),
+                    // the merge snap of another side's deletion: the merged config's entry, first (legacy's
+                    // addAspectsFromConfigObject puts the merged config's aspects first)
+                    let merged = unmerged.entry(&p.s.id).and_then(|e| e["mergedConfig"].get("teambit.component/remove").cloned());
+                    match (merged, exts.iter_mut().find(|e| ext_id(e).as_deref() == Some("teambit.component/remove"))) {
+                        (Some(cfg), _) => {
+                            exts.retain(|e| ext_id(e).as_deref() != Some("teambit.component/remove"));
+                            exts.insert(0, json!({ "name": "teambit.component/remove", "config": cfg, "data": {} }));
+                        }
+                        (None, Some(e)) => e["config"] = cfg,
+                        (None, None) => exts.push(json!({ "name": "teambit.component/remove", "config": cfg, "data": {} })),
                     }
                     let files = base.value["files"].as_array().map_or(0, |f| f.len());
                     return Ok(BuiltVersion { v, base, sources: Vec::new(), files });
@@ -2324,6 +2331,14 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             match comps.iter_mut().find(|c| c["id"]["scope"] == sn.id.scope.as_str() && c["id"]["name"] == sn.id.name.as_str()) {
                 Some(c) => c["head"] = sn.hash.clone().into(),
                 None => comps.push(json!({ "id": { "scope": sn.id.scope, "name": sn.id.name }, "head": sn.hash })),
+            }
+            // a merge snap recording the deletion (another lane's or main's, merged in): the entry is `isDeleted`, as
+            // legacy marks every removed head (Lane.addComponent). (Not every deletion: bitx's lane fetch leaves
+            // `isDeleted` entries out, which a lane merge would then miss.) A head that doesn't record it isn't.
+            if sn.removed && merge_snapped.contains(&sn.id) {
+                crate::lane::set_lane_entry_deleted(&mut comps, &sn.id, true);
+            } else if !sn.removed {
+                crate::lane::set_lane_entry_deleted(&mut comps, &sn.id, false);
             }
         }
         lane_v["components"] = Value::Array(comps.clone());
