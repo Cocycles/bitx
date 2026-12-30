@@ -12,8 +12,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   whatever `bit` its image runs): a lane merged into main is no longer refused for components main moved past with
   dependency-version bumps only, as another lane's merge leaves its dependents. Main's net change since the snap a
   component shares with the lane is checked: when it's only versions - of component dependencies (peers included),
-  packages, the dependency-resolver policy and `deps set` overrides, each a plain version or range to another (an
-  alias, URL, `file:`, `git+`, `workspace:` or dist-tag is a real change) - the component gets a merge snap on main:
+  packages, the dependency-resolver policy and `deps set` overrides, each a semver version or range to another
+  (anything that doesn't parse as one - an alias, URL, `file:`, `git+`, `workspace:`, a dist-tag - is a real
+  change) - the component gets a merge snap on main:
   the lane's files, config and aspects, the versions main bumped that the lane didn't, parents main's head and the
   lane's (squashed onto their common snap unless `--no-squash`). Components the merge moves that depend on it, also
   through a peer, are snapped along. A file, an aspect or env version, other config or data changed on main still

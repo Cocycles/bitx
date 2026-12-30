@@ -625,6 +625,15 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
         }
     }
 
+    // the lane readme: legacy removes it from a workspace, which a bare scope doesn't have - refused before anything
+    // is written (legacy fails there after its merge)
+    if let Some(other) = &other_lane {
+        let lv = repo.load_required(&other.hash)?.json_value()?;
+        if !opts.keep_readme && lv["readmeComponent"].is_object() {
+            bail!("This command can only be run inside a bit workspace. Please check that you are inside a bit workspace and then re-run (to initialize a new workspace please use {BIT} init)");
+        }
+    }
+
     // 6. squash into main (legacy squashSnaps / squashOneComp)
     let mut txn = Transaction::new();
     let who = crate::lane::Identity::load(scope_dir);
@@ -803,16 +812,16 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
         }
     }
 
-    // 9. the lane readme: legacy removes it from a workspace, which a bare scope doesn't have
-    if let Some(other) = &other_lane {
-        let lv = repo.load_required(&other.hash)?.json_value()?;
-        if !opts.keep_readme && lv["readmeComponent"].is_object() {
-            bail!("This command can only be run inside a bit workspace. Please check that you are inside a bit workspace and then re-run (to initialize a new workspace please use {BIT} init)");
-        }
-    }
-    // 10. snaps the merged heads reference that a squash (or the lane) kept on the lane scope only
+    // 9. (the lane readme is refused before anything is written)
+    // 10. snaps the merged heads reference that a squash (or the lane) kept on the lane scope only; with deps-only
+    // merge snaps, a failure here puts the merge back too
     if let Some(other) = &from_id {
-        import_missing_referenced_deps(&repo, remote, other, &result.merged_now)?;
+        if let Err(e) = import_missing_referenced_deps(&repo, remote, other, &result.merged_now) {
+            if !deps_only.is_empty() {
+                deps_only_undo.apply(&repo);
+            }
+            return Err(e);
+        }
     }
 
     // 11. --push (not with conflicts left)
@@ -1715,9 +1724,71 @@ fn plain_version(v: &Value) -> bool {
         },
         _ => return false,
     };
-    let s = s.trim();
-    let Some(first) = s.chars().next() else { return false };
-    (first.is_ascii_digit() || "v^~<>=*xX".contains(first)) && s.chars().all(|c| c.is_ascii_alphanumeric() || " .^~<>=*|+-".contains(c))
+    semver_range(s)
+}
+
+/// node-semver's range grammar, strictly: `||` alternatives, each a hyphen range (`1.2.3 - 2.0.0`) or whitespace
+/// separated comparators (`>=1.2.3 <2`, `^1.0.0`, `~1.2`, `1.x`, `*`, `=v1.2.3`; an operator may stand apart from its
+/// version, `>= 1.2.3`). Versions may be partial or x-ranges; a full one may have a prerelease and build.
+fn semver_range(s: &str) -> bool {
+    const OPS: [&str; 8] = ["<=", ">=", "~>", "<", ">", "=", "~", "^"];
+    s.split("||").all(|alt| {
+        let toks: Vec<&str> = alt.split_whitespace().collect();
+        if toks.is_empty() {
+            return false;
+        }
+        if toks.len() == 3 && toks[1] == "-" {
+            return semver_partial(toks[0]) && semver_partial(toks[2]);
+        }
+        let mut i = 0;
+        while i < toks.len() {
+            let t = toks[i];
+            let rest = OPS.iter().find_map(|op| t.strip_prefix(op)).unwrap_or(t);
+            if rest.is_empty() {
+                // an operator alone: its version is the next token
+                match toks.get(i + 1) {
+                    Some(next) if semver_partial(next) => i += 2,
+                    _ => return false,
+                }
+                continue;
+            }
+            if !semver_partial(rest) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    })
+}
+
+/// `v`? major(.minor(.patch(-prerelease)?(+build)?)?)?, each number `0` or without a leading zero, or `x` / `X` /
+/// `*`; a prerelease or build only after a full numeric version.
+fn semver_partial(t: &str) -> bool {
+    let t = t.strip_prefix('v').unwrap_or(t);
+    let (core, build) = match t.split_once('+') {
+        Some((c, b)) => (c, Some(b)),
+        None => (t, None),
+    };
+    let (core, pre) = match core.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (core, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    let number = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && (p == "0" || !p.starts_with('0'));
+    let x = |p: &str| matches!(p, "x" | "X" | "*");
+    if parts.len() > 3 || !parts.iter().all(|p| number(p) || x(p)) {
+        return false;
+    }
+    let idents = |s: &str| !s.is_empty() && s.split('.').all(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    if pre.is_some() || build.is_some() {
+        if parts.len() != 3 || !parts.iter().all(|p| number(p)) {
+            return false;
+        }
+        if pre.is_some_and(|p| !idents(p)) || build.is_some_and(|b| !idents(b)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A dependency version value without its version when it's a plain one ([`plain_version`]): `"1.0.0"`, or a
@@ -2450,6 +2521,46 @@ mod tests {
         let (base, main, lane) = (Version { hash: "b".into(), value: b }, Version { hash: "m".into(), value: m }, Version { hash: "l".into(), value: l });
         let v = deps_only_merged_value(&base, &main, &lane, &HashSet::new()).unwrap();
         assert_eq!(ext_of(&v, DEP_RESOLVER).unwrap()["config"], json!({}), "{}", ext_of(&v, DEP_RESOLVER).unwrap()["config"]);
+    }
+
+    #[test]
+    fn v267r_plain_version_probe() {
+        let accepted = [
+            "v1.2.3", "=1.2.3", "=v1.2.3", " 1.2.3 ", "1.2.3\t", "\t^1.0.0", "1.0.0-beta.1", "1.0.0-rc-1+build.5", "1.2.3+build", "1.2.3 - 2.0.0", "*", "x", "1.x", "1.2.X", "1", "1.2",
+            "^1.0.0", "~1.2", "~>1.2.3", ">=1.2.3 <2.0.0", ">= 1.2.3", "<=2", "^1.0.0 || ^2.0.0", "1.2.3\n",
+        ];
+        for p in accepted {
+            assert!(plain_version(&json!(p)), "{p:?} should be a version or range");
+        }
+        let rejected = [
+            "vnext", "x-evil", "Xyz", "v", "=", "1abc", "^1.0.0 || evil", "1.2.3 || npm:x", "next", "latest", "", " ", "01.2.3", "1.2.3.4", "1.x-beta", "1.2-beta", "1.2.3-", "1.2.3+", "1.2.3-beta..1", "||", "1.2.3 ||",
+            "npm:lodash@1", "file:../x", "git+https://e.com/x.git", "workspace:*", "https://e.com/x.tgz", "1.2.3 - ", ">=",
+        ];
+        for p in rejected {
+            assert!(!plain_version(&json!(p)), "{p:?} isn't a version or range");
+        }
+        let base = version_with("0.0.1", "1.0.0", "f1");
+        for p in ["vnext", "x-evil", "^1.0.0 || evil"] {
+            assert!(!behind_reasons(&base, &version_with("0.0.1", p, "f1")).is_empty(), "1.0.0 -> {p:?} is a real change");
+        }
+        let mut b = base.clone();
+        b["overrides"] = json!({ "dependencies": { "lodash": "1.0.0" } });
+        let mut m = b.clone();
+        m["overrides"] = json!({ "dependencies": { "lodash": "-" } });
+        // an override removing the dependency (`-`) isn't a version
+        assert_eq!(behind_reasons(&b, &m), ["overrides"]);
+        let mut l = b.clone();
+        l["overrides"] = json!({ "dependencies": { "lodash": "1.2.0" } });
+        let mut m = b.clone();
+        m["overrides"] = json!({ "dependencies": { "lodash": "1.1.0" } });
+        let r = deps_only_merged_value(&Version { hash: "b".into(), value: b.clone() }, &Version { hash: "m".into(), value: m.clone() }, &Version { hash: "l".into(), value: l }, &HashSet::new());
+        eprintln!("OVERRIDES conflict: {r:?}");
+        assert!(r.is_err());
+        let mut l2 = b.clone();
+        l2.as_object_mut().unwrap().shift_remove("overrides");
+        let r = deps_only_merged_value(&Version { hash: "b".into(), value: b.clone() }, &Version { hash: "m".into(), value: m }, &Version { hash: "l".into(), value: l2 }, &HashSet::new()).unwrap();
+        // the lane dropped its overrides: they stay dropped (the lane's config)
+        assert!(r.get("overrides").is_none(), "{}", r["overrides"]);
     }
 
     #[test]
