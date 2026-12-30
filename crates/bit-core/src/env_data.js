@@ -63,6 +63,8 @@ async function main() {
 
     // (deps_cache_guard.js is appended: Bit's dependencies cache as this runtime would write it)
     guardDependenciesCache(bitDir);
+    // (a local Version's missing files: fetched as Bit loads it, not a failed load)
+    fetchMissingSources(bitDir);
     // (an old aspect env's `babelCompiler.createTask()`: it loads, so its data is its own, not NonLoadedEnv)
     shimBabelCreateTask();
     refuseScopeCapsulesOffline(bitDir);

@@ -1028,3 +1028,254 @@ fn a_constant_behind_a_default_changed_keeping_or_widening_its_type_is_a_patch()
     let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", "export const D: number | string = 1;\n"), ("index.ts", index)], &[("ctx.ts", "export const D: number = 1;\n")]) else { return };
     assert_eq!(v, "3.0.0", "narrowed: {out}");
 }
+
+/// An index signature's value type changed (`[k: string]: number` → `boolean`, widened, narrowed - an interface's, a
+/// type literal's): compared through the type's index infos as a member is - read, and set in a shape consumers make
+/// too - a major, not "a member TypeScript doesn't see". A class's: read - a major where the values no longer fit.
+/// Without TypeScript: to review, never a patch.
+#[test]
+fn an_index_signatures_value_type_changed_is_compared() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("an interface's, to an unrelated type", "export interface D { [k: string]: number }\n", "export interface D { [k: string]: boolean }\n", "3.0.0"),
+        ("an interface's, widened", "export interface D { [k: string]: number }\n", "export interface D { [k: string]: number | string }\n", "3.0.0"),
+        ("an interface's, narrowed", "export interface D { [k: string]: number | string }\n", "export interface D { [k: string]: number }\n", "3.0.0"),
+        ("a type literal's", "export type D = { [k: string]: number };\n", "export type D = { [k: string]: boolean };\n", "3.0.0"),
+        ("a class's, to an unrelated type", "export class C { [k: string]: number; }\n", "export class C { [k: string]: boolean; }\n", "3.0.0"),
+        ("a class's, widened", "export class C { [k: string]: number; }\n", "export class C { [k: string]: number | string; }\n", "3.0.0"),
+        ("an interface's key type", "export interface D { [k: string]: number }\n", "export interface D { [k: number]: number }\n", "3.0.0"),
+    ];
+    for (what, before, after, want) in cases {
+        let (v, out) = bump(before, after);
+        assert_ne!(v, "2.0.1", "{what}, without TypeScript: {out}");
+        let Some((v, out)) = bump_with_typescript(before, after) else { continue };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
+
+/// `readonly` added to a property (a class's, an interface's or a type literal's, an index signature): code setting it
+/// on an object it gets from the package stops compiling - a major; on a type consumers only make and hand in (an
+/// options object), nothing they write sets it afterwards - a patch, as `readonly` removed is. With TypeScript (its
+/// assignability ignores `readonly`) and without.
+#[test]
+fn readonly_added_where_consumers_write_is_a_major() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("a class's property", "export class C { a: number = 1; }\n", "export class C { readonly a: number = 1; }\n", "3.0.0"),
+        ("a returned interface's property", "export interface D { a: number }\nexport function get(): D { return { a: 1 }; }\n", "export interface D { readonly a: number }\nexport function get(): D { return { a: 1 }; }\n", "3.0.0"),
+        ("a returned type literal's property", "export type D = { a: number };\nexport function get(): D { return { a: 1 }; }\n", "export type D = { readonly a: number };\nexport function get(): D { return { a: 1 }; }\n", "3.0.0"),
+        ("a returned interface's index signature", "export interface D { [k: string]: number }\nexport function get(): D { return {}; }\n", "export interface D { readonly [k: string]: number }\nexport function get(): D { return {}; }\n", "3.0.0"),
+        ("an options object inside a returned result", "export interface Opts { a: number }\nexport interface Result { opts: Opts }\nexport function run(o: Opts): Result { return { opts: o }; }\n", "export interface Opts { readonly a: number }\nexport interface Result { opts: Opts }\nexport function run(o: Opts): Result { return { opts: o }; }\n", "3.0.0"),
+        ("an options object only handed in", "export interface Opts { a: number }\nexport function run(o: Opts): void {}\n", "export interface Opts { readonly a: number }\nexport function run(o: Opts): void {}\n", "2.0.1"),
+        ("a class's property no longer readonly", "export class C { readonly a: number = 1; }\n", "export class C { a: number = 1; }\n", "2.0.1"),
+        ("a type literal inside a returned interface", "export interface I { inner: { v: string } }\nexport function get(): I { return { inner: { v: '' } }; }\n", "export interface I { inner: { readonly v: string } }\nexport function get(): I { return { inner: { v: '' } }; }\n", "3.0.0"),
+        ("a type literal inside an options object only handed in", "export interface I { inner: { v: string } }\nexport function run(o: I): void {}\n", "export interface I { inner: { readonly v: string } }\nexport function run(o: I): void {}\n", "2.0.1"),
+    ];
+    for (what, before, after, want) in cases {
+        let (v, out) = bump(before, after);
+        assert_eq!(v, *want, "{what}, without TypeScript: {out}");
+        let Some((v, out)) = bump_with_typescript(before, after) else { continue };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
+
+/// A constant behind a default whose type widened, the export's result left to inference (`f(x = D) { return x; }`):
+/// its result widened with it - a major with TypeScript, to review without (not "only a default changed"). An
+/// `as const` literal default changed (`'a'` → `'b'`): the parameter's type is the literal - a major.
+#[test]
+fn a_default_reaching_an_inferred_result_or_a_const_literal_is_compared() {
+    let ctx0 = "export const D: number = 1;\n";
+    let ctx1 = "export const D: number | string = 1;\n";
+    let index = "import { D } from './ctx';\nexport function f(x = D) { return x; }\n";
+    let (v, out) = bump_files(&[("ctx.ts", ctx0), ("index.ts", index)], &[("ctx.ts", ctx1)]);
+    assert_ne!(v, "2.0.1", "an inferred result, without TypeScript: {out}");
+    if let Some((v, out)) = bump_files_with_typescript(&[("ctx.ts", ctx0), ("index.ts", index)], &[("ctx.ts", ctx1)]) {
+        assert_eq!(v, "3.0.0", "an inferred result: {out}");
+    }
+    let lit = |v: &str| format!("export function f(x = '{v}' as const): void {{}}\n");
+    let (v, out) = bump(&lit("a"), &lit("b"));
+    assert_ne!(v, "2.0.1", "an `as const` default, without TypeScript: {out}");
+    if let Some((v, out)) = bump_with_typescript(&lit("a"), &lit("b")) {
+        assert_eq!(v, "3.0.0", "an `as const` default: {out}");
+    }
+    // an `as const` literal behind a constant: the parameter's type is the literal, read through the constant
+    let behind: &[(&str, &str, &str)] = &[
+        ("a string", "const D = 'a' as const;\nexport function f(x = D): void {}\n", "const D = 'b' as const;\nexport function f(x = D): void {}\n"),
+        ("a number", "const D = 1 as const;\nexport function f(x = D): void {}\n", "const D = 2 as const;\nexport function f(x = D): void {}\n"),
+        ("an object's member", "const D = { a: 'x' } as const;\nexport function f(x = D.a): void {}\n", "const D = { a: 'y' } as const;\nexport function f(x = D.a): void {}\n"),
+    ];
+    for (what, before, after) in behind {
+        let (v, out) = bump(before, after);
+        assert_ne!(v, "2.0.1", "{what} behind a constant, without TypeScript: {out}");
+        if let Some((v, out)) = bump_with_typescript(before, after) {
+            assert_eq!(v, "3.0.0", "{what} behind a constant: {out}");
+        }
+    }
+}
+
+/// An index signature added: to a type consumers make or hand in (an options object, a type they implement), a
+/// value of another type or a class implementing it no longer fits - a major; to a type they only get, more to read -
+/// a minor. With TypeScript and without.
+#[test]
+fn an_index_signature_added_is_a_major_where_consumers_make_the_type() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("an options object handed in", "export interface Opts { a: number }\nexport function run(o: Opts): void {}\n", "export interface Opts { a: number; [k: string]: number }\nexport function run(o: Opts): void {}\n", "3.0.0"),
+        ("a type alias handed in", "export type Opts = { a: number };\nexport function run(o: Opts): void {}\n", "export type Opts = { a: number; [k: string]: number };\nexport function run(o: Opts): void {}\n", "3.0.0"),
+        ("a result only received", "export interface Result { a: number }\nexport function get(): Result { return { a: 1 }; }\n", "export interface Result { a: number; [k: string]: number }\nexport function get(): Result { return { a: 1 }; }\n", "2.1.0"),
+    ];
+    for (what, before, after, want) in cases {
+        let (v, out) = bump(before, after);
+        assert_eq!(v, *want, "{what}, without TypeScript: {out}");
+        let Some((v, out)) = bump_with_typescript(before, after) else { continue };
+        assert_eq!(v, *want, "{what}: {out}");
+    }
+}
+
+/// An auto-tagged dependent whose static `provider([logger]: [LoggerMain])` (a Harmony aspect's) takes a dependency's class
+/// with private members, its result inferred: the dependency's class lost a method and changed another's return.
+/// Callers pass the instance they get from the dependency, at the version they have too - no object literal is one -
+/// so the dependent isn't broken: the dependency's own change is the major, not "`0.getHistory` removed: code
+/// that sets it no longer compiles" on the dependent.
+#[test]
+fn a_dependency_class_in_a_providers_tuple_parameter_is_not_a_break_of_the_dependent() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let h = Helper::new();
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+    h.write("ui/logger/index.ts", "export class LoggerMain {\n  private secret = 1;\n  getHistory(): string { return ''; }\n  registerOption(option: string[]): LoggerMain { return this; }\n}\n");
+    h.write("ui/store/index.ts", "import type { LoggerMain } from '@my-scope/logger';\nexport class StoreMain {\n  constructor(private logger: LoggerMain) {}\n  static async provider([logger]: [LoggerMain]) {\n    return new StoreMain(logger);\n  }\n}\n");
+    h.bit("add ui/logger");
+    h.bit("add ui/store");
+    h.bit("link");
+    h.bit("tag --ver 2.0.0 -m first --skip-build");
+    h.write("ui/logger/index.ts", "export class LoggerMain {\n  private secret = 1;\n  registerOption(option: string[]): this { return this; }\n}\n");
+    let out = h.bit("tag -m changed --skip-build");
+    let b = h.bitmap();
+    assert_eq!(b["logger"]["version"].as_str(), Some("3.0.0"), "{out}");
+    assert_ne!(b["store"]["version"].as_str(), Some("3.0.0"), "{out}");
+    assert!(!out.contains("code that sets it"), "{out}");
+}
+
+/// A provider taking a long tuple of a dependency's classes - some with private members, some without - when only
+/// methods were added to them: the tuple is compared by its elements, never by the array members it has (`sort`,
+/// `map`, each naming the whole tuple again). With a large type among them too, the walk cut short by its budget
+/// compares no array member either.
+#[test]
+fn a_long_tuple_of_dependency_classes_is_compared_by_its_elements() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let classes = |added: bool| -> String {
+        (0..12)
+            .map(|i| {
+                let private = if i % 2 == 0 { "  private secret = 1;\n" } else { "" };
+                let extra = if added && i % 3 == 0 { "  added(): number { return 1; }\n" } else { "" };
+                format!("export class Dep{i}Main {{\n{private}  getHistory(): string {{ return ''; }}\n{extra}}}\n")
+            })
+            .collect()
+    };
+    let names: Vec<String> = (0..12).map(|i| format!("Dep{i}Main")).collect();
+    let big: String = (0..4200).map(|i| format!("  m{i}: 'v{i}';\n")).collect();
+    for large in [false, true] {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("ui/deps/index.ts", &classes(false));
+        let (tuple, extra) = if large { (format!("{}, Big", names.join(", ")), format!("export interface Big {{\n{big}}}\n")) } else { (names.join(", "), String::new()) };
+        h.write(
+            "ui/store/index.ts",
+            &format!(
+                "import type {{ {} }} from '@my-scope/deps';\n{extra}export class StoreMain {{\n  constructor(private first: Dep0Main) {{}}\n  static async provider([first]: [{tuple}]) {{\n    return new StoreMain(first);\n  }}\n}}\n",
+                names.join(", ")
+            ),
+        );
+        h.bit("add ui/deps");
+        h.bit("add ui/store");
+        h.bit("link");
+        h.bit("tag --ver 2.0.0 -m first --skip-build");
+        h.write("ui/deps/index.ts", &classes(true));
+        let out = h.bit("tag -m changed --skip-build");
+        let b = h.bitmap();
+        assert_eq!(b["deps"]["version"].as_str(), Some("2.1.0"), "large: {large}\n{out}");
+        assert_ne!(b["store"]["version"].as_str(), Some("3.0.0"), "large: {large}\n{out}");
+        assert!(!out.contains("`sort`") && !out.contains("no longer accepted"), "large: {large}\n{out}");
+    }
+}
+
+/// An installed package's generic in a parameter, by its variance: `Handler<T> { (x: T): void }` and
+/// `PropBox<T> { set: (x: T) => void }` take their `T` in - narrowed, every handler callers passed still fits (a minor),
+/// widened it doesn't (a major); `Promise<T>` gives it out - narrowed, a major; `Set<T>` widened is left to review.
+/// A returned tuple's rest element removed: code reading `t[1]` no longer compiles - a major.
+#[test]
+fn an_installed_generics_type_arguments_are_compared_by_its_variance() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let lib = "export interface Handler<T> { (x: T): void }\nexport interface PropBox<T> { set: (x: T) => void }\n";
+    let on = |p: &str| format!("import type {{ Handler, PropBox }} from 'ext-lib';\nexport type Keep = Handler<string> | PropBox<string>;\nexport function on(h: {p}): void {{}}\n");
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("a handler's parameter narrowed", "Handler<string | number>", "Handler<string>", "2.1.0"),
+        ("a handler's parameter widened", "Handler<string>", "Handler<string | number>", "3.0.0"),
+        ("a setter's parameter narrowed", "PropBox<string | number>", "PropBox<string>", "2.1.0"),
+        ("a setter's parameter widened", "PropBox<string>", "PropBox<string | number>", "3.0.0"),
+        ("a promise narrowed", "Promise<string | number>", "Promise<string>", "3.0.0"),
+        ("a set widened", "Set<string>", "Set<string | number>", "2.1.0"),
+    ];
+    for (what, before, after, want) in cases {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("node_modules/ext-lib/package.json", r#"{ "name": "ext-lib", "version": "1.0.0", "types": "index.d.ts" }"#);
+        h.write("node_modules/ext-lib/index.d.ts", lib);
+        h.write("ui/schema/index.ts", &on(before));
+        h.bit("add ui/schema");
+        h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+        h.write("ui/schema/index.ts", &on(after));
+        let out = h.bit("tag -m changed --skip-build");
+        let b = h.bitmap();
+        assert_eq!(b["schema"]["version"].as_str(), Some(*want), "{what}: {out}");
+    }
+    let tuple = |t: &str| format!("export function t(): {t} {{ return null as any; }}\n");
+    let Some((v, out)) = bump_with_typescript(&tuple("[string, ...number[]]"), &tuple("[string]")) else { return };
+    assert_eq!(v, "3.0.0", "a returned tuple's rest removed: {out}");
+}
+
+/// A dependent handing out or taking a library generic of a dependency's type - `Map<string, Evt>`, `Set<Evt>`,
+/// `ReadonlyMap`, `Iterable`, `Record`, `Promise` - when that type lost a field (code reading `.id` off what it gets
+/// breaks) or gained a required one (what callers pass no longer fits): a major, compared through the generic's type
+/// arguments - not left to review for an `any` in the generic's own members (`forEach(…, thisArg?: any)`).
+#[test]
+fn a_dependency_type_inside_a_library_generic_is_compared() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let generics = ["Map<string, Evt>", "Set<Evt>", "ReadonlyMap<string, Evt>", "Iterable<Evt>", "Record<string, Evt>", "Promise<Evt>"];
+    let mut cases: Vec<(String, &str, String)> = Vec::new();
+    for g in generics {
+        cases.push((format!("export function get(): {g} {{ return null as any; }}\n"), "export interface Evt { name: string }\n", format!("returned {g}, a field removed")));
+        cases.push((format!("export function put(m: {g}): void {{}}\n"), "export interface Evt { id: string; name: string; at: number }\n", format!("taken {g}, a field required")));
+    }
+    for (store, after, what) in &cases {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("ui/logger/index.ts", "export interface Evt { id: string; name: string }\n");
+        h.write("ui/store/index.ts", &format!("import type {{ Evt }} from '@my-scope/logger';\n{store}"));
+        h.bit("add ui/logger");
+        h.bit("add ui/store");
+        h.bit("link");
+        h.bit("tag --ver 2.0.0 -m first --skip-build");
+        h.write("ui/logger/index.ts", after);
+        let out = h.bit("tag -m changed --skip-build");
+        let b = h.bitmap();
+        if what.contains("removed") {
+            assert_eq!(b["logger"]["version"].as_str(), Some("3.0.0"), "{what}: {out}");
+        }
+        assert_eq!(b["store"]["version"].as_str(), Some("3.0.0"), "{what}: {out}");
+        assert!(!out.contains("with `any` in it"), "{what}: {out}");
+    }
+}

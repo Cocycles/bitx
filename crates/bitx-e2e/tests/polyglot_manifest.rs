@@ -255,8 +255,9 @@ fn a_tag_writes_pom_versions_and_the_pins_on_them_follow() {
     assert!(money.contains("<version>0.3.2</version> <!-- the release -->"), "{money}");
     let billing = h.read("services/billing/pom.xml");
     assert!(billing.contains("<artifactId>money</artifactId><version>0.3.2</version>"), "{billing}");
-    // billing's version is the parent's: left to it
-    assert!(!billing.contains("<version>1.0.1</version>") && h.read("pom.xml").contains("<version>1.0.0</version>"), "{billing}");
+    // billing's version is the parent's, the root component's - versioned from its pom: moved together (a lockstep
+    // build), the parent's version and billing's <parent> version written
+    assert!(billing.contains("<version>1.0.1</version><relativePath>") && h.read("pom.xml").contains("<version>1.0.1</version>"), "{billing}");
     git(&h, &["commit", "-qam", "tagged"]);
     // a public method removed: breaking, read from the sources (below 1.0, a minor)
     h.write("libs/money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n    public static String format(int amount) { return \"$\" + amount; }\n}\n");
@@ -582,7 +583,8 @@ fn a_module_taking_its_parents_version_shows_its_tag() {
     assert_ne!(tagged, "1.0.0", "billing was tagged");
     let v = h.status();
     assert_eq!(unit(&v["units"], "my-scope/billing")["version"].as_str(), Some(tagged.as_str()), "{v}");
-    assert!(h.read("pom.xml").contains("<version>1.0.0</version>"), "the parent keeps its version");
+    // (the parent - the root component, versioned from its pom - moved with it: a lockstep build)
+    assert!(h.read("pom.xml").contains(&format!("<version>{tagged}</version>")), "the parent moves with it");
 }
 
 #[test]
@@ -812,6 +814,27 @@ fn a_java_builds_root_component_builds_nothing() {
     let out = h.run("build my-scope/shop");
     assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
     assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
+    // a tag with its build: the module built by Maven, the root by nothing - never Bit's runtime - and kept
+    if std::process::Command::new("mvn").arg("-v").output().is_ok_and(|o| o.status.success()) {
+        let out = h.run("tag --build -m first");
+        assert!(out.ok, "{}", out.out);
+        assert!(!out.out.contains("Bit's runtime") && !out.out.contains("loading Bit"), "{}", out.out);
+        let lock = h.read("bit.lock");
+        let lock: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+        assert!(lock["components"]["."]["version"].as_str().is_some_and(|v| !v.is_empty()), "the root's version kept: {lock}");
+    }
+}
+
+/// A component that only has an aggregator pom beside its own sources (a template, a TypeScript component with no
+/// package.json) isn't a Java build's root: it builds through its env, as before.
+#[test]
+fn a_component_with_an_aggregator_pom_beside_its_sources_still_builds() {
+    let h = Helper::new();
+    h.write("comps/tmpl/index.ts", "export const a = 1;\n");
+    h.write("comps/tmpl/pom.xml", "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>tmpl</artifactId><version>1.0.0</version><packaging>pom</packaging></project>\n");
+    h.bit("add comps/tmpl");
+    let out = h.run("build my-scope/tmpl");
+    assert!(!out.out.contains("nothing to build in tmpl") && !out.out.contains("the Java build's root"), "{}", out.out);
 }
 
 /// A Gradle build's root that is only its settings (no root build file): the workspace-root component, which builds

@@ -5,8 +5,9 @@
 //!
 //! Errors are `{"error": {code, message, hint?}}` with the code's HTTP status (docs/harmony-2.md, D3).
 //!
-//! The server listens on this machine, so any web page the user opens can send it requests. Every request must
-//! name a loopback host (or one in `BITX_API_HOSTS`, comma-separated: DNS rebinding), carry no other site's
+//! Only connections from this machine are served: their peer address is a loopback one, whatever the request's
+//! headers say (`bitx start --host` lets other machines connect; there's no auth here). And since any web page the
+//! user opens can send localhost requests, every request must also name a loopback host (or one in `BITX_API_HOSTS`, comma-separated: DNS rebinding), carry no other site's
 //! `Origin`, and a POST must be `application/json` (a cross-site page can't send that without a CORS preflight,
 //! which this server never approves).
 
@@ -50,9 +51,12 @@ fn respond(app: &App, req: &Request, rest: &str) -> Result<Value, Error> {
     }
 }
 
-/// The host-and-origin checks in the module docs.
+/// The peer, host and origin checks in the module docs.
 fn allowed(req: &Request) -> Result<(), Error> {
     let denied = |why: String| Err(Error::new(harmony::Code::PermissionDenied, why));
+    if !req.from_this_machine() {
+        return denied("only connections from this machine can call the API".to_string());
+    }
     let host = req.header("host").unwrap_or("");
     let name = host_name(host);
     let extra = std::env::var("BITX_API_HOSTS").unwrap_or_default();

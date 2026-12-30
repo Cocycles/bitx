@@ -181,14 +181,22 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                         json!(s.issues.relative_imports.iter().map(|(f, list)| (f.clone(), json!(list.iter().map(|(spec, c)| json!({ "importSource": spec, "componentId": c, "relativePath": spec })).collect::<Vec<_>>()))).collect::<serde_json::Map<String, serde_json::Value>>())
                     } else if t == "MissingPackagesDependenciesOnFs" {
                         json!(missing_packages_by_file(&s.issues))
+                    } else if t == "ParseErrors" {
+                        // legacy's shape: { file: message }
+                        json!(s.issues.parse_errors)
                     } else {
                         json!(d)
                     };
                     issue_json(t, data, true)
                 })
                     .chain(s.warnings.iter().map(|t| {
-                        // (legacy: ImportFromDirectory's data is file -> imports; the link/dist warnings' is `true`)
-                        let data = if *t == "ImportFromDirectory" { json!(s.issues.import_from_directory) } else { json!(true) };
+                        // (legacy: ImportFromDirectory's data is file -> imports, PinnedDependencies' package@version;
+                        // the link/dist warnings' is `true`)
+                        let data = match *t {
+                            "ImportFromDirectory" => json!(s.issues.import_from_directory),
+                            "PinnedDependencies" => json!(s.pinned_deps),
+                            _ => json!(true),
+                        };
                         issue_json(t, data, false)
                     }))
                     .collect::<Vec<_>>(),
@@ -412,7 +420,14 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
         if warnings {
             for w in &s.warnings {
                 let (desc, solution) = issue_text(w);
-                r.push_str(&yellow(&format!("\n       {desc}  ({solution})")));
+                if *w == "PinnedDependencies" && !s.pinned_deps.is_empty() {
+                    r.push_str(&yellow(&format!("\n       {desc}  ({solution}): ")));
+                    for d in &s.pinned_deps {
+                        r.push_str(&format!("\n          {d}"));
+                    }
+                } else {
+                    r.push_str(&yellow(&format!("\n       {desc}  ({solution})")));
+                }
             }
         }
         for (t, details) in s.issue_list() {
@@ -1072,7 +1087,9 @@ pub fn move_component(from: &str, to: &str) -> Result<()> {
 }
 
 /// `bitx start [pattern]`: the workspace UI.
-pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool, next: bool) -> Result<()> {
+pub fn start_native(host: Option<std::net::IpAddr>, port: Option<u16>, no_browser: bool, skip_compilation: bool, next: bool) -> Result<()> {
+    // (before compiling: a bad BITX_START_HOST fails right away)
+    let host = bit_core::ui::server::listen_host(host, std::env::var(bit_core::ui::server::HOST_ENV).ok().as_deref())?;
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = crate::pretty::Style::detect();
     // the preview servers the last start warmed load their envs while this compiles and loads the workspace
@@ -1105,7 +1122,7 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool,
     if let Ok(app) = bitx_capabilities::app(ws.root.clone()) {
         bit_core::ui::set_api_handler(move |req| bitx_capabilities::http::handle(&app, req));
     }
-    bit_core::ui::start(ws, port, next, ready, |url| {
+    bit_core::ui::start(ws, host, port, next, ready, |url| {
         if !no_browser {
             crate::account_cmds::open_browser(url);
         }

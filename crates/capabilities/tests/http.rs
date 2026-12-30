@@ -17,7 +17,7 @@ fn req(method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Reques
         all.retain(|(h, _)| !h.eq_ignore_ascii_case(k));
         all.push((k.to_string(), v.to_string()));
     }
-    Request { method: method.into(), path: path.into(), query: String::new(), headers: all, body: body.as_bytes().to_vec() }
+    Request { method: method.into(), path: path.into(), query: String::new(), headers: all, body: body.as_bytes().to_vec(), peer: Some("127.0.0.1:50000".parse().unwrap()) }
 }
 
 fn post(path: &str, body: &str) -> Request {
@@ -91,4 +91,20 @@ fn browsers_on_other_sites_are_refused() {
     assert_eq!(r.status, 200);
     let r = h(req("POST", "/api/v1/lanes/list", &[("Content-Type", "application/json; charset=utf-8"), ("Host", "127.0.0.1:3000")], "{}"));
     assert_eq!(r.status, 200);
+}
+
+/// `bitx start --host`: another machine's connection is refused, whatever its headers claim.
+#[test]
+fn other_machines_are_refused() {
+    let (_dir, app) = workspace();
+    for peer in [Some("192.168.1.20:50000"), Some("[::ffff:10.0.0.7]:50000"), None] {
+        let mut r = post("/api/v1/lanes/create", r#"{"name":"x"}"#);
+        r.peer = peer.map(|p| p.parse().unwrap());
+        assert_eq!(bitx_capabilities::http::handle(&app, &r).unwrap().status, 403, "{peer:?}");
+        let mut r = req("GET", "/api/v1", &[], "");
+        r.peer = peer.map(|p| p.parse().unwrap());
+        assert_eq!(bitx_capabilities::http::handle(&app, &r).unwrap().status, 403, "{peer:?}");
+    }
+    let list = bitx_capabilities::http::handle(&app, &post("/api/v1/lanes/list", "{}")).unwrap();
+    assert_eq!(body(&list)["lanes"].as_array().unwrap().len(), 1);
 }

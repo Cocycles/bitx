@@ -505,6 +505,7 @@ async function serve() {
   // the port was free when bitx picked it, but another process (another bitx start) can take it before the dev
   // server listens: then the next one in bitx's range, on a fresh dev server - or, outside the range (bitx found it
   // full), whatever port the OS gives
+  // (on 127.0.0.1: bitx starts this process with listen_loopback.cjs preloaded)
   const next = (p) => (p === 0 || p < 3300 || p > 3399 ? 0 : p >= 3399 ? 3300 : p + 1);
   for (let p = port, tries = 0; ; p = next(p), tries++) {
     try {

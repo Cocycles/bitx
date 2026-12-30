@@ -568,3 +568,52 @@ fn scenario20_merging_the_lane_into_main_merges_the_hidden_entry() {
     assert_eq!(v["head"].as_str(), after.split('@').nth(1));
 }
 
+
+// ---------------------------------------------------------------- the hidden entries' files
+
+/// The files (Source hashes) of the Version `hash`, from the workspace's local scope.
+fn version_files(w: &Helper, hash: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(&w.bit(&format!("cat-object {hash}"))).unwrap();
+    v["files"].as_array().into_iter().flatten().filter_map(|f| f["file"].as_str().map(String::from)).collect()
+}
+
+fn object(dir: &std::path::Path, hash: &str) -> std::path::PathBuf {
+    dir.join("objects").join(&hash[..2]).join(&hash[2..])
+}
+
+/// A lane's hidden updateDependents come with their files: they're never checked out, and Bit's runtime loads them
+/// from the scope with their files (fetching nothing for a Version that's here). A Version of theirs already here
+/// without its files gets them at the next fetch of the lane.
+#[test]
+fn a_lanes_update_dependents_come_with_their_files() {
+    let (h, _p, _, comp2) = base_state();
+    let w = lane_workspace(&h, "ws2", &[]);
+    let files = version_files(&w, &comp2);
+    assert!(!files.is_empty());
+    let local = w.ws.join(".bit");
+    for f in &files {
+        assert!(object(&local, f).is_file(), "comp2@{comp2}'s file {f} didn't come with the lane");
+        fs::remove_file(object(&local, f)).unwrap();
+    }
+    b(&w, "lane fetch --all");
+    for f in &files {
+        assert!(object(&local, f).is_file(), "comp2@{comp2}'s file {f} didn't come with the lane's fetch");
+    }
+}
+
+/// Their files are best effort: a scope that lost them doesn't fail the lane's fetch. It's logged (bitx.log), never on
+/// stderr: what parses a command's output (Bit Cloud's) takes any stderr for a failure.
+#[test]
+fn a_lanes_update_dependents_files_the_scope_lost_dont_fail_its_fetch() {
+    let (h, _p, _, comp2) = base_state();
+    let w = lane_workspace(&h, "ws2", &[]);
+    let files = version_files(&w, &comp2);
+    let local = w.ws.join(".bit");
+    for f in &files {
+        fs::remove_file(object(&local, f)).unwrap();
+        let _ = fs::remove_file(object(&h.root.join(R), f));
+    }
+    let r = w.run("lane fetch --all");
+    assert!(r.ok, "{}", r.out);
+    assert!(!r.out.contains("updateDependents"), "said on the command's output: {}", r.out);
+}

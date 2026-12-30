@@ -426,6 +426,18 @@ enum Cmd {
         /// the UI server's port
         #[arg(short, long)]
         port: Option<u16>,
+        /// the address to listen on (default: BITX_START_HOST, else 127.0.0.1 - localhost); 0.0.0.0 or another address
+        /// lets other machines browse the UI, by that address or localhost (`::` is IPv6 only on Windows - IPv4 and
+        /// IPv6 elsewhere: 0.0.0.0 for IPv4 clients there). Changes (running checks, adding a README)
+        /// are taken from the UI's page on this machine. A connection from 127.0.0.1 counts as the local user: on a
+        /// machine shared by several users, the others reach the UI that way too.
+        ///
+        /// BITX_START_BEHIND_PROXY=1, for a UI served behind a proxy, sets both checks: the UI answers to any Host name
+        /// (the proxy's), and takes changes from its own page through the proxy, from any machine. Use it only where the
+        /// port is reachable through an authenticating proxy alone. A local tunnel (ssh -R, ngrok, an editor's port
+        /// forwarding) makes the UI reachable as if it were local
+        #[arg(long, value_name = "ADDR")]
+        host: Option<std::net::IpAddr>,
         /// don't open a browser when ready
         #[arg(short, long)]
         no_browser: bool,
@@ -3755,9 +3767,9 @@ impl Cli {
             Cmd::RefreshHeads => crate::remote_cmds::refresh_heads(),
             Cmd::Add { paths, id, main, namespace, scope, env, json, root } => crate::workspace_cmds::add(paths, id, main, namespace, scope, env, json, root),
             Cmd::Move { from, to } => crate::workspace_cmds::move_component(&from, &to),
-            Cmd::Start { port, no_browser, skip_compilation, next, .. } => {
+            Cmd::Start { port, host, no_browser, skip_compilation, next, .. } => {
                 crate::remote_cmds::fetch_pending_objects();
-                crate::workspace_cmds::start_native(port, no_browser, skip_compilation, next)
+                crate::workspace_cmds::start_native(host, port, no_browser, skip_compilation, next)
             }
             Cmd::Whoami => crate::account_cmds::whoami(),
             Cmd::Login { port, no_browser, skip_config_update, machine_name, refresh_token } => {

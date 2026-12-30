@@ -367,3 +367,58 @@ fn the_ui_serves_the_preview_settings_of_an_env_extending_a_workspace_env() {
     h.bit("snap -m first --ignore-issues *");
     assert_eq!(ui_preview(&h, "my-scope/widget"), legacy, "snapped");
 }
+
+/// #246: an env extending a workspace env whose compiler() takes `this.tsconfigPath`, with no compiler() of its own
+/// and a `config/tsconfig.json` its build task uses, compiles its components with the parent's tsconfig, as legacy
+/// does: the parent's `require.resolve('./config/tsconfig.json')` is the parent's file. Overriding `tsconfigPath`
+/// switches to the child's.
+#[test]
+fn an_inherited_compiler_uses_the_parent_env_s_tsconfig() {
+    let h = Helper::new();
+    h.write(
+        "base-env/base-env.bit-env.ts",
+        "import { TypescriptCompiler } from '@teambit/typescript.typescript-compiler';
+export class BaseEnv {
+  name = 'base-env';
+  protected tsconfigPath = require.resolve('./config/tsconfig.json');
+  compiler() {
+    return TypescriptCompiler.from({
+      tsconfig: this.tsconfigPath,
+    });
+  }
+}
+export default new BaseEnv();
+",
+    );
+    h.write("base-env/index.ts", "export { BaseEnv } from './base-env.bit-env';\n");
+    h.write("base-env/config/tsconfig.json", r#"{ "compilerOptions": { "target": "es2020", "module": "commonjs" } }"#);
+    let child = |override_tsconfig: bool| {
+        format!(
+            "import {{ BaseEnv }} from '@my-scope/base-env';
+export class ChildEnv extends BaseEnv {{
+  name = 'child-env';
+{}
+}}
+export default new ChildEnv();
+",
+            if override_tsconfig { "  protected tsconfigPath = require.resolve('./config/tsconfig.json');" } else { "" }
+        )
+    };
+    h.write("child-env/child-env.bit-env.ts", &child(false));
+    h.write("child-env/index.ts", "export { ChildEnv } from './child-env.bit-env';\n");
+    h.write("child-env/config/tsconfig.json", r#"{ "compilerOptions": { "target": "es6", "module": "commonjs" } }"#);
+    h.write("widget/index.ts", "export const load = async (x?: { a?: number }) => {\n  await null;\n  return x?.a;\n};\n");
+    h.bit("add base-env child-env widget");
+    h.bit("env set base-env teambit.envs/env");
+    h.bit("env set child-env teambit.envs/env");
+    h.bit("env set widget my-scope/child-env");
+    h.bit("install");
+    h.bit("compile");
+    let dist = h.read("node_modules/@my-scope/widget/dist/index.js");
+    // es2020 keeps both; es6 lowers them
+    assert!(dist.contains("async (") && dist.contains("?.a"), "{dist}");
+    h.write("child-env/child-env.bit-env.ts", &child(true));
+    h.bit("compile");
+    let dist = h.read("node_modules/@my-scope/widget/dist/index.js");
+    assert!(!dist.contains("async (") && !dist.contains("?.a"), "{dist}");
+}
