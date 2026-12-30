@@ -922,58 +922,6 @@ pub fn libtest_lines(output: &[(Stream, String)]) -> Vec<TestsFile> {
     parse_libtest(&stripped.iter().map(|(s, l)| (*s, l.as_str())).collect::<Vec<_>>())
 }
 
-/// A libtest run being read: the binary it's for (`awaiting`: not announced yet - the next announcement is its), the
-/// tests it reported (raw name, status) and its failures' text (raw name, text).
-struct LibtestRun {
-    file: String,
-    doc: bool,
-    awaiting: bool,
-    failed: Vec<String>,
-    tests: Vec<(String, &'static str)>,
-    failures: Vec<(String, String)>,
-}
-
-impl LibtestRun {
-    /// Its tests, under its file (a doc test under the file its name gives): (file, (raw name, ancestor, short name,
-    /// status)), and its failures (file, raw name, text).
-    fn finish(self, items: &mut Vec<(String, (String, Vec<String>, String, &'static str))>, failures: &mut Vec<(String, String, String)>) {
-        for (name, status) in self.tests {
-            let (test_file, full) = if self.doc {
-                // `src/lib.rs - add (line 1)`
-                match name.split_once(" - ") {
-                    Some((f, item)) => (f.trim().replace('\\', "/"), item.trim().to_string()),
-                    None => (self.file.clone(), name.clone()),
-                }
-            } else {
-                (self.file.clone(), name.strip_suffix(" - should panic").unwrap_or(&name).to_string())
-            };
-            let (ancestor, short) = if self.doc {
-                (Vec::new(), full.clone())
-            } else {
-                let mut parts: Vec<String> = full.split("::").map(String::from).collect();
-                let short = parts.pop().unwrap_or_default();
-                (parts, short)
-            };
-            items.push((test_file, (name, ancestor, short, status)));
-        }
-        failures.extend(self.failures.into_iter().map(|(n, t)| (self.file.clone(), n, t)));
-    }
-}
-
-/// Cargo announced binary `t`: the run in progress's if it awaits its announcement, else the next run's.
-fn announce(t: (String, bool), announced: &mut (String, bool), taken: &mut bool, run: Option<&mut LibtestRun>) {
-    match run {
-        Some(r) if r.awaiting => {
-            r.file = t.0.clone();
-            r.doc = t.1;
-            r.awaiting = false;
-            *taken = true;
-        }
-        _ => *taken = false,
-    }
-    *announced = t;
-}
-
 fn parse_libtest(tagged: &[(Stream, &str)]) -> Vec<TestsFile> {
     let lines: Vec<&str> = tagged.iter().map(|(_, l)| *l).collect();
     // cargo's lines and libtest's, by the stream they came on (either, in one stream)
@@ -983,46 +931,36 @@ fn parse_libtest(tagged: &[(Stream, &str)]) -> Vec<TestsFile> {
     let mut items: Vec<(String, (String, Vec<String>, String, &'static str))> = Vec::new();
     // (file, raw name, text)
     let mut failures: Vec<(String, String, String)> = Vec::new();
-    // the most recent target cargo announced (and whether a run took it already), and the libtest run in progress
+    // the most recent target cargo announced, and the libtest run in progress: its file, whether doc tests, and the
+    // tests it reported failed
     let mut announced: (String, bool) = (String::new(), false);
-    let mut announced_taken = true;
-    let mut run: Option<LibtestRun> = None;
+    let mut run: Option<(String, bool, Vec<String>)> = None;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         let at = i;
         i += 1;
         if let Some(t) = cargo_target(line).filter(|_| cargo(at)) {
-            announce(t, &mut announced, &mut announced_taken, run.as_mut());
+            announced = t;
             continue;
         }
         if !libtest(at) {
             continue;
         }
-        // a run starts with libtest's `running N tests`: it's the binary cargo announced last - or, its streams told
-        // apart, the one cargo announces next when it hasn't yet (cargo's stderr and libtest's stdout are read apart:
-        // libtest's first lines can come before cargo's announcement of its binary)
+        // a run starts with libtest's `running N tests`: it's the binary cargo announced last
         if line.strip_prefix("running ").is_some_and(|r| r.split_whitespace().next().is_some_and(|n| n.parse::<u64>().is_ok()) && (r.ends_with(" tests") || r.ends_with(" test"))) {
-            if let Some(done) = run.take() {
-                done.finish(&mut items, &mut failures);
-            }
-            let awaiting = announced_taken && tagged[at].0 == Stream::Stdout;
-            announced_taken = true;
-            run = Some(LibtestRun { file: announced.0.clone(), doc: announced.1, awaiting, failed: Vec::new(), tests: Vec::new(), failures: Vec::new() });
+            run = Some((announced.0.clone(), announced.1, Vec::new()));
             continue;
         }
-        let Some(r) = run.as_mut() else { continue };
+        let Some((file, doc, failed)) = run.as_mut() else { continue };
         if line.starts_with("test result: ") {
-            if let Some(done) = run.take() {
-                done.finish(&mut items, &mut failures);
-            }
+            run = None;
             continue;
         }
         let header = |l: &str| l.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----").or_else(|| l.strip_suffix(" stderr ----"))).map(String::from);
-        if let Some(name) = header(line).filter(|n| r.failed.contains(n)) {
+        if let Some(name) = header(line).filter(|n| failed.contains(n)) {
             // a failure's block: what the test printed - whatever it looks like - until the next failed test's block,
             // or libtest's `failures:` list of the failed tests that follows the blocks
-            let failed = r.failed.clone();
             let ends_at = |j: usize| -> bool {
                 if !libtest(j) {
                     return false;
@@ -1034,11 +972,13 @@ fn parse_libtest(tagged: &[(Stream, &str)]) -> Vec<TestsFile> {
             };
             let mut text: Vec<&str> = Vec::new();
             while i < lines.len() && !ends_at(i) {
-                // (cargo's announcement of the next binary may come in between - on stderr, or in one stream by its
-                // text: cargo's, not the test's; a stderr line that isn't one isn't the test's captured output either)
-                if cargo(i) {
+                // (streams read apart, cargo's announcement of the next binary may come in between, on stderr: cargo's,
+                // not the test's - a stderr line that isn't one isn't the test's captured output either. In one stream
+                // in the order written, cargo announces the next binary only once this one has exited, after its
+                // failures: a line like cargo's here is the test's.)
+                if tagged[i].0 == Stream::Stderr {
                     if let Some(t) = cargo_target(lines[i]) {
-                        announce(t, &mut announced, &mut announced_taken, run.as_mut());
+                        announced = t;
                         i += 1;
                         continue;
                     }
@@ -1048,9 +988,7 @@ fn parse_libtest(tagged: &[(Stream, &str)]) -> Vec<TestsFile> {
                 }
                 i += 1;
             }
-            if let Some(r) = run.as_mut() {
-                r.failures.push((name, text.join("\n").trim().to_string()));
-            }
+            failures.push((file.clone(), name, text.join("\n").trim().to_string()));
             continue;
         }
         let Some(rest) = line.strip_prefix("test ") else { continue };
@@ -1062,12 +1000,25 @@ fn parse_libtest(tagged: &[(Stream, &str)]) -> Vec<TestsFile> {
             _ => continue,
         };
         if status == "failed" {
-            r.failed.push(name.to_string());
+            failed.push(name.to_string());
         }
-        r.tests.push((name.to_string(), status));
-    }
-    if let Some(done) = run.take() {
-        done.finish(&mut items, &mut failures);
+        let (test_file, full) = if *doc {
+            // `src/lib.rs - add (line 1)`
+            match name.split_once(" - ") {
+                Some((f, item)) => (f.trim().replace('\\', "/"), item.trim().to_string()),
+                None => (file.clone(), name.to_string()),
+            }
+        } else {
+            (file.clone(), name.strip_suffix(" - should panic").unwrap_or(name).to_string())
+        };
+        let (ancestor, short) = if *doc {
+            (Vec::new(), full.clone())
+        } else {
+            let mut parts: Vec<String> = full.split("::").map(String::from).collect();
+            let short = parts.pop().unwrap_or_default();
+            (parts, short)
+        };
+        items.push((test_file, (name.to_string(), ancestor, short, status)));
     }
     let mut files: Vec<TestsFile> = Vec::new();
     for (f, cases) in by_file(items) {
@@ -1468,9 +1419,8 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
 
     #[test]
     fn a_failing_tests_output_cant_end_its_block_nor_move_the_next_run() {
-        // (a test printing `failures:` and `test result:`; the next target announced before this run's last lines, as
-        // a slow reader of stdout may see it)
-        let out = "     Running unittests src/lib.rs (target/debug/deps/x-1)\n\nrunning 2 tests\ntest a ... FAILED\ntest b ... FAILED\n\nfailures:\n\n---- a stdout ----\nfailures:\ntest result: ok. made up\nreal panic of a\n\n---- b stdout ----\npanic of b\n\n     Running tests/api.rs (target/debug/deps/api-3)\n\nfailures:\n    a\n    b\n\ntest result: FAILED. 0 passed; 2 failed\n\n\nrunning 1 test\ntest c ... ok\n\ntest result: ok. 1 passed\n";
+        // (a test printing `failures:` and `test result:`, then the next target announced)
+        let out = "     Running unittests src/lib.rs (target/debug/deps/x-1)\n\nrunning 2 tests\ntest a ... FAILED\ntest b ... FAILED\n\nfailures:\n\n---- a stdout ----\nfailures:\ntest result: ok. made up\nreal panic of a\n\n---- b stdout ----\npanic of b\n\nfailures:\n    a\n    b\n\ntest result: FAILED. 0 passed; 2 failed\n\n     Running tests/api.rs (target/debug/deps/api-3)\n\nrunning 1 test\ntest c ... ok\n\ntest result: ok. 1 passed\n";
         let files = libtest_results(out);
         let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
         assert_eq!(got, vec![("src/lib.rs", vec!["a", "b"]), ("tests/api.rs", vec!["c"])]);
@@ -1480,43 +1430,15 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
     }
 
     #[test]
-    fn libtests_first_lines_before_cargos_announcement_of_its_binary_are_that_binarys() {
-        // (cargo's stderr and libtest's stdout read apart: a run's first lines can come before its announcement - a
-        // doc-test run's too)
-        use Stream::{Stderr as E, Stdout as O};
-        let tagged: Vec<(Stream, String)> = [
-            (O, ""),
-            (O, "running 1 test"),
-            (E, "     Running unittests src/lib.rs (target/debug/deps/x-1)"),
-            (O, "test tests::adds ... ok"),
-            (O, ""),
-            (O, "test result: ok. 1 passed"),
-            (O, "running 2 tests"),
-            (O, "test a ... FAILED"),
-            (E, "     Running tests/api.rs (target/debug/deps/api-3)"),
-            (O, "test b ... ok"),
-            (O, "failures:"),
-            (O, ""),
-            (O, "---- a stdout ----"),
-            (O, "panic of a"),
-            (O, ""),
-            (O, "failures:"),
-            (O, "    a"),
-            (O, ""),
-            (O, "test result: FAILED. 1 passed; 1 failed"),
-            (O, "running 1 test"),
-            (O, "test src/lib.rs - add (line 1) ... ok"),
-            (E, "   Doc-tests x"),
-            (O, "test result: ok. 1 passed"),
-        ]
-        .into_iter()
-        .map(|(s, l)| (s, l.to_string()))
-        .collect();
+    fn one_stream_in_the_order_written_places_each_run_and_keeps_a_tests_cargo_like_line() {
+        // (cargo test's stdout and stderr on one pipe: each announcement before its binary's run; a failed test's
+        // output with a line like cargo's)
+        let out = "   Compiling x v0.1.0\n     Running unittests src/lib.rs (target/debug/deps/x-1)\n\nrunning 2 tests\ntest tests::a ... FAILED\ntest tests::b ... ok\n\nfailures:\n\n---- tests::a stdout ----\n     Running tests/fake.rs (target/debug/deps/fake-9)\nthe real panic\n\nfailures:\n    tests::a\n\ntest result: FAILED. 1 passed; 1 failed\n\n     Running tests/api.rs (target/debug/deps/api-3)\n\nrunning 1 test\ntest c ... ok\n\ntest result: ok. 1 passed\n\n   Doc-tests x\n\nrunning 1 test\ntest src/lib.rs - add (line 1) ... ok\n\ntest result: ok. 1 passed\n";
+        let tagged: Vec<(Stream, String)> = out.lines().map(|l| (Stream::Either, l.to_string())).collect();
         let files = libtest_lines(&tagged);
         let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
-        assert_eq!(got, vec![("src/lib.rs", vec!["adds", "add (line 1)"]), ("tests/api.rs", vec!["a", "b"])]);
-        let a = files[1].tests.iter().find(|t| t.name == "a").unwrap();
-        assert_eq!(a.error.as_deref(), Some("panic of a"));
+        assert_eq!(got, vec![("src/lib.rs", vec!["a", "b", "add (line 1)"]), ("tests/api.rs", vec!["c"])]);
+        assert_eq!(files[0].tests[0].error.as_deref(), Some("Running tests/fake.rs (target/debug/deps/fake-9)\nthe real panic"));
     }
 
     #[test]
@@ -1555,7 +1477,7 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
         assert_eq!(got, vec![("src/lib.rs", vec!["a", "b"]), ("tests/api.rs", vec!["c"])]);
         assert_eq!(files[0].tests[0].error.as_deref(), Some("Running tests/fake.rs (target/debug/deps/fake-9)\nthe real panic"));
-        // the same lines as one stream: told apart by their text (the fake line then taken for cargo's)
+        // the same lines as one stream: told apart by their text (both lines inside a's failure block its text)
         let merged: String = tagged.iter().map(|(_, l)| format!("{l}\n")).collect();
         assert_eq!(libtest_results(&merged).iter().map(|f| f.tests.len()).sum::<usize>(), 3);
     }

@@ -57,15 +57,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A crate's test results recorded by `sign` and `build` sometimes listed its tests under no file (the Tests tab
+  showing them unplaced): cargo's announcement of each test binary (on its stderr) and the binary's results (on its
+  stdout) were read from two pipes, in either order. `cargo test`'s output is one pipe now, read in the order written,
+  and shown on bitx's stdout.
 - A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
   list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
   `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in
   an enclosing Cargo workspace, is left as before: no lock is written or rewritten. `tag --soft` doesn't touch the
   lock.
-- A crate's test results recorded by `sign` and `build` sometimes listed its tests under no file (the Tests tab
-  showing them unplaced): when libtest's first lines came before cargo's announcement of the test binary (the two
-  streams are read apart), the run went under the binary announced before it, or none. It's the binary cargo
-  announces next now.
 - A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
   `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
   request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,

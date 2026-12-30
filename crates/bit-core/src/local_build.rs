@@ -2092,9 +2092,9 @@ mod tests {
         let (ok, output) = super::run_teed(cmd, std::time::Duration::from_millis(300)).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
         assert!(!ok);
-        let mut lines: Vec<(crate::tests_result::Stream, &str)> = output.iter().map(|(s, l)| (*s, l.as_str())).collect();
-        lines.sort_by_key(|(_, l)| *l);
-        assert_eq!(lines, vec![(crate::tests_result::Stream::Stderr, "err"), (crate::tests_result::Stream::Stdout, "out")]);
+        let lines: Vec<(crate::tests_result::Stream, &str)> = output.iter().map(|(s, l)| (*s, l.as_str())).collect();
+        // (one pipe: in the order written)
+        assert_eq!(lines, vec![(crate::tests_result::Stream::Either, "out"), (crate::tests_result::Stream::Either, "err")]);
     }
 
     use super::*;
@@ -2818,9 +2818,9 @@ fn artifact_file(how: &str, name: &str) -> bool {
 /// the output open.
 const TEED_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `cmd` run with its output shown as it comes (its stdout on bitx's stdout, its stderr on bitx's stderr) and kept
-/// as one stream, line by line in the order they came, each line with the stream it came on (cargo's announcement of a test binary before that binary's
-/// lines): whether it succeeded, and that output. Done when the command exits - what its output brings within `drain`
+/// `cmd` run with its output - its stdout and stderr on one pipe - shown as it comes (on bitx's stdout) and kept line
+/// by line in the order written (cargo's announcement of a test binary before that binary's lines; each line
+/// `Stream::Either`): whether it succeeded, and that output. Done when the command exits - what its output brings within `drain`
 /// after that is kept, a process it left holding the output doesn't hold the build.
 fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, Vec<(crate::tests_result::Stream, String)>)> {
     use crate::tests_result::Stream;
@@ -2832,8 +2832,13 @@ fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::
         Bytes(Stream, Vec<u8>),
         Flushed(mpsc::Sender<()>),
     }
-    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // (stdout and stderr on one pipe: read in the order written - cargo's announcement of each test binary on its
+    // stderr before that binary's results on stdout - never two pipes read apart, whose lines can come in either order)
+    let (reader, writer) = std::io::pipe()?;
+    cmd.stdout(writer.try_clone()?).stderr(writer);
     let mut child = cmd.spawn()?;
+    // (the parent's copies of the write end closed: the reader ends when the command - and what it left running - does)
+    drop(cmd);
     let kept: Kept = Arc::default();
     // the terminal written by its own thread: a reader never waits on a slow consumer of bitx's output, so the
     // two streams' lines are kept in the order they came
@@ -2878,13 +2883,9 @@ fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::
         });
         rx
     }
-    let out = child.stdout.take().map(|s| tee(s, Stream::Stdout, show.clone(), kept.clone()));
-    let err = child.stderr.take().map(|s| tee(s, Stream::Stderr, show.clone(), kept.clone()));
+    let out = tee(reader, Stream::Either, show.clone(), kept.clone());
     let status = child.wait();
-    let until = std::time::Instant::now() + drain;
-    for rx in [out, err].into_iter().flatten() {
-        let _ = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
-    }
+    let _ = out.recv_timeout(drain);
     // (what was read shown before bitx goes on)
     let (done, flushed) = mpsc::channel();
     if show.send(Show::Flushed(done)).is_ok() {
