@@ -96,8 +96,8 @@ pub fn scan_file_checked(path: &str, src: &str) -> Option<Scanned> {
 ///
 /// Only a file with a line that looks like a marker ([`scan_js::may_have_conflict_marker`], a cheap pass over its
 /// lines) is parsed, with swc (the syntax by extension, JSX in JS files as Babel's): a marker in a string, a template
-/// literal, a comment or JSX text parses fine, one in code doesn't. The message is swc's (TypeScript's "Merge
-/// conflict marker encountered." for a marker), with legacy's ` (line: N, column: M)`.
+/// literal, a comment or JSX text parses fine, one in code is swc's TS1185 (TypeScript's "Merge conflict marker
+/// encountered."), the message, with legacy's ` (line: N, column: M)`. Only that: no other parse failure raises it.
 pub fn parse_error(path: &str, src: &str) -> Option<String> {
     use swc_common::{sync::Lrc, FileName, SourceMap, Spanned};
     use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
@@ -117,11 +117,13 @@ pub fn parse_error(path: &str, src: &str) -> Option<String> {
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(Lrc::new(FileName::Custom(path.to_string())), src.to_string());
     let mut parser = Parser::new(syntax, StringInput::from(&*fm), None);
-    // a marker is a recoverable error to swc (it skips the line, as TypeScript does): it fails the parse all the same;
-    // other recoverable errors (strict-mode checks Babel doesn't make) don't. The first marker, when there's one.
-    let fatal = parser.parse_program().err();
-    let marker = parser.take_errors().into_iter().find(|e| matches!(e.kind(), swc_ecma_parser::error::SyntaxError::TS1185));
-    let error = marker.or(fatal)?;
+    // only a marker (TS1185) counts: a recoverable error to swc (it skips the line, as TypeScript does) or the fatal
+    // one (`|||||||`). Any other failure is syntax swc may not support (Flow in a .js file, a new proposal) in a file
+    // whose marker-looking line sits in a string or a comment: never a block. (The lexer stops at a fatal error, so a
+    // marker after another syntax error goes unreported - missed rather than a false block.)
+    let is_marker = |e: &swc_ecma_parser::error::Error| matches!(e.kind(), swc_ecma_parser::error::SyntaxError::TS1185);
+    let fatal = parser.parse_program().err().filter(is_marker);
+    let error = parser.take_errors().into_iter().find(is_marker).or(fatal)?;
     let pos = cm.lookup_char_pos(error.span().lo);
     Some(format!("{} (line: {}, column: {})", error.kind().msg(), pos.line, pos.col.0))
 }
@@ -544,6 +546,32 @@ mod tests {
     fn review_regex_backtick_then_template_fixture() {
         let src = format!("export const esc = (s: string) => s.replace(/`/g, '\\\\u0060');\nexport const fixture = {FIX}");
         assert_eq!(super::parse_error("fixture.spec.ts", &src), None);
+    }
+
+    /// Only swc's TS1185 raises ParseErrors, never another parse failure: a Flow-annotated .js file (syntax swc's ES
+    /// parser rejects) with a fixture's markers in a template literal doesn't block.
+    #[test]
+    fn unsupported_syntax_with_a_fixture_marker_is_not_a_parse_error() {
+        let flow = "// @flow\ntype T = { a: number };\nexport function f(x: number): string {\n  return `\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n`;\n}\n";
+        assert_eq!(super::parse_error("a.js", flow), None);
+        // (no marker-looking line: never parsed)
+        assert_eq!(super::parse_error("a.js", "// @flow\ntype T = { a: number };\n"), None);
+    }
+
+    /// A real marker in a file with another syntax error: swc's lexer reports TS1185 as it reaches the marker, so one
+    /// before the other error is found; the lexer stops at a fatal error, so one after it is missed (missed rather
+    /// than a false block). And swc's marker rules, TypeScript's: `<<<<<<<` / `>>>>>>>` need a space after them
+    /// (git's and `bit merge --manual`'s carry a label), `=======` takes anything after it, any indentation.
+    #[test]
+    fn a_marker_with_another_syntax_error() {
+        let marker_then_error = "a;\n<<<<<<< ours\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> theirs\nconst = ;\n";
+        assert_eq!(super::parse_error("f.ts", marker_then_error).as_deref(), Some("Merge conflict marker encountered. (line: 2, column: 0)"));
+        let error_then_marker = "const = ;\n<<<<<<< ours\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> theirs\n";
+        assert_eq!(super::parse_error("f.ts", error_then_marker), None);
+        assert_eq!(super::parse_error("f.ts", "<<<<<<< ours\na;\n").as_deref(), Some("Merge conflict marker encountered. (line: 1, column: 0)"));
+        assert_eq!(super::parse_error("f.ts", "a;\n  <<<<<<< ours\nb;\n").as_deref(), Some("Merge conflict marker encountered. (line: 2, column: 2)"));
+        assert!(super::parse_error("f.ts", "a;\n||||||| base\nb;\n").is_some());
+        assert_eq!(super::parse_error("f.ts", "a;\n<<<<<<<\nb;\n"), None);
     }
 
     /// REVIEW: an apostrophe in JSX text before a template on the same line
