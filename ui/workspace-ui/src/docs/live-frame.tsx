@@ -86,6 +86,20 @@ export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src:
       const h = contentHeight(f);
       if (h !== undefined) setMeasured((m) => (m?.k === fk && m.h === h ? m : { k: fk, h }));
     };
+    // the frame is as tall as the page's content, so the page itself never scrolls: a page a little taller than its
+    // content (a body's padding, margin or min-height) caught the wheel when a scroll started over it - it scrolled
+    // those pixels, then the gesture ended there and the docs stopped mid-way until the next one
+    try {
+      const doc = win.document;
+      if (doc.head && !doc.getElementById('bitx-fit')) {
+        const st = doc.createElement('style');
+        st.id = 'bitx-fit';
+        st.textContent = 'html,body{overflow:hidden!important;overscroll-behavior:none}';
+        doc.head.appendChild(st);
+      }
+    } catch {
+      // another origin: its own scrolling
+    }
     measure();
     let ro: ResizeObserver | undefined;
     let mo: MutationObserver | undefined;

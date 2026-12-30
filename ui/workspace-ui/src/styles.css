@@ -475,7 +475,9 @@ body.resizing iframe { pointer-events: none; }
 .chips.tight { margin: 0; flex-wrap: nowrap; }
 .thumb { position: absolute; inset: 0; background: #fff; opacity: .0; transition: opacity .25s; }
 .thumb.loaded { opacity: 1; }
-.thumb iframe { border: 0; width: 400%; height: 400%; transform: scale(.25); transform-origin: 0 0; pointer-events: none; }
+/* a composition at its real size in a frame as wide as the card, as the legacy gallery shows it (not a desktop-wide
+   page shrunk to a quarter: small components were specks) */
+.thumb iframe { border: 0; width: 100%; height: 100%; pointer-events: none; }
 
 .unit.full { height: 100%; }
 .unit.full .tab-body { min-height: 0; }
@@ -515,7 +517,6 @@ body.resizing iframe { pointer-events: none; }
 .gcard-name { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .gcard-name > span:last-child { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
 .gcard-name > span:last-child > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cards.gallery { align-items: start; }
 
 /* code: file tree */
 .split-side.files { padding: 0 6px 20px; }
@@ -545,9 +546,9 @@ body.resizing iframe { pointer-events: none; }
 .pkg-name { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 .tree-note.link { color: var(--amber); text-align: left; } .tree-note.link:hover { text-decoration: underline; }
 
-/* gallery as masonry: columns pack tall preview cards and short ones without gaps */
-.cards.gallery { display: block; columns: 270px; column-gap: 14px; }
-.cards.gallery > .gcard { break-inside: avoid; margin-bottom: 14px; width: 100%; }
+/* gallery: a grid, filled left to right (a multi-column masonry balanced a short group into fewer columns, leaving
+   the rest of the row empty); cards keep their own height - one without a preview isn't stretched to a preview's */
+.cards.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; align-items: start; }
 .gcard { background: var(--bg1); }
 .gcard-preview { height: auto; aspect-ratio: 4 / 3; }
 .gcard-desc { margin: 2px 0; font-size: 12.5px; line-height: 1.45; color: var(--fg2); display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
