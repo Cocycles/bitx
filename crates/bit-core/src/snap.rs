@@ -2332,14 +2332,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 Some(c) => c["head"] = sn.hash.clone().into(),
                 None => comps.push(json!({ "id": { "scope": sn.id.scope, "name": sn.id.name }, "head": sn.hash })),
             }
-            // a merge snap recording the deletion (another lane's or main's, merged in): the entry is `isDeleted`, as
-            // legacy marks every removed head (Lane.addComponent). (Not every deletion: bitx's lane fetch leaves
-            // `isDeleted` entries out, which a lane merge would then miss.) A head that doesn't record it isn't.
-            if sn.removed && merge_snapped.contains(&sn.id) {
-                crate::lane::set_lane_entry_deleted(&mut comps, &sn.id, true);
-            } else if !sn.removed {
-                crate::lane::set_lane_entry_deleted(&mut comps, &sn.id, false);
-            }
+            // a head recording the deletion: the entry is `isDeleted` (legacy Lane.addComponent), else it isn't
+            crate::lane::set_lane_entry_deleted(&mut comps, &sn.id, sn.removed);
         }
         lane_v["components"] = Value::Array(comps.clone());
         // a hidden updateDependent snapped here is a lane component now (legacy promotes it): out of updateDependents

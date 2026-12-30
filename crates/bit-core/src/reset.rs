@@ -110,7 +110,10 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
         all || patterns.iter().any(|p| crate::models::matches_pattern(id, p))
     };
     let staged: Vec<_> = crate::export::staged(&repo, &bitmap, lane.as_ref())?.into_iter().filter(|s| matches(&s.id)).collect();
-    if staged.is_empty() {
+    // the lane's hidden updateDependents a merge snapped on its own (`lane merge main`) are reset too
+    let matches_str = |s: &str| matches(&ComponentId::parse_scoped(s).0);
+    let hidden_local = lane.is_some() && crate::cascade::has_standalone(&repo, &matches_str);
+    if staged.is_empty() && !hidden_local {
         bail!("nothing to reset: no matching component has local snaps");
     }
     // a component staying staged that depends on a version being dropped would point at nothing (legacy refuses)
@@ -285,11 +288,17 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
     // the cascades the reset snaps made: undone, each hidden updateDependent back to its head from before them
     if let Some(lv) = lane_v.as_mut() {
         let removed_all: Vec<String> = staged.iter().flat_map(|st| if head_only { vec![st.head.clone()] } else { st.versions.clone() }).collect();
-        let restore = crate::cascade::undo(&repo, &removed_all)?;
+        let mut restore = crate::cascade::undo(&repo, &removed_all)?;
+        // the hidden snaps a merge made on its own come first: they hold the heads from before the merge
+        let standalone = crate::cascade::undo_standalone(&repo, &matches_str)?;
+        restore.retain(|(i, _)| !standalone.iter().any(|(s, _)| s == i));
         if let Some(ud) = lv.get_mut("updateDependents").and_then(|u| u.as_array_mut()) {
             for u in ud.iter_mut() {
-                let Some((id, _)) = u.as_str().and_then(|x| x.rsplit_once('@')).map(|(i, h)| (i.to_string(), h.to_string())) else { continue };
-                if let Some((_, prev)) = restore.iter().find(|(i, _)| *i == id) {
+                let Some((id, now)) = u.as_str().and_then(|x| x.rsplit_once('@')).map(|(i, h)| (i.to_string(), h.to_string())) else { continue };
+                if let Some((_, prev)) = standalone.iter().find(|(i, _)| *i == id) {
+                    report.reset.push((ComponentId::parse_scoped(&id).0, now.clone(), Some(prev.clone())));
+                    *u = Value::from(format!("{id}@{prev}"));
+                } else if let Some((_, prev)) = restore.iter().find(|(i, _)| *i == id) {
                     *u = Value::from(format!("{id}@{prev}"));
                 }
             }

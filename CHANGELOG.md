@@ -96,6 +96,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
     current" (an aspect only main added is a one-sided change).
   - Main deleting a component that isn't on the lane (main's, in the workspace) is skipped as soft-removed. It used to
     be removed from the workspace and left as a pending deletion `status` kept reporting and `snap` never recorded.
+  - A hidden updateDependent left behind main (deleted on one side, no snap in common with main's history, or
+    `--no-snap`/`--workspace-only`) is listed as skipped, with a note that the lane can't be merged into main until
+    it is.
+  - `reset` after `lane merge main` undoes the merge snaps of the hidden updateDependents too, and `lane
+    merge-abort` forgets them. When those snaps fail, nothing of the lane's hidden part changes and the error says to
+    undo the workspace's part with `lane merge-abort`.
+  - A lane entry whose head records a deletion is marked `isDeleted` whenever bitx moves it (snap, checkout, merge),
+    as Bit does.
+  - Behaviour change, as in Bit: merging a lane into main no longer deletes on main a component the lane deleted
+    without `--update-main` (a lane-only deletion); it's skipped. A deletion merged from another lane is applied only
+    to a component on the current lane.
 - A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
   `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
   request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,

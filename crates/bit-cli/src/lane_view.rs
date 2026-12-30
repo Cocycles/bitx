@@ -252,6 +252,9 @@ pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: 
     let mut r = r?;
     let n = r.components.len() + r.added.len() + r.removed.len();
     println!(" {} {}", st.bold(&format!("{} → {}", r.other, r.current)), st.dim(&format!("{n} {}", if n == 1 { "component" } else { "components" })));
+    for w in &r.warnings {
+        println!(" {} {}", st.yellow("⚠"), st.yellow(w));
+    }
     if r.components.iter().all(|c| matches!(c.outcome, bit_core::merge::Outcome::AlreadyMerged)) && r.added.is_empty() && r.removed.is_empty() {
         println!(" {} {}", st.green("✓"), st.bold(&format!("nothing to merge: {} already has {}'s changes", r.current, r.other)));
         return Ok(());

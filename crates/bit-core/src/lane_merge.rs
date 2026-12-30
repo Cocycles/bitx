@@ -63,6 +63,8 @@ pub struct LaneMergeReport {
     pub squashed: usize,
     /// (component, why it wasn't merged): legitimately skipped
     pub skipped: Vec<(ComponentId, String)>,
+    /// what the user should know about: the skipped components that keep the lane from being merged into main
+    pub warnings: Vec<String>,
     /// workspace.jsonc dependency policy changes from the merged dependencies
     pub workspace_deps: crate::config_merge::WorkspaceDepsUpdate,
     /// with `defer_snap`: the components to snap now
@@ -204,7 +206,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     let status = crate::status::status(ws)?;
     let unmerged = Unmerged::load(&repo)?;
     let mut failures: Vec<String> = Vec::new();
-    let mut report = LaneMergeReport { other: other_name.clone(), current: current_name.clone(), components: vec![], added: vec![], removed: vec![], snapped: vec![], snap_skipped: None, squashed: 0, skipped: vec![], workspace_deps: Default::default(), pending_snap: vec![], changed_workspace: false };
+    let mut report = LaneMergeReport { other: other_name.clone(), current: current_name.clone(), components: vec![], added: vec![], removed: vec![], snapped: vec![], snap_skipped: None, squashed: 0, skipped: vec![], warnings: vec![], workspace_deps: Default::default(), pending_snap: vec![], changed_workspace: false };
     let mut plans: Vec<crate::merge::Plan> = Vec::new();
     // (id, current head, other head, common snap, target-only count)
     let mut fast_forward: Vec<(ComponentId, String, String, Option<String>, usize)> = Vec::new();
@@ -470,9 +472,29 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         plans.push(crate::merge::plan_merge(&repo, id, e.root_dir(), &labels, other_head, lane_key, &base, &current, &other, opts.strategy, &ctx, loaded.as_ref())?);
     }
     // main into a lane: the lane's hidden updateDependents take main's changes too (legacy 2.3: they're part of every
-    // merge), merge-snapped from the scope - they aren't in the workspace
+    // merge), merge-snapped from the scope - the ones not in the workspace (the workspace merges those). The ones left
+    // behind main are told: the lane can't be merged into main until they're merged
     let hidden_merge = match (&other_id, &current_lane) {
-        (None, Some(lane)) if !(opts.no_snap || opts.no_auto_snap || opts.workspace_only) => Some(crate::merge_lane_scope::plan_hidden_merge(&repo, remote, lane, opts.skip_fetch, pattern_ids.as_ref(), &ctx, &mut failures)?),
+        (None, Some(lane)) => {
+            let in_workspace: HashSet<ComponentId> = bitmap.entries.iter().map(|e| e.id()).collect();
+            let not_now = if opts.no_snap || opts.no_auto_snap { Some("--no-snap") } else if opts.workspace_only { Some("--workspace-only") } else { None };
+            let mut hidden_failures = Vec::new();
+            let failures_to = if not_now.is_some() { &mut hidden_failures } else { &mut failures };
+            let hm = crate::merge_lane_scope::plan_hidden_merge(&repo, remote, lane, opts.skip_fetch, pattern_ids.as_ref(), &in_workspace, &ctx, failures_to)?;
+            let (hm, skipped) = match not_now {
+                Some(flag) => (None, hm.skip_all(&format!("not merged with {flag}"))),
+                None => {
+                    let skipped = hm.skipped.clone();
+                    (Some(hm), skipped)
+                }
+            };
+            for (id, why) in skipped {
+                let why = format!("a hidden updateDependent of the lane, behind main and not merged ({why}): the lane can't be merged into main until it is");
+                report.warnings.push(format!("{id}: {why}"));
+                report.skipped.push((id, why));
+            }
+            hm
+        }
         _ => None,
     };
     if !failures.is_empty() {
@@ -731,7 +753,11 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     unmerged.write(&repo)?;
     // the hidden updateDependents first: snapping the workspace's components below cascades onto their new heads
     let hidden_snapped: Vec<(ComponentId, String, bool)> = match hidden_merge {
-        Some(hm) => crate::merge_lane_scope::apply_hidden_merge(&ws.scope_path, remote, hm, opts.message.as_deref(), &who)?.into_iter().map(|(id, h)| (id, h, true)).collect(),
+        Some(hm) => crate::merge_lane_scope::apply_hidden_merge(&ws.scope_path, remote, hm, opts.message.as_deref(), &who)
+            .map_err(|e| anyhow!("merging main into the lane's hidden updateDependents failed: {e:#}\nthe workspace's part of the merge is written: undo it with \"{BIT} lane merge-abort\""))?
+            .into_iter()
+            .map(|(id, h)| (id, h, true))
+            .collect(),
         None => vec![],
     };
 
@@ -1153,6 +1179,9 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Mer
         let lane = Lane::load(&repo, l)?.ok_or_else(|| anyhow!("lane {l} isn't in the local scope"))?;
         let bytes = std::fs::read(dir.join("lane")).map_err(|_| anyhow!("unable to abort the last lane-merge: the lane is missing from {}", dir.display()))?;
         repo.write_compressed(&lane.hash, &bytes)?;
+        // the hidden snaps the merge made are gone with it
+        let hidden: Vec<String> = repo.load_required(&lane.hash)?.json_value()?["updateDependents"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).collect();
+        crate::cascade::keep_only(&repo, &hidden)?;
     }
     restore_or_remove(&dir, "staged-snaps", &repo.path.join("staged-snaps"))?;
     // main's heads as they were (a merge into main moved them)

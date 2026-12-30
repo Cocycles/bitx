@@ -35,6 +35,42 @@ pub fn record(repo: &Repository, cascades: &[(String, String, String)], by: &[St
     save(repo, &entries)
 }
 
+/// A reset of `matches` components (every one: `--all`): the hidden snaps a merge made on its own (`lane merge main`
+/// merging a hidden updateDependent: recorded with no `by`) of matching components are undone too - legacy's reset
+/// includes the lane's hidden updateDependents. The (id, head) pairs to restore.
+pub fn undo_standalone(repo: &Repository, matches: &dyn Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
+    let entries = load(repo);
+    let standalone = |e: &Value| e["by"].as_array().is_none_or(|b| b.is_empty()) && e["id"].as_str().is_some_and(matches);
+    let (gone, kept): (Vec<Value>, Vec<Value>) = entries.into_iter().partition(standalone);
+    let mut restore: Vec<(String, String)> = Vec::new();
+    for e in &gone {
+        let (Some(id), Some(prev)) = (e["id"].as_str(), e["previous"].as_str()) else { continue };
+        if !restore.iter().any(|(i, _)| i == id) {
+            restore.push((id.to_string(), prev.to_string()));
+        }
+    }
+    if !gone.is_empty() {
+        save(repo, &kept)?;
+    }
+    Ok(restore)
+}
+
+/// The lane went back (`lane merge-abort`): the recorded snaps no longer among its hidden heads (`scope/name@hash`)
+/// are dropped.
+pub fn keep_only(repo: &Repository, hidden_heads: &[String]) -> Result<()> {
+    let entries = load(repo);
+    let kept: Vec<Value> = entries.iter().filter(|e| hidden_heads.iter().any(|u| u.rsplit_once('@').is_some_and(|(id, h)| e["id"] == id && e["hash"] == h))).cloned().collect();
+    if kept.len() != entries.len() {
+        save(repo, &kept)?;
+    }
+    Ok(())
+}
+
+/// Whether there are hidden snaps a merge made on its own (see `undo_standalone`) of `matches` components.
+pub fn has_standalone(repo: &Repository, matches: &dyn Fn(&str) -> bool) -> bool {
+    load(repo).iter().any(|e| e["by"].as_array().is_none_or(|b| b.is_empty()) && e["id"].as_str().is_some_and(matches))
+}
+
 /// Whether `hash` is a cascade snap made here that isn't exported yet.
 pub fn is_local(repo: &Repository, hash: &str) -> bool {
     load(repo).iter().any(|e| e["hash"] == hash)

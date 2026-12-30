@@ -638,6 +638,10 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
             Status::Unchanged { .. } => {}
         }
     }
+    // (a head moved to a deletion: its entry `isDeleted`, as legacy's Lane.addComponent)
+    if let Some(lv) = lane_value.as_mut() {
+        crate::lane::mark_removed_heads(&repo, lv, &succeeded.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+    }
     // the target lane records the merge (legacy mergeSnaps: `merge from "<source>"`), moved or not
     if let (Some(lane), Some(lv)) = (&current_lane, &lane_value) {
         txn.replace_object(crate::lane::history_with_entry(&repo, lane, lv, &who, &format!("merge from \"{from_str}\""))?);
@@ -932,14 +936,41 @@ pub(crate) struct HiddenMerge {
     fast_forward: Vec<(ComponentId, String)>,
     /// diverged: merge-snapped from the scope (parents: the hidden head and main's), kept hidden
     diverged: Vec<Diverged>,
+    /// behind main but not merged here (why): the lane can't be merged into main until they are
+    pub skipped: Vec<(ComponentId, String)>,
 }
 
-/// Compares the lane's hidden updateDependents (not in `pattern`, when given: left alone) with main's heads, before
-/// anything changes. The failures (conflicts a hidden entry can't be left with, aspects' data both sides changed) are
-/// the merge's.
-pub(crate) fn plan_hidden_merge(repo: &Repository, remote: &Remote, lane: &Lane, skip_fetch: bool, pattern: Option<&HashSet<ComponentId>>, ctx: &crate::merge::MergeContext, failures: &mut Vec<String>) -> Result<HiddenMerge> {
-    let mut out = HiddenMerge { lane: lane.id.clone(), fast_forward: vec![], diverged: vec![] };
-    let mut hidden: Vec<(ComponentId, String)> = lane.update_dependents.iter().filter(|(id, _)| !lane.components.contains_key(*id) && pattern.is_none_or(|p| p.contains(*id))).map(|(id, h)| (id.clone(), h.clone())).collect();
+impl HiddenMerge {
+    /// Nothing is merged (--no-snap and the like): what would be is skipped.
+    pub(crate) fn skip_all(mut self, why: &str) -> Vec<(ComponentId, String)> {
+        let ids: Vec<ComponentId> = self.fast_forward.iter().map(|(id, _)| id.clone()).chain(self.diverged.iter().map(|d| d.id.clone())).collect();
+        self.skipped.extend(ids.into_iter().map(|id| (id, why.to_string())));
+        self.skipped
+    }
+}
+
+/// Compares the lane's hidden updateDependents with main's heads, before anything changes - not those in `pattern`
+/// (when given) or in the workspace (`in_workspace`: the workspace's merge takes them). The failures (conflicts a
+/// hidden entry can't be left with, aspects' data both sides changed) are the merge's; the ones left behind main for
+/// another reason are `skipped`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_hidden_merge(
+    repo: &Repository,
+    remote: &Remote,
+    lane: &Lane,
+    skip_fetch: bool,
+    pattern: Option<&HashSet<ComponentId>>,
+    in_workspace: &HashSet<ComponentId>,
+    ctx: &crate::merge::MergeContext,
+    failures: &mut Vec<String>,
+) -> Result<HiddenMerge> {
+    let mut out = HiddenMerge { lane: lane.id.clone(), fast_forward: vec![], diverged: vec![], skipped: vec![] };
+    let mut hidden: Vec<(ComponentId, String)> = lane
+        .update_dependents
+        .iter()
+        .filter(|(id, _)| !lane.components.contains_key(*id) && !in_workspace.contains(*id) && pattern.is_none_or(|p| p.contains(*id)))
+        .map(|(id, h)| (id.clone(), h.clone()))
+        .collect();
     if hidden.is_empty() {
         return Ok(out);
     }
@@ -953,17 +984,25 @@ pub(crate) fn plan_hidden_merge(repo: &Repository, remote: &Remote, lane: &Lane,
         crate::lane_merge::prefetch_for_compare(repo, remote, &pairs, Some(&lane.id), None);
     }
     for (id, current, main_head) in pairs {
-        let Ok((Some(common), source_only, target_only)) = divergence(repo, &id, Some(&current), &main_head)? else { continue };
+        let (common, source_only, target_only) = match divergence(repo, &id, Some(&current), &main_head)? {
+            Ok((Some(common), s, t)) => (common, s, t),
+            Ok((None, ..)) | Err(_) => {
+                out.skipped.push((id, "its history and main's have no snap in common".into()));
+                continue;
+            }
+        };
         if target_only.is_empty() {
             continue;
         }
+        let load = |h: &str, l: Option<&LaneId>| ensure_version(repo, remote, &id, h, l);
         if source_only.is_empty() {
+            // (main deleted it: legacy fast-forwards the entry to the deletion like any head)
             out.fast_forward.push((id, main_head));
             continue;
         }
-        let load = |h: &str, l: Option<&LaneId>| ensure_version(repo, remote, &id, h, l);
         let (base, cur, oth) = (load(&common, Some(&lane.id))?, load(&current, Some(&lane.id))?, load(&main_head, None)?);
         if is_removed(&cur) || is_removed(&oth) {
+            out.skipped.push((id, format!("deleted on {}", if is_removed(&cur) { "the lane" } else { "main" })));
             continue;
         }
         let labels = (format!("{current} ({})", lane.id), format!("{main_head} ({DEFAULT_LANE})"));
@@ -982,8 +1021,9 @@ pub(crate) fn plan_hidden_merge(repo: &Repository, remote: &Remote, lane: &Lane,
     Ok(out)
 }
 
-/// Applies a HiddenMerge to the lane (in the scope at `scope_dir`): the fast-forwarded entries moved, the diverged
-/// ones merge-snapped (the hidden updateDependents depending on them snapped along), all of them staying hidden.
+/// Applies a HiddenMerge to the lane (in the scope at `scope_dir`): the diverged entries merge-snapped (the hidden
+/// updateDependents depending on them snapped along), then the fast-forwarded ones moved, all of them staying hidden.
+/// Each is recorded as a hidden snap made here (`cascade`), not exported yet: a fetch keeps it and `reset` undoes it.
 /// Returns the new heads.
 pub(crate) fn apply_hidden_merge(scope_dir: &Path, remote: &Remote, hm: HiddenMerge, message: Option<&str>, who: &crate::lane::Identity) -> Result<Vec<(ComponentId, String)>> {
     if hm.fast_forward.is_empty() && hm.diverged.is_empty() {
@@ -991,24 +1031,28 @@ pub(crate) fn apply_hidden_merge(scope_dir: &Path, remote: &Remote, hm: HiddenMe
     }
     let repo = Repository::open(scope_dir)?;
     let lane = Lane::load(&repo, &hm.lane)?.ok_or_else(|| anyhow!("the lane {} vanished", hm.lane))?;
-    let mut moved: Vec<(ComponentId, String)> = hm.fast_forward.clone();
-    if !hm.fast_forward.is_empty() {
-        let mut lv = repo.load_required(&lane.hash)?.json_value()?;
-        for (id, head) in &hm.fast_forward {
-            add_to_lane(&mut lv, id, head, true);
-        }
-        let mut txn = Transaction::new();
-        txn.replace_object(RawObject::json(ObjectType::Lane, lane.hash.clone(), &lv)?);
-        txn.commit(&repo)?;
-    }
+    let before = lane.update_dependents.clone();
+    let mut moved: Vec<(ComponentId, String)> = Vec::new();
+    // the merge snaps first: nothing of the lane changes when they fail
     if !hm.diverged.is_empty() {
-        let lane = Lane::load(&repo, &hm.lane)?.ok_or_else(|| anyhow!("the lane {} vanished", hm.lane))?;
         let updated: Vec<(ComponentId, String)> = hm.fast_forward.iter().cloned().chain(hm.diverged.iter().map(|d| (d.id.clone(), d.current.clone()))).collect();
         let ctx = SnapContext { scope_dir, remote, lane: &lane, updated: &updated, other_lane: None, message, build: false, partial: false, who, hidden_only: true };
         let snapped = snap_merged(&repo, &ctx, &hm.diverged)?;
         moved.extend(snapped.merged);
         moved.extend(snapped.auto);
     }
+    let mut txn = Transaction::new();
+    if !hm.fast_forward.is_empty() {
+        let mut lv = repo.load_required(&lane.hash)?.json_value()?;
+        for (id, head) in &hm.fast_forward {
+            add_to_lane(&mut lv, id, head, true);
+        }
+        txn.replace_object(RawObject::json(ObjectType::Lane, lane.hash.clone(), &lv)?);
+        moved.extend(hm.fast_forward.iter().cloned());
+    }
+    txn.commit(&repo)?;
+    let cascades: Vec<(String, String, String)> = moved.iter().filter_map(|(id, h)| Some((id.to_string(), h.clone(), before.get(id)?.clone()))).collect();
+    crate::cascade::record(&repo, &cascades, &[])?;
     Ok(moved)
 }
 

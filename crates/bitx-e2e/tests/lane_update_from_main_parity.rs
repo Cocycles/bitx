@@ -303,3 +303,237 @@ fn scope_update_lane_updates_the_lanes_hidden_dependents() {
     let (ok, out, err) = run_in(&h, &b2, &["_merge-lane", &format!("{R}/dev"), "--json"]);
     assert!(ok, "the lane merges into main after the update: {out}{err}");
 }
+
+// ------------------------------------------------------------------------------------------------------------------
+// after the update: other workspaces of the lane, a second update, merging back, reset
+
+fn bitmap_has(h: &Helper, name: &str) -> bool {
+    bitmap_components(h).iter().any(|k| k.ends_with(&format!("/{name}")) || k == name)
+}
+
+/// P1: a second workspace on lane dev (comp3 at the lane's head) after the deletion merge snap is exported: `checkout
+/// head` should bring the deletion (comp3 leaves the workspace / its lane head moves to the merge snap).
+#[test]
+fn another_workspace_checkout_head_takes_the_deletion_merge() {
+    let (h, m) = lane_then_main(|h| h.write("comp3/index.js", &c3("lane", "base")), |m| {
+        m.bit(&format!("delete {R}/comp3 --silent"));
+    });
+    let _ = m;
+    let c = fresh(&h, "consumer");
+    sw(&c, &format!("lane import {R}/dev -x"));
+    assert!(bitmap_has(&c, "comp3"));
+    h.bit(&format!("lane merge {R}/main -x"));
+    let merged = head_of_lane(&h, "dev", "comp3");
+    sw(&h, "export");
+    let r = c.run("checkout head -x");
+    eprintln!("P1 checkout head: ok={} {}", r.ok, r.out);
+    let lane: Value = c.json("cat-lane dev");
+    eprintln!("P1 consumer lane: {lane}");
+    eprintln!("P1 consumer status: {}", c.status());
+    let entry = lane["components"].as_array().unwrap().iter().find(|e| e["id"]["name"] == "comp3").cloned();
+    assert!(!bitmap_has(&c, "comp3") || entry.as_ref().is_some_and(|e| e["head"] == merged.as_str()), "P1: consumer kept comp3 at its old lane head after checkout head: {lane}");
+}
+
+/// P1b: a fresh `lane import` after the export: comp3's deletion snap must be local (it's the lane's head).
+#[test]
+fn lane_import_after_the_deletion_merge_and_updating_again() {
+    let (h, _m) = lane_then_main(|h| h.write("comp3/index.js", &c3("lane", "base")), |m| {
+        m.bit(&format!("delete {R}/comp3 --silent"));
+    });
+    h.bit(&format!("lane merge {R}/main -x"));
+    let merged = head_of_lane(&h, "dev", "comp3");
+    sw(&h, "export");
+    let f = fresh(&h, "fresh");
+    sw(&f, &format!("lane import {R}/dev -x"));
+    eprintln!("P1b fresh status: {}", f.status());
+    eprintln!("P1b has merged obj: {}", has_object(&f, &merged));
+    // updating again from main: nothing to do, must succeed
+    let r = f.run(&format!("lane merge {R}/main -x"));
+    eprintln!("P1b lane merge main again: ok={} {}", r.ok, r.out);
+    assert!(r.ok, "P1b: {}", r.out);
+}
+
+/// P2: lane dev2 forked from dev (comp3 on it). dev takes main's deletion (merge snap, isDeleted) and exports. dev2
+/// merging dev should take the deletion (legacy: comp3 is on the current lane, the other side's head is removed).
+#[test]
+fn a_forked_lane_merging_the_lane_takes_the_deletion() {
+    let (h, _m) = lane_then_main(|h| h.write("comp3/index.js", &c3("lane", "base")), |m| {
+        m.bit(&format!("delete {R}/comp3 --silent"));
+    });
+    let c = fresh(&h, "consumer");
+    sw(&c, &format!("lane import {R}/dev -x"));
+    sw(&c, "lane create dev2");
+    c.write(&format!("{R}/comp4/index.js"), "module.exports = () => 'comp4-dev2';\n");
+    let _ = c.run("snap -m dev2 --unmodified");
+    sw(&c, "export");
+    h.bit(&format!("lane merge {R}/main -x"));
+    sw(&h, "export");
+    let r = c.run(&format!("lane merge {R}/dev -x"));
+    eprintln!("P2 lane merge dev into dev2: ok={} {}", r.ok, r.out);
+    let lane: Value = c.json("cat-lane dev2");
+    eprintln!("P2 dev2: {lane}");
+    assert!(!bitmap_has(&c, "comp3"), "P2: dev's deletion of comp3 didn't come into dev2: {lane}\n{}", r.out);
+}
+
+/// P3: the scope update made the deletion merge snap; the lane's own workspace then runs `checkout head`.
+#[test]
+fn scope_update_then_the_lanes_workspace_checkout_head() {
+    let (h, _m) = lane_then_main(|h| h.write("comp3/index.js", &c3("lane", "base")), |m| {
+        m.bit(&format!("delete {R}/comp3 --silent"));
+    });
+    let b = bare(&h, "bare-update");
+    let (ok, out, err) = run_in(&h, &b, &["_merge-lane", "main", &format!("{R}/dev"), "--json", "--push"]);
+    assert!(ok, "{out}{err}");
+    let entry = remote_lane_entry(&h, &h.root.join(R), "comp3");
+    eprintln!("P3 remote entry: {entry}");
+    let r = h.run("checkout head -x");
+    eprintln!("P3 checkout head: ok={} {}", r.ok, r.out);
+    let lane: Value = h.json("cat-lane dev");
+    eprintln!("P3 ws lane: {lane}");
+    eprintln!("P3 status: {}", h.status());
+    let local = lane["components"].as_array().unwrap().iter().find(|e| e["id"]["name"] == "comp3").cloned();
+    assert!(!bitmap_has(&h, "comp3") || local.is_some_and(|l| l["head"] == entry["head"]), "P3: the workspace kept comp3 at the lane's old head");
+}
+
+/// P4: after the scope update made the deletion merge snap, the lane merges into main from another bare scope, and a
+/// second update from main succeeds.
+#[test]
+fn scope_update_twice_then_merge_back() {
+    let (h, _m) = lane_then_main(|h| h.write("comp3/index.js", &c3("lane", "base")), |m| {
+        m.bit(&format!("delete {R}/comp3 --silent"));
+    });
+    let b = bare(&h, "bare-update");
+    let (ok, out, err) = run_in(&h, &b, &["_merge-lane", "main", &format!("{R}/dev"), "--json", "--push"]);
+    assert!(ok, "{out}{err}");
+    let b2 = bare(&h, "bare-update2");
+    let (ok2, out2, err2) = run_in(&h, &b2, &["_merge-lane", "main", &format!("{R}/dev"), "--json", "--push"]);
+    eprintln!("P4 second update: ok={ok2} {out2}{err2}");
+    let b3 = bare(&h, "bare-back");
+    let (ok3, out3, err3) = run_in(&h, &b3, &["_merge-lane", &format!("{R}/dev"), "--json"]);
+    eprintln!("P4 merge back: ok={ok3} {out3}{err3}");
+    assert!(ok2 && ok3, "P4");
+}
+
+/// P5: `reset` after `lane merge main` merged a hidden updateDependent: the hidden merge snap (never exported) should
+/// be undone with the workspace's merge snaps, or at least the lane must still export.
+#[test]
+fn reset_undoes_the_hidden_merge_snap() {
+    let (_h, c, hidden, _main_head) = hidden_dependent_and_main_moved();
+    sw(&c, &format!("lane merge {R}/main -x"));
+    let after = hidden_head(&c.json("cat-lane dev"), "comp1");
+    eprintln!("P5 hidden {hidden} -> {after}");
+    let r = c.run("reset --all");
+    eprintln!("P5 reset: ok={} {}", r.ok, r.out);
+    let lane = c.json("cat-lane dev");
+    let now = hidden_head(&lane, "comp1");
+    eprintln!("P5 after reset hidden: {now}; lane {lane}");
+    assert_eq!(now, hidden, "P5: reset left the hidden merge snap on the lane");
+}
+
+/// P3b: after the scope update (comp3 merge-snapped deleted, isDeleted), the lane's workspace, not updated, edits
+/// comp3 and snaps: export is refused (the remote moved), and `import` + `merge` (as for any remote snap) lets it export.
+#[test]
+fn edit_after_scope_update_then_merge_and_export() {
+    let (h, _m) = lane_then_main(|h| h.write("comp3/index.js", &c3("lane", "base")), |m| {
+        m.bit(&format!("delete {R}/comp3 --silent"));
+    });
+    let b = bare(&h, "bare-update");
+    let (ok, out, err) = run_in(&h, &b, &["_merge-lane", "main", &format!("{R}/dev"), "--json", "--push"]);
+    assert!(ok, "{out}{err}");
+    let r0 = h.run("export");
+    eprintln!("P3b export (staged comp3 shown): ok={} {}", r0.ok, r0.out);
+    eprintln!("P3b remote entry after that export: {}", remote_lane_entry(&h, &h.root.join(R), "comp3"));
+    h.write("comp3/index.js", &c3("lane2", "base"));
+    let r1 = h.run("snap -m lane-2");
+    eprintln!("P3b snap: ok={} {}", r1.ok, r1.out);
+    let r2 = h.run("export");
+    eprintln!("P3b export: ok={} {}", r2.ok, r2.out);
+    let r3 = h.run("import");
+    eprintln!("P3b import: ok={} {}", r3.ok, r3.out);
+    let r4 = h.run(&format!("merge {R}/comp3"));
+    eprintln!("P3b merge: ok={} {}", r4.ok, r4.out);
+    eprintln!("P3b status: {}", h.status());
+    let r5 = h.run("export");
+    eprintln!("P3b export 2: ok={} {}", r5.ok, r5.out);
+    eprintln!("P3b remote entry: {}", remote_lane_entry(&h, &h.root.join(R), "comp3"));
+    assert!(r2.ok || r5.ok, "P3b: the lane's workspace can't export comp3 any more");
+}
+
+/// P6: the hidden updateDependent comp1 imported into the workspace (as the conflict message advises), then `lane
+/// merge main`: is comp1 merged once (by the workspace) or by both the hidden merge and the workspace? The hidden
+/// merge leaves it to the workspace. The workspace's merge snap has main's head as its only parent (the import put
+/// comp1 at main's head, not its hidden head): the same with beta.7, before the hidden merge existed.
+#[test]
+#[ignore = "pre-existing (beta.7 too): importing a hidden updateDependent puts it at main's head, so its merge snap drops the hidden head"]
+fn hidden_dependent_imported_then_merge_main() {
+    let (_h, c, hidden, main_head) = hidden_dependent_and_main_moved();
+    let r = c.run(&format!("import {R}/comp1 -x"));
+    eprintln!("P6 import comp1: ok={} {}", r.ok, r.out);
+    eprintln!("P6 lane before: {}", c.json("cat-lane dev"));
+    eprintln!("P6 bitmap: {:?}", bitmap_components(&c));
+    let r = c.run(&format!("lane merge {R}/main -x --ignore-config-changes"));
+    eprintln!("P6 merge: ok={} {}", r.ok, r.out);
+    let lane = c.json("cat-lane dev");
+    eprintln!("P6 lane after: {lane}");
+    let head1 = lane["components"].as_array().unwrap().iter().find(|e| e["id"]["name"] == "comp1").and_then(|e| e["head"].as_str().map(String::from)).unwrap_or_else(|| hidden_head(&lane, "comp1"));
+    let v = object(&c, &head1);
+    eprintln!("P6 head obj msg={} parents={:?}", v["log"]["message"], v["parents"]);
+    eprintln!("P6 log: {}", c.run(&format!("log {R}/comp1")).out);
+    eprintln!("P6 comp1 head {head1} parents {:?} (hidden {hidden}, main {main_head})", parents(&v));
+    for p in parents(&v) {
+        if p != hidden && p != main_head {
+            eprintln!("P6 parent {p} parents {:?} msg {}", parents(&object(&c, &p)), object(&c, &p)["log"]["message"]);
+        }
+    }
+    assert_eq!(parents(&v), [hidden, main_head], "P6: comp1 merged twice");
+}
+
+/// The lane and main set the same component-level dependency to different versions (`deps set`): updating the lane
+/// from a bare scope reports the configuration conflict (legacy's ConfigMerger: the dependency-resolver policy) and
+/// doesn't snap - never the lane's override kept silently.
+#[test]
+fn scope_update_lane_reports_an_override_both_sides_changed() {
+    let (h, _m) = lane_then_main(
+        |h| {
+            h.write("comp3/index.js", &c3("lane", "base"));
+            h.bit("deps set comp3 lodash@4.17.20");
+        },
+        |m| {
+            m.bit(&format!("deps set {R}/comp3 lodash@4.17.21"));
+        },
+    );
+    let lane_head = head_of_lane(&h, "dev", "comp3");
+    let b = bare(&h, "bare-update");
+    let (ok, out, err) = run_in(&h, &b, &["_merge-lane", "main", &format!("{R}/dev"), "--json", "--push"]);
+    let v: Value = serde_json::from_str(&out[out.find('{').unwrap_or(0)..]).unwrap_or(Value::Null);
+    let conflicts = v["conflicts"].as_array().cloned().unwrap_or_default();
+    assert!(!ok || !conflicts.is_empty(), "the conflicting override isn't reported: {out}{err}");
+    if ok {
+        assert!(conflicts.iter().any(|c| c["config"] == true || c["id"].as_str().is_some_and(|i| i.contains("comp3"))), "{out}");
+    }
+    assert_eq!(remote_lane_entry(&h, &h.root.join(R), "comp3")["head"], lane_head.as_str(), "not snapped: {out}");
+}
+
+/// `lane merge main --no-snap` doesn't merge the hidden updateDependents (only a snap can): it lists comp1 as skipped,
+/// saying the lane can't be merged into main until it's merged, and leaves its hidden head.
+#[test]
+fn merging_main_without_snapping_lists_the_hidden_dependents_left_behind() {
+    let (_h, c, hidden, _main_head) = hidden_dependent_and_main_moved();
+    let out = c.bit(&format!("lane merge {R}/main -x --no-snap"));
+    assert!(out.contains("comp1") && out.contains("can't be merged into main until it is"), "{out}");
+    assert_eq!(hidden_head(&c.json("cat-lane dev"), "comp1"), hidden);
+}
+
+/// A deletion snapped on a lane (`delete --lane`, then `snap`): its lane entry is `isDeleted`, as Bit marks every
+/// removed head (Lane.addComponent), and the exported lane has it too.
+#[test]
+fn a_deletion_snapped_on_the_lane_is_marked_is_deleted() {
+    let (h, _m) = lane_then_main(|h| h.write("comp3/index.js", &c3("lane", "base")), |_m| {});
+    assert_eq!(remote_lane_entry(&h, &h.root.join(R), "comp3").get("isDeleted").and_then(|d| d.as_bool()), None);
+    h.bit("delete comp3 --silent --lane");
+    h.bit("snap -m deleted");
+    let entry = |l: &Value| l["components"].as_array().unwrap().iter().find(|c| c["id"]["name"] == "comp3").cloned().unwrap_or_else(|| panic!("comp3 not on dev: {l}"));
+    assert_eq!(entry(&h.json("cat-lane dev"))["isDeleted"], true);
+    h.bit("export");
+    assert_eq!(remote_lane_entry(&h, &h.root.join(R), "comp3")["isDeleted"], true);
+}
