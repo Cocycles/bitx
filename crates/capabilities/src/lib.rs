@@ -9,6 +9,10 @@
 //!   [`harmony::Error`]s: one raised anywhere in the chain keeps its code, anything else is `internal`.
 //! - **Typed errors** where a caller should react differently (not found, conflict): wrap the original message,
 //!   never rewrite it: `Error::not_found(format!("{e:#}")).hint(..).into()`.
+//! - **bit-core's report for hand-written views**: where the CLI prints more than the serializable output has, the
+//!   output also carries bit-core's own report in a `#[serde(skip)] core` field (see `build.rs`).
+//! - **Progress**: a method reports its first step only once it has work to do (nothing selected: no step), so the
+//!   CLI can start its progress line at that step and draw nothing for an early return, as before.
 
 pub mod build;
 pub mod http;
