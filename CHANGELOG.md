@@ -67,6 +67,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx status` reports a workspace component pinned as a peer (`deps set <comp> <pkg>@<version> --peer`) as
+  PinnedDependencies, as legacy Bit does: the next tag records the pinned version, not the workspace's. Component
+  peers weren't looked at, so the pin went unreported. A pin set by a workspace variant is reported right away, not
+  only after the next tag, and a dependency set to `*` or `latest` is no longer reported as pinned (it follows the
+  workspace version). The warning now also names each pinned `package@version`, in legacy's order (`--warnings`,
+  and `--json`'s `data`), instead of just saying there is one. (#247)
 - `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
   this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
   to date and kept the other version: that version loads as this bitx's, so it looked current.
