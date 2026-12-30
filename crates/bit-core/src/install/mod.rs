@@ -647,8 +647,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // groups in pnpm's sorted order - an install planned with fp40 may have laid out one package twice, as two
         // variants naming the same peers in another order, so it's planned again; fp42: a variant's peer groups name the
         // versions it links after optional peers are resolved - an install planned with fp41 may have laid out a slot
-        // named after one version of a peer that links another, so it's planned again)
-        let mut h = String::from("fp42\n");
+        // named after one version of a peer that links another, so it's planned again; fp44 - above the fp43 an
+        // unmerged build used -: the hidden hoist takes pnpm's version of a package)
+        let mut h = String::from("fp44\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
@@ -3310,7 +3311,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
         // components' own versions in their dirs, and their bins, the public hoist): node_modules is laid out again
-        let mut h = String::from("layout 16\n");
+        let mut h = String::from("layout 17\n");
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // each node with its dependencies: a node whose links changed (an optional peer no longer provided) lays out again
         for n in &nodes {
@@ -3437,14 +3438,23 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // the packages publicly hoisted (legacy's publicHoistPattern, see public_hoist): linked at the root too, never in a
     // name the root links itself, a workspace component's or Bit's runtime's. (pnpm mode: pnpm hoists them itself; the
     // hoisted layout has every package at the root already)
-    let public_roots: BTreeMap<String, String> = if flat || pnpm_mode {
-        BTreeMap::new()
+    // ...and the hidden hoist (pnpm's default hoistPattern `*`): every other package, in node_modules/.pnpm/node_modules
+    // for what imports it without declaring it, by the same walk
+    let (public_roots, hidden_hoist): (BTreeMap<String, String>, BTreeMap<String, String>) = if flat || pnpm_mode {
+        Default::default()
     } else {
         let laid_out: BTreeSet<String> = nodes.iter().filter(|n| !foreign.contains(peers::split_node_id(n).0)).cloned().collect();
         // the importers' direct dependencies: the root's choice for each name (its top vote: the version the peer plan
-        // gives a type package nothing declares, say) first, then the components' other versions
-        let mut direct: Vec<(String, String)> = root_votes.iter().filter_map(|(name, votes)| Some((name.clone(), top_vote(votes)?.0.clone()))).collect();
-        for (name, votes) in &root_votes {
+        // gives a type package nothing declares, say) first, then the components' other versions. Not a type package
+        // nothing declares nor peers on (the plan gives every @types package a version): no importer has it, so the walk
+        // finds its nearest version, as pnpm's does
+        let peered = |name: &str| {
+            let group = format!("({name}@");
+            peer_ranges.values().flatten().any(|(peer, _)| peer == name) || nodes.iter().any(|n| n.contains(&group))
+        };
+        let importers: Vec<(&String, &BTreeMap<String, usize>)> = root_votes.iter().filter(|(name, _)| !undeclared_types(name) || peered(name)).collect();
+        let mut direct: Vec<(String, String)> = importers.iter().filter_map(|(name, votes)| Some(((*name).clone(), top_vote(votes)?.0.clone()))).collect();
+        for (name, votes) in importers {
             let top = top_vote(votes).map(|(n, _)| n);
             direct.extend(votes.keys().filter(|n| Some(*n) != top).map(|n| (name.clone(), n.clone())));
         }
@@ -3455,7 +3465,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             .chain(crate::deps::core_aspects::CORE_ASPECT_PACKAGES.iter().map(|n| n.to_string()))
             .chain(["@teambit/harmony", "@teambit/legacy", BIT_RUNTIME].map(String::from))
             .collect();
-        public_hoist::plan(&laid_out, &edges, &aliases, &direct, &taken, &public_patterns)
+        let public = public_hoist::plan(&laid_out, &edges, &aliases, &direct, &taken, &public_patterns);
+        // (what the root links itself is found there by every package: never hoisted too)
+        let at_root: HashSet<String> = planned_roots.iter().map(|n| n.to_string()).chain(public.keys().cloned()).collect();
+        let hidden = public_hoist::plan_hidden(&laid_out, &edges, &aliases, &direct, &at_root);
+        (public, hidden)
     };
     // ...recorded with the install for what installs the components apart (the build's capsules root, which tells them
     // from links an older install left - the public hoist's too: legacy's capsules are installed with it; pnpm mode:
@@ -3474,10 +3488,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let roots_same = match state["rootNodes"].as_object() {
         Some(recorded) => recorded.len() == root_nodes.len() && root_nodes.iter().all(|(name, node)| recorded.get(name).and_then(Value::as_str) == Some(node.as_str())),
         None => planned_roots.iter().all(|name| fs::symlink_metadata(nm.join(name)).is_ok()),
-    };
+    } && state["hoisted"].as_object().is_none_or(|recorded| recorded.len() == hidden_hoist.len() && hidden_hoist.iter().all(|(name, node)| recorded.get(name).and_then(Value::as_str) == Some(node.as_str())));
     let root_nodes_json = json!(root_nodes);
+    let hoisted_json = json!(hidden_hoist);
     let state_with_roots = |mut v: Value| {
         v["rootNodes"] = root_nodes_json.clone();
+        v["hoisted"] = hoisted_json.clone();
         v
     };
     let relinked = if same_layout && roots_same && !pnpm_lock_stale && !pnpm_lock_due { relink_planned(&ws.root, &state) } else { None };
@@ -3940,7 +3956,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             // Not a name the root links (pnpm's hoistGraph skips the root importer's own dependencies): a package's
             // phantom lookup walks past .pnpm/node_modules to the root's copy, so every package sees the version the
             // components get - not a second one (two @types/react in one program: "ReactNode is not assignable")
-            let mut hoisted: BTreeMap<String, &String> = BTreeMap::new();
+            // Which version, and under which name: public_hoist::plan_hidden
             for n in &nodes {
                 if let Some((name, _)) = parse_node_id(n) {
                     // (a publicly hoisted package is at the root, as pnpm hoists a name one way only)
@@ -3950,27 +3966,18 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                         if fs::symlink_metadata(&stale).is_ok_and(|m| m.file_type().is_symlink()) {
                             crate::platform::remove_link(&stale);
                         }
-                        continue;
-                    }
-                    hoisted.entry(name).or_insert(n);
-                }
-            }
-            // ...and a package the root doesn't link though the plan chose its workspace version (a type package nothing
-            // declares) is hoisted at that version: the one every package peer-depending on it has
-            for (name, votes) in &root_votes {
-                if !planned_roots.contains(name.as_str()) && !ws_packages.contains_key(name) && !public_roots.contains_key(name) {
-                    if let Some((n, _)) = top_vote(votes).filter(|(n, _)| nodes.contains(*n)) {
-                        hoisted.insert(name.clone(), n);
                     }
                 }
             }
-            hoisted.par_iter().try_for_each(|(name, n)| -> Result<()> {
-                symlink_relative(&pnpm.join(node_dir(n)).join("node_modules").join(name), &pnpm.join("node_modules").join(name))
+            hidden_hoist.par_iter().try_for_each(|(name, n)| -> Result<()> {
+                // (an npm alias is hoisted under the alias: its files are under the package's own name)
+                let real = parse_node_id(n).map(|(real, _)| real).unwrap_or_else(|| name.clone());
+                symlink_relative(&pnpm.join(node_dir(n)).join("node_modules").join(real), &pnpm.join("node_modules").join(name))
             })?;
             // hoist links the plan no longer makes go (a pruned node's dangles; Node would still try it) - not while a
             // running app keeps the pruned nodes
             if report.prune_deferred == 0 {
-                remove_unplanned_links(&pnpm.join("node_modules"), &hoisted.keys().cloned().collect());
+                remove_unplanned_links(&pnpm.join("node_modules"), &hidden_hoist.keys().cloned().collect());
             }
             // root links: the version most components ask for
             for (name, votes) in &root_votes {
