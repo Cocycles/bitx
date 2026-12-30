@@ -74,7 +74,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   with `ModuleNotFoundError`. `import` of such members into a workspace without a uv workspace writes one at its
   root (`pyproject.toml` with `[tool.uv.workspace] members`), as it writes a Cargo workspace or a root pom; an
   imported repository root that is a uv workspace itself isn't made a member (uv can't nest workspaces), and its
-  dependency groups (the members' pytest) go to the new root.
+  dependency groups (the members' pytest) go to the new root. A member's tag records the workspace root's default
+  dependency groups (`dev`, or `[tool.uv] default-groups`, plus `test` / `tests`), what `uv sync` installs for it,
+  as its own dev dependencies, so a member signed on its own (as Ripple and `ci` sign only what changed) installs
+  its test tooling.
 - `build` and `sign` skip the wheel of a uv workspace's virtual root (`[tool.uv] package = false`): it has nothing to
   package. Before, setuptools built it from the workspace folder and failed on the members' and `node_modules`
   folders ("Multiple top-level packages discovered in a flat-layout"). Its API schema is no longer read from its

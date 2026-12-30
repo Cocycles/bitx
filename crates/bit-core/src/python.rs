@@ -1713,6 +1713,70 @@ wheels = [{ url = "https://files.pythonhosted.org/uvloop.whl", hash = "sha256:dd
         assert_eq!(g["packages"]["pkg:pypi/pytest@8.3.4"]["source"], serde_json::json!({ "type": "registry", "url": "https://pypi.acme.internal/simple" }));
     }
 
+    /// a uv workspace's members: the root's default dependency groups (`dev`, and `test` / `tests`) recorded as each
+    /// member's dev edges - their test tooling, which `uv sync` installs for them - never a workspace project, nor a
+    /// group uv doesn't install by default
+    #[test]
+    fn a_uv_workspace_members_graph_has_the_roots_dev_groups() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\npackage = false\n").unwrap();
+        std::fs::write(d.join("uv.lock"), r#"version = 1
+requires-python = ">=3.10"
+
+[manifest]
+members = ["money", "root", "tax"]
+
+[[package]]
+name = "root"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [{ name = "tax" }]
+
+[package.dev-dependencies]
+dev = [{ name = "pytest" }, { name = "money" }]
+docs = [{ name = "mkdocs" }]
+tests = [{ name = "pytest-cov" }]
+
+[[package]]
+name = "money"
+version = "1.0.0"
+source = { editable = "packages/money" }
+
+[[package]]
+name = "tax"
+version = "1.0.0"
+source = { editable = "packages/tax" }
+dependencies = [{ name = "money" }]
+
+[[package]]
+name = "pytest"
+version = "8.3.4"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest-cov"
+version = "6.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "mkdocs"
+version = "1.6.0"
+source = { registry = "https://pypi.org/simple" }
+"#).unwrap();
+        let g = lock_graph(&d).unwrap();
+        let dev = serde_json::json!([{ "group": "tests", "id": "pkg:pypi/pytest-cov@6.0.0", "kind": "dev" }, { "id": "pkg:pypi/pytest@8.3.4", "kind": "dev" }]);
+        assert_eq!(g["packages"]["pkg:pypi/money@1.0.0"], serde_json::json!({ "workspace": true, "dependencies": dev }));
+        let tax = g["packages"]["pkg:pypi/tax@1.0.0"]["dependencies"].as_array().unwrap();
+        assert_eq!(tax.len(), 3, "{tax:?}");
+        // the root as it is: its own groups, docs among them
+        assert!(g["packages"]["pkg:pypi/root@0.0.0"]["dependencies"].as_array().unwrap().iter().any(|e| e["id"] == "pkg:pypi/mkdocs@1.6.0"));
+        // default-groups naming others: those (and test / tests)
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\ndefault-groups = [\"docs\"]\n").unwrap();
+        let g = lock_graph(&d).unwrap();
+        let ids: Vec<&str> = g["packages"]["pkg:pypi/money@1.0.0"]["dependencies"].as_array().unwrap().iter().filter_map(|e| e["id"].as_str()).collect();
+        assert_eq!(ids, vec!["pkg:pypi/mkdocs@1.6.0", "pkg:pypi/pytest-cov@6.0.0"]);
+    }
+
     /// uv's forked resolution: a package locked at two versions, each for some Python versions - the graph keeps each
     /// one's forks (`resolutionMarkers`), so an install picks the one for its Python, not both
     #[test]
@@ -1978,6 +2042,29 @@ pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
         e.extend(extra);
         Some(serde_json::Value::Object(e))
     };
+    // a uv workspace's root project (its source `.`): the dependency groups `uv sync` installs for every member - uv's
+    // default groups (`[tool.uv] default-groups`, else `dev`) and the `test` / `tests` groups bitx's install adds - are
+    // the members' test tooling (pytest in the root's `dev`): each member's graph records them as its own dev edges,
+    // so a member built on its own (a sign without the root) has them. Never a workspace project through them.
+    let at_root = |p: &toml::Value| p.get("source").and_then(|s| s.as_table()).is_some_and(|s| ["editable", "virtual"].iter().any(|k| s.get(*k).and_then(|v| v.as_str()) == Some(".")));
+    let root_project = packages.iter().find(|p| at_root(p));
+    let mut shared_dev: Vec<serde_json::Value> = Vec::new();
+    if let Some(rp) = root_project.filter(|_| packages.iter().filter(|p| workspace.contains(&p.get("name").and_then(|n| n.as_str()).map(normalize_name).unwrap_or_default())).count() > 1) {
+        let defaults = read_pyproject(root).and_then(|v| v.get("tool")?.get("uv")?.get("default-groups").cloned());
+        let installed = |g: &str| match &defaults {
+            Some(toml::Value::String(all)) if all == "all" => true,
+            Some(toml::Value::Array(list)) => list.iter().any(|x| x.as_str() == Some(g)) || g == "test" || g == "tests",
+            _ => matches!(g, "dev" | "test" | "tests"),
+        };
+        for (group, list) in rp.get("dev-dependencies").and_then(|o| o.as_table()).into_iter().flatten().filter(|(g, _)| installed(g)) {
+            let mut extra: serde_json::Map<String, serde_json::Value> = [("kind".to_string(), json!("dev"))].into_iter().collect();
+            if group != "dev" {
+                extra.insert("group".into(), json!(group));
+            }
+            let tooling = list.as_array().into_iter().flatten().filter(|d| d.get("name").and_then(|n| n.as_str()).is_some_and(|n| !workspace.contains(&normalize_name(n))));
+            shared_dev.extend(tooling.filter_map(|d| edge(d, extra.clone())));
+        }
+    }
     let mut out = serde_json::Map::new();
     let mut roots = serde_json::Map::new();
     for p in packages {
@@ -2024,6 +2111,9 @@ pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
                 extra.insert("group".into(), json!(group));
             }
             deps.extend(list.as_array().into_iter().flatten().filter_map(|d| edge(d, extra.clone())));
+        }
+        if workspace.contains(&normalize_name(name)) && !at_root(p) {
+            deps.extend(shared_dev.iter().cloned());
         }
         crate::toolchain::sort_edges(&mut deps);
         deps.dedup();
