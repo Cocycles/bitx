@@ -413,6 +413,30 @@ version this file doesn't describe, and the section becomes the GitHub release's
   are compared. Its signature still reads `u?`, so switching the default to another value is no API change. A string
   enum used as a generic constraint, or wrapped in a returned type other than an array or `Promise` of it
   (`Record<Unit, number>`), also isn't read-only.
+- API verdicts compare index signatures, `readonly` and dependency classes more soundly:
+  - **Index signatures:** a changed value type (`[k: string]: number` → `boolean`, widened or narrowed) is compared
+    through the type's index signatures, so it's a major. Before, it was a patch: "not a member TypeScript sees".
+  - **Index signatures added:** adding one to a type consumers make or pass in is a major, since a class
+    implementing it or a value of another type no longer fits. On a type consumers only get, it stays a minor.
+  - **`readonly` added:** adding `readonly` to a property or index signature is a major when consumers can write to
+    it, meaning a class's instances or an object of a type the package hands out. This includes a type literal nested
+    in such a type. On a type consumers only make and pass in, it's a patch, as `readonly` removed is.
+  - **Defaults:** a constant behind a default no longer counts as "only a default" when the function's return type
+    is inferred. An `as const` literal default is now compared as the literal type, also when it's behind a constant
+    (`const D = 'a' as const`, or a key of an `as const` object).
+  - **Dependency classes:** a dependent that takes a dependency's class with private members, such as a Harmony
+    `provider([logger]: [LoggerMain])`, is no longer made a major by that class losing a method. Callers pass the
+    instance they already have.
+  - **Tuples and library generics:** a tuple is compared element by element, and an array, `Promise`, `Map` or
+    `Set` by its type arguments, only where the whole type no longer fits, so a generic that takes its argument in
+    (`Handler<T> { (x: T): void }`) narrowed is no major. Their own members, such as `sort`, are never compared.
+    Before, a provider taking a long tuple of classes could get a false major from them. A returned tuple's rest
+    element removed is a major.
+  - **No tsconfig above a component:** TypeScript's checks use a current lib instead of its default ES5 one, where
+    `Map`, `Set` and `Iterable` don't resolve. Before, a dependent handing out a `Map` of a dependency's type that
+    lost a field was left to review ("with `any` in it") and got a patch.
+  - **Large components:** when the type walk runs out of budget, a type that may hold a type parameter, a class or a
+    conditional type is left to review. Before, it could get a false major.
 
 ## [0.1.0-beta.7] - 2026-12-28
 
