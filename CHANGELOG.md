@@ -67,6 +67,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- An env whose config requires a file from another workspace component (an ESLint config extending
+  `require.resolve('@org/scope.lint-config/eslintrc.js')`) no longer fails to load it as an ES module ("module is
+  not defined in ES module scope") in a workspace with `"type": "module"`, which `init` writes. As legacy Bit's
+  install injects workspace components into their dependents, `install` now gives each workspace env a real copy of
+  the workspace components it runs with (dependencies and peers, not dev dependencies), in its linked package's
+  `node_modules`, with the component's own package.json. Before, the env resolved a link to the component's source,
+  whose nearest package.json is the workspace's. A copy's `dist` links the component's, so the env (its preview
+  mounter, say, with a context provider from that component) and the components it previews load one instance of
+  it, as with legacy's. `install` removes a copy of a component that was removed, ejected or renamed, and lays a copy
+  out again when a source file was replaced (an editor's atomic save) or added since (#243).
 - `tag --build` and `snap --build` no longer install Bit's runtime for a Maven or Gradle build's root component
   (the root pom or Gradle settings). It has nothing of its own to build, as `sign` and `build` already knew. `build`
   also skips such a root once it's imported into another workspace. If a `--build` can't run at all (its tools or
