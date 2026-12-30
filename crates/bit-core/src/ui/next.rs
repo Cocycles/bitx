@@ -889,6 +889,9 @@ fn changes(ui: &Ui, snap: &Snapshot) -> Value {
 /// What the changes under review do to the units using them directly: in each dependent's own code, every use of a
 /// breaking or to-check API change, with its file and line - read, never built (`bitx impact --repo`, on the
 /// workspace's own units). A dependent that uses nothing that changed is safe whatever its count.
+/// a direct user's impact verdict (`scope/name` → (what it was computed from, the verdict))
+static USER_VERDICTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, Value)>>> = std::sync::OnceLock::new();
+
 fn impact(ui: &Ui, snap: &Snapshot) -> Value {
     let deps = dependents_map(snap);
     let changed = changed_units(ui, snap);
@@ -902,14 +905,29 @@ fn impact(ui: &Ui, snap: &Snapshot) -> Value {
             api_changes.insert(c.id.to_string(), risky);
         }
     }
-    let targets = crate::consumers::targets(&ui.model.ws, &api_changes);
-    let mut out: Vec<Value> = direct
+    // each user's verdict, kept while neither its files nor what changed (the API changes, the changed units' files)
+    // do: reading a user's code runs TypeScript on it (~1s each), and Review asks again each time it's opened
+    let changed_sig = format!(
+        "{}|{}",
+        serde_json::to_string(&api_changes).unwrap_or_default(),
+        changed.iter().map(|c| format!("{}:{}", c.key(), c.hashes.values().cloned().collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(";")
+    );
+    let users: Vec<Arc<Comp>> = direct.iter().filter_map(|k| ui.model.component(snap, k)).filter(|d| d.root_dir.is_some()).collect();
+    let cache = USER_VERDICTS.get_or_init(Default::default);
+    let sig_of = |d: &Comp| format!("{changed_sig}|{}", d.hashes.values().cloned().collect::<Vec<_>>().join(","));
+    let mut targets: Option<crate::consumers::Targets> = None;
+    let mut out: Vec<Value> = users
         .iter()
-        .filter_map(|k| ui.model.component(snap, k))
-        .filter_map(|d| {
-            let dir = d.root_dir.as_ref()?;
-            let r = crate::consumers::check_dir(&ui.model.ws.root.join(dir), &d.key(), &targets);
-            Some(json!({ "id": d.key(), "verdict": r.verdict(), "uses": r.uses, "filesUsing": r.files_using }))
+        .map(|d| {
+            let sig = sig_of(d);
+            if let Some(v) = cache.lock().unwrap().get(&d.key()).filter(|(s, _)| *s == sig).map(|(_, v)| v.clone()) {
+                return v;
+            }
+            let t = targets.get_or_insert_with(|| crate::consumers::targets(&ui.model.ws, &api_changes));
+            let r = crate::consumers::check_dir(&ui.model.ws.root.join(d.root_dir.as_ref().unwrap()), &d.key(), t);
+            let v = json!({ "id": d.key(), "verdict": r.verdict(), "uses": r.uses, "filesUsing": r.files_using });
+            cache.lock().unwrap().insert(d.key(), (sig, v.clone()));
+            v
         })
         .collect();
     let rank = |v: &Value| match v["verdict"].as_str() {
