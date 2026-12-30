@@ -458,16 +458,13 @@ function run(ts, req) {
     return d.code === 2554 || d.code === 2555 ? callAt(d.file, d.start) : assignmentAt(d.file, d.start);
   }
 
-  // the call or `new` whose argument count an error at a position is about: the nearest whose arguments hold the
-  // position, else the nearest whose callee does
+  // the call or `new` whose argument count an error at a position is about: the innermost holding the position (in
+  // `h(f(1))` an error at `f` is f's, never h's)
   function callAt(sf, pos) {
-    let callee;
     for (let n = nodeAt(sf, pos); n && n !== sf; n = n.parent) {
-      if (!ts.isCallExpression(n) && !ts.isNewExpression(n)) continue;
-      if (pos >= n.expression.getEnd()) return `${n.getStart(sf)}:${n.getEnd()}`;
-      callee = callee || n;
+      if (ts.isCallExpression(n) || ts.isNewExpression(n)) return `${n.getStart(sf)}:${n.getEnd()}`;
     }
-    return callee ? `${callee.getStart(sf)}:${callee.getEnd()}` : assignmentAt(sf, pos);
+    return assignmentAt(sf, pos);
   }
 
   // the assignment holding a position, as `start:end` - the declaration, property, attribute, parameter or JSX

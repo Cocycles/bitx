@@ -855,6 +855,26 @@ const ONE_ASSIGNMENT_FAILURE: &[u32] = &[2322, 2375, 2412, 2719];
 /// got 0." (2555) - the worker's `node` for one is the call
 const ARGUMENT_COUNT: &[u32] = &[2554, 2555];
 
+/// The argument counts a wrong-count message says a call takes, as (fewest, most): "Expected 2 arguments" (2, 2),
+/// "Expected 1-2 arguments" (1, 2), "Expected at least 1 arguments" (1, unbounded)
+fn expected_arguments(norm: &str) -> Option<(u32, u32)> {
+    let rest = norm.strip_prefix("Expected ")?;
+    let (range, _) = rest.split_once(" argument")?;
+    if let Some(n) = range.strip_prefix("at least ") {
+        return Some((n.parse().ok()?, u32::MAX));
+    }
+    match range.split_once('-') {
+        Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+        None => range.parse().ok().map(|n| (n, n)),
+    }
+}
+
+/// Whether a wrong argument count now (`now`) expects every count the old one did (`before`) and maybe more - an
+/// optional parameter added, not one made required: still the call's old error, not a new one
+fn accepts_as_many(before: &str, now: &str) -> bool {
+    matches!((expected_arguments(before), expected_arguments(now)), (Some((b0, b1)), Some((n0, n1))) if n0 <= b0 && n1 >= b1)
+}
+
 /// Whether two `start:end` spans overlap - one holding the other, as a declaration holds its properties
 fn spans_overlap(a: &str, b: &str) -> bool {
     let span = |s: &str| s.split_once(':').and_then(|(x, y)| Some((x.parse::<usize>().ok()?, y.parse::<usize>().ok()?)));
@@ -865,10 +885,11 @@ fn spans_overlap(a: &str, b: &str) -> bool {
 /// one error now, and when which one it is isn't clear the error now stays (a false break over a hidden one):
 /// 1. the same file, position and code, whatever the message (it prints the library's types: a union widened, an
 ///    optional parameter added reword it);
-///    or a wrong argument count (`ARGUMENT_COUNT`) on the same call passing as many arguments - TypeScript puts an
-///    excess on the first excess argument, which an optional parameter added moves - no more of them now than before;
+///    or a wrong argument count (`ARGUMENT_COUNT`) on the same call passing as many arguments, now expecting every
+///    count it did (`accepts_as_many`: an optional parameter added - TypeScript puts an excess on the first excess
+///    argument, which that moves) - no more of them now than before;
 /// 2. else the same code and message on another node of the same statement - only when the old sources have at least
-///    as many of those left in it as there are now;
+///    as many of those left in it as there are now (a wrong argument count only by its call: rule 1);
 /// 3. else a failed assignment named by another code (`ONE_ASSIGNMENT_FAILURE`: TS2412 on the property before, TS2375
 ///    on the declaration after) in the same statement, the two on one assignment (one's node holds the other's) -
 ///    only when it's the one such error left in the statement, now and before.
@@ -891,8 +912,8 @@ fn new_errors(now: Vec<JudgeDiag>, had: &[OldError]) -> Vec<JudgeDiag> {
     }
     // (left over, by statement and what they say: the errors now and the old ones, by index)
     type Pairs = (Vec<usize>, Vec<usize>);
-    // a wrong argument count on the same call, passing as many (TypeScript reports an excess on the first excess
-    // argument: an optional parameter added moves it) - no more of them now than before
+    // a wrong argument count on the same call, passing as many, now expecting what it did and more (TypeScript reports
+    // an excess on the first excess argument: an optional parameter added moves it) - no more of them now than before
     let got = |code: u32, norm: &str| -> Option<String> { norm.rsplit_once("but got ").filter(|_| ARGUMENT_COUNT.contains(&code)).map(|(_, n)| n.to_string()) };
     let mut count: BTreeMap<(&str, u32, &str, String), Pairs> = BTreeMap::new();
     for (i, d) in now.iter().enumerate().filter(|(i, d)| !old[*i] && !d.node.is_empty()) {
@@ -906,15 +927,16 @@ fn new_errors(now: Vec<JudgeDiag>, had: &[OldError]) -> Vec<JudgeDiag> {
         }
     }
     for (is, js) in count.values() {
-        if is.len() <= js.len() {
+        if is.len() <= js.len() && is.iter().zip(js).all(|(&i, &j)| accepts_as_many(&had[j].norm, &now[i].norm)) {
             for (&i, &j) in is.iter().zip(js) {
                 old[i] = true;
                 taken[j] = true;
             }
         }
     }
+    // (not a wrong argument count: which call it's about is known - in `h(f(1))` f's isn't h's, said alike)
     let mut same: BTreeMap<(&str, &str, u32, &str), Pairs> = BTreeMap::new();
-    for (i, d) in now.iter().enumerate().filter(|(i, d)| !old[*i] && !d.statement.is_empty()) {
+    for (i, d) in now.iter().enumerate().filter(|(i, d)| !old[*i] && !d.statement.is_empty() && !ARGUMENT_COUNT.contains(&d.code)) {
         same.entry((&d.file, &d.statement, d.code, &d.norm)).or_default().0.push(i);
     }
     for (j, h) in had.iter().enumerate().filter(|(j, _)| !taken[*j]) {
@@ -2596,6 +2618,42 @@ mod tests {
         let (_, old_prop) = ts_error(10, 300, 2322, "Type 'number' is not assignable to type 'string'.", "100:5000");
         let (new_far, _) = ts_error(90, 4200, 2375, "Type '{ size: number | undefined; }' is not assignable to type 'Props' with 'exactOptionalPropertyTypes: true'.", "100:5000");
         assert_eq!(kept(vec![new_far], &old_prop), [(90, 2375)], "unrelated new failure swallowed by a fixed old one");
+    }
+
+    /// `f(1, 2, 3)` was too many for `f(a)`; the change makes f take 4 required: "Expected 4 arguments, but got 3." on
+    /// the same call (at the callee now). Dropping arguments no longer fixes it: a new break, not the old error.
+    #[test]
+    fn review2_too_many_becomes_too_few_on_the_same_call() {
+        let on_call = |e: (JudgeDiag, OldError)| (JudgeDiag { node: "50:66".into(), ..e.0 }, OldError { node: "50:66".into(), ..e.1 });
+        let (_, before) = on_call(ts_error(3, 61, 2554, "Expected 1 arguments, but got 3.", "40:67"));
+        let (now, _) = on_call(ts_error(3, 50, 2554, "Expected 4 arguments, but got 3.", "40:67"));
+        assert_eq!(kept(vec![now], &before), [(3, 2554)], "arity made stricter hidden by an old excess error on the call");
+    }
+
+    /// `h(f(x))`: the change loosens h (its old "Expected 2 arguments, but got 1." goes) and tightens f (the same
+    /// message, at f's callee). The worker gives each error its innermost call (`callAt`: f's `52:58`, not h's
+    /// `50:60`), so h's fixed error doesn't hide f's new one.
+    #[test]
+    fn review2_nested_call_attributed_to_outer_call() {
+        let (_, h_old) = ts_error(3, 50, 2554, "Expected 2 arguments, but got 1.", "40:67");
+        let h_old = OldError { node: "50:60".into(), ..h_old };
+        let (f_new, _) = ts_error(3, 52, 2554, "Expected 2 arguments, but got 1.", "40:67");
+        let f_new = JudgeDiag { node: "52:58".into(), ..f_new };
+        assert_eq!(kept(vec![f_new], &h_old), [(3, 2554)], "f's new arity break hidden by h's fixed one");
+    }
+
+    /// The counts a wrong-count message expects, and when a new one still accepts every count the old one did
+    #[test]
+    fn argument_count_messages_are_read_as_ranges() {
+        assert_eq!(expected_arguments("Expected 2 arguments, but got 1."), Some((2, 2)));
+        assert_eq!(expected_arguments("Expected 1-2 arguments, but got 3."), Some((1, 2)));
+        assert_eq!(expected_arguments("Expected at least 1 arguments, but got 0."), Some((1, u32::MAX)));
+        assert_eq!(expected_arguments("Cannot find name 'jest'."), None);
+        assert!(accepts_as_many("Expected 1 arguments, but got 3.", "Expected 1-2 arguments, but got 3."));
+        assert!(accepts_as_many("Expected 2 arguments, but got 1.", "Expected 2 arguments, but got 1."));
+        assert!(!accepts_as_many("Expected 1 arguments, but got 3.", "Expected 4 arguments, but got 3."));
+        assert!(!accepts_as_many("Expected 1-3 arguments, but got 4.", "Expected 2-3 arguments, but got 4."));
+        assert!(!accepts_as_many("Expected at least 1 arguments, but got 0.", "Expected 1-5 arguments, but got 0."));
     }
 
     /// Many files with many errors each, every one pre-existing (types not installed): matched in linear time

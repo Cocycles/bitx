@@ -313,3 +313,32 @@ fn a_pre_existing_assignment_error_after_an_optional_member_is_added_is_not_a_br
     let b = breaks_in(&v, "src/conf.ts");
     assert!(b.is_empty(), "{b:?}");
 }
+
+/// `many(1, 2, 3)` was too many for `many(a)`; the change makes it take four required. "Expected 4 arguments, but got
+/// 3." on the same call isn't the old "Expected 1 arguments, but got 3.": a break.
+#[test]
+fn a_call_with_too_many_arguments_that_now_has_too_few_breaks() {
+    let extra = "export declare function many(a: number): void;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/many.ts"), "import { many } from '@acme/fx';\n\nexport const m = () => many(1, 2, 3);\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("a: number)", "a: number, b: number, c: number, d: number)")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/many.ts");
+    assert!(b.iter().any(|(l, note)| *l == 3 && note.contains("Expected 4 arguments")), "{b:?}");
+}
+
+/// `outer(inner(1))`: the change gives `outer` an optional second parameter (its old "Expected 2 arguments, but got
+/// 1." goes) and makes `inner` take two (the same message, now on `inner`'s call): `inner`'s is a break, not
+/// `outer`'s old error.
+#[test]
+fn a_nested_calls_new_argument_count_error_is_not_its_outer_calls_old_one() {
+    let extra = "export declare function outer(a: number, b: number): number;\nexport declare function inner(a: number): number;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/nested.ts"), "import { outer, inner } from '@acme/fx';\n\nexport const n = () => outer(inner(1));\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("a: number, b: number): number", "a: number, b?: number): number").replace("inner(a: number)", "inner(a: number, b: number)")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/nested.ts");
+    assert!(b.iter().any(|(l, note)| *l == 3 && note.contains("Expected 2 arguments, but got 1.")), "{b:?}");
+}
