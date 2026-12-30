@@ -954,9 +954,7 @@ fn lock_text(root: &Path) -> Option<String> {
     }
     // only a Cargo workspace rooted here: a member of an enclosing one (bitx's workspace in `repo/tools`) has its lock
     // there - resolving would rewrite the repository's committed Cargo.lock
-    let located = Command::new("cargo").args(["locate-project", "--workspace", "--message-format", "plain"]).current_dir(root).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-    let here = root.join("Cargo.toml").canonicalize().ok();
-    if located.and_then(|l| l.canonicalize().ok()) != here || here.is_none() {
+    if !workspace_rooted_here(root) {
         return None;
     }
     // (cached per workspace and per state of its manifests: a dependency changed since is resolved again)
@@ -1009,6 +1007,74 @@ fn manifests_state(root: &Path) -> u64 {
     found.sort();
     found.hash(&mut h);
     h.finish()
+}
+
+/// Whether `root`'s Cargo.toml is the root of its Cargo workspace: false for a member of an enclosing workspace
+/// (bitx's workspace in `repo/tools`), whose lock is the enclosing one's, or when cargo can't tell.
+fn workspace_rooted_here(root: &Path) -> bool {
+    let located = Command::new("cargo").args(["locate-project", "--workspace", "--message-format", "plain"]).current_dir(root).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    let here = root.join("Cargo.toml").canonicalize().ok();
+    here.is_some() && located.and_then(|l| l.canonicalize().ok()) == here
+}
+
+/// How long one `cargo metadata` that brings the lock up to the workspace may take before it's stopped (a blocked
+/// network never hangs a tag): `BITX_CARGO_LOCK_TIMEOUT` seconds, default 120.
+fn lock_refresh_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("BITX_CARGO_LOCK_TIMEOUT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| *s > 0).unwrap_or(120))
+}
+
+/// The names of the workspace's own crates `Cargo.lock`'s text lists: its source-less packages, and the `[patch]`
+/// path crates cargo keeps as `[[patch.unused]]` (listed, so never a reason to resolve again).
+fn locked_workspace_crates(lock: &str) -> std::collections::HashSet<String> {
+    let Ok(lock) = toml::from_str::<toml::Value>(lock) else { return Default::default() };
+    let packages = lock.get("package").and_then(|p| p.as_array()).into_iter().flatten().filter(|p| p.get("source").is_none());
+    let unused = lock.get("patch").and_then(|p| p.get("unused")).and_then(|u| u.as_array()).into_iter().flatten();
+    packages.chain(unused).filter_map(|p| p.get("name")?.as_str().map(String::from)).collect()
+}
+
+/// Brings the workspace's committed `Cargo.lock` up to its crates when it lacks one of them (a crate created or added
+/// since the last cargo command): `cargo metadata` resolves the new ones and keeps what's locked, as a `cargo build`
+/// would - offline first (what's in cargo's cache), else from the registry, each run time-limited. Without a lock (a
+/// repository that commits none) nothing is written: `lock_text` resolves a temporary one. Nor in a member of an
+/// enclosing Cargo workspace, whose lock is the enclosing one's. Best effort: when cargo can't, a warning and the lock
+/// stays as it was.
+pub fn ensure_lock_covers_workspace(root: &Path) {
+    let Ok(lock) = std::fs::read_to_string(root.join("Cargo.lock")) else { return };
+    let names: Vec<String> = crate::workspace::manifest::discover(root, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.source == "cargo")
+        .filter_map(|d| crate_name(&root.join(&d.path)))
+        .collect();
+    let locked = locked_workspace_crates(&lock);
+    let missing: Vec<&String> = names.iter().filter(|n| !locked.contains(*n)).collect();
+    if missing.is_empty() || !workspace_rooted_here(root) {
+        return;
+    }
+    let limit = lock_refresh_timeout();
+    let mut failure = String::new();
+    for offline in [true, false] {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["metadata", "--format-version", "1"]).current_dir(root).stdin(std::process::Stdio::null());
+        if offline {
+            cmd.arg("--offline");
+        }
+        match crate::package_script::output_within(&mut cmd, Some(limit)) {
+            Ok((Some(st), _, _)) if st.success() => {
+                crate::progress::log(&format!("cargo: Cargo.lock brought up to the workspace's crates ({}){}", missing.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "), if offline { ", offline" } else { "" }));
+                return;
+            }
+            Ok((Some(_), _, err)) => failure = String::from_utf8_lossy(&err).trim().to_string(),
+            Ok((None, _, _)) => failure = format!("cargo metadata{} ran past {} s (BITX_CARGO_LOCK_TIMEOUT)", if offline { " --offline" } else { "" }, limit.as_secs()),
+            Err(e) => {
+                failure = format!("{e:#}");
+                break;
+            }
+        }
+    }
+    // (cargo's own error line, else its last one)
+    let failure = failure.lines().find(|l| l.trim_start().starts_with("error")).or_else(|| failure.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or("").trim();
+    eprintln!("warning: Cargo.lock doesn't list {} and cargo couldn't add {}: their versions record no dependency graph ({failure})", missing.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "), if missing.len() == 1 { "it" } else { "them" });
 }
 
 /// The workspace's resolved crates from its `Cargo.lock`, by package URL: `roots` (each workspace crate's name → its
@@ -1119,7 +1185,17 @@ pub fn rustc_version(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{as_recorded, built_here, cargo_purl, is_built_here, snap_version};
+    use super::{as_recorded, built_here, cargo_purl, is_built_here, locked_workspace_crates, snap_version};
+
+    #[test]
+    fn a_patch_crate_cargo_keeps_unused_counts_as_locked() {
+        let lock = "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[patch.unused]]\nname = \"shim\"\nversion = \"0.1.0\"\n";
+        let locked = locked_workspace_crates(lock);
+        assert!(locked.contains("cli") && locked.contains("shim"), "{locked:?}");
+        // (a registry crate isn't one of the workspace's)
+        assert!(!locked.contains("serde"), "{locked:?}");
+        assert!(locked_workspace_crates("not toml [").is_empty());
+    }
 
     #[test]
     fn a_manifest_built_here_is_derived_from_the_recorded_one_alone() {
