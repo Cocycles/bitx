@@ -27,6 +27,8 @@ impl WriteGuard for WorkspaceWriteLock {
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io)?;
         let what = "the workspace's write lock";
         let got = bit_core::diag::lock::flock(&file, &path, what, Some(WRITE_WAIT), || {
+            // (on stderr, as bitx's other locks say it: a command that waits silently looks hung)
+            eprintln!("{}: waiting for another write in this workspace ({method})…", bit_core::program::BIT);
             let _ = progress.step("waiting for another write in this workspace");
         })
         .map_err(io)?;

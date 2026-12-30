@@ -3560,6 +3560,9 @@ impl Cli {
             Cmd::InternalWarmEnvData => crate::remote_cmds::warm_env_data(),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, ignore_scripts, .. } => {
                 bit_core::install::lifecycle::IGNORE_SCRIPTS.store(ignore_scripts, std::sync::atomic::Ordering::Relaxed);
+                // through the deps capabilities (docs/harmony-2.md), under the workspace's write lock
+                let app = crate::cap_cmd::app()?;
+                let _lock = crate::remote_cmds::install_write_lock(&app, "deps.install")?;
                 // (the heartbeat's top-level phase; the install's own steps follow it)
                 bit_core::progress::mark("install");
                 // legacy's install imports first (importCurrentObjects): the workspace components' remote heads, and
@@ -3568,15 +3571,13 @@ impl Cli {
                 let refresh = (!skip_import).then(crate::remote_cmds::import_current_objects_start);
                 let installed = (|| -> Result<()> {
                     if !allow_scripts.is_empty() || !disallow_scripts.is_empty() {
-                        let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                        bit_core::deps_cmd::set_allow_scripts(&ws, &allow_scripts, &disallow_scripts)?;
+                        app.get::<bitx_capabilities::deps::Deps>()?.set_allow_scripts(&allow_scripts, &disallow_scripts)?;
                     }
                     if !packages.is_empty() {
                         crate::remote_cmds::add_packages(&packages, lifecycle == "peer", &save_prefix)?;
                     }
                     if lockfile_only {
-                        let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                        let r = bit_core::install::install_lockfile_only(&ws, &bit_core::remote::Remote::new())?;
+                        let r = app.get::<bitx_capabilities::deps::Install>()?.lockfile_only()?;
                         println!(" ✓ resolved {} packages · bit.lock {}", r.packages, if r.lock_written { "written" } else { "up to date" });
                         return Ok(());
                     }
@@ -3589,8 +3590,11 @@ impl Cli {
                 installed
             }
             Cmd::Uninstall { packages } => {
-                let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                let removed = bit_core::deps_cmd::remove_from_root_policy(&ws, &packages)?;
+                // through the install capability (docs/harmony-2.md), under the workspace's write lock
+                let app = crate::cap_cmd::app()?;
+                let install = app.get::<bitx_capabilities::deps::Install>()?;
+                let _lock = crate::remote_cmds::install_write_lock(&app, "deps.uninstall")?;
+                let removed = install.remove_from_policy(&packages)?;
                 for name in &removed {
                     println!(" - {name}  workspace.jsonc");
                 }
@@ -3620,6 +3624,9 @@ impl Cli {
                 if let Some(name) = as_name {
                     return crate::link_as::link_as(&name, remove, force, dir.as_deref(), json);
                 }
+                // the workspace's write lock (docs/harmony-2.md, D1) for the rewire and the link (none outside a workspace)
+                let app = crate::cap_cmd::app()?;
+                let _lock = app.lock_writes("deps.link", &harmony::Progress::silent())?;
                 if rewire {
                     crate::link_view::rewire(&names, json)?;
                 }

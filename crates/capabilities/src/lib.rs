@@ -12,6 +12,8 @@
 
 pub mod apps;
 pub mod cloud;
+pub mod deps;
+pub mod envs;
 pub mod http;
 pub mod scope;
 pub mod units;
@@ -26,6 +28,9 @@ pub fn app(cwd: PathBuf) -> harmony::Result<App> {
         .with::<scope::Store>()
         .with::<units::Workspace>()
         .with::<units::Lanes>()
+        .with::<envs::Env>()
+        .with::<deps::Deps>()
+        .with::<deps::Install>()
         .with::<scope::Remote>()
         .with::<apps::Apps>()
         .with::<cloud::Account>()

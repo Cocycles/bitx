@@ -11,6 +11,18 @@ fn workspace() -> Result<Workspace> {
     Workspace::find(&std::env::current_dir()?)
 }
 
+/// Capability `T` (docs/harmony-2.md) for this command's workspace: found as [`workspace`] finds it (the same error
+/// outside one); with `write`, the workspace's write lock taken first, held until the returned lock drops.
+fn cap<T: harmony::Capability>(write: Option<&str>) -> Result<(std::sync::Arc<T>, Option<harmony::WriteLock>)> {
+    let app = crate::cap_cmd::app()?;
+    app.get::<bitx_capabilities::units::Workspace>()?;
+    let lock = write.map(|method| app.lock_writes(method, &harmony::Progress::silent())).transpose()?;
+    Ok((app.get::<T>()?, lock))
+}
+
+type DepsCap = bitx_capabilities::deps::Deps;
+type EnvCap = bitx_capabilities::envs::Env;
+
 pub fn deprecate(pattern: &str, new_id: Option<&str>, range: Option<&str>) -> Result<()> {
     let r = bit_core::deprecation::deprecate(&workspace()?, pattern, new_id, range)?;
     let what = match (new_id, range) {
@@ -118,7 +130,8 @@ pub fn deps_write(target: Option<&str>) -> Result<()> {
         Some("package.json") => true,
         Some(t) => anyhow::bail!("--target is workspace.jsonc or package.json, got \"{t}\""),
     };
-    let deps = bit_core::deps_cmd::write_deps(&workspace()?, to_package_json)?;
+    let (deps, _lock) = cap::<DepsCap>(Some("deps.write"))?;
+    let deps = deps.write(bitx_capabilities::deps::WriteInput { to_package_json }, &harmony::Progress::silent())?;
     let st = Style::detect();
     println!(" {} {}", st.green("✓"), st.bold(&format!("{} dependencies written to {}", deps.len(), if to_package_json { "package.json" } else { "workspace.jsonc" })));
     Ok(())
@@ -203,17 +216,17 @@ pub fn remove(patterns: &[String], force: bool, track: bool, keep_files: bool, s
     Ok(())
 }
 
-fn lifecycle(dev: bool, peer: bool) -> bit_core::deps_cmd::Lifecycle {
+fn lifecycle(dev: bool, peer: bool) -> bitx_capabilities::deps::Lifecycle {
     if dev {
-        bit_core::deps_cmd::Lifecycle::Dev
+        bitx_capabilities::deps::Lifecycle::Dev
     } else if peer {
-        bit_core::deps_cmd::Lifecycle::Peer
+        bitx_capabilities::deps::Lifecycle::Peer
     } else {
-        bit_core::deps_cmd::Lifecycle::Runtime
+        bitx_capabilities::deps::Lifecycle::Runtime
     }
 }
 
-fn which(ids: &[ComponentId]) -> String {
+fn which<T: std::fmt::Display>(ids: &[T]) -> String {
     if ids.len() == 1 { ids[0].to_string() } else { format!("{} components", ids.len()) }
 }
 
@@ -223,9 +236,11 @@ fn next_snap(st: &Style) {
 
 pub fn deps_set(pattern: &str, packages: &[String], dev: bool, peer: bool, optional: bool) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::deps_cmd::set(&workspace()?, pattern, packages, lifecycle(dev, peer), optional)?;
+    let (deps, _lock) = cap::<DepsCap>(Some("deps.set"))?;
+    let input = bitx_capabilities::deps::SetInput { pattern: pattern.to_string(), packages: packages.to_vec(), lifecycle: lifecycle(dev, peer), optional };
+    let r = deps.set(input, &harmony::Progress::silent())?;
     let kind = if dev { "dev " } else if peer { "peer " } else { "" };
-    for (name, version) in &r.packages {
+    for bitx_capabilities::deps::Package { name, version } in &r.packages {
         println!(" {} {} {}", st.green("+"), st.bold(&format!("{name} {version}")), st.dim(&format!("{kind}{}{}", if optional { "optional · " } else { "" }, which(&r.components))));
     }
     next_snap(&st);
@@ -234,13 +249,16 @@ pub fn deps_set(pattern: &str, packages: &[String], dev: bool, peer: bool, optio
 
 pub fn deps_remove(pattern: &str, packages: &[String], dev: bool, peer: bool, only_set: bool) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::deps_cmd::remove(&workspace()?, pattern, packages, lifecycle(dev, peer), only_set)?;
+    let (deps, _lock) = cap::<DepsCap>(Some(if only_set { "deps.unset" } else { "deps.remove" }))?;
+    let input = bitx_capabilities::deps::RemoveInput { pattern: pattern.to_string(), packages: packages.to_vec(), lifecycle: lifecycle(dev, peer) };
+    let p = harmony::Progress::silent();
+    let r = if only_set { deps.unset(input, &p)? } else { deps.remove(input, &p)? };
     if r.is_empty() {
         println!(" {} {}", st.dim("·"), st.dim(if only_set { "nothing to unset: no component sets these in its config" } else { "nothing to remove: no matching component has these dependencies" }));
         return Ok(());
     }
-    for (id, removed) in &r {
-        println!(" {} {} {}", st.red("−"), st.bold(&removed.join(", ")), st.dim(&id.to_string()));
+    for bitx_capabilities::deps::Removed { component: id, removed } in &r {
+        println!(" {} {} {}", st.red("−"), st.bold(&removed.join(", ")), st.dim(id));
     }
     next_snap(&st);
     Ok(())
@@ -248,8 +266,9 @@ pub fn deps_remove(pattern: &str, packages: &[String], dev: bool, peer: bool, on
 
 pub fn deps_fix(pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
-    let fixed = bit_core::deps_cmd::fix(&ws, pattern, dry_run, prune)?;
+    let (deps, _lock) = cap::<DepsCap>((!dry_run).then_some("deps.fix"))?;
+    let root = workspace()?.root;
+    let fixed = deps.fix(bitx_capabilities::deps::FixInput { pattern: pattern.map(String::from), dry_run, prune }, &harmony::Progress::silent())?;
     let managed: Vec<_> = fixed.iter().filter(|f| f.bit_managed).collect();
     let fixed: Vec<_> = fixed.iter().filter(|f| !f.bit_managed).collect();
     let skipped: Vec<_> = fixed.iter().filter(|f| f.env_missing.is_some()).collect();
@@ -258,12 +277,11 @@ pub fn deps_fix(pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<()>
     for f in &changed {
         let n = f.changes.len();
         println!(" {} {}", st.bold(&format!("{}/package.json", f.dir)), st.dim(&format!("· {n} change{}", if n == 1 { "" } else { "s" })));
-        for c in &f.changes {
-            let line = bit_core::workspace::manifest_deps::describe(c);
+        for line in &f.changes {
             match line.chars().next() {
-                Some('+') => println!("   {}", st.green(&line)),
-                Some('−') => println!("   {}", st.red(&line)),
-                _ => println!("   {}", st.yellow(&line)),
+                Some('+') => println!("   {}", st.green(line)),
+                Some('−') => println!("   {}", st.red(line)),
+                _ => println!("   {}", st.yellow(line)),
             }
         }
     }
@@ -304,7 +322,6 @@ pub fn deps_fix(pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<()>
     } else {
         // the repo's own lockfile, when it keeps one: its package manager updates it (CI's frozen install fails on a
         // package.json the lockfile doesn't match)
-        let root = ws.root.clone();
         let own = [("pnpm-lock.yaml", "pnpm install"), ("yarn.lock", "yarn install"), ("package-lock.json", "npm install"), ("bun.lock", "bun install"), ("bun.lockb", "bun install")]
             .into_iter()
             .find(|(f, _)| root.join(f).is_file());
@@ -318,8 +335,9 @@ pub fn deps_fix(pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<()>
 
 pub fn deps_reset(pattern: &str, eject: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
-    let ids = if eject { bit_core::deps_cmd::eject(&ws, pattern)? } else { bit_core::deps_cmd::reset(&ws, pattern)? };
+    let (deps, _lock) = cap::<DepsCap>(Some(if eject { "deps.eject" } else { "deps.reset" }))?;
+    let input = bitx_capabilities::deps::PatternInput { pattern: pattern.to_string() };
+    let ids = if eject { deps.eject(input, &harmony::Progress::silent())? } else { deps.reset(input, &harmony::Progress::silent())? };
     let what = if eject { "dependency policy written into .bitmap" } else { "dependency policy reset to the defaults" };
     println!(" {} {} {}", st.green("✓"), st.bold(&which(&ids)), st.dim(what));
     next_snap(&st);
@@ -328,19 +346,25 @@ pub fn deps_reset(pattern: &str, eject: bool) -> Result<()> {
 
 pub fn deps_peer(id: &str, range: Option<&str>, unset: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
-    let id = if unset { bit_core::deps_cmd::unset_peer(&ws, id)? } else { bit_core::deps_cmd::set_peer(&ws, id, range)? };
+    let (deps, _lock) = cap::<DepsCap>(Some(if unset { "deps.peer.unset" } else { "deps.peer.set" }))?;
+    let input = bitx_capabilities::deps::PeerInput { component: id.to_string(), range: range.map(String::from) };
+    let id = if unset { deps.unset_peer(input, &harmony::Progress::silent())? } else { deps.set_peer(input, &harmony::Progress::silent())? };
     let what = if unset { "no longer always a peer".to_string() } else { format!("always installed as a peer{}", range.map(|r| format!(" ({r})")).unwrap_or_default()) };
-    println!(" {} {} {}", st.green("✓"), st.bold(&id.to_string()), st.dim(&what));
+    println!(" {} {} {}", st.green("✓"), st.bold(&id), st.dim(&what));
     next_snap(&st);
     Ok(())
 }
 
 pub fn deps_usage(dep: &str, json_out: bool) -> Result<()> {
     let st = Style::detect();
-    let rows = bit_core::deps_cmd::usage(&workspace()?, dep)?;
+    let (deps, _) = cap::<DepsCap>(None)?;
+    let rows: Vec<(String, String, String, String)> = deps
+        .usage(bitx_capabilities::deps::UsageInput { dependency: dep.to_string() }, &harmony::Progress::silent())?
+        .into_iter()
+        .map(|u| (u.component, u.dependency, u.version, u.lifecycle))
+        .collect();
     if json_out {
-        let v: Vec<_> = rows.iter().map(|(id, name, ver, lc)| serde_json::json!({ "component": id.to_string(), "dependency": name, "version": ver, "lifecycle": lc })).collect();
+        let v: Vec<_> = rows.iter().map(|(id, name, ver, lc)| serde_json::json!({ "component": id, "dependency": name, "version": ver, "lifecycle": lc })).collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
@@ -353,14 +377,14 @@ pub fn deps_usage(dep: &str, json_out: bool) -> Result<()> {
     versions.dedup();
     let n = rows.iter().map(|r| &r.0).collect::<std::collections::BTreeSet<_>>().len();
     println!(" {} {}", st.bold(dep), st.dim(&format!("used by {n} {} · {} {}", if n == 1 { "component" } else { "components" }, versions.len(), if versions.len() == 1 { "version" } else { "versions" })));
-    let width = rows.iter().map(|r| r.0.to_string().len()).max().unwrap_or(0);
+    let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
     let mut last = "";
     for (id, name, ver, lc) in &rows {
         if name != last && rows.iter().any(|r| r.1 != *name) {
             println!("\n   {}", st.cyan(name));
             last = name;
         }
-        let s = id.to_string();
+        let s = id;
         let lc = if lc == "runtime" { String::new() } else { lc.clone() };
         let line = format!("   {s}{}  {ver}  {}", " ".repeat(width - s.len()), st.dim(&lc));
         println!("{}", line.trim_end());
@@ -370,21 +394,24 @@ pub fn deps_usage(dep: &str, json_out: bool) -> Result<()> {
 
 pub fn env_set(pattern: &str, env: &str) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::env_cmd::set(&workspace()?, &bit_core::remote::Remote::new(), pattern, env)?;
+    let (envs, _lock) = cap::<EnvCap>(Some("env.set"))?;
+    let r = envs.set(bitx_capabilities::envs::SetInput { pattern: pattern.to_string(), env: env.to_string() }, &harmony::Progress::silent())?;
     env_report(&st, &r, &format!("now on {}", r.env), "already on it");
     Ok(())
 }
 
 pub fn env_unset(pattern: &str) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::env_cmd::unset(&workspace()?, pattern)?;
+    let (envs, _lock) = cap::<EnvCap>(Some("env.unset"))?;
+    let r = envs.unset(bitx_capabilities::envs::UnsetInput { pattern: pattern.to_string() }, &harmony::Progress::silent())?;
     env_report(&st, &r, "env unset (variants decide it now)", "no env set in .bitmap");
     Ok(())
 }
 
 pub fn env_replace(current: &str, new: &str) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::env_cmd::replace(&workspace()?, &bit_core::remote::Remote::new(), current, new)?;
+    let (envs, _lock) = cap::<EnvCap>(Some("env.replace"))?;
+    let r = envs.replace(bitx_capabilities::envs::ReplaceInput { current: current.to_string(), new: new.to_string() }, &harmony::Progress::silent())?;
     env_report(&st, &r, &format!("moved from {current} to {}", r.env), "already on it");
     Ok(())
 }
@@ -392,10 +419,11 @@ pub fn env_replace(current: &str, new: &str) -> Result<()> {
 /// `bitx env update [env] [pattern]`: legacy's report - each env's new version with the components moved to it.
 pub fn env_update(env: Option<&str>, pattern: Option<&str>) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::env_cmd::update(&workspace()?, &bit_core::remote::Remote::new(), env, pattern)?;
+    let (envs, _lock) = cap::<EnvCap>(Some("env.update"))?;
+    let r = envs.update(bitx_capabilities::envs::UpdateInput { env: env.map(String::from), pattern: pattern.map(String::from) }, &harmony::Progress::silent())?;
     if !r.updated.is_empty() {
         println!(" {} {}", st.green("✓"), st.bold("the following component(s) env has been updated"));
-        for (env, ids) in &r.updated {
+        for bitx_capabilities::envs::EnvUse { env, components: ids } in &r.updated {
             println!("\n   {}", st.cyan(env));
             for id in ids {
                 println!("     {id}");
@@ -410,7 +438,7 @@ pub fn env_update(env: Option<&str>, pattern: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn env_report(st: &Style, r: &bit_core::env_cmd::EnvReport, did: &str, unchanged: &str) {
+fn env_report(st: &Style, r: &bitx_capabilities::envs::EnvChange, did: &str, unchanged: &str) {
     if r.changed.is_empty() {
         println!(" {} {}", st.dim("·"), st.dim(&format!("nothing to change: {unchanged}")));
         return;
@@ -435,9 +463,10 @@ fn env_report(st: &Style, r: &bit_core::env_cmd::EnvReport, did: &str, unchanged
 
 pub fn envs(json_out: bool) -> Result<()> {
     let st = Style::detect();
-    let rows = bit_core::env_cmd::list(&workspace()?)?;
+    let (envs, _) = cap::<EnvCap>(None)?;
+    let rows: Vec<(String, Vec<String>)> = envs.list((), &harmony::Progress::silent())?.into_iter().map(|e| (e.env, e.components)).collect();
     if json_out {
-        let v: Vec<_> = rows.iter().map(|(env, ids)| serde_json::json!({ "env": env, "components": ids.iter().map(|i| i.to_string()).collect::<Vec<_>>() })).collect();
+        let v: Vec<_> = rows.iter().map(|(env, ids)| serde_json::json!({ "env": env, "components": ids })).collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
@@ -908,16 +937,16 @@ pub(crate) fn print_workspace_deps(st: &Style, d: &bit_core::config_merge::Works
 /// `bitx deps get <component> [--tree] [--scope]`
 pub fn deps_get(pattern: &str, tree: bool, from_scope: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
-    let g = bit_core::comp_graph::DepsGraph::build(&ws, &bit_core::remote::Remote::new(), pattern, from_scope)?;
-    let info = g.dependencies_info();
+    let (deps, _) = cap::<DepsCap>(None)?;
+    let g = deps.get(bitx_capabilities::deps::GetInput { component: pattern.to_string(), scope: from_scope }, &harmony::Progress::silent())?;
+    let info = g.dependencies;
     if info.is_empty() {
         println!(" {} {}", st.green("✓"), st.bold(&format!("{} has no component dependencies", g.root)));
         return Ok(());
     }
     if tree {
-        fn walk(st: &Style, info: &[bit_core::comp_graph::DepInfo], parent: &str, prefix: &str) {
-            let children: Vec<&bit_core::comp_graph::DepInfo> = info.iter().filter(|d| d.parent == parent).collect();
+        fn walk(st: &Style, info: &[bitx_capabilities::deps::ComponentDep], parent: &str, prefix: &str) {
+            let children: Vec<&bitx_capabilities::deps::ComponentDep> = info.iter().filter(|d| d.parent == parent).collect();
             for (i, c) in children.iter().enumerate() {
                 let last = i + 1 == children.len();
                 let kind = if c.kind == "prod" { String::new() } else { format!(" {}", st.dim(&format!("({})", c.kind))) };
@@ -942,7 +971,8 @@ pub fn deps_get(pattern: &str, tree: bool, from_scope: bool) -> Result<()> {
 /// `bitx deps blame <component> <dependency>`
 pub fn deps_blame(pattern: &str, dep: &str) -> Result<()> {
     let st = Style::detect();
-    let rows = bit_core::deps_cmd::blame(&workspace()?, pattern, dep)?;
+    let (deps, _) = cap::<DepsCap>(None)?;
+    let rows = deps.blame(bitx_capabilities::deps::BlameInput { component: pattern.to_string(), dependency: dep.to_string() }, &harmony::Progress::silent())?;
     if rows.is_empty() {
         println!(" {} {}", st.yellow("!"), st.bold(&format!("the specified component {pattern} does not use the entered dependency {dep}")));
         return Ok(());
