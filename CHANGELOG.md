@@ -67,6 +67,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Compositions a composition file re-exports (`export { Basic } from './basic'`, `export { Local as Renamed }`,
+  `export * as ns from './x'`) are recorded in the tagged or snapped version, under that file, as Bit records them
+  (#240); so are `export default function X` and `export abstract class X`. `export const enum` is no longer taken
+  for a composition named `enum`.
 - `bitx status` reports a workspace component pinned as a peer (`deps set <comp> <pkg>@<version> --peer`) as
   PinnedDependencies, as legacy Bit does: the next tag records the pinned version, not the workspace's. Component
   peers weren't looked at, so the pin went unreported. A pin set by a workspace variant is reported right away, not
