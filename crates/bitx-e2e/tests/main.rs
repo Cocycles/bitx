@@ -108,6 +108,7 @@ mod env_compiler_dependency_versions;
 mod env_data;
 mod env_detectors;
 mod env_get;
+mod env_injected_dependencies;
 mod env_jsonc_policies_legacy;
 mod env_legacy;
 mod env_own_tester;

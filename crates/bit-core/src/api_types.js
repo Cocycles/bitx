@@ -423,6 +423,10 @@ function options(ts, project) {
     // took longer than the judgement)
     if (!read.error) opts = ts.parseJsonConfigFileContent(read.config, { ...ts.sys, readDirectory: () => [] }, path.dirname(project)).options;
   }
+  // (no lib and no target - no tsconfig above the component, as a workspace whose envs hold theirs: not TypeScript's
+  // default ES5 lib, where `Map`, `Set` and `Iterable` don't resolve - an unresolved type is `any`, which nothing can
+  // be concluded from. Only the lib: a target would change the default module resolution too.)
+  if (!opts.lib && opts.target === undefined) opts = { ...opts, lib: ['lib.esnext.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'] };
   // what the judgement needs, whatever the project says: function types compared strictly (a parameter's type
   // is contravariant), null and undefined as types, and no emit
   return { ...opts, strictFunctionTypes: true, strictNullChecks: opts.strictNullChecks !== false, noEmit: true, skipLibCheck: true, allowJs: true, declaration: false, composite: false, incremental: false, tsBuildInfoFile: undefined };
@@ -510,16 +514,25 @@ function judge(ts, item, program) {
   // these two trees - the answer is the type's alone)
   const answered = treeTypesMemo(`${oldRoot}\0${newRoot}`);
   // (bounded by the types it visits, not their depth - a recursive generic's ever new instantiations: one it couldn't
-  // see all of names none it found, and is compared by assignability as any other - at worst a false "breaking", never
-  // a break let through as an identity review)
+  // see all of is answered by a cheaper walk, below - what it can't rule out is left to review, never a "breaking"
+  // from an assignability across the two copies)
   const namesTreeTypes = (t) => {
     if (!t) return false;
     let r = answered.get(t);
     if (r === undefined) {
       const walked = walkTreeTypes(t, true);
       // (an answer the budget cut short isn't the type's: not kept - a later item asks again, and its cheap cases
-      // still answer once the budget is spent)
-      if (walked === 'exhausted') return false;
+      // still answer once the budget is spent. Meanwhile the classes and unique symbols it names, found by a walk
+      // bounded on its own that doesn't look inside a class (a Harmony provider's tuple of a dozen aspect classes,
+      // after the item's other changes spent the budget): one found is still compared by identity - not by plain
+      // assignability across its two declarations, never assignable)
+      // (and a type parameter of the trees' found there, or a type that walk doesn't look into - a conditional, an
+      // indexed access, `output<T>`: compared by identity too, as far as it can tell - left to review, not judged by
+      // an assignability that can't hold across the two copies)
+      if (walked === 'exhausted') {
+        const named = treeClassesOf(t);
+        return named.size > 0 || named.unique || named.params || named.incomplete;
+      }
       r = walked === true;
       answered.set(t, r);
     }
@@ -536,7 +549,11 @@ function judge(ts, item, program) {
     let r = answeredNamed.get(t);
     if (r === undefined) {
       const walked = walkTreeTypes(t, false);
-      if (walked === 'exhausted') return false;
+      // (cut short: as `namesTreeTypes`, the classes and unique symbols found by the bounded walk)
+      if (walked === 'exhausted') {
+        const named = treeClassesOf(t);
+        return named.size > 0 || named.unique || named.incomplete;
+      }
       r = walked === true;
       answeredNamed.set(t, r);
     }
@@ -711,11 +728,38 @@ function judge(ts, item, program) {
   const readLoss = (o, n, path = '', depth = 0, seen = new Set()) => {
     if (o === n || depth > 3) return null;
     [o, n] = [nonNull(o), nonNull(n)];
-    if (o === n || !objectLike(o) || !objectLike(n) || openEnded(n) || seen.has(o)) return null;
+    if (o === n || seen.has(o)) return null;
+    // (a library's generic - a tuple, an array, a `Promise`: by its elements, its type arguments - never its own
+    // members, `sort` or `then`)
+    const lib = libraryPair(o, n);
+    if (lib) {
+      seen.add(o);
+      if (lib.tuple) {
+        const [ot, nt] = [checker.getTypeArguments(o), checker.getTypeArguments(n)];
+        // (an element - or a rest's - the old one may have had, the new one can't: code reading it by index no
+        // longer compiles)
+        if (tupleShape(n).max < tupleShape(o).max) return `\`${path}${tupleShape(n).max}\` removed: code reading it no longer compiles`;
+        for (let i = 0; i < Math.min(ot.length, nt.length); i++) {
+          const inner = readLoss(ot[i], nt[i], `${path}${i}.`, depth + 1, seen);
+          if (inner) return inner;
+        }
+        return null;
+      }
+      // (only when the new type doesn't fit where the old one was read: a type argument's variance is the generic's
+      // - `Handler<T> { (x: T): void }` reads nothing of its `T` - and assignability of the whole type knows it)
+      if (assignable(n, o)) return null;
+      for (const [a, b] of lib.args) {
+        const inner = readLoss(a, b, path, depth + 1, seen);
+        if (inner) return inner;
+      }
+      return null;
+    }
+    if (libraryGeneric(o) || libraryGeneric(n) || !objectLike(o) || !objectLike(n) || openEnded(n)) return null;
     seen.add(o);
     for (const p of checker.getPropertiesOfType(o).slice(0, 400)) {
       const name = String(p.escapedName);
-      if (internalName(name)) continue;
+      // (a private member: no code outside reads it)
+      if (internalName(name) || (ts.getDeclarationModifierFlagsFromSymbol && ts.getDeclarationModifierFlagsFromSymbol(p) & ts.ModifierFlags.Private)) continue;
       const q = checker.getPropertyOfType(n, name);
       if (!q) return `\`${path}${name}\` removed: code reading it no longer compiles`;
       const [pt, qt] = [typeOfProp(p), typeOfProp(q)];
@@ -725,17 +769,92 @@ function judge(ts, item, program) {
     }
     return null;
   };
+  // A library's generic: a tuple, or an instance of a generic declared outside the two trees (and the files they
+  // share) - TypeScript's own `Array`, `ReadonlyArray`, `Promise`, `Map`, `Set`, a package's. Its own members
+  // (`sort(compareFn?): this`, `then`) name the whole type again: they're the library's, not the export's - only what
+  // it's made of (its elements, its type arguments) is compared.
+  const isTuple = (t) => !!(t.objectFlags & ts.ObjectFlags.Tuple || (t.target && t.target.objectFlags & ts.ObjectFlags.Tuple));
+  const libraryGeneric = (t) => {
+    if (!t || !(t.flags & ts.TypeFlags.Object)) return false;
+    if (isTuple(t)) return true;
+    if (!isReference(t) || !t.symbol || !checker.getTypeArguments(t).length) return false;
+    const decls = t.symbol.declarations || [];
+    return decls.length > 0 && !decls.some((d) => ownFile(d.getSourceFile().fileName));
+  };
+  // (a file of either tree's own - not a package installed in the old tree's copy - or one both versions share)
+  const ownFile = (f) => sharedNew.has(f) || (inTrees(f) && !(oldRoot && f.startsWith(oldRoot) && f.slice(oldRoot.length).includes('/node_modules/')));
+  // (how many elements a tuple takes: `min` required, `max` at most - `Infinity` with a rest element)
+  const tupleShape = (t) => {
+    const target = t.target || t;
+    const flags = target.elementFlags || [];
+    const min = typeof target.minLength === 'number' ? target.minLength : flags.filter((f) => f & ts.ElementFlags.Required).length;
+    const max = flags.some((f) => f & ts.ElementFlags.Variable) ? Infinity : (typeof target.fixedLength === 'number' ? target.fixedLength : flags.length);
+    return { min, max };
+  };
+  // two library generics of one kind - both tuples, or one generic's instances (by its name and its type arguments'
+  // count: each version may read its own copy of a package) - their elements or type arguments paired by position;
+  // `null` when they aren't
+  const libraryPair = (o, n) => {
+    if (!libraryGeneric(o) || !libraryGeneric(n)) return null;
+    if (isTuple(o) || isTuple(n)) return isTuple(o) && isTuple(n) ? { tuple: true } : null;
+    const [oa, na] = [checker.getTypeArguments(o), checker.getTypeArguments(n)];
+    if (String(o.symbol.escapedName) !== String(n.symbol.escapedName) || oa.length !== na.length) return null;
+    return { tuple: false, args: oa.map((a, i) => [a, na[i]]) };
+  };
+  // an instance of a class that has a private, protected or `#private` member (TypeScript relates those by
+  // declaration: only the class's own instances, or its subclasses', are one)
+  const nominalInstance = (t) => {
+    if (!t.symbol || !(t.symbol.flags & ts.SymbolFlags.Class) || !ts.getDeclarationModifierFlagsFromSymbol) return false;
+    return checker.getPropertiesOfType(t).some((p) => {
+      const flags = ts.getDeclarationModifierFlagsFromSymbol(p);
+      return (flags & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0 || String(p.escapedName).startsWith('__#') || !!(p.valueDeclaration && p.valueDeclaration.name && ts.isPrivateIdentifier && ts.isPrivateIdentifier(p.valueDeclaration.name));
+    });
+  };
   // Input: a value the old type accepted that the new one doesn't, judged as an object literal is (JSX props
   // included): every member the old type knew of (on any member of a union) still known, and each value it took for
   // it still taken. `null` when every one is.
   const acceptLoss = (o, n, path = '', depth = 0, seen = new Set()) => {
     if (o === n || depth > 3) return null;
     [o, n] = [nonNull(o), nonNull(n)];
-    if (o === n || !objectLike(o) || !objectLike(n) || seen.has(o)) return null;
+    if (o === n || seen.has(o)) return null;
+    // (a library's generic - a tuple, an array, a `Promise`: each element, each type argument, as a member's value is
+    // - never the library's own members, `sort` or `then`)
+    const lib = libraryPair(o, n);
+    if (lib) {
+      seen.add(o);
+      if (lib.tuple) {
+        const [os, ns] = [tupleShape(o), tupleShape(n)];
+        if (os.max > ns.max) return `\`${path}${ns.max}\` removed: code that sets it no longer compiles`;
+        if (os.min < ns.min) return `\`${path}${os.min}\` now required: code leaving it out no longer compiles`;
+        const [ot, nt] = [checker.getTypeArguments(o), checker.getTypeArguments(n)];
+        for (let i = 0; i < Math.min(ot.length, nt.length); i++) {
+          const loss = valueLoss([ot[i]], [nt[i]], `${path}${i}`, depth, seen);
+          if (loss) return loss;
+        }
+        return null;
+      }
+      // (only when an old value no longer fits the new type as a whole: a type argument's variance is the generic's -
+      // `Handler<string | number>` → `Handler<string>` still takes every handler it took - and assignability of the
+      // whole type knows it; across the two trees' copies, where it can't be trusted, each argument is compared)
+      if (assignable(o, n)) return null;
+      for (let i = 0; i < lib.args.length; i++) {
+        const [a, b] = lib.args[i];
+        const loss = valueLoss([a], [b], `${path}<${i + 1}>`, depth, seen);
+        if (loss) return loss;
+      }
+      return null;
+    }
+    if (libraryGeneric(o) || libraryGeneric(n) || !objectLike(o) || !objectLike(n)) return null;
+    // (an instance of a class with private or protected members: no object literal is one - what's passed is an
+    // instance, made from the class the caller has too (a dependency's, at the same version). Its methods come with
+    // it, and a member it no longer has can't be one a caller set: only its properties' values are compared.)
+    const nominal = nominalInstance(o) || nominalInstance(n);
     seen.add(o);
     const known = (t) => {
       const map = new Map();
       for (const m of membersOf(t).filter(objectLike)) {
+        // (a union's library generic - `string[] | Options`: its elements aren't members by name)
+        if (libraryGeneric(m)) continue;
         for (const p of checker.getPropertiesOfType(m).slice(0, 400)) {
           const name = String(p.escapedName);
           if (internalName(name)) continue;
@@ -747,35 +866,43 @@ function judge(ts, item, program) {
     };
     const [ok, nk] = [known(o), known(n)];
     const open = openEnded(n);
-    // (a member whose type names classes of the two trees - compared by identity, even unchanged - isn't compared by
-    // assignability: what's inside it is, member by member, below)
     for (const [name, oldTypes] of ok) {
       const newTypes = nk.get(name);
       if (!newTypes) {
-        if (open) continue;
+        if (open || nominal) continue;
         return `\`${path}${name}\` removed: code that sets it no longer compiles`;
       }
-      for (const t of oldTypes) {
-        if (newTypes.includes(t)) continue;
-        if (!comparable(t, newTypes[0])) {
-          if (oldTypes.length === 1 && newTypes.length === 1) {
-            const inner = acceptLoss(t, newTypes[0], `${path}${name}.`, depth + 1, seen);
-            if (inner) return inner;
-          }
-          continue;
-        }
-        // each value the old member took (a union's members one by one: `'small' | 'xSmall'` may be spread over the new
-        // type's members) is taken by one of the new type's
-        for (const v of membersOf(t)) {
-          if (v.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Never)) continue;
-          if (!newTypes.some((u) => assignable(v, u))) {
-            return `\`${path}${name}\`: ${short(shown(v))} no longer accepted`;
-          }
-        }
+      if (nominal && [...oldTypes, ...newTypes].some((t) => checker.getSignaturesOfType(nonNull(t), ts.SignatureKind.Call).length > 0)) continue;
+      const loss = valueLoss(oldTypes, newTypes, `${path}${name}`, depth, seen);
+      if (loss) return loss;
+    }
+    return null;
+  };
+  // what a member (`label`) the old type took values of (`oldTypes`, one per union member that has it) no longer
+  // takes in the new type's (`newTypes`): each old value still taken, and what's inside it still taken too
+  // (a member whose type names classes of the two trees - compared by identity, even unchanged - isn't compared by
+  // assignability: what's inside it is, member by member)
+  const valueLoss = (oldTypes, newTypes, label, depth, seen) => {
+    for (const t of oldTypes) {
+      if (newTypes.includes(t)) continue;
+      if (!comparable(t, newTypes[0])) {
         if (oldTypes.length === 1 && newTypes.length === 1) {
-          const inner = acceptLoss(t, newTypes[0], `${path}${name}.`, depth + 1, seen);
+          const inner = acceptLoss(t, newTypes[0], `${label}.`, depth + 1, seen);
           if (inner) return inner;
         }
+        continue;
+      }
+      // each value the old member took (a union's members one by one: `'small' | 'xSmall'` may be spread over the new
+      // type's members) is taken by one of the new type's
+      for (const v of membersOf(t)) {
+        if (v.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Never)) continue;
+        if (!newTypes.some((u) => assignable(v, u))) {
+          return `\`${label}\`: ${short(shown(v))} no longer accepted`;
+        }
+      }
+      if (oldTypes.length === 1 && newTypes.length === 1) {
+        const inner = acceptLoss(t, newTypes[0], `${label}.`, depth + 1, seen);
+        if (inner) return inner;
       }
     }
     return null;
@@ -972,44 +1099,63 @@ function judge(ts, item, program) {
   };
   // The classes a type names (declared in the trees, a file both versions share aside), by name: an export's type that
   // reads the same - or names a class of the same name from another file - is compared through them, member by member
-  const treeClassesOf = (start) => {
+  // (`outputs`: the names of those reached where code using the export gets a value - its result, a property, a
+  // callback's parameter - not only where it hands one in, a parameter's; `both`: the start is read and made too, a
+  // shape's)
+  const treeClassesOf = (start, both = false) => {
     const found = new Map();
+    found.outputs = new Set();
     const seen = new Set();
-    const stack = [start];
+    const stack = both ? [[start, 1], [start, -1]] : [[start, 1]];
     let left = 2000;
     // (and whether it found all of them: `incomplete` when it ran out of its budget or met a type it doesn't look
     // into - a conditional, indexed or index type, an index signature; `unique` when it met a unique symbol)
     found.incomplete = false;
     found.unique = false;
+    found.params = false;
     const F = ts.TypeFlags;
     while (stack.length) {
       if (left-- <= 0) {
         found.incomplete = true;
         break;
       }
-      const t = stack.pop();
-      if (!t || seen.has(t)) continue;
-      seen.add(t);
+      const [t, pol] = stack.pop();
+      if (!t) continue;
+      const key = `${t.id}:${pol}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const same = (x) => [x, pol];
       if (t.flags & F.UniqueESSymbol) found.unique = true;
+      // (a type parameter declared in either tree: `namesTreeTypes`'s, when its own walk ran out)
+      if (t.flags & F.TypeParameter && (!t.symbol || (t.symbol.declarations || []).some((d) => inTrees(d.getSourceFile().fileName)))) found.params = true;
       if (t.flags & (F.Conditional | F.Index | F.IndexedAccess | F.Substitution | F.TemplateLiteral | F.StringMapping)) found.incomplete = true;
       for (const sym of [t.aliasSymbol, t.symbol]) {
         // (a shared file's too: one class swapped for another of its name, each in a file both versions share)
-        if (sym && sym.flags & ts.SymbolFlags.Class && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName) || sharedNew.has(d.getSourceFile().fileName)) && !found.has(String(sym.escapedName))) found.set(String(sym.escapedName), sym);
+        if (sym && sym.flags & ts.SymbolFlags.Class && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName) || sharedNew.has(d.getSourceFile().fileName))) {
+          const name = String(sym.escapedName);
+          if (!found.has(name)) found.set(name, sym);
+          if (pol > 0) found.outputs.add(name);
+        }
       }
       if (t.symbol && t.symbol.flags & ts.SymbolFlags.Class) {
         // (a generic class's instance: its type arguments, not its members - those are the class's, compared by name)
-        if (t.target && checker.getTypeArguments) stack.push(...checker.getTypeArguments(t));
+        if (t.target && checker.getTypeArguments) stack.push(...checker.getTypeArguments(t).map(same));
         continue;
       }
-      stack.push(...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : []));
+      stack.push(...[...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : [])].map(same));
+      // (a library's generic - an array, a tuple, a `Promise` - by its type arguments alone: its own members' -
+      // `push(...items: T[])` - aren't the export's)
+      const declared = [t.aliasSymbol, t.symbol].find(Boolean);
+      if (t.target && declared && (declared.declarations || []).length && !(declared.declarations || []).some((d) => inTrees(d.getSourceFile().fileName) || sharedNew.has(d.getSourceFile().fileName))) continue;
+      if (t.objectFlags & ts.ObjectFlags.Tuple || (t.target && t.target.objectFlags & ts.ObjectFlags.Tuple)) continue;
       if (t.flags & ts.TypeFlags.Object) {
-        for (const p of checker.getPropertiesOfType(t)) stack.push(typeOfProp(p));
+        for (const p of checker.getPropertiesOfType(t)) stack.push(same(typeOfProp(p)));
         if (checker.getIndexInfosOfType && checker.getIndexInfosOfType(t).length) found.incomplete = true;
         for (const sig of [...checker.getSignaturesOfType(t, ts.SignatureKind.Call), ...checker.getSignaturesOfType(t, ts.SignatureKind.Construct)]) {
-          stack.push(checker.getReturnTypeOfSignature(sig));
-          for (const p of sig.parameters) stack.push(typeOfProp(p));
+          stack.push(same(checker.getReturnTypeOfSignature(sig)));
+          for (const p of sig.parameters) stack.push([typeOfProp(p), -pol]);
           const predicate = checker.getTypePredicateOfSignature && checker.getTypePredicateOfSignature(sig);
-          if (predicate && predicate.type) stack.push(predicate.type);
+          if (predicate && predicate.type) stack.push(same(predicate.type));
         }
       }
     }
@@ -1079,16 +1225,58 @@ function judge(ts, item, program) {
   // (`ownListed`: leaving out a class this entry exports - its own changes are listed with their own verdicts, and an
   // export that only names it, unchanged, isn't changed again by them: `first<T>(s: Stream<T>): T` when
   // `Stream.next` narrowed is `Stream.next`'s change, not a second one of `first`'s)
-  const namedClassLoss = (o, n, ownListed = false) => {
-    const [oc, nc] = [treeClassesOf(o), treeClassesOf(n)];
+  // (`shape`: the type is made by consumers as well as read - its classes are where they get them too. A class with
+  // private or protected members reached only where code hands one in - a parameter - is an instance that code
+  // made from the class it has: its members' changes don't change what the export takes)
+  const namedClassLoss = (o, n, ownListed = false, shape = false) => {
+    const [oc, nc] = [treeClassesOf(o, shape), treeClassesOf(n, shape)];
     for (const [name, os] of oc) {
       const ns = nc.get(name);
       if (!ns || ns === os) continue;
       if (ownListed && (exportedHere(os) || exportedHere(ns))) continue;
+      if (!oc.outputs.has(name) && !nc.outputs.has(name) && nominalInstance(checker.getDeclaredTypeOfSymbol(os)) && nominalInstance(checker.getDeclaredTypeOfSymbol(ns))) continue;
       const loss = classLossOf(os, ns, name);
       if (loss) return loss;
     }
     return null;
+  };
+  // An owner's index signatures old and new (its instance type's, then its static side's), by key type: one gone, or
+  // one whose values no longer fit where they're read - or, in a shape consumers make (`parentKind` interface or
+  // type, not one only the package implements), no longer take what was set - is breaking; one added is a feature;
+  // the same both ways is compatible. `null` when they can't be read (left to what follows).
+  const indexLoss = (owner, change) => {
+    if (!checker.getIndexInfosOfType) return null;
+    const infos = (side) => {
+      const sym = resolve(side.map.get(owner));
+      if (!sym) return null;
+      const out0 = [checker.getIndexInfosOfType(checker.getDeclaredTypeOfSymbol(sym))];
+      out0.push(isValue(sym) ? checker.getIndexInfosOfType(checker.getTypeOfSymbolAtLocation(sym, side.sf)) : []);
+      return out0;
+    };
+    const [oi, ni] = [infos(before), infos(after)];
+    if (!oi || !ni) return null;
+    const written = change.parentKind !== 'class' && change.implementedBy !== 'package';
+    const keyOf = (i) => plain(i.keyType);
+    let differs = false;
+    for (let side = 0; side < 2; side++) {
+      for (const o of oi[side]) {
+        const key = short(shown(o.keyType));
+        const n = ni[side].find((x) => keyOf(x) === keyOf(o));
+        if (!n) return { verdict: 'breaking', reason: `the index signature for \`${key}\` keys removed: code reading or setting a member by such a key no longer compiles (TypeScript)` };
+        if (!o.isReadonly && n.isReadonly && written) return { verdict: 'breaking', reason: `the index signature for \`${key}\` keys now readonly: code setting a member by such a key no longer compiles (TypeScript)` };
+        if (o.type === n.type) continue;
+        const identity = namesTreeTypes(o.type) || namesTreeTypes(n.type);
+        const fits = assignable(n.type, o.type);
+        const takes = assignable(o.type, n.type);
+        const values = pair(short(shown(o.type)), short(shown(n.type)));
+        if (!fits) return identity ? { verdict: 'review', reason: `the values by \`${key}\` keys: TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols, type parameters): ${values}` } : { verdict: 'breaking', reason: `the values by \`${key}\` keys no longer fit where they're read (TypeScript): ${values}` };
+        if (!takes && written) return identity ? { verdict: 'review', reason: `the values by \`${key}\` keys: TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols, type parameters): ${values}` } : { verdict: 'breaking', reason: `the values by \`${key}\` keys narrowed: code setting what it set no longer compiles (TypeScript): ${values}` };
+        if (!fits || !takes) differs = true;
+      }
+    }
+    const added = [0, 1].some((side) => ni[side].some((n) => !oi[side].some((o) => keyOf(o) === keyOf(n))));
+    if (added) return { verdict: 'feature', reason: 'an index signature added (TypeScript)' };
+    return differs ? { verdict: 'feature', reason: 'the index signature\'s values narrowed: code reading them gets fewer (TypeScript)' } : { verdict: 'compatible', reason: 'the same index signatures (TypeScript)' };
   };
   const out = [];
   // (each result echoes its change's kind: an interface and the const of its name share the name, and each gets its
@@ -1115,6 +1303,16 @@ function judge(ts, item, program) {
         out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: member ? `removed: not on \`${member[0]}\`, own or inherited (TypeScript)` : 'removed: not exported, re-exports included (TypeScript)' });
       }
       continue;
+    }
+    // an index signature (`[k: string]: number`, its member named `[index]`): no member TypeScript names - compared
+    // through the owner's index infos, each key type's value type by position: read (the new values must fit where
+    // the old ones were used) and, in a shape consumers make too, set (each old value must still be taken)
+    if (change.change === 'changed' && change.name.includes('.') && change.parentKind && splitMember(change.name)[1] === '[index]') {
+      const r = indexLoss(splitMember(change.name)[0], change);
+      if (r) {
+        out.push({ id: item.id, name: change.orig || change.name, ...r });
+        continue;
+      }
     }
     // a member whose computed name's key isn't a literal or a unique symbol (`[Symbol_observable]` of a
     // `string | symbol`): TypeScript gives the class no such member in either version - nothing typed code can reach
@@ -1229,7 +1427,7 @@ function judge(ts, item, program) {
       // narrowed is a break for code using what the export hands out or takes)
       // (an export only probed - it reads the same, a declaration it names changed - isn't changed by an exported
       // class's own listed changes)
-      const loss = namedClassLoss(o, n, !!change.probe);
+      const loss = namedClassLoss(o, n, !!change.probe, isShape);
       if (loss) {
         out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `${loss} (TypeScript)`, before: short(ot), after: short(nt) });
         continue;

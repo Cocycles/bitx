@@ -964,6 +964,10 @@ pub struct FsIssues {
     /// env peers that are components (an env.jsonc peer whose package is a component): (id, version,
     /// the policy's range, package, optional) - recorded in the dependency-resolver data, not hashed
     pub env_peer_components: Vec<(ComponentId, String, String, String, Option<bool>, String)>,
+    /// the packages whose component version the merged config sets (`deps set`, variants, env): a forced policy
+    /// entry with a valid component version - an exact one, a snap, or a range coerced to one; not `*`, `latest`,
+    /// `+` or `-` (legacy's getValidComponentVersion). Legacy's dependenciesWithVersionFromConfig, by package
+    pub version_from_config: BTreeSet<String>,
     pub relative_to_components: BTreeSet<String>,
     /// those relative imports by file: (import source, component)
     pub relative_imports: BTreeMap<String, Vec<(String, String)>>,
@@ -2256,6 +2260,7 @@ pub fn from_filesystem(
             }
         }
     }
+    issues.version_from_config = forced_exact.keys().map(|p| p.to_string()).collect();
     issues.ordered.policy = policy.clone();
     issues.extensions = final_ext.iter().map(|(k, (cfg, ver))| (k.clone(), cfg.clone(), ver.clone())).collect();
     Ok((c, issues))
