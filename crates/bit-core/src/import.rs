@@ -2499,12 +2499,6 @@ pub(crate) fn version_not_built_ok(v: &Value) -> bool {
     !matches!(v["buildStatus"].as_str(), Some("succeed" | "skipped"))
 }
 
-/// The date of a Version's last change (its last `modified` entry, else its log): which of two copies of a Version
-/// is newer, as [`write_version`] decides it.
-pub(crate) fn version_modified_at(v: &Value) -> Option<i64> {
-    version_last_modified(v)
-}
-
 /// The Versions among `hashes` the local scope has without a successful build (pending, failed, none), asked again
 /// from `scope` (legacy's importer with `reFetchUnBuiltVersion`: such a Version may have been built on the remote
 /// since - Ripple's sign). The remote's copy replaces the local one when it's newer by its `modified` log

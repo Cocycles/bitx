@@ -73,9 +73,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   and on the lane. As in Bit, `lane merge` now takes the remote's copy of a lane head that isn't built successfully
   locally (pending, failed or never built), so a fast-forward or a squash starts from the signed Version. main's
   export, `--all-versions` too, also checks the remote's copies of the versions a lane brought: when the remote's
-  build is newer (the workspace's copy has none, or an older one by its last `modified` entry), a copy that differs
-  only in its build isn't sent again, and a squashed one goes with the remote's build. A scope directory or `bitx
-  scope serve` that gets a squashed Version over a copy with a newer build keeps that build too.
+  build is newer (the workspace's copy has none, or the remote's last sign is later - a squash doesn't count), a
+  copy that differs only in its build isn't sent again, and a squashed one goes with the remote's build. A scope
+  directory or `bitx scope serve` that gets a squashed Version over a copy with a newer build keeps that build too.
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
