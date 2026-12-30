@@ -273,8 +273,15 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     // env's pipeline - the rest as before
     let bitmap = ws.bitmap()?;
     let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
+    let java_root = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).is_some_and(|e| crate::workspace::manifest::is_java_root(&ws.root, e.root_dir(), e.main_file()));
     let (core, versions): (Vec<(ComponentId, String)>, Vec<(ComponentId, String)>) =
         versions.into_iter().partition(|(id, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
+    // (a Java build's root component - its root pom or Gradle settings - has nothing of its own to build: its modules'
+    // builds build with it, and no env pipeline - Bit's runtime - loads for it; as sign and `bitx build`)
+    let versions: Vec<(ComponentId, String)> = versions.into_iter().filter(|(id, _)| !java_root(id)).collect();
+    if core.is_empty() && versions.is_empty() {
+        return Ok(report);
+    }
     if !core.is_empty() {
         let items: Vec<(ComponentId, String, String)> = core.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
         // (a pipeline skipping tests: every task but the tests - the overview page too)
