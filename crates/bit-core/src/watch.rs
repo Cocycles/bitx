@@ -140,6 +140,19 @@ fn poll_scan(root: &Path, recursive: bool, into: &mut std::collections::HashMap<
 
 /// Watch until the process ends, calling `on_event` after each batch of changes (changes within 100 ms are one).
 pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
+    // in a Bit Cloud cloud workspace: a change Bit Cloud shows (a component's files, .bitmap, workspace.jsonc) tells
+    // it, debounced (not the start, nor another process's IPC event: that process tells it itself)
+    let mut on_event = |e: Event| {
+        let tells_cloud = match &e {
+            Event::Compiled { .. } | Event::Touched(_) | Event::Components { .. } | Event::Bitmap => true,
+            Event::Ignored(p) => p.file_name().is_some_and(|n| n == crate::workspace::WORKSPACE_JSONC),
+            Event::Ready(_) | Event::Ipc { .. } => false,
+        };
+        if tells_cloud {
+            crate::cloud_workspace::changed_while_watching();
+        }
+        on_event(e)
+    };
     let (tx, rx) = mpsc::channel::<PathBuf>();
     let handler = |tx: mpsc::Sender<PathBuf>| {
         move |res: notify::Result<notify::Event>| {

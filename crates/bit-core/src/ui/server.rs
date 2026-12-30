@@ -2,7 +2,7 @@
 //! app (GraphQL subscriptions). No async runtime: a local server with a handful of connections.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +15,26 @@ pub struct Request {
     pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// the connection's other end (None: unknown - never this machine)
+    pub peer: Option<SocketAddr>,
 }
 
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+    /// Whether the connection came from this machine: its peer address is a loopback one. Unlike the Host and
+    /// Origin headers, the client can't choose it.
+    pub fn from_this_machine(&self) -> bool {
+        self.peer.is_some_and(|p| is_loopback(p.ip()))
+    }
+}
+
+/// `127.x.x.x`, `::1`, or a loopback IPv4 address seen on an IPv6 socket (`::ffff:127.0.0.1`)
+pub fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
     }
 }
 
@@ -70,33 +85,124 @@ pub fn port_free(p: u16) -> bool {
         .all(|a| !matches!(TcpListener::bind((*a, p)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse))
 }
 
-/// Where the UI listens: every IPv4 interface, as Bit's UI server does (`server.listen(port)`). A loopback-only
-/// listener can't be reached through a container's published port or a cloud workspace's proxy.
-const UI_HOST: &str = "0.0.0.0";
+/// Where the UI listens unless `start --host` says otherwise: this machine only. (IPv4: a browser's `localhost`
+/// falls back to it from `::1`, and the previews' proxy connects to 127.0.0.1.) A container's published port or
+/// another machine needs `--host 0.0.0.0`.
+pub const DEFAULT_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-/// The UI's port: the one asked for (an error when it's taken), else the first free one from 3000 (Bit's UI range).
-pub fn bind(port: Option<u16>) -> Result<TcpListener> {
+/// The environment's listen address, for a start without `--host` (a container image's setting)
+pub const HOST_ENV: &str = "BITX_START_HOST";
+/// `1`: the UI is served behind a proxy (as in a hosted workspace) - it answers to any Host (the proxy's name) and takes
+/// changes from its own page through the proxy, whatever machine the connection comes from. Only for a port reachable
+/// through an authenticating proxy alone.
+pub const BEHIND_PROXY_ENV: &str = "BITX_START_BEHIND_PROXY";
+
+/// The address `start` listens on: `--host`, else BITX_START_HOST (`env`, unset or empty: none), else this machine
+/// only. A BITX_START_HOST that isn't an IP address is an error, as a bad `--host` is.
+pub fn listen_host(flag: Option<IpAddr>, env: Option<&str>) -> Result<IpAddr> {
+    if let Some(h) = flag {
+        return Ok(h);
+    }
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v.parse().map_err(|_| anyhow!("{HOST_ENV}={v:?} isn't an IP address (e.g. 127.0.0.1, 0.0.0.0 or ::)")),
+        None => Ok(DEFAULT_HOST),
+    }
+}
+
+/// Whether BITX_START_BEHIND_PROXY is on (`env`: its value)
+pub fn behind_proxy_of(env: Option<&str>) -> bool {
+    env.map(str::trim).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// BITX_START_BEHIND_PROXY, read once
+pub fn behind_proxy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| behind_proxy_of(std::env::var(BEHIND_PROXY_ENV).ok().as_deref()))
+}
+
+/// The UI's listener on `host`: the port asked for (an error when it's taken), else the first free one from 3000
+/// (Bit's UI range). A port is free when nothing listens on it on any interface, whichever `host` is.
+pub fn bind(host: IpAddr, port: Option<u16>) -> Result<TcpListener> {
     match port {
         Some(p) if !port_free(p) => Err(anyhow!("port {p} is in use (another app listens on it): pick another with -p, or leave -p out for the first free one")),
-        Some(p) => TcpListener::bind((UI_HOST, p)).map_err(|e| anyhow!("port {p}: {e}")),
-        None => (3000..3200).filter(|p| port_free(*p)).find_map(|p| TcpListener::bind((UI_HOST, p)).ok()).ok_or_else(|| anyhow!("no free port in 3000-3199")),
+        Some(p) => TcpListener::bind((host, p)).map_err(|e| anyhow!("{}: {e}", SocketAddr::new(host, p))),
+        None => (3000..3200).filter(|p| port_free(*p)).find_map(|p| TcpListener::bind((host, p)).ok()).ok_or_else(|| anyhow!("no free port in 3000-3199 on {host}")),
+    }
+}
+
+/// The name in a Host header: without its port and an IPv6 address's brackets, nor a trailing dot (`[::1]:3000` → `::1`)
+pub fn host_name(host: &str) -> &str {
+    let host = host.trim();
+    let name = match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        // (a bare IPv6 address has more than one colon: no port to take off)
+        None if host.matches(':').count() == 1 => host.split(':').next().unwrap_or_default(),
+        None => host,
+    };
+    name.strip_suffix('.').unwrap_or(name)
+}
+
+/// Whether a Host header names this machine's loopback: `localhost` or a loopback address, any port
+pub fn is_loopback_host(host: &str) -> bool {
+    let name = host_name(host);
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(is_loopback)
+}
+
+/// The Host names the UI answers to - every request, reads included: a site whose DNS rebinds its name to 127.0.0.1
+/// sends its own name, so a browser on this machine can't be made to read the workspace for it. A loopback name
+/// always; the address it listens on (`--host` / BITX_START_HOST) - any IP address when that's every interface (an
+/// address names no site to rebind); any name with BITX_START_BEHIND_PROXY (the proxy's own name).
+#[derive(Clone, Copy, Debug)]
+pub struct HostPolicy {
+    bound: IpAddr,
+    any: bool,
+}
+
+impl HostPolicy {
+    pub fn new(bound: IpAddr, any: bool) -> HostPolicy {
+        HostPolicy { bound, any }
+    }
+    pub fn allows(&self, host: Option<&str>) -> bool {
+        if self.any {
+            return true;
+        }
+        let Some(host) = host else { return false };
+        if is_loopback_host(host) {
+            return true;
+        }
+        host_name(host).parse::<IpAddr>().is_ok_and(|ip| ip == self.bound || self.bound.is_unspecified())
     }
 }
 
 pub fn serve(listener: TcpListener, app: Arc<dyn App>) -> ! {
+    let bound = listener.local_addr().map(|a| a.ip()).unwrap_or(DEFAULT_HOST);
+    let hosts = HostPolicy::new(bound, behind_proxy());
     for stream in listener.incoming().flatten() {
         let app = app.clone();
         std::thread::spawn(move || {
-            let _ = connection(stream, app);
+            let _ = connection(stream, app, hosts);
         });
     }
     unreachable!("TcpListener::incoming never ends")
 }
 
-fn connection(stream: TcpStream, app: Arc<dyn App>) -> Result<()> {
+/// The answer to a request whose Host the UI doesn't answer to
+fn wrong_host() -> Response {
+    Response::new(403, "text/plain; charset=utf-8", "bitx start answers to localhost, or the address --host gave it")
+}
+
+fn connection(stream: TcpStream, app: Arc<dyn App>, hosts: HostPolicy) -> Result<()> {
     stream.set_nodelay(true).ok();
     // a websocket upgrade is read by tungstenite itself: look at the request without consuming it
-    if let Some(path) = upgrade_path(&stream) {
+    if let Some((path, host)) = upgrade_path(&stream) {
+        if !hosts.allows(host.as_deref()) {
+            let res = wrong_host();
+            let mut stream = stream;
+            let head = format!("HTTP/1.1 403 Forbidden\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", res.content_type, res.body.len());
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&res.body)?;
+            return Ok(());
+        }
         if let Some(port) = app.ws_proxy(&path) {
             return pipe(stream, port);
         }
@@ -119,6 +225,10 @@ fn connection(stream: TcpStream, app: Arc<dyn App>) -> Result<()> {
     loop {
         let Some(req) = read_request(&mut reader)? else { return Ok(()) };
         let close = req.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+        if !hosts.allows(req.header("Host")) {
+            write_response(&mut writer, &req, &wrong_host(), true)?;
+            return Ok(());
+        }
         if let Some(port) = app.proxy(&req) {
             forward(&mut writer, &req, port)?;
             return Ok(());
@@ -173,14 +283,16 @@ fn pipe(client: TcpStream, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn upgrade_path(stream: &TcpStream) -> Option<String> {
+/// A websocket upgrade's path and Host header (None: not an upgrade)
+fn upgrade_path(stream: &TcpStream) -> Option<(String, Option<String>)> {
     let mut buf = [0u8; 8192];
     let n = stream.peek(&mut buf).ok()?;
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     req.parse(&buf[..n]).ok()?;
     let upgrade = req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("upgrade") && String::from_utf8_lossy(h.value).eq_ignore_ascii_case("websocket"));
-    upgrade.then(|| req.path.unwrap_or("/").split('?').next().unwrap_or("/").to_string())
+    let host = req.headers.iter().find(|h| h.name.eq_ignore_ascii_case("host")).map(|h| String::from_utf8_lossy(h.value).into_owned());
+    upgrade.then(|| (req.path.unwrap_or("/").split('?').next().unwrap_or("/").to_string(), host))
 }
 
 fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
@@ -218,7 +330,8 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
         reader.read_exact(&mut body)?;
         body
     };
-    Ok(Some(Request { method, path: percent_decode(path), query: query.to_string(), headers, body }))
+    let peer = reader.get_ref().peer_addr().ok();
+    Ok(Some(Request { method, path: percent_decode(path), query: query.to_string(), headers, body, peer }))
 }
 
 /// The largest request body read (an export's objects, a publish's tarball): beyond it the connection is dropped.
@@ -346,9 +459,170 @@ mod tests {
     }
 
     #[test]
-    fn the_ui_listens_on_every_interface() {
-        let l = bind(None).unwrap();
+    fn the_ui_listens_on_this_machine_by_default() {
+        let l = bind(DEFAULT_HOST, None).unwrap();
+        assert!(l.local_addr().unwrap().ip().is_loopback(), "UI bound to {:?}", l.local_addr());
+        // `--host`: the address asked for
+        let l = bind("0.0.0.0".parse().unwrap(), None).unwrap();
         assert!(l.local_addr().unwrap().ip().is_unspecified(), "UI bound to {:?}", l.local_addr());
+    }
+
+    fn from(peer: Option<&str>, headers: &[(&str, &str)]) -> bool {
+        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        Request { method: "POST".into(), path: "/".into(), query: String::new(), headers, body: Vec::new(), peer: peer.map(|p| p.parse().unwrap()) }.from_this_machine()
+    }
+
+    /// This machine is the connection's peer address alone: what the request says of itself doesn't count
+    #[test]
+    fn from_this_machine_is_the_peer_address() {
+        for p in ["127.0.0.1:50000", "127.8.9.10:1", "[::1]:50000", "[::ffff:127.0.0.1]:50000"] {
+            assert!(from(Some(p), &[]), "{p}");
+        }
+        let local = [("Host", "localhost:3000"), ("Origin", "http://localhost:3000"), ("Sec-Fetch-Site", "same-origin"), ("X-Forwarded-For", "127.0.0.1")];
+        for p in ["192.168.1.20:50000", "10.0.0.5:1", "[fe80::1]:50000", "[::ffff:192.168.1.20]:50000", "0.0.0.0:1", "[::]:1"] {
+            assert!(!from(Some(p), &local), "{p}");
+        }
+        assert!(!from(None, &local), "an unknown peer");
+    }
+
+    /// Other IPv6 spellings that embed 127.x aren't this machine; the mapped loopback in hex is
+    #[test]
+    fn review_embedded_v4_spellings() {
+        for p in ["[::127.0.0.1]:1", "[64:ff9b::7f00:1]:1", "[::ffff:0:7f00:1]:1", "[2002:7f00:1::]:1", "[::ffff:0.0.0.0]:1"] {
+            assert!(!from(Some(p), &[]), "{p}");
+        }
+        assert!(from(Some("[::ffff:7f00:1]:1"), &[]));
+    }
+
+    /// A client of `port` on 127.0.0.1, connected within 5 s (None: refused - nothing listens there for IPv4)
+    fn client_of(port: u16) -> Option<TcpStream> {
+        let s = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_secs(5)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        Some(s)
+    }
+
+    /// `l`'s next connection within 10 s, blocking again with a 10 s read timeout - a test never waits forever
+    fn accept_within(l: &TcpListener) -> TcpStream {
+        l.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match l.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    return s;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => panic!("no connection within 10 s: {e}"),
+            }
+        }
+    }
+
+    /// A dual-stack listener sees an IPv4 loopback client as ::ffff:127.0.0.1: still this machine. (Where `::` is
+    /// IPv6 only - Windows' default - the IPv4 client is refused: nothing to check.)
+    #[test]
+    fn review_dual_stack_peer() {
+        let Ok(l) = TcpListener::bind("[::]:0") else { return };
+        let port = l.local_addr().unwrap().port();
+        let Some(mut client) = client_of(port) else { return };
+        client.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let req = read_request(&mut BufReader::new(accept_within(&l))).unwrap().unwrap();
+        assert!(req.from_this_machine(), "{:?}", req.peer);
+    }
+
+    #[test]
+    fn host_names() {
+        for (h, name) in [("localhost:3000", "localhost"), ("[::1]:3000", "::1"), ("[::1]", "::1"), ("::1", "::1"), ("127.0.0.1", "127.0.0.1"), ("example.test.:80", "example.test"), (" LOCALHOST ", "LOCALHOST")] {
+            assert_eq!(host_name(h), name, "{h}");
+        }
+    }
+
+    /// Every request's Host: a loopback name by default (a rebound site's own name gets nothing, reads included); the
+    /// address `--host` gave, any IP address on every interface; anything when trusting a proxy
+    #[test]
+    fn hosts_the_ui_answers_to() {
+        let default = HostPolicy::new(DEFAULT_HOST, false);
+        for h in ["localhost:3000", "LocalHost", "localhost.:3000", "127.0.0.1:3000", "127.0.0.2", "[::1]:3000", "[::ffff:127.0.0.1]:3000"] {
+            assert!(default.allows(Some(h)), "{h}");
+        }
+        for h in ["evil.test", "evil.test:3000", "localhost.evil.test", "127.0.0.1.nip.io", "192.168.1.20:3000", "0.0.0.0:3000", ""] {
+            assert!(!default.allows(Some(h)), "{h}");
+        }
+        assert!(!default.allows(None), "no Host");
+        let lan = HostPolicy::new("192.168.1.20".parse().unwrap(), false);
+        assert!(lan.allows(Some("192.168.1.20:3000")) && lan.allows(Some("localhost:3000")));
+        assert!(!lan.allows(Some("192.168.1.21:3000")) && !lan.allows(Some("evil.test:3000")));
+        let every = HostPolicy::new("0.0.0.0".parse().unwrap(), false);
+        assert!(every.allows(Some("192.168.1.20:3000")) && every.allows(Some("[fe80::1]:3000")) && every.allows(Some("localhost")));
+        assert!(!every.allows(Some("evil.test:3000")), "a name on every interface");
+        let proxy = HostPolicy::new("0.0.0.0".parse().unwrap(), true);
+        assert!(proxy.allows(Some("ws-1.example.test")) && proxy.allows(None));
+    }
+
+    /// Over a real connection: a request asked as another name gets 403, whatever it asks for
+    #[test]
+    fn a_request_asked_as_another_name_is_refused() {
+        struct Echo;
+        impl App for Echo {
+            fn http(&self, _: &Request) -> Response {
+                Response::new(200, "text/plain", "workspace data")
+            }
+            fn websocket(&self, _: &str, _: tungstenite::WebSocket<TcpStream>) {}
+        }
+        let l = bind(DEFAULT_HOST, None).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hosts = HostPolicy::new(DEFAULT_HOST, false);
+        let ask = |host: &str| {
+            let mut s = client_of(port).expect("a connection to the UI");
+            s.write_all(format!("GET /graphql HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            connection(accept_within(&l), Arc::new(Echo), hosts).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let ok = ask(&format!("localhost:{port}"));
+        assert!(ok.starts_with("HTTP/1.1 200") && ok.contains("workspace data"), "{ok}");
+        let refused = ask(&format!("evil.test:{port}"));
+        assert!(refused.starts_with("HTTP/1.1 403") && !refused.contains("workspace data"), "{refused}");
+    }
+
+    /// `--host` wins over BITX_START_HOST, which wins over this machine only
+    #[test]
+    fn listen_host_flag_then_env_then_loopback() {
+        let any: IpAddr = "0.0.0.0".parse().unwrap();
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        assert_eq!(listen_host(None, None).unwrap(), DEFAULT_HOST);
+        assert_eq!(listen_host(None, Some("")).unwrap(), DEFAULT_HOST);
+        assert_eq!(listen_host(None, Some(" 0.0.0.0 ")).unwrap(), any);
+        assert_eq!(listen_host(None, Some("::")).unwrap(), "::".parse::<IpAddr>().unwrap());
+        assert_eq!(listen_host(Some(lan), Some("0.0.0.0")).unwrap(), lan, "the flag wins");
+        assert_eq!(listen_host(Some(DEFAULT_HOST), Some("0.0.0.0")).unwrap(), DEFAULT_HOST, "--host 127.0.0.1 wins too");
+        let e = listen_host(None, Some("everywhere")).unwrap_err().to_string();
+        assert!(e.contains("BITX_START_HOST") && e.contains("everywhere"), "{e}");
+        // a bad env value doesn't matter beside the flag
+        assert_eq!(listen_host(Some(lan), Some("everywhere")).unwrap(), lan);
+    }
+
+    #[test]
+    fn behind_proxy_only_when_set() {
+        for v in ["1", "true", " TRUE "] {
+            assert!(behind_proxy_of(Some(v)), "{v:?}");
+        }
+        for v in [None, Some(""), Some("0"), Some("false"), Some("yes please")] {
+            assert!(!behind_proxy_of(v), "{v:?}");
+        }
+    }
+
+    /// The peer as the server sees it, over a real connection
+    #[test]
+    fn a_loopback_connection_is_from_this_machine() {
+        let l = bind(DEFAULT_HOST, None).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut client = client_of(port).expect("a connection to the UI");
+        client.write_all(b"POST /api/next/check HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let req = read_request(&mut BufReader::new(accept_within(&l))).unwrap().unwrap();
+        assert!(req.peer.is_some_and(|p| p.ip().is_loopback()), "{:?}", req.peer);
+        assert!(req.from_this_machine());
     }
 
     #[test]

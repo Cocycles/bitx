@@ -170,6 +170,8 @@ fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<
     let mut cmd = crate::env_host::node_command(node);
     // (its own group: its workers go with it, see `children`)
     crate::children::own_tree(&mut cmd);
+    // its servers on this machine only (`bitx start` proxies them): not started without that
+    crate::node_env::listen_on_loopback(&mut cmd)?;
     let mut child = cmd
         .arg("--max-old-space-size=4096")
         .arg(script)

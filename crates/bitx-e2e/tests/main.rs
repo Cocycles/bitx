@@ -65,6 +65,7 @@ mod ci_sync_state_legacy;
 mod clone;
 mod cloud_commands;
 mod cloud_workspace_creation;
+mod cloud_workspace_on_change;
 mod compile_env_resolution;
 mod compile_legacy;
 mod compile_safety;
