@@ -6,6 +6,7 @@ mod api_refresh;
 mod background;
 mod ci_cmds;
 mod clone_cmds;
+mod cap_cmd;
 mod commands;
 mod help_view;
 mod install_method;

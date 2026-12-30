@@ -2199,10 +2199,16 @@ fn duration(ms: u128) -> String {
 }
 
 pub fn lane_create(name: &str, scope: Option<&str>, alias: Option<&str>) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the lanes capability (docs/harmony-2.md): the same bit-core call, under the workspace's write lock
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let _lock = app.lock_writes("lanes.create", &progress)?;
     let st = Style::detect();
     let started = Instant::now();
-    let c = bit_core::lane::create(&ws, name, scope)?;
+    let input = bitx_capabilities::units::CreateInput { name: name.to_string(), scope: scope.map(String::from) };
+    let c = app.get::<bitx_capabilities::units::Lanes>()?.create(input, &progress)?;
     let from = match &c.forked_from {
         Some(f) => format!(" · forked from {f} ({} components)", c.components),
         None => String::new(),

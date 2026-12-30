@@ -2182,6 +2182,14 @@ enum Cmd {
         #[arg(long)]
         body: Option<String>,
     },
+    /// (preview) Harmony 2 capabilities: list their methods, or call one with JSON input (docs/harmony-2.md)
+    #[command(hide = true)]
+    Cap {
+        /// a method (`lanes.list`); absent: list every method
+        method: Option<String>,
+        /// the input, as JSON (default: `{}`)
+        input: Option<String>,
+    },
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -3795,6 +3803,7 @@ impl Cli {
                 }
             }
             Cmd::Ide { endpoint, body } => crate::ide::run(&endpoint, body),
+            Cmd::Cap { method, input } => crate::cap_cmd::run(method.as_deref(), input.as_deref()),
             Cmd::External(args) => passthrough(args),
         }
     }

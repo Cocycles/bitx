@@ -1098,6 +1098,10 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool,
             eprintln!(" {} {id} failed to compile: {}", st.red("✗"), err.lines().next().unwrap_or(err));
         }
     };
+    // the Harmony capabilities at /api/v1 (docs/harmony-2.md)
+    if let Ok(app) = bitx_capabilities::app(ws.root.clone()) {
+        bit_core::ui::set_api_handler(move |req| bitx_capabilities::http::handle(&app, req));
+    }
     bit_core::ui::start(ws, port, next, ready, |url| {
         if !no_browser {
             crate::account_cmds::open_browser(url);

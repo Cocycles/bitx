@@ -28,6 +28,15 @@ use serde_json::{json, Value};
 use self::server::{Request, Response};
 use crate::workspace::Workspace;
 
+type ApiHandler = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+static API_HANDLER: std::sync::OnceLock<ApiHandler> = std::sync::OnceLock::new();
+
+/// Requests a crate above bit-core answers on this server, before any of its own routes: bitx's Harmony
+/// capabilities at `/api/v1/` (docs/harmony-2.md). Set once, before [`start`]; `None` passes the request on.
+pub fn set_api_handler(handler: impl Fn(&Request) -> Option<Response> + Send + Sync + 'static) {
+    let _ = API_HANDLER.set(Box::new(handler));
+}
+
 pub struct Ui {
     pub model: model::Model,
     /// the prebuilt UI: workspace.html, static/…
@@ -227,6 +236,9 @@ impl server::App for App {
 
     fn http(&self, req: &Request) -> Response {
         let ui = &self.0;
+        if let Some(res) = API_HANDLER.get().and_then(|h| h(req)) {
+            return res;
+        }
         if ui.next {
             if let Some(res) = next::http(ui, req) {
                 return res;

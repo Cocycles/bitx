@@ -1,0 +1,28 @@
+//! bitx's Harmony 2 capabilities. They wrap bit-core as it is (its code moves into them when touched), and the
+//! CLI's commands call them. See `docs/harmony-2.md`.
+//!
+//! The pattern every capability follows:
+//! - **Typed public methods** `fn(&self, Input, &Progress) -> anyhow::Result<Output>`. The CLI calls these
+//!   directly, so it gets bit-core's errors exactly as before (same text, chain and downcasts) and prints what it
+//!   always printed. Input and Output are serde + JsonSchema structs.
+//! - **The same methods, exposed** in `api()` (read / write / sensitive_write). There, errors become typed
+//!   [`harmony::Error`]s: one raised anywhere in the chain keeps its code, anything else is `internal`.
+//! - **Typed errors** where a caller should react differently (not found, conflict): wrap the original message,
+//!   never rewrite it: `Error::not_found(format!("{e:#}")).hint(..).into()`.
+
+pub mod http;
+pub mod scope;
+pub mod units;
+
+use harmony::App;
+use std::path::PathBuf;
+
+/// The app these capabilities make, for a host running in `cwd`.
+pub fn app(cwd: PathBuf) -> harmony::Result<App> {
+    App::builder()
+        .provide(scope::Host { cwd })
+        .with::<scope::Store>()
+        .with::<units::Workspace>()
+        .with::<units::Lanes>()
+        .build()
+}
