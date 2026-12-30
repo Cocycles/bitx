@@ -431,7 +431,12 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
     if !warned.is_empty() {
         if opts.warnings {
             section(&mut out, "WARNINGS", warned.len(), "", warned.iter().map(|s| {
-                row(st.yellow("⚠"), &s.id, st.dim(&s.warnings.iter().map(|w| issue_name(w)).collect::<Vec<_>>().join(" · ")))
+                let names: Vec<String> = s
+                    .warnings
+                    .iter()
+                    .map(|w| if *w == "PinnedDependencies" && !s.pinned_deps.is_empty() { format!("{}: {}", issue_name(w), s.pinned_deps.join(", ")) } else { issue_name(w).to_string() })
+                    .collect();
+                row(st.yellow("⚠"), &s.id, st.dim(&names.join(" · ")))
             }).collect());
         } else {
             let mut kinds: Vec<(&str, usize)> = Vec::new();
@@ -642,6 +647,7 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "UndeclaredDependencies" => "imports undeclared in its manifest",
         "SelfReference" => "imports itself",
         "MergeConfigHasConflict" => "config conflicts in merge-conflict",
+        "ParseErrors" => "a file doesn't parse (conflict markers?)",
         "PinnedDependencies" => "workspace dependency pinned by config",
         "DeprecatedDependencies" => "uses a deprecated component",
         "NonLoadedEnv" => "env not installed",
