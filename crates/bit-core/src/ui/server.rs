@@ -494,19 +494,39 @@ mod tests {
         assert!(from(Some("[::ffff:7f00:1]:1"), &[]));
     }
 
-    /// A dual-stack listener sees an IPv4 loopback client as ::ffff:127.0.0.1: still this machine
+    /// A client of `port` on 127.0.0.1, connected within 5 s (None: refused - nothing listens there for IPv4)
+    fn client_of(port: u16) -> Option<TcpStream> {
+        let s = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_secs(5)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        Some(s)
+    }
+
+    /// `l`'s next connection within 10 s, blocking again with a 10 s read timeout - a test never waits forever
+    fn accept_within(l: &TcpListener) -> TcpStream {
+        l.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match l.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    return s;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => panic!("no connection within 10 s: {e}"),
+            }
+        }
+    }
+
+    /// A dual-stack listener sees an IPv4 loopback client as ::ffff:127.0.0.1: still this machine. (Where `::` is
+    /// IPv6 only - Windows' default - the IPv4 client is refused: nothing to check.)
     #[test]
     fn review_dual_stack_peer() {
         let Ok(l) = TcpListener::bind("[::]:0") else { return };
         let port = l.local_addr().unwrap().port();
-        let client = std::thread::spawn(move || {
-            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
-            s
-        });
-        let (stream, _) = l.accept().unwrap();
-        let req = read_request(&mut BufReader::new(stream)).unwrap().unwrap();
-        drop(client.join());
+        let Some(mut client) = client_of(port) else { return };
+        client.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let req = read_request(&mut BufReader::new(accept_within(&l))).unwrap().unwrap();
         assert!(req.from_this_machine(), "{:?}", req.peer);
     }
 
@@ -553,10 +573,9 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let hosts = HostPolicy::new(DEFAULT_HOST, false);
         let ask = |host: &str| {
-            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let mut s = client_of(port).expect("a connection to the UI");
             s.write_all(format!("GET /graphql HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
-            let (stream, _) = l.accept().unwrap();
-            connection(stream, Arc::new(Echo), hosts).unwrap();
+            connection(accept_within(&l), Arc::new(Echo), hosts).unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             out
@@ -599,14 +618,9 @@ mod tests {
     fn a_loopback_connection_is_from_this_machine() {
         let l = bind(DEFAULT_HOST, None).unwrap();
         let port = l.local_addr().unwrap().port();
-        let client = std::thread::spawn(move || {
-            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.write_all(b"POST /api/next/check HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
-            s
-        });
-        let (stream, _) = l.accept().unwrap();
-        let req = read_request(&mut BufReader::new(stream)).unwrap().unwrap();
-        drop(client.join());
+        let mut client = client_of(port).expect("a connection to the UI");
+        client.write_all(b"POST /api/next/check HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let req = read_request(&mut BufReader::new(accept_within(&l))).unwrap().unwrap();
         assert!(req.peer.is_some_and(|p| p.ip().is_loopback()), "{:?}", req.peer);
         assert!(req.from_this_machine());
     }

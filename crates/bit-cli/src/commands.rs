@@ -427,7 +427,8 @@ enum Cmd {
         #[arg(short, long)]
         port: Option<u16>,
         /// the address to listen on (default: BITX_START_HOST, else 127.0.0.1 - localhost); 0.0.0.0 or another address
-        /// lets other machines browse the UI, by that address or localhost. Changes (running checks, adding a README)
+        /// lets other machines browse the UI, by that address or localhost (`::` is IPv6 only on Windows - IPv4 and
+        /// IPv6 elsewhere: 0.0.0.0 for IPv4 clients there). Changes (running checks, adding a README)
         /// are taken from the UI's page on this machine. A connection from 127.0.0.1 counts as the local user: on a
         /// machine shared by several users, the others reach the UI that way too.
         ///
