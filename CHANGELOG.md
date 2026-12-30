@@ -78,7 +78,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `tests`), what `uv sync` installs for it, as its own dev dependencies, so a member signed on its own (as Ripple
   and `ci` sign only what changed) installs its test tooling. Import adds the members' test tooling to the
   workspace's uv root, new or existing: an imported root's dependency groups (without the workspace members they
-  name), else what the members' versions recorded, each requirement once.
+  name), else what the members' versions recorded (per package, the pins of the most recently tagged member). A
+  package any of the root's groups already names isn't added, and the root's text is appended to, never rewritten:
+  its comments and order stay.
 - `build` and `sign` skip the wheel of a uv workspace's virtual root (`[tool.uv] package = false` beside
   `[tool.uv.workspace]`): it has nothing to package. A project on its own with `package = false` is installed and
   built as before. Before, setuptools built it from the workspace folder and failed on the members' and `node_modules`

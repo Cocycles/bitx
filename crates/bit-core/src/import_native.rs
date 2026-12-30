@@ -195,6 +195,11 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     // when a project resolves others through it (`[tool.uv.sources] x = { workspace = true }`: uv refuses to build it
     // outside one). Not a project that is a uv workspace root itself (a repository's virtual root): uv has no nested
     // workspaces.
+    // (an import brought along by another leaves this to the outer one, which has them all: the test tooling is
+    // chosen from every member at once - the latest tagged one's pins, not the first imported's)
+    if ALONG.with(|a| a.get()) {
+        return Ok(notes);
+    }
     let (python_members, roots): (Vec<String>, Vec<String>) = python_members.into_iter().partition(|d| crate::python::uv_workspace(&ws.root.join(d)).is_none());
     let pyproject = ws.root.join(crate::python::PYPROJECT);
     if !python_members.is_empty() && !pyproject.exists() && python_members.iter().any(|d| crate::python::uses_workspace_sources(&ws.root.join(d))) {
@@ -250,65 +255,231 @@ fn test_tooling(ws: &Workspace, results: &[Imported], graphs: &[Option<(Version,
             }
         }
     }
-    // (a recorded requirement an imported root's group has by name: the root's; one locked at several versions - uv's
-    // forks, each for some Pythons - every one, with its markers)
-    let from_roots: BTreeSet<(String, String)> = out.iter().flat_map(|(g, l)| l.iter().filter_map(|r| r.as_str()).map(move |r| (g.clone(), name_of(r)))).collect();
+    // what the members' versions recorded, by requirement name: one member's pins of it - the most recently tagged
+    // member's (CI tags only what changed: an older member's pins may be its root's before a change), else the highest
+    // version - never several members' together (their pins may conflict). One member's several pins of a name are
+    // uv's forks (a version for some Pythons each, with their markers): all of them. Not a name an imported root's
+    // groups have: the root's.
+    let from_roots: BTreeSet<String> = out.iter().flat_map(|(_, l)| l.iter().filter_map(|r| r.as_str()).map(name_of)).collect();
+    type Pins = (i64, Vec<u64>, Vec<(String, toml::Value)>);
+    let mut by_name: std::collections::BTreeMap<String, Pins> = std::collections::BTreeMap::new();
     for (r, graph) in results.iter().zip(graphs) {
         if !members.contains(&r.root_dir) {
             continue;
         }
-        let Some((_, g)) = graph else { continue };
+        let Some((v, g)) = graph else { continue };
         let Some(root) = g["root"].as_str() else { continue };
+        // (when it was tagged: its log's date, epoch milliseconds)
+        let d = &v.value["log"]["date"];
+        let date = d.as_str().and_then(|s| s.parse().ok()).or_else(|| d.as_i64()).unwrap_or(0);
+        let mut own: std::collections::BTreeMap<String, (Vec<u64>, Vec<(String, toml::Value)>)> = std::collections::BTreeMap::new();
         for e in g["packages"][root]["dependencies"].as_array().into_iter().flatten().filter(|e| e["kind"] == "dev") {
             let Some(id) = e["id"].as_str() else { continue };
             if g["packages"][id].get("component").is_some() {
                 continue;
             }
             let Some((name, version)) = id.strip_prefix("pkg:pypi/").and_then(|x| x.rsplit_once('@')) else { continue };
-            let marker = e["markers"].as_str().map(|m| format!(" ; {m}")).unwrap_or_default();
-            let group = e["group"].as_str().unwrap_or("dev");
-            if !from_roots.contains(&(group.to_string(), crate::python::normalize_name(name))) {
-                let req = toml::Value::String(format!("{name}=={version}{marker}"));
-                if !out.iter().any(|(g, l)| g == group && l.contains(&req)) {
-                    add(&mut out, group, req);
-                }
+            let key = crate::python::normalize_name(name);
+            if from_roots.contains(&key) || projects.contains(&key) {
+                continue;
             }
+            let extras: Vec<&str> = e["extras"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+            let extras = if extras.is_empty() { String::new() } else { format!("[{}]", extras.join(",")) };
+            let marker = e["markers"].as_str().map(|m| format!(" ; {m}")).unwrap_or_default();
+            let req = (e["group"].as_str().unwrap_or("dev").to_string(), toml::Value::String(format!("{name}{extras}=={version}{marker}")));
+            let entry = own.entry(key).or_default();
+            entry.0 = entry.0.clone().max(version_key(version));
+            if !entry.1.contains(&req) {
+                entry.1.push(req);
+            }
+        }
+        for (key, (top, reqs)) in own {
+            let better = by_name.get(&key).is_none_or(|(d, t, _)| (date, &top) > (*d, t));
+            if better {
+                by_name.insert(key, (date, top, reqs));
+            }
+        }
+    }
+    for (_, (_, _, reqs)) in by_name {
+        for (group, req) in reqs {
+            add(&mut out, &group, req);
         }
     }
     out
 }
 
-/// `groups` merged into the `[dependency-groups]` of the pyproject.toml at `file`: each requirement a group doesn't
-/// have yet - none whose name the group had before (an imported root's `pytest>=7` there: a member's recorded
-/// `pytest==8.3.4` isn't added), a table entry (`{ include-group = … }`) unless the same. What was added, for the import's report.
+/// A version's numbers (`9.2.0rc1` → 9, 2, 0): which of two pins is higher.
+fn version_key(v: &str) -> Vec<u64> {
+    v.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)).collect()
+}
+
+/// `groups` merged into the `[dependency-groups]` of the pyproject.toml at `file`: each requirement whose package no
+/// group of the file names yet (a root's `test = ["pytest<9"]`: no pytest added to `dev`), a table entry (`{
+/// include-group = … }`) unless the same. Written into the file's text - its arrays appended to, a group or the table
+/// added - never the document rewritten (its comments and order are its author's); an edit that can't be made so is
+/// said instead, with what to add. What was done, for the import's report.
 fn merge_dependency_groups(file: &Path, groups: &[(String, Vec<toml::Value>)]) -> Result<Option<String>> {
     let name_of = |req: &toml::Value| req.as_str().map(|r| crate::python::normalize_name(r.trim().split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))).next().unwrap_or("")));
     let Ok(src) = fs::read_to_string(file) else { return Ok(None) };
     let Ok(doc) = toml::from_str::<toml::Table>(&src) else { return Ok(None) };
     let have = doc.get("dependency-groups").and_then(|g| g.as_table()).cloned().unwrap_or_default();
-    let mut changed: Vec<(String, toml::Value)> = Vec::new();
-    let mut added: Vec<String> = Vec::new();
+    // (every package any group names: by name across the file)
+    let named: BTreeSet<String> = have.values().filter_map(|l| l.as_array()).flatten().filter_map(name_of).collect();
+    let mut adds: Vec<(String, Vec<toml::Value>)> = Vec::new();
     for (group, reqs) in groups {
-        let mut list: Vec<toml::Value> = have.get(group).and_then(|l| l.as_array()).cloned().unwrap_or_default();
-        let before = list.len();
-        // (by name only against what the file had: requirements given together are distinct - a forked lock's pins)
-        let had: Vec<String> = list.iter().filter_map(name_of).collect();
-        for req in reqs {
-            let dup = list.contains(req) || name_of(req).is_some_and(|n| had.contains(&n));
-            if !dup {
-                added.push(format!("{} ({group})", req.as_str().map(String::from).unwrap_or_else(|| req.to_string())));
-                list.push(req.clone());
+        let list: Vec<toml::Value> = have.get(group).and_then(|l| l.as_array()).cloned().unwrap_or_default();
+        let new: Vec<toml::Value> = reqs.iter().filter(|r| !list.contains(r) && !name_of(r).is_some_and(|n| named.contains(&n))).fold(Vec::new(), |mut acc, r| {
+            if !acc.contains(r) {
+                acc.push(r.clone());
             }
-        }
-        if list.len() != before {
-            changed.push((group.clone(), toml::Value::Array(list)));
+            acc
+        });
+        if !new.is_empty() {
+            adds.push((group.clone(), new));
         }
     }
-    if changed.is_empty() {
+    if adds.is_empty() {
         return Ok(None);
     }
-    fs::write(file, with_table_entries(&src, "dependency-groups", &changed))?;
-    Ok(Some(format!("added the Python projects' test tooling to pyproject.toml's dependency groups: {}", added.join(", "))))
+    let shown = |reqs: &[toml::Value]| reqs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+    let said: Vec<String> = adds.iter().map(|(g, reqs)| format!("{g} = [{}]", shown(reqs))).collect();
+    // the expected document: the file's, its groups with the additions
+    let mut expected = doc.clone();
+    let mut groups_t = have.clone();
+    for (g, reqs) in &adds {
+        let mut list = groups_t.get(g).and_then(|l| l.as_array()).cloned().unwrap_or_default();
+        list.extend(reqs.iter().cloned());
+        groups_t.insert(g.clone(), toml::Value::Array(list));
+    }
+    expected.insert("dependency-groups".into(), toml::Value::Table(groups_t));
+    let mut text = Some(src.clone());
+    for (g, reqs) in &adds {
+        text = text.and_then(|t| append_to_group(&t, g, reqs));
+    }
+    match text.filter(|t| toml::from_str::<toml::Table>(t).ok().as_ref() == Some(&expected)) {
+        Some(t) => {
+            fs::write(file, t)?;
+            Ok(Some(format!("added the Python projects' test tooling to pyproject.toml's [dependency-groups]: {}", said.join("; "))))
+        }
+        None => Ok(Some(format!("{}: add the Python projects' test tooling to its [dependency-groups] (`bitx install` installs it from there): {}", file.display(), said.join("; ")))),
+    }
+}
+
+/// `src` (a pyproject.toml's text) with `reqs` appended to its `[dependency-groups]` array `group`, as text: in the
+/// array where it is (one line or several), else a `group = [...]` line under the table's header, else the table added
+/// at the end. None where it can't be found as text (a dotted key, an inline table): the caller says what to add.
+fn append_to_group(src: &str, group: &str, reqs: &[toml::Value]) -> Option<String> {
+    let items: Vec<String> = reqs.iter().map(|r| r.to_string()).collect();
+    let header_of = |line: &str| -> Option<String> {
+        let t = line.trim();
+        if !t.starts_with('[') || t.starts_with("[[") {
+            return None;
+        }
+        let end = t.find(']')?;
+        Some(t[1..end].split('.').map(|p| p.trim()).collect::<Vec<_>>().join("."))
+    };
+    let key_line = |k: &str| if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { k.to_string() } else { toml::Value::String(k.to_string()).to_string() };
+    // the table's header and where its body ends
+    let mut pos = 0;
+    let mut body: Option<(usize, usize)> = None;
+    for line in src.split_inclusive('\n') {
+        let start = pos;
+        pos += line.len();
+        match (&mut body, header_of(line)) {
+            (None, Some(h)) if h == "dependency-groups" => body = Some((pos, src.len())),
+            (Some((b, e)), Some(_)) if *e == src.len() && start >= *b => *e = start,
+            _ => {}
+        }
+    }
+    let Some((b, e)) = body else {
+        // (the table defined another way - inline, dotted keys: a header would define it twice)
+        if toml::from_str::<toml::Table>(src).ok().is_some_and(|t| t.contains_key("dependency-groups")) {
+            return None;
+        }
+        return Some(format!("{}\n\n[dependency-groups]\n{} = [{}]\n", src.trim_end(), key_line(group), items.join(", ")));
+    };
+    // the group's key line in the table
+    let mut at = b;
+    let mut found: Option<usize> = None;
+    for line in src[b..e].split_inclusive('\n') {
+        let k = line.split('=').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'');
+        if line.contains('=') && k == group && !line.trim_start().starts_with('#') {
+            found = Some(at);
+            break;
+        }
+        at += line.len();
+    }
+    let Some(line_at) = found else {
+        return Some(format!("{}{} = [{}]\n{}", &src[..b], key_line(group), items.join(", "), &src[b..]));
+    };
+    // its array: the matching `]` (strings and comments skipped)
+    let open = line_at + src[line_at..].find('=')? + 1;
+    let open = open + src[open..].find(|c: char| !c.is_whitespace())?;
+    if src.as_bytes()[open] != b'[' {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let (mut i, mut depth, mut close) = (open, 0usize, None);
+    while i < e {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < e && bytes[i] != q {
+                    if bytes[i] == b'\\' && q == b'"' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < e && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let close = close?;
+    let inner = &src[open + 1..close];
+    let empty = inner.lines().map(|l| l.split('#').next().unwrap_or("").trim()).all(|l| l.is_empty());
+    if !inner.contains('\n') {
+        let sep = if empty { "" } else if inner.trim_end().ends_with(',') { " " } else { ", " };
+        let before = open + 1 + inner.trim_end().len();
+        return Some(format!("{}{sep}{}{}", &src[..before], items.join(", "), &src[before..]));
+    }
+    // several lines: each item on its own line before the closing bracket's, indented as the last one, the last one
+    // given its comma (where it ends before a comment, if any)
+    let indent: String = inner.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).collect()).unwrap_or_else(|| "    ".into());
+    let line_start = src[..close].rfind('\n').map(|i| i + 1).unwrap_or(close);
+    if !src[line_start..close].trim().is_empty() {
+        return None;
+    }
+    let mut head = src[..line_start].to_string();
+    if !empty {
+        // the last item's end: the last line with content, before any comment on it
+        let last_nl = head.trim_end_matches('\n').rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let last = head[last_nl..].trim_end_matches('\n').to_string();
+        let code = last.split('#').next().unwrap_or("").trim_end();
+        if last.contains('#') && last.matches('"').count() % 2 == 1 {
+            return None;
+        }
+        if !code.is_empty() && !code.ends_with(',') && !code.ends_with('[') {
+            let rest = &last[code.len()..];
+            head = format!("{}{code},{rest}\n", &head[..last_nl]);
+        }
+    }
+    let lines: String = items.iter().map(|x| format!("{indent}{x},\n")).collect();
+    Some(format!("{head}{lines}{}", &src[line_start..]))
 }
 
 /// The imported Maven modules whose parent pom is a component of this workspace (imported with them, or before):
@@ -855,6 +1026,40 @@ pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fres
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// test tooling appended to a root's groups as text: its comments, order and layout kept; a package any group
+    /// names already not added again, to another group either
+    #[test]
+    fn test_tooling_is_appended_to_a_roots_groups_as_text() {
+        let s = |x: &str| toml::Value::String(x.into());
+        let src = "# the workspace\n[tool.uv.workspace]\nmembers = [\"a\"]  # its projects\n\n[dependency-groups]\n# what the tests run with\ntest = [\n    \"pytest<9\",  # pinned\n    \"hypothesis\"  # fuzz\n]\nlint = [\"ruff\"]\nempty = []\n\n[tool.ruff]\nline-length = 100\n";
+        let out = append_to_group(src, "test", &[s("coverage[toml]==7.6.1")]).unwrap();
+        assert!(out.contains("    \"hypothesis\",  # fuzz\n    \"coverage[toml]==7.6.1\",\n]"), "{out}");
+        let out = append_to_group(&out, "lint", &[s("mypy")]).unwrap();
+        assert!(out.contains("lint = [\"ruff\", \"mypy\"]"), "{out}");
+        let out = append_to_group(&out, "empty", &[s("x")]).unwrap();
+        assert!(out.contains("empty = [\"x\"]"), "{out}");
+        let out = append_to_group(&out, "dev", &[s("pytest==8.3.4 ; python_version < '3.10'")]).unwrap();
+        assert!(out.contains("[dependency-groups]\ndev = [\"pytest==8.3.4 ; python_version < '3.10'\"]\n# what the tests run with"), "{out}");
+        assert!(out.starts_with("# the workspace\n[tool.uv.workspace]\nmembers = [\"a\"]  # its projects\n") && out.ends_with("[tool.ruff]\nline-length = 100\n"), "{out}");
+        let t: toml::Table = toml::from_str(&out).unwrap();
+        assert_eq!(t["dependency-groups"]["test"].as_array().unwrap().len(), 3, "{out}");
+        assert_eq!(append_to_group("[tool.uv.workspace]\nmembers = []\n", "dev", &[s("pytest")]).unwrap(), "[tool.uv.workspace]\nmembers = []\n\n[dependency-groups]\ndev = [\"pytest\"]\n");
+        // through the merge: pytest named by `test`, so no `dev` pin of it; the file as it was otherwise
+        let d = std::env::temp_dir().join(format!("bitx-uv-groups-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("pyproject.toml"), src).unwrap();
+        assert!(merge_dependency_groups(&d.join("pyproject.toml"), &[("dev".into(), vec![s("pytest==9.2.0")])]).unwrap().is_none());
+        assert_eq!(fs::read_to_string(d.join("pyproject.toml")).unwrap(), src);
+        assert!(merge_dependency_groups(&d.join("pyproject.toml"), &[("dev".into(), vec![s("pytest==9.2.0"), s("pytest-cov==6.0.0")])]).unwrap().is_some());
+        let out = fs::read_to_string(d.join("pyproject.toml")).unwrap();
+        assert_eq!(out, src.replace("[dependency-groups]\n", "[dependency-groups]\ndev = [\"pytest-cov==6.0.0\"]\n"));
+        // a group it can't edit as text (an inline table of groups): said, the file untouched
+        fs::write(d.join("pyproject.toml"), "dependency-groups = { lint = [\"ruff\"] }\n\n[tool.uv.workspace]\nmembers = []\n").unwrap();
+        let note = merge_dependency_groups(&d.join("pyproject.toml"), &[("dev".into(), vec![s("pytest")])]).unwrap().unwrap();
+        assert!(note.contains("add the Python projects' test tooling") && note.contains("dev = [\"pytest\"]"), "{note}");
+        let _ = fs::remove_dir_all(&d);
+    }
 
     /// The uv workspace root for imported Python projects: its members' list, registered into, and their test tooling
     /// merged into its dependency groups - each requirement once, by name

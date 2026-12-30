@@ -953,3 +953,46 @@ fn a_standalone_package_false_project_installs_and_builds() {
     let r = h.run("build --unmodified");
     assert!(r.ok && r.out.contains("wheel"), "bitx build failed:\n{}", r.out);
 }
+
+/// A uv workspace root the importing workspace's author wrote - comments, their own `test` group naming pytest: the
+/// imported members join its members and nothing else changes (pytest is named there already: no pin of it added to
+/// another group), its comments and order kept; install and `bitx test` run with the author's pytest.
+#[test]
+fn an_authors_uv_root_keeps_its_text_and_its_pytest() {
+    let Some(h) = uv_workspace() else { return };
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's Python projects\n[tool.uv.workspace]\nmembers = []  # filled by bitx import\n\n[dependency-groups]\n# what our tests run with\ntest = [\n    \"pytest<9\",  # pinned for now\n]\n\n[tool.ruff]\nline-length = 100\n";
+    b.write("pyproject.toml", root);
+    let out = b.bit(&format!("import {R}/acme-tax -x"));
+    let after = b.read("pyproject.toml");
+    let listed = |a: &str, b: &str| root.replace("members = []", &format!("members = [\"{R}/{a}\", \"{R}/{b}\"]"));
+    assert!(after == listed("acme-tax", "acme-money") || after == listed("acme-money", "acme-tax"), "{after}\n{out}");
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+    let r = b.run("test --unmodified");
+    assert!(r.ok && r.out.contains("2 spec files"), "bitx test failed:\n{}\n{out}", r.out);
+}
+
+/// Members tagged at different times record different pins of the root's pytest (CI tags only what changed): acme-money
+/// and acme-tax with the first lock's (one per Python fork), acme-invoice, tagged after the root pinned pytest, with
+/// that pin. Importing all three takes one member's pins - the latest tagged - never a mix that can't install.
+#[test]
+fn members_tagged_at_different_times_give_one_set_of_pins() {
+    let Some(h) = uv_workspace() else { return };
+    let root = h.read("pyproject.toml");
+    h.write("pyproject.toml", &root.replace("dev = [\"pytest>=7\", \"acme-money\"]", "dev = [\"pytest==8.4.2\", \"acme-money\"]"));
+    let locked = Command::new("uv").args(["lock", "--quiet"]).current_dir(&h.ws).output().unwrap();
+    assert!(locked.status.success(), "{}", String::from_utf8_lossy(&locked.stderr));
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "pin pytest"]);
+    let tagged = h.bit(&format!("tag {R}/acme-invoice --unmodified -m pin --skip-build"));
+    assert!(tagged.contains("acme-invoice  1.0.1 → 1.0.2") && !tagged.contains("acme-tax  1.0.1"), "{tagged}");
+    export(&h);
+    let (b, out) = import_fresh(&h, &["acme-invoice"]);
+    let groups = dependency_groups(&b);
+    assert_eq!(groups["dev"], toml::Value::Array(vec![toml::Value::String("pytest==8.4.2".into())]), "{}\n{out}", b.read("pyproject.toml"));
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+    let r = b.run("test --unmodified");
+    assert!(r.ok && r.out.contains("3 spec files"), "bitx test failed:\n{}\n{out}", r.out);
+}
