@@ -110,6 +110,7 @@ pub mod debug_load;
 pub mod defender;
 pub mod check_types;
 pub mod watch;
+pub mod cloud_workspace;
 pub mod update;
 pub mod revert;
 pub mod stash;

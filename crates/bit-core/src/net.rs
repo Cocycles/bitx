@@ -304,8 +304,33 @@ impl Shared {
     }
 }
 
+std::thread_local! {
+    static QUIET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, a setting that can't be used is only logged, not printed, on this thread (a request the user didn't
+/// ask for: [`crate::cloud_workspace`]) - and still printed the next time a request of the user's meets it.
+pub struct QuietWarnings(());
+
+impl QuietWarnings {
+    pub fn enter() -> QuietWarnings {
+        QUIET.with(|q| q.set(q.get() + 1));
+        QuietWarnings(())
+    }
+}
+
+impl Drop for QuietWarnings {
+    fn drop(&mut self) {
+        QUIET.with(|q| q.set(q.get().saturating_sub(1)));
+    }
+}
+
 /// A setting that can't be used, said once per process (on stderr: stdout may be JSON).
 fn warn_once(msg: &str) {
+    if QUIET.with(|q| q.get() > 0) {
+        crate::progress::log_file(&format!("network: {}", crate::diag::redact::text(msg)));
+        return;
+    }
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.iter().any(|m| m == msg) {

@@ -77,6 +77,8 @@ pub fn end(code: i32, error: Option<&anyhow::Error>) {
     if ENDED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // in a Bit Cloud cloud workspace: Bit Cloud told when the command changed the workspace (logged only, bounded)
+    crate::cloud_workspace::finish();
     if let Some(e) = error {
         let chain: Vec<String> = e.chain().map(|c| c.to_string()).collect();
         progress::log_file(&format!("error: {}", chain.first().map(String::as_str).unwrap_or_default()));
