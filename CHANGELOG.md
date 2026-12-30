@@ -67,6 +67,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
+  snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
+  head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
+  exported the component again. The deletion is now applied as it is for a lane bitx wrote.
 - `compile` of a component on an env that extends another env without a `compiler()` of its own uses the parent's
   compiler with the parent's tsconfig, as legacy Bit does. Before, the env's own `config/tsconfig.json` (often there
   only for its build task) was used instead. For example, `"target": "es6"` lowered `async` and `?.`. The env's own
