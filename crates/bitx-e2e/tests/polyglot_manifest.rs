@@ -255,8 +255,9 @@ fn a_tag_writes_pom_versions_and_the_pins_on_them_follow() {
     assert!(money.contains("<version>0.3.2</version> <!-- the release -->"), "{money}");
     let billing = h.read("services/billing/pom.xml");
     assert!(billing.contains("<artifactId>money</artifactId><version>0.3.2</version>"), "{billing}");
-    // billing's version is the parent's: left to it
-    assert!(!billing.contains("<version>1.0.1</version>") && h.read("pom.xml").contains("<version>1.0.0</version>"), "{billing}");
+    // billing's version is the parent's, the root component's - versioned from its pom: moved together (a lockstep
+    // build), the parent's version and billing's <parent> version written
+    assert!(billing.contains("<version>1.0.1</version><relativePath>") && h.read("pom.xml").contains("<version>1.0.1</version>"), "{billing}");
     git(&h, &["commit", "-qam", "tagged"]);
     // a public method removed: breaking, read from the sources (below 1.0, a minor)
     h.write("libs/money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n    public static String format(int amount) { return \"$\" + amount; }\n}\n");
@@ -582,7 +583,8 @@ fn a_module_taking_its_parents_version_shows_its_tag() {
     assert_ne!(tagged, "1.0.0", "billing was tagged");
     let v = h.status();
     assert_eq!(unit(&v["units"], "my-scope/billing")["version"].as_str(), Some(tagged.as_str()), "{v}");
-    assert!(h.read("pom.xml").contains("<version>1.0.0</version>"), "the parent keeps its version");
+    // (the parent - the root component, versioned from its pom - moved with it: a lockstep build)
+    assert!(h.read("pom.xml").contains(&format!("<version>{tagged}</version>")), "the parent moves with it");
 }
 
 #[test]

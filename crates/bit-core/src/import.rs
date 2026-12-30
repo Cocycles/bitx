@@ -563,7 +563,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 0
             } else {
                 // (every path checked now, as the write did: nothing of a version naming a file outside is written)
-                let files = files_that_land(ws, &ver, &root_dir);
+                let files = files_that_land(ws, &repo, &ver, &root_dir);
                 check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
                 let n = files.len();
                 let before = bitmap_now.entries.iter().find(|e| e.id() == id).cloned();
@@ -1269,13 +1269,14 @@ pub(crate) fn is_workspace_root_version(v: &Version) -> bool {
 /// The files of `ver` a write to `root_dir` lands: never the versioned `.bitmap` (the live map isn't written from
 /// a copy, and one in a sub-directory makes a broken nested workspace); at the workspace root, none a nested
 /// component owns.
-fn files_that_land(ws: &Workspace, ver: &Version, root_dir: &str) -> Vec<crate::models::VersionFile> {
+fn files_that_land(ws: &Workspace, repo: &Repository, ver: &Version, root_dir: &str) -> Vec<crate::models::VersionFile> {
     let nested: Vec<String> = if root_dir == crate::workspace::files::WORKSPACE_ROOT_DIR {
         ws.bitmap().map(|b| b.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| d != crate::workspace::files::WORKSPACE_ROOT_DIR && !d.is_empty()).collect()).unwrap_or_default()
     } else {
         Vec::new()
     };
-    ver.files().into_iter().filter(|f| f.relative_path != ".bitmap" && !nested.iter().any(|d| f.relative_path.starts_with(&format!("{d}/")))).collect()
+    // (never its build members' files: theirs, a version an older bitx tagged recorded them too)
+    crate::workspace::files::without_members_files(repo, ver.files()).into_iter().filter(|f| f.relative_path != ".bitmap" && !nested.iter().any(|d| f.relative_path.starts_with(&format!("{d}/")))).collect()
 }
 
 /// Legacy's guards for a write at the workspace root: only a workspace-root component goes there, and stays there;
@@ -1294,7 +1295,7 @@ fn check_workspace_root_write(ws: &Workspace, repo: &Repository, id: &ComponentI
             ComponentId::new(&id.scope, &id.name)
         );
     }
-    let landing = files_that_land(ws, ver, root);
+    let landing = files_that_land(ws, repo, ver, root);
     let mut in_the_way: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for f in &landing {
         let segs: Vec<&str> = f.relative_path.split('/').collect();
@@ -1333,7 +1334,7 @@ fn check_workspace_root_write(ws: &Workspace, repo: &Repository, id: &ComponentI
 }
 
 pub(crate) fn write_files(ws: &Workspace, repo: &Repository, ver: &Version, root_dir: &str) -> Result<usize> {
-    let files = files_that_land(ws, ver, root_dir);
+    let files = files_that_land(ws, repo, ver, root_dir);
     // (a Version is a scope's data: none of its files is written outside the component's folder - every path is
     // checked before any is written)
     check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
