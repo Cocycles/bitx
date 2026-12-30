@@ -934,3 +934,37 @@ fn a_root_manifest_making_a_crate_depend_on_a_workspace_crate_is_a_change() {
         assert_unmodified(&h, "clean after the second tag");
     }
 }
+
+/// Tokio's layout: crates depending on one another by version, the root's `[patch.crates-io]` pointing them at the
+/// workspace's crates. A crate imported elsewhere with its dependency gets the patch in the importing workspace's root,
+/// pointed at the dependency's folder there: status is clean (its component dependency reads as recorded) and Cargo
+/// builds it with the imported crate, not crates.io's.
+#[test]
+fn an_imported_crate_keeps_its_repositorys_patch_onto_the_crates_it_depends_on() {
+    let h = app_and_util("util = \"0.1\"", "\n[patch.crates-io]\nutil = { path = \"crates/util\" }\n");
+    h.bit("tag -m first --skip-build");
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let util_dir = {
+        let map = b.read(".bitmap");
+        let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+        map["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("util brought along:\n{map}\n{out}")).to_string()
+    };
+    let root = b.read("Cargo.toml");
+    assert!(root.contains(&format!("[patch.crates-io]\nutil = {{ path = \"{util_dir}\" }}")), "{root}\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+    if !has("cargo") {
+        eprintln!("skipped the build: no cargo on this machine");
+        return;
+    }
+    let meta = Command::new("cargo").args(["metadata", "--format-version", "1", "--offline"]).current_dir(&b.ws).envs(toolchain_env()).output().unwrap();
+    assert!(meta.status.success(), "{}", String::from_utf8_lossy(&meta.stderr));
+    let meta: serde_json::Value = serde_json::from_slice(&meta.stdout).unwrap();
+    let util = meta["packages"].as_array().unwrap().iter().find(|p| p["name"] == "util").unwrap_or_else(|| panic!("{meta}"));
+    assert!(util["source"].is_null() && util["manifest_path"].as_str().unwrap().contains(&util_dir), "util from its folder here: {util}");
+    run_ok(&b.ws, "cargo", &["build", "-q", "--offline", "-j", "2"]);
+}

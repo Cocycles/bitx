@@ -491,7 +491,81 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
         let keys: Vec<String> = supply.iter().map(|(s, k, _)| format!("{}.{k}", s.trim_start_matches("workspace."))).collect();
         notes.push(format!("Cargo.toml: added what the imported crates inherit from their workspace ({})", keys.join(", ")));
     }
+    // 3. the `[patch]` redirects their repository's root had onto crates tracked here (Tokio's `[patch.crates-io]`:
+    // crates depending on one another by version), pointed at those crates' folders here - so the crates build with
+    // one another, as they did there, and their component dependencies read as recorded
+    let depended: BTreeSet<String> = crates
+        .iter()
+        .filter_map(|&x| own_of(&results[x].root_dir))
+        .flat_map(|own| dep_specs(&own).into_iter().map(|(_, key, spec)| spec.get("package").and_then(|p| p.as_str()).map(String::from).unwrap_or(key)))
+        .collect();
+    let mut patches: Vec<(String, String, toml::Value)> = Vec::new();
+    for &x in &crates {
+        let Some(cfg) = graphs.get(x).and_then(|g| g.as_ref()).and_then(|(_, g)| g["workspace"]["Cargo.toml"].as_str()).and_then(|c| toml::from_str::<toml::Table>(c).ok()) else { continue };
+        for (source, entries) in cfg.get("patch").and_then(|p| p.as_table()).into_iter().flatten() {
+            for (key, spec) in entries.as_table().into_iter().flatten() {
+                if spec.get("path").is_none() {
+                    continue;
+                }
+                let krate = spec.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+                let Some(dir) = dir_of(krate).filter(|_| depended.contains(krate)) else { continue };
+                if patches.iter().any(|(s, k, _)| s == source && k == key) {
+                    continue;
+                }
+                let mut here = toml::Table::new();
+                here.insert("path".into(), toml::Value::String(dir));
+                if krate != key {
+                    here.insert("package".into(), toml::Value::String(krate.to_string()));
+                }
+                patches.push((source.clone(), key.clone(), toml::Value::Table(here)));
+            }
+        }
+    }
+    if !patches.is_empty() {
+        let src = fs::read_to_string(&root_file).unwrap_or_else(|_| root_src.clone());
+        let existing: toml::Table = toml::from_str(&src).unwrap_or_default();
+        let set = |source: &str, key: &str| existing.get("patch").and_then(|p| p.get(source)).and_then(|t| t.get(key)).cloned();
+        let mut out = src.clone();
+        let mut added: Vec<String> = Vec::new();
+        let sources: BTreeSet<&String> = patches.iter().map(|(s, _, _)| s).collect();
+        for source in sources {
+            let mut entries: Vec<(String, toml::Value)> = Vec::new();
+            for (_, key, v) in patches.iter().filter(|(s, _, _)| s == source) {
+                match set(source, key) {
+                    None => entries.push((key.clone(), v.clone())),
+                    Some(e) if e != *v => notes.push(format!("Cargo.toml: kept its [patch.{source}] {key} (the imported crates' repository patched it to the crate tracked here, {})", v.get("path").and_then(|p| p.as_str()).unwrap_or_default())),
+                    Some(_) => {}
+                }
+            }
+            if entries.is_empty() {
+                continue;
+            }
+            added.extend(entries.iter().map(|(k, _)| format!("{source}.{k}")));
+            out = with_patch_entries(&out, source, &entries);
+        }
+        if !added.is_empty() {
+            fs::write(&root_file, out)?;
+            notes.push(format!("Cargo.toml: patched the imported crates' dependencies on one another to their folders here, as their repository did ({})", added.join(", ")));
+        }
+    }
     Ok(members)
+}
+
+/// `[patch.<source>]` entries added to a root Cargo.toml: a registry's (`crates-io`) as a table of its own, a git
+/// repository's (`[patch."https://…"]`, a key [`with_table_entries`] can't name) with the document edited as data.
+fn with_patch_entries(src: &str, source: &str, entries: &[(String, toml::Value)]) -> String {
+    if !source.is_empty() && source.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return with_table_entries(src, &format!("patch.{source}"), entries);
+    }
+    let Ok(mut doc) = toml::from_str::<toml::Table>(src) else { return src.to_string() };
+    let patch = doc.entry("patch").or_insert_with(|| toml::Value::Table(Default::default()));
+    let Some(patch) = patch.as_table_mut() else { return src.to_string() };
+    let t = patch.entry(source.to_string()).or_insert_with(|| toml::Value::Table(Default::default()));
+    let Some(t) = t.as_table_mut() else { return src.to_string() };
+    for (k, v) in entries {
+        t.insert(k.clone(), v.clone());
+    }
+    toml::to_string(&doc).unwrap_or_else(|_| src.to_string())
 }
 
 /// A manifest's dependency tables: (section - `dependencies`, `target.<cfg>.dev-dependencies` - key, spec).
@@ -790,5 +864,24 @@ mod tests {
         let dep = "[package]\nname = \"cli\"\nversion = \"0.1.1\"\n\n[dependencies]\ncore = { path = \"../core\" }\n";
         let out = crate_manifest_here(dep, "s/cli", None, &[("core".into(), "t/core".into())]);
         assert!(out.contains("path = \"../../t/core\""), "{out}");
+    }
+
+    /// the imported crates' `[patch]` redirects written to the root: a registry's as its own table (comments kept), a
+    /// git repository's under its quoted URL
+    #[test]
+    fn patch_entries_go_under_their_source() {
+        let path = |p: &str| -> Vec<(String, toml::Value)> {
+            let mut t = toml::Table::new();
+            t.insert("path".into(), toml::Value::String(p.into()));
+            vec![("util".into(), toml::Value::Table(t))]
+        };
+        let src = "# root\n[workspace]\nmembers = [\"remote/util\"]\n";
+        let out = with_patch_entries(src, "crates-io", &path("remote/util"));
+        assert!(out.starts_with("# root\n") && out.contains("[patch.crates-io]\nutil = { path = \"remote/util\" }"), "{out}");
+        let url = "https://github.com/acme/util.git";
+        let out = with_patch_entries(src, url, &path("remote/util"));
+        let t: toml::Table = toml::from_str(&out).unwrap();
+        assert_eq!(t["patch"][url]["util"]["path"].as_str(), Some("remote/util"), "{out}");
+        assert_eq!(t["workspace"]["members"][0].as_str(), Some("remote/util"), "{out}");
     }
 }
