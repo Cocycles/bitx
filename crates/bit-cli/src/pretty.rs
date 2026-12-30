@@ -647,6 +647,7 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "UndeclaredDependencies" => "imports undeclared in its manifest",
         "SelfReference" => "imports itself",
         "MergeConfigHasConflict" => "config conflicts in merge-conflict",
+        "ParseErrors" => "a file doesn't parse (conflict markers?)",
         "PinnedDependencies" => "workspace dependency pinned by config",
         "DeprecatedDependencies" => "uses a deprecated component",
         "NonLoadedEnv" => "env not installed",

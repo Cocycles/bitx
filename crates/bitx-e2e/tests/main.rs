@@ -328,6 +328,7 @@ mod set_default_owner_and_scope_legacy;
 mod show_harmony_legacy;
 mod sign;
 mod skip_publish_unpublished_dep_legacy;
+mod snap_conflict_markers_parity;
 mod snap_env_probe_timeout;
 mod snap_issues_message;
 mod snap_legacy;

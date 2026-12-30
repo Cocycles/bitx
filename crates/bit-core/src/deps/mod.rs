@@ -11,9 +11,21 @@ pub mod scan_js;
 pub struct ScanCache {
     path: std::path::PathBuf,
     entries: std::collections::HashMap<String, Option<Vec<String>>>,
+    /// the files among them the detector can't parse ([`parse_error`]), by the same key: rare, kept apart
+    errors: std::collections::HashMap<String, String>,
     /// what this run read or scanned: what's saved (an entry no file has any more goes)
-    used: std::sync::Mutex<std::collections::HashMap<String, Option<Vec<String>>>>,
+    used: std::sync::Mutex<Used>,
 }
+
+#[derive(Default)]
+struct Used {
+    entries: std::collections::HashMap<String, Option<Vec<String>>>,
+    errors: std::collections::HashMap<String, String>,
+}
+
+/// What [`scan_file_checked`] found in a file: its imports, and why legacy's detector couldn't parse it (its
+/// ParseErrors issue - the file then has no imports, as legacy's).
+pub type Scanned = (Vec<String>, Option<String>);
 
 impl ScanCache {
     pub fn load(path: std::path::PathBuf) -> Option<Self> {
@@ -21,27 +33,30 @@ impl ScanCache {
             return None;
         }
         let v: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let entries = if v["stamp"].as_str() == Some(crate::workspace::stat_cache::build_stamp()) {
-            serde_json::from_value(v["entries"].clone()).unwrap_or_default()
+        let (entries, errors) = if v["stamp"].as_str() == Some(crate::workspace::stat_cache::build_stamp()) {
+            (serde_json::from_value(v["entries"].clone()).unwrap_or_default(), serde_json::from_value(v["errors"].clone()).unwrap_or_default())
         } else {
             Default::default()
         };
-        Some(Self { path, entries, used: Default::default() })
+        Some(Self { path, entries, errors, used: Default::default() })
     }
 
-    /// `scan_file` of the file at `abs` (`path` relative to its component), whose content hash is `hash`: from the
-    /// cache when a file with that content and extension was scanned before. None: not read (unreadable as text, or
-    /// no scanner for its kind).
-    pub fn scan(&self, path: &str, abs: &std::path::Path, hash: &str) -> Option<Vec<String>> {
+    /// [`scan_file_checked`] of the file at `abs` (`path` relative to its component), whose content hash is `hash`:
+    /// from the cache when a file with that content and extension was scanned before. None: not read (unreadable as
+    /// text, or no scanner for its kind).
+    pub fn scan(&self, path: &str, abs: &std::path::Path, hash: &str) -> Option<Scanned> {
         let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
         let size = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(u64::MAX);
         let key = format!("{hash}:{size}:{ext}");
-        if let Some(hit) = self.entries.get(&key) {
-            self.used.lock().unwrap().insert(key, hit.clone());
-            return hit.clone();
+        let found = match self.entries.get(&key) {
+            Some(hit) => hit.clone().map(|specs| (specs, self.errors.get(&key).cloned())),
+            None => std::fs::read_to_string(abs).ok().and_then(|src| scan_file_checked(path, &src)),
+        };
+        let mut used = self.used.lock().unwrap();
+        if let Some(e) = found.as_ref().and_then(|(_, e)| e.clone()) {
+            used.errors.insert(key.clone(), e);
         }
-        let found = std::fs::read_to_string(abs).ok().and_then(|src| scan_file(path, &src));
-        self.used.lock().unwrap().insert(key, found.clone());
+        used.entries.insert(key, found.as_ref().map(|(specs, _)| specs.clone()));
         found
     }
 
@@ -50,10 +65,10 @@ impl ScanCache {
             return;
         }
         let used = self.used.lock().unwrap();
-        if used.len() == self.entries.len() && used.keys().all(|k| self.entries.contains_key(k)) {
+        if used.entries.len() == self.entries.len() && used.entries.keys().all(|k| self.entries.contains_key(k)) && used.errors.len() == self.errors.len() {
             return;
         }
-        let out = serde_json::json!({ "stamp": crate::workspace::stat_cache::build_stamp(), "entries": &*used });
+        let out = serde_json::json!({ "stamp": crate::workspace::stat_cache::build_stamp(), "entries": &used.entries, "errors": &used.errors });
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -62,6 +77,85 @@ impl ScanCache {
             let _ = std::fs::rename(&tmp, &self.path);
         }
     }
+}
+
+/// [`scan_file`], and whether legacy's detector fails to parse the file ([`parse_error`]): then the file has no
+/// imports, as legacy's (its dependency tree drops a file it can't parse).
+pub fn scan_file_checked(path: &str, src: &str) -> Option<Scanned> {
+    match parse_error(path, src) {
+        Some(e) => Some((Vec::new(), Some(e))),
+        None => scan_file(path, src).map(|specs| (specs, None)),
+    }
+}
+
+/// Why legacy's dependency detector can't parse the file, as its ParseErrors issue records it (a snap/tag blocker):
+/// a merge conflict marker left in its code (`bit merge --manual`, a lane merge with conflicts). Legacy parses only
+/// JS/TS sources (Babel, typescript-estree), and throws on a marker; its MDX detector is a regex and its CSS-family
+/// ones are tolerant, so markdown (a setext `=======` underline) and stylesheets never raise it, nor does a file
+/// with no detector or one opting out with `@bit-no-check`.
+///
+/// Only a file with a line that looks like a marker ([`scan_js::may_have_conflict_marker`], a cheap pass over its
+/// lines) is parsed, with swc (the syntax by extension, JSX in JS files as Babel's): a marker in a string, a template
+/// literal, a comment or JSX text parses fine, one in code is swc's TS1185 (TypeScript's "Merge conflict marker
+/// encountered."), the message, with legacy's ` (line: N, column: M)`. Only that, or another parse error on a marker
+/// line itself (a marker in JSX children, where swc's lexer reads JSX text): no other parse failure raises it.
+/// A panic in the parser is caught and logged (`diag::caught`) and counts as no error: one file must not crash every
+/// command (its result is cached by content).
+pub fn parse_error(path: &str, src: &str) -> Option<String> {
+    let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    if !matches!(ext.as_str(), "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts") || src.starts_with("// @bit-no-check") || src.starts_with("/* @bit-no-check") {
+        return None;
+    }
+    if !scan_js::may_have_conflict_marker(src) {
+        return None;
+    }
+    crate::diag::caught(|| conflict_marker_error(path, &ext, src)).unwrap_or(None)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A panic in [`conflict_marker_error`], for the test of its catching.
+    static PANIC_IN_PARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`parse_error`]'s parse, of a JS/TS source with a line that looks like a marker.
+fn conflict_marker_error(path: &str, ext: &str, src: &str) -> Option<String> {
+    use swc_common::{sync::Lrc, FileName, SourceMap, Spanned};
+    use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
+    #[cfg(test)]
+    if PANIC_IN_PARSE.with(|p| p.get()) {
+        panic!("injected parser panic");
+    }
+    let syntax = match ext {
+        "ts" | "mts" | "cts" => Syntax::Typescript(TsSyntax { decorators: true, dts: path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts"), ..Default::default() }),
+        "tsx" => Syntax::Typescript(TsSyntax { tsx: true, decorators: true, ..Default::default() }),
+        _ => Syntax::Es(EsSyntax { jsx: true, decorators: true, decorators_before_export: true, export_default_from: true, import_attributes: true, explicit_resource_management: true, allow_return_outside_function: true, ..Default::default() }),
+    };
+    let cm: Lrc<SourceMap> = Default::default();
+    let fm = cm.new_source_file(Lrc::new(FileName::Custom(path.to_string())), src.to_string());
+    let mut parser = Parser::new(syntax, StringInput::from(&*fm), None);
+    // only a marker (TS1185) counts: a recoverable error to swc (it skips the line, as TypeScript does) or the fatal
+    // one (`|||||||`). Any other failure is syntax swc may not support (Flow in a .js file, a new proposal) in a file
+    // whose marker-looking line sits in a string or a comment: never a block. (The lexer stops at a fatal error, so a
+    // marker after another syntax error goes unreported - missed rather than a false block.) Or else an error
+    // (recoverable or fatal) on a line that is a marker itself: in JSX children swc reads JSX text, so a marker there
+    // is an unexpected `<` (and a bare `<<<<<<<`, without the space TS1185 wants, is too). A marker-looking line in a
+    // string, a template literal, a comment or JSX text never holds an error.
+    let is_marker = |e: &swc_ecma_parser::error::Error| matches!(e.kind(), swc_ecma_parser::error::SyntaxError::TS1185);
+    let on_marker_line = |e: &swc_ecma_parser::error::Error| {
+        let line = cm.lookup_char_pos(e.span().lo).line;
+        src.split('\n').nth(line.saturating_sub(1)).is_some_and(scan_js::looks_like_conflict_marker)
+    };
+    let fatal = parser.parse_program().err();
+    let mut errors = parser.take_errors();
+    errors.extend(fatal);
+    let error = match errors.iter().position(is_marker) {
+        Some(i) => errors.swap_remove(i),
+        None => errors.into_iter().find(on_marker_line)?,
+    };
+    let pos = cm.lookup_char_pos(error.span().lo);
+    Some(format!("{} (line: {}, column: {})", error.kind().msg(), pos.line, pos.col.0))
 }
 
 /// Which scanner handles a file, by extension.
@@ -439,6 +533,159 @@ pub fn is_builtin(spec: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conflict_markers_in_code_are_parse_errors() {
+        let conflicted = "import a from 'a';\n<<<<<<< ours\nexport const x = 1;\n=======\nexport const x = 2;\n>>>>>>> theirs\n";
+        assert_eq!(super::parse_error("f.ts", conflicted).as_deref(), Some("Merge conflict marker encountered. (line: 2, column: 0)"));
+        assert!(super::parse_error("f.jsx", conflicted).is_some());
+        assert!(super::parse_error("f.tsx", conflicted).is_some());
+        assert_eq!(super::scan_file_checked("f.js", conflicted).unwrap().0, Vec::<String>::new());
+        // diff3's base marker, a lone separator, CRLF, an indented marker (TypeScript takes any after a line break)
+        assert!(super::parse_error("f.mjs", "a;\r\n=======\r\nb;\r\n").is_some());
+        assert!(super::parse_error("f.cts", "a;\n||||||| base\nb;\n").is_some());
+        assert!(super::parse_error("f.ts", "a;\n  <<<<<<< ours\nb;\n").is_some());
+        assert!(super::parse_error("f.ts", "a;\n=======x\nb;\n").is_some());
+        // not markers: in a template literal, a string (a line continuation), a comment
+        let fixture = "const file = `x\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n`;\n/*\n=======\n*/\n// <<<<<<< ours\nconst s = '\\\n>>>>>>> theirs';\n";
+        assert_eq!(super::parse_error("fixture.spec.ts", fixture), None);
+        assert_eq!(super::scan_file_checked("fixture.spec.ts", fixture).unwrap().1, None);
+        // files legacy's detector doesn't parse: markdown (a setext heading), stylesheets, others; @bit-no-check
+        assert_eq!(super::parse_error("README.md", "Title\n=======\n"), None);
+        assert_eq!(super::parse_error("x.docs.mdx", conflicted), None);
+        assert_eq!(super::parse_error("x.scss", conflicted), None);
+        assert_eq!(super::parse_error("x.json", conflicted), None);
+        assert_eq!(super::parse_error("f.ts", &format!("// @bit-no-check\n{conflicted}")), None);
+        // a marker after a template literal on the lines above is still found, on its line
+        assert_eq!(super::parse_error("f.ts", "const t = `a\nb`;\n'x'\n>>>>>>> theirs\n").as_deref(), Some("Merge conflict marker encountered. (line: 4, column: 0)"));
+        // no line that looks like a marker: no parse at all (a syntax error elsewhere isn't legacy's to raise here)
+        assert_eq!(super::parse_error("f.ts", "const = ;\n"), None);
+    }
+
+    // the review's cases (PR #271)
+    const FIX: &str = "`\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n`;\n";
+
+    /// REVIEW: a quote in a regex literal swallows a template's opening backtick on the same line
+    #[test]
+    fn review_regex_quote_then_template_fixture() {
+        let src = format!("const q = /'/; export const t = {FIX}");
+        assert_eq!(super::parse_error("fixture.spec.ts", &src), None);
+    }
+
+    /// REVIEW: a backtick in a regex literal (code escaping templates) inverts template parity
+    #[test]
+    fn review_regex_backtick_then_template_fixture() {
+        let src = format!("export const esc = (s: string) => s.replace(/`/g, '\\\\u0060');\nexport const fixture = {FIX}");
+        assert_eq!(super::parse_error("fixture.spec.ts", &src), None);
+    }
+
+    /// Only swc's TS1185 raises ParseErrors, never another parse failure: a Flow-annotated .js file (syntax swc's ES
+    /// parser rejects) with a fixture's markers in a template literal doesn't block.
+    #[test]
+    fn unsupported_syntax_with_a_fixture_marker_is_not_a_parse_error() {
+        let flow = "// @flow\ntype T = { a: number };\nexport function f(x: number): string {\n  return `\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n`;\n}\n";
+        assert_eq!(super::parse_error("a.js", flow), None);
+        // (no marker-looking line: never parsed)
+        assert_eq!(super::parse_error("a.js", "// @flow\ntype T = { a: number };\n"), None);
+    }
+
+    /// A conflict in JSX children: swc reads them as JSX text, so the marker is an unexpected `<` on the marker line
+    /// itself (not TS1185, or TS1185 only on a later marker) - a parse error there counts. Legacy flags it too.
+    #[test]
+    fn a_marker_in_jsx_children_is_a_parse_error() {
+        let srcs = [
+            "export const A = () => (\n  <pre>\n<<<<<<< ours\n    a\n=======\n    b\n>>>>>>> theirs\n  </pre>\n);\n",
+            "export const A = () => <pre>\n<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n</pre>;\n",
+            "export const A = () => (\n  <div>\n<<<<<<< HEAD\n    <span>a</span>\n=======\n    <span>b</span>\n>>>>>>> main\n  </div>\n);\n",
+        ];
+        for src in srcs {
+            for f in ["a.tsx", "a.jsx"] {
+                assert!(super::parse_error(f, src).is_some(), "{f}: {src}");
+            }
+        }
+    }
+
+    /// A panic in swc's parser is caught (and logged) and counts as no error: one file must not crash every command.
+    #[test]
+    fn a_parser_panic_is_no_error() {
+        let conflicted = "a;\n<<<<<<< ours\nb;\n";
+        super::PANIC_IN_PARSE.with(|p| p.set(true));
+        let caught = super::parse_error("f.ts", conflicted);
+        let scanned = super::scan_file_checked("f.ts", conflicted);
+        super::PANIC_IN_PARSE.with(|p| p.set(false));
+        assert_eq!(caught, None);
+        assert_eq!(scanned.map(|(_, e)| e), Some(None));
+        assert!(super::parse_error("f.ts", conflicted).is_some());
+    }
+
+    /// A real marker in a file with another syntax error: swc's lexer reports TS1185 as it reaches the marker, so one
+    /// before the other error is found; the lexer stops at a fatal error, so one after it is missed (missed rather
+    /// than a false block). And swc's marker rules, TypeScript's: `<<<<<<<` / `>>>>>>>` need a space after them
+    /// (git's and `bit merge --manual`'s carry a label), `=======` takes anything after it, any indentation.
+    #[test]
+    fn a_marker_with_another_syntax_error() {
+        let marker_then_error = "a;\n<<<<<<< ours\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> theirs\nconst = ;\n";
+        assert_eq!(super::parse_error("f.ts", marker_then_error).as_deref(), Some("Merge conflict marker encountered. (line: 2, column: 0)"));
+        let error_then_marker = "const = ;\n<<<<<<< ours\nconst x = 1;\n=======\nconst x = 2;\n>>>>>>> theirs\n";
+        assert_eq!(super::parse_error("f.ts", error_then_marker), None);
+        assert_eq!(super::parse_error("f.ts", "<<<<<<< ours\na;\n").as_deref(), Some("Merge conflict marker encountered. (line: 1, column: 0)"));
+        assert_eq!(super::parse_error("f.ts", "a;\n  <<<<<<< ours\nb;\n").as_deref(), Some("Merge conflict marker encountered. (line: 2, column: 2)"));
+        assert!(super::parse_error("f.ts", "a;\n||||||| base\nb;\n").is_some());
+        // (a bare `<<<<<<<` isn't TS1185 to swc, but its parse error is on the marker line: it counts)
+        assert!(super::parse_error("f.ts", "a;\n<<<<<<<\nb;\n").is_some());
+    }
+
+    /// REVIEW: an apostrophe in JSX text before a template on the same line
+    #[test]
+    fn review_jsx_apostrophe_then_template() {
+        // (the template without FIX's trailing `;`: a statement in a JSX expression doesn't parse for legacy either)
+        let src = format!("export const A = () => <p>Don't {{{}}}</p>;\n", FIX.trim_end_matches(";\n"));
+        assert_eq!(super::parse_error("a.tsx", &src), None);
+    }
+
+    /// REVIEW: `=======` as JSX text (valid for Babel in .jsx)
+    #[test]
+    fn review_jsx_text_separator() {
+        assert_eq!(super::parse_error("a.jsx", "export const A = () => <pre>\n=======\n</pre>;\n"), None);
+    }
+
+    /// REVIEW: BOM before @bit-no-check / before a marker
+    #[test]
+    fn review_bom() {
+        assert_eq!(super::parse_error("f.ts", "\u{feff}// @bit-no-check\n<<<<<<< ours\n"), None, "BOM hides @bit-no-check");
+    }
+
+    #[test]
+    fn review_bom_marker_line1() {
+        assert!(super::parse_error("f.ts", "\u{feff}<<<<<<< ours\na;\n=======\n").is_some());
+        assert!(super::parse_error("f.ts", "\u{feff}<<<<<<< ours\na;\n").is_some(), "marker on BOM line 1 missed");
+    }
+
+    /// REVIEW: TS treats `=======` followed by anything (e.g. `========`) as a marker
+    #[test]
+    fn review_eight_equals() {
+        assert!(super::parse_error("f.ts", "a;\n========\nb;\n").is_some(), "8 '=' at col 0 not flagged (TS flags it)");
+    }
+
+    /// REVIEW: cache - fixed file must lose its error; new marker must be seen
+    #[test]
+    fn review_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rv271-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.ts");
+        let cache_path = dir.join("cache.json");
+        std::fs::write(&f, "a;\n<<<<<<< ours\n").unwrap();
+        let c = super::ScanCache::load(cache_path.clone()).unwrap();
+        assert!(c.scan("a.ts", &f, "h1").unwrap().1.is_some());
+        c.save();
+        let c = super::ScanCache::load(cache_path.clone()).unwrap();
+        assert!(c.scan("a.ts", &f, "h1").unwrap().1.is_some(), "cached error lost");
+        std::fs::write(&f, "a;\n").unwrap();
+        assert!(c.scan("a.ts", &f, "h2").unwrap().1.is_none(), "stale error after fix");
+        c.save();
+        let c = super::ScanCache::load(cache_path).unwrap();
+        assert!(c.scan("a.ts", &f, "h2").unwrap().1.is_none());
+    }
+
     #[test]
     fn mdx_export_inside_a_jsx_expression_is_not_esm() {
         let src = "import a from 'a';\n\n<code>\n  {\n`// ...\nexport class X extends Y {\n  mounter: require.resolve('./preview/mounter'),\n}\n  }`\n  }\n</code>\n\n<p>{`${b}`}</p>\nexport { c } from 'c';\n";

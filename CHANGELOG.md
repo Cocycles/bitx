@@ -67,6 +67,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `snap` and `tag` no longer accept a component whose JS/TS file still holds merge conflict markers (`<<<<<<<`,
+  `=======`, `>>>>>>>`, as `lane merge` or `merge --manual` leaves them), which `export` and a merge to main then
+  shipped. As in classic Bit, such a file is a ParseErrors issue: `status` lists it (file and line) and it blocks
+  `snap` and `tag` until the conflict is resolved, or `--ignore-issues ParseErrors`. A file with a line that looks
+  like a marker is parsed to confirm it, so only code counts, as for Bit's parser: not a marker in a string, template
+  literal, comment (a test fixture) or JSX text, nor markdown (a setext `=======` underline), stylesheets or files
+  `@bit-no-check` opts out.
 - `impact --repo`: a type error the consumer already had with the old version no longer hides a new one. Since
   beta.7 an old error with the same code and message anywhere in the file, or any old error in the same statement,
   absorbed the new error ("Expected 1 arguments, but got 0." from another call, as with rxjs 7.8.1 → 7.8.2; "Cannot
