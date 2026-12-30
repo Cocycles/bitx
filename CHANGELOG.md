@@ -72,9 +72,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   path) on another crate tracked as a component is recorded at the version the same tag gives it, a
   dev-dependency as a dev dependency; registry crates stay packages in its dependency graph. A crate's tag moves the
   crates depending on it to its new version, Bit Cloud shows the dependency graph, and importing a crate brings the
-  crates it depends on at their exported versions. Versions recorded none before (`dependencies: []`). A crate
-  tagged then isn't marked modified by the new recording while its files are the ones it recorded; its next tag
-  records them.
+  crates it depends on at their exported versions. Versions recorded none before (`dependencies: []`); a crate's
+  version now says it recorded them (`manifestDependencies` in its dependency-resolver data). A crate whose version
+  doesn't say so isn't marked modified by the new recording alone while its files are the ones it recorded; its next
+  tag records them, also an auto-tag its dependency's tag takes it along in. A `[patch]` path redirect counts only
+  for the dependencies from the source it patches, as in Cargo: `[patch.crates-io]` for crates.io dependencies (not
+  git, path or other registries' ones), `[patch."<git url>"]` for dependencies from that repository.
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it

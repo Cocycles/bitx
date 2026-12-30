@@ -821,7 +821,7 @@ fn a_crates_version_records_the_workspace_crates_it_depends_on() {
     let testkit_dep = listed.iter().find(|d| d["componentId"]["name"] == "testkit").unwrap_or_else(|| panic!("{}", dr["data"]));
     assert_eq!(testkit_dep["lifecycle"], "dev", "{}", dr["data"]);
     let status = h.bit("status");
-    assert!(!status.contains("CHANGED") && !status.contains("modified"), "clean after the tag:\n{status}");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES"), "clean after the tag:\n{status}");
     // util changed: its tag moves app, which depends on it, to its new version
     h.write("crates/util/src/lib.rs", "pub fn one() -> i32 { 2 - 1 }\n");
     h.bit("tag -m util --skip-build");
@@ -830,7 +830,7 @@ fn a_crates_version_records_the_workspace_crates_it_depends_on() {
     let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
     assert_eq!(deps, vec![format!("{R}/util@{util2}")], "{v}");
     let status = h.bit("status");
-    assert!(!status.contains("CHANGED") && !status.contains("modified"), "clean after the second tag:\n{status}");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES"), "clean after the second tag:\n{status}");
     export(&h);
     // app alone imported elsewhere: its dependencies come with it, at the versions exported
     let b = h.another_workspace("consumer", "acme.consumer");
@@ -841,35 +841,96 @@ fn a_crates_version_records_the_workspace_crates_it_depends_on() {
     let dep = parse(b.bit(&format!("cat-component {R}/util")));
     assert!(dep["versions"].get(util2.as_str()).is_some(), "util@{util2} in the consumer's scope:\n{dep}\n{out}");
     let status = b.bit("status");
-    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("issue"), "{status}\n{out}");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
 }
 
-/// A crate's version tagged with no component dependencies (as bitx tagged crates before recording them) isn't
-/// modified only because its workspace dependencies are recorded now: while its files are the ones it recorded, it
-/// reads as recorded. Its next tag, of a change, records them.
-#[test]
-fn a_crate_tagged_without_component_dependencies_stays_unmodified() {
+/// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
+fn edit_local_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+    use std::io::{Read, Write};
+    let path = h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..]);
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
+    let nul = raw.iter().position(|b| *b == 0).unwrap();
+    let kind = String::from_utf8(raw[..nul].to_vec()).unwrap().split(' ').next().unwrap().to_string();
+    let mut value: serde_json::Value = serde_json::from_slice(&raw[nul + 1..]).unwrap();
+    edit(&mut value);
+    let body = serde_json::to_string(&value).unwrap();
+    let mut out = format!("{kind} {hash} {}\0", body.encode_utf16().count()).into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&out).unwrap();
+    std::fs::write(&path, enc.finish().unwrap()).unwrap();
+}
+
+/// Two crates, `app` depending on `util` by its version only: `deps` is app's dependency on util, `root_extra` added to
+/// the root Cargo.toml.
+fn app_and_util(deps: &str, root_extra: &str) -> Helper {
     let h = Helper::with_remote(R);
-    // util from the registry at first (no path): no component dependency
-    h.write("Cargo.toml", "[workspace]\nmembers = [\"app\", \"crates/util\"]\nresolver = \"2\"\n\n[workspace.dependencies]\nutil = { version = \"0.1.0\" }\n");
-    h.write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { workspace = true }\n");
+    h.write("Cargo.toml", &format!("[workspace]\nmembers = [\"app\", \"crates/util\"]\nresolver = \"2\"\n{root_extra}"));
+    h.write("app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}\n"));
     h.write("app/src/lib.rs", "pub fn two() -> i32 { util::one() * 2 }\n");
     h.write("crates/util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     h.write("crates/util/src/lib.rs", "pub fn one() -> i32 { 1 }\n");
     h.bit("add app --main src/lib.rs");
     h.bit("add crates/util --main src/lib.rs");
+    h
+}
+
+fn assert_unmodified(h: &Helper, why: &str) {
+    let status = h.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES"), "{why}:\n{status}");
+}
+
+/// A crate's version recorded as bitx recorded crates before it recorded their component dependencies (none, and no
+/// `manifestDependencies` mark) isn't modified only because they're recorded now, while its files are the ones it
+/// recorded. Its dependency's tag still takes it along (auto-tag), and that version records the dependency.
+#[test]
+fn a_crate_recorded_before_component_dependencies_stays_unmodified_and_its_auto_tag_records_them() {
+    let h = app_and_util("util = { version = \"0.1\", path = \"../crates/util\" }", "");
     h.bit("tag -m first --skip-build");
     let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
-    assert!(deps.is_empty(), "{v}");
-    // now the workspace's util: app's files are as recorded - not modified
-    h.write("Cargo.toml", &h.read("Cargo.toml").replace("{ version = \"0.1.0\" }", "{ version = \"0.1.0\", path = \"crates/util\" }"));
-    let status = h.bit("status");
-    assert!(!status.contains("CHANGED") && !status.contains("modified"), "app as recorded:\n{status}");
-    // app changed: its tag records util
-    h.write("app/src/lib.rs", "pub fn two() -> i32 { util::one() + util::one() }\n");
-    h.bit("tag -m change --skip-build");
+    assert_eq!(deps.len(), 1, "{v}");
+    assert_eq!(v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").unwrap()["data"]["manifestDependencies"], true, "{v}");
+    // app's version as beta.7 recorded it
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let head = parse(h.bit(&format!("cat-component {R}/app")))["head"].as_str().unwrap().to_string();
+    edit_local_object(&h, &head, |v| {
+        v["dependencies"] = serde_json::json!([]);
+        v["flattenedDependencies"].as_array_mut().unwrap().retain(|d| d["name"] != "util");
+        let dr = v["extensions"].as_array_mut().unwrap().iter_mut().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+        dr["data"].as_object_mut().unwrap().remove("manifestDependencies");
+        dr["data"]["dependencies"].as_array_mut().unwrap().retain(|d| d["componentId"]["name"] != "util");
+    });
+    assert!(version_deps(&h, &format!("{R}/app"), "dependencies").0.is_empty());
+    assert_unmodified(&h, "app as recorded");
+    // util changed: its tag takes app along, and app's new version records util at its new version
+    h.write("crates/util/src/lib.rs", "pub fn one() -> i32 { 2 - 1 }\n");
+    h.bit("tag -m util --skip-build");
     let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
-    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
-    let status = h.bit("status");
-    assert!(!status.contains("CHANGED") && !status.contains("modified"), "clean after the tag:\n{status}");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "the auto-tag records util:\n{v}");
+    assert_unmodified(&h, "clean after the tag");
+}
+
+/// A crate whose version recorded no component dependency, then made to depend on a workspace crate by the root
+/// Cargo.toml alone - `[workspace.dependencies]` moved from the registry to the crate's path, or a `[patch.crates-io]`
+/// path - is modified, and its tag records the dependency.
+#[test]
+fn a_root_manifest_making_a_crate_depend_on_a_workspace_crate_is_a_change() {
+    for (deps, root, edit) in [
+        ("util = { workspace = true }", "\n[workspace.dependencies]\nutil = { version = \"0.1.0\" }\n", ("{ version = \"0.1.0\" }", "{ version = \"0.1.0\", path = \"crates/util\" }")),
+        ("util = \"0.1\"", "", ("resolver = \"2\"\n", "resolver = \"2\"\n\n[patch.crates-io]\nutil = { path = \"crates/util\" }\n")),
+    ] {
+        let h = app_and_util(deps, root);
+        h.bit("tag -m first --skip-build");
+        let (none, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+        assert!(none.is_empty(), "util from the registry: {v}");
+        assert_unmodified(&h, "clean after the tag");
+        h.write("Cargo.toml", &h.read("Cargo.toml").replace(edit.0, edit.1));
+        let status = h.bit("status");
+        assert!(status.contains("DEPENDENCY UPDATES") && status.contains(&format!("+{R}/util@")), "{deps} → {}:\n{status}", edit.1);
+        h.bit("tag -m path --skip-build");
+        let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+        assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+        assert_unmodified(&h, "clean after the second tag");
+    }
 }

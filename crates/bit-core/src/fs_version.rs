@@ -26,6 +26,9 @@ pub(crate) const VARIANT_INTERNAL_FIELDS: [&str; 3] = ["propagate", "exclude", "
 pub const ENVS_ASPECT: &str = "teambit.envs/envs";
 pub const DEP_RESOLVER_ASPECT: &str = "teambit.dependencies/dependency-resolver";
 pub const DEV_FILES_ASPECT: &str = "teambit.component/dev-files";
+/// The dependency-resolver data key a crate's version has when the bitx that recorded it records a crate's component
+/// dependencies from its Cargo.toml: a version without it recorded none, whatever its Cargo.toml said.
+pub const MANIFEST_DEPENDENCIES: &str = "manifestDependencies";
 
 /// The hashed fields, in comparable form.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -77,6 +80,19 @@ impl Comparable {
         c
     }
 
+    /// [`Self::diff`] of `stored` (the Version `self` was read from) with the component on the filesystem (`fs`, of
+    /// the component at `dir`), as status reads it: a crate's version recorded before bitx recorded crates' component
+    /// dependencies (no MANIFEST_DEPENDENCIES mark, none recorded) whose files are the ones it recorded isn't modified
+    /// only because its Cargo.toml's are recorded now - its next tag (explicit or auto) records them.
+    pub fn diff_with(&self, stored: &Version, fs: &Comparable, root: &Path, dir: &Path) -> Vec<String> {
+        let mut out = self.diff(fs);
+        let recorded_none = self.dependencies.is_empty() && self.dev_dependencies.is_empty() && !self.files.is_empty() && self.files == fs.files;
+        if recorded_none && !recorded_manifest_dependencies(stored) && crate::toolchain::Toolchain::of(root, dir) == Some(crate::toolchain::Toolchain::Cargo) {
+            out.retain(|r| !r.starts_with("dependencies: + ") && !r.starts_with("devDependencies: + "));
+        }
+        out
+    }
+
     /// Human-readable differences (empty = not modified).
     pub fn diff(&self, fs: &Comparable) -> Vec<String> {
         let mut out = Vec::new();
@@ -109,6 +125,12 @@ impl Comparable {
         }
         out
     }
+}
+
+/// Whether a Version was recorded by a bitx that records a crate's component dependencies from its Cargo.toml (its
+/// dependency-resolver data's MANIFEST_DEPENDENCIES mark).
+pub fn recorded_manifest_dependencies(v: &Version) -> bool {
+    v.value["extensions"].as_array().into_iter().flatten().any(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER_ASPECT) && e["data"][MANIFEST_DEPENDENCIES] == true)
 }
 
 fn set_diff(out: &mut Vec<String>, label: &str, a: &BTreeSet<String>, b: &BTreeSet<String>) {
@@ -1792,17 +1814,9 @@ pub fn from_filesystem(
     }
 
     // a Python project's, a Java module's, a crate's component dependencies: what its manifest declares (optional ones
-    // - dev, test, extras, Cargo's dev-dependencies - as dev dependencies). A crate's version tagged before bitx
-    // recorded them has none: while its files are the ones it recorded, it reads as it was recorded (no component
-    // dependencies), so the new recording alone never marks it modified - its next tag, of a change, records them.
-    let is_crate = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) == Some(crate::toolchain::Toolchain::Cargo);
-    let recorded_without = is_crate
-        && !crate::core_envs::is_env_component(&id)
-        && !model_c.files.is_empty()
-        && model_c.dependencies.is_empty()
-        && model_c.dev_dependencies.is_empty()
-        && *file_hashes == model_c.files;
-    if core_env_component && !recorded_without {
+    // - dev, test, extras, Cargo's dev-dependencies - as dev dependencies). (A crate's version recorded before bitx
+    // recorded them has none: status compares with it as recorded - Comparable::diff_with)
+    if core_env_component {
         for (cid, dev) in crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir) {
             let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).unwrap_or_default();
             if dev {

@@ -232,6 +232,11 @@ pub fn build(
                     let policy = record_policy(&issues.ordered.policy, &deps);
                     e["data"] = dep_resolver_data(&e["data"], pkg_name, deps, policy);
                     if let (Some(p), Some(d)) = (native, e["data"].as_object_mut()) {
+                        // (a crate's: recorded by a bitx that records its manifest's component dependencies - its
+                        // `dependencies` are what its Cargo.toml says, also when empty; fs_version::Comparable::diff_with)
+                        if p["ecosystem"] == "cargo" {
+                            d.insert(crate::fs_version::MANIFEST_DEPENDENCIES.into(), true.into());
+                        }
                         d.insert("package".into(), p);
                     }
                 }
