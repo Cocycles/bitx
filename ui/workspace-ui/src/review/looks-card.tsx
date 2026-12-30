@@ -1,0 +1,80 @@
+// Looks: the unit's compositions as they were (the review base's built preview, served by bit.cloud) beside how
+// they are now (the working tree's live preview) - a visual change is seen, not inferred from the diff.
+import { useEffect, useState } from 'react';
+import { api, type BasePreview, type ChangedUnit } from '../api';
+import { previewUrl } from '../docs/preview';
+import { useTheme } from '../shell/theme';
+import s from './looks-card.module.css';
+
+/** bit.cloud's overview address for a version, made its compositions page for one composition */
+export function baseCompositionUrl(url: string, name: string, theme: string): string | null {
+  const id = new URL(url).searchParams.get('compId');
+  if (!id) return null;
+  const page = url.replace('/~aspect/env-template/overview/', '/~aspect/env-template/compositions/').split('#')[0];
+  return `${page}#${id}?preview=compositions&name=${encodeURIComponent(name)}&theme=${theme}`;
+}
+
+const WHY: Record<string, string> = {
+  new: 'A new unit: nothing earlier to compare with.',
+  'never exported': 'Never exported: there is no built preview of an earlier version.',
+  'not on bit.cloud': 'Its base version is not on bit.cloud yet.',
+  'no built preview': 'bit.cloud has no built preview of its base version.',
+};
+
+export function LooksCard({ c, num }: { c: ChangedUnit; num: number }) {
+  const theme = useTheme();
+  const [base, setBase] = useState<BasePreview | null>(null);
+  const [names, setNames] = useState<string[]>([]);
+  const [name, setName] = useState<string>();
+  useEffect(() => {
+    let live = true;
+    setBase(null);
+    api.basePreview(c.id).then((b) => live && setBase(b), (e) => live && setBase({ reason: String(e) }));
+    api.unit(c.id).then((u) => {
+      if (!live) return;
+      const list = u.compositions.map((x) => x.identifier);
+      setNames(list);
+      setName(list[0]);
+    }, () => {});
+    return () => {
+      live = false;
+    };
+  }, [c.id]);
+  if (!c.preview || !names.length || !name) return null;
+  const after = previewUrl(c.preview, c.id, 'compositions', name, theme, c.env);
+  const before = base?.url ? baseCompositionUrl(base.url, name, theme) : null;
+  return (
+    <section className="card span2">
+      <div className="card-h">
+        <span className="num">{num}</span> Looks <span className="muted small">before and after, side by side</span>
+      </div>
+      {names.length > 1 && (
+        <div className="chips">
+          {names.map((n) => (
+            <button key={n} className={`chip link${n === name ? ' kind' : ''}`} onClick={() => setName(n)}>
+              {n}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className={s.pair}>
+        <figure className={s.side}>
+          <figcaption>
+            Before <span className="mono muted">{base?.version ?? c.base ?? ''}</span>
+          </figcaption>
+          {before ? (
+            <iframe className={s.frame} src={before} title={`${c.id} ${name} before`} sandbox="allow-scripts allow-same-origin" />
+          ) : (
+            <div className={s.none}>{!base ? 'Asking bit.cloud for the earlier preview…' : WHY[base.reason ?? ''] ?? `No earlier preview: ${base.reason}`}</div>
+          )}
+        </figure>
+        <figure className={s.side}>
+          <figcaption>
+            After <span className="mono muted">working tree</span>
+          </figcaption>
+          <iframe className={s.frame} src={after} title={`${c.id} ${name} after`} />
+        </figure>
+      </div>
+    </section>
+  );
+}

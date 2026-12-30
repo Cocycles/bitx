@@ -93,6 +93,10 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
                 Some(c) => Response::json(&contract(ui, &snap, &c)),
                 None => Response::not_found(),
             },
+            "base-preview" => match ui.model.component(&snap, &q("id")) {
+                Some(c) => Response::json(&base_preview(ui, &snap, &c)),
+                None => Response::not_found(),
+            },
             "diff" => match ui.model.component(&snap, &q("id")) {
                 Some(c) => Response::json(&file_diffs(ui, &snap, &c)),
                 None => Response::not_found(),
@@ -645,6 +649,40 @@ fn review_base(ui: &Ui, snap: &Snapshot, c: &Comp) -> Option<(String, crate::mod
     }
     let hash = model.resolve(&c.version)?;
     crate::models::Version::load(&repo, &hash).ok().flatten().map(|v| (c.version.clone(), v))
+}
+
+/// Where Bit Cloud serves the review base's built preview (its build's preview artifacts, on Bit's preview host),
+/// for Review to show it beside the working tree's live one: `{ version, url, env }`, or `{ version?, reason }`
+/// when there's none (a new unit, a base never exported, no built preview, bit.cloud off or unreachable). Answers
+/// are kept per version; a failure is asked again next time.
+fn base_preview(ui: &Ui, snap: &Snapshot, c: &Comp) -> Value {
+    static ANSWERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Value>>> = std::sync::OnceLock::new();
+    let Some((version, _)) = review_base(ui, snap, c) else { return json!({ "reason": "new" }) };
+    if c.id.scope.is_empty() {
+        return json!({ "version": version, "reason": "never exported" });
+    }
+    let at = format!("{}@{version}", c.key());
+    let cache = ANSWERS.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(&at) {
+        return v.clone();
+    }
+    let q = "query BASE_PREVIEW($scope: String!, $id: String!) { getHost(id: $scope) { get(id: $id) { server { env url } } } }";
+    match crate::impact::symphony(q, json!({ "scope": c.id.scope, "id": at })) {
+        Ok(d) => {
+            let server = &d["getHost"]["get"]["server"];
+            let v = match server["url"].as_str().filter(|u| u.starts_with("https://")) {
+                Some(url) => json!({ "version": version, "url": url, "env": server["env"] }),
+                None if d["getHost"]["get"].is_null() => json!({ "version": version, "reason": "not on bit.cloud" }),
+                None => json!({ "version": version, "reason": "no built preview" }),
+            };
+            cache.lock().unwrap().insert(at, v.clone());
+            v
+        }
+        Err(e) => {
+            crate::progress::log_file(&format!("ui: no base preview for {at}: {e:#}"));
+            json!({ "version": version, "reason": format!("{e:#}") })
+        }
+    }
 }
 
 /// The unit's public API changes against its review base: (base, exports now, changes). Kept while its files and

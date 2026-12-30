@@ -61,6 +61,8 @@ export type ChangedUnit = Unit & { files: number; additions: number; deletions: 
 export type ApiUse = { file: string; line: number; package: string; export: string; verdict: 'breaks' | 'review' | 'safe' | string; note: string };
 /** what the API changes do to the units using the changed ones directly - each dependent's code read for uses */
 export type Impact = { checked: number; dependents: { id: string; verdict: 'breaks' | 'review' | 'safe' | 'unknown' | string; uses: ApiUse[]; filesUsing: number }[] };
+/** where bit.cloud serves the review base's built preview, or why there's none */
+export type BasePreview = { version?: string; url?: string; env?: string; reason?: string };
 export type Changes = { changed: ChangedUnit[]; impacted: string[] };
 export type TypeDecl = { found: boolean; file?: string; line?: number; text?: string; from?: string; unit?: string | null };
 export type HistoryEntry = { hash: string; tag: string | null; message: string; username: string; displayName: string | null; profileImage: string | null; date: string | null; parents: string[]; remote?: boolean };
@@ -120,6 +122,7 @@ export const api = {
   diff: (id: string) => get<Diff>(`diff?id=${q(id)}`),
   changes: () => get<Changes>('changes'),
   impact: () => get<Impact>('impact'),
+  basePreview: (id: string) => get<BasePreview>(`base-preview?id=${q(id)}`),
   history: (id: string) => get<History>(`history?id=${q(id)}`),
   type: (id: string, name: string) => get<TypeDecl>(`type?id=${q(id)}&name=${q(name)}`),
   file: async (id: string, path: string) => {
