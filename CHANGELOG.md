@@ -57,6 +57,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `snap` and `tag` no longer accept a component whose JS/TS file still holds merge conflict markers (`<<<<<<<`,
+  `=======`, `>>>>>>>`, as `lane merge` or `merge --manual` leaves them), which `export` and a merge to main then
+  shipped. As in classic Bit, such a file is a ParseErrors issue: `status` lists it (file and line) and it blocks
+  `snap` and `tag` until the conflict is resolved, or `--ignore-issues ParseErrors`. Only code counts, as for Bit's
+  parser: not a marker in a string, template literal or comment (a test fixture), nor markdown (a setext `=======`
+  underline), stylesheets or files `@bit-no-check` opts out.
 - A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
   `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
   request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,

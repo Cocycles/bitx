@@ -11,9 +11,21 @@ pub mod scan_js;
 pub struct ScanCache {
     path: std::path::PathBuf,
     entries: std::collections::HashMap<String, Option<Vec<String>>>,
+    /// the files among them the detector can't parse ([`parse_error`]), by the same key: rare, kept apart
+    errors: std::collections::HashMap<String, String>,
     /// what this run read or scanned: what's saved (an entry no file has any more goes)
-    used: std::sync::Mutex<std::collections::HashMap<String, Option<Vec<String>>>>,
+    used: std::sync::Mutex<Used>,
 }
+
+#[derive(Default)]
+struct Used {
+    entries: std::collections::HashMap<String, Option<Vec<String>>>,
+    errors: std::collections::HashMap<String, String>,
+}
+
+/// What [`scan_file_checked`] found in a file: its imports, and why legacy's detector couldn't parse it (its
+/// ParseErrors issue - the file then has no imports, as legacy's).
+pub type Scanned = (Vec<String>, Option<String>);
 
 impl ScanCache {
     pub fn load(path: std::path::PathBuf) -> Option<Self> {
@@ -21,27 +33,30 @@ impl ScanCache {
             return None;
         }
         let v: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let entries = if v["stamp"].as_str() == Some(crate::workspace::stat_cache::build_stamp()) {
-            serde_json::from_value(v["entries"].clone()).unwrap_or_default()
+        let (entries, errors) = if v["stamp"].as_str() == Some(crate::workspace::stat_cache::build_stamp()) {
+            (serde_json::from_value(v["entries"].clone()).unwrap_or_default(), serde_json::from_value(v["errors"].clone()).unwrap_or_default())
         } else {
             Default::default()
         };
-        Some(Self { path, entries, used: Default::default() })
+        Some(Self { path, entries, errors, used: Default::default() })
     }
 
-    /// `scan_file` of the file at `abs` (`path` relative to its component), whose content hash is `hash`: from the
-    /// cache when a file with that content and extension was scanned before. None: not read (unreadable as text, or
-    /// no scanner for its kind).
-    pub fn scan(&self, path: &str, abs: &std::path::Path, hash: &str) -> Option<Vec<String>> {
+    /// [`scan_file_checked`] of the file at `abs` (`path` relative to its component), whose content hash is `hash`:
+    /// from the cache when a file with that content and extension was scanned before. None: not read (unreadable as
+    /// text, or no scanner for its kind).
+    pub fn scan(&self, path: &str, abs: &std::path::Path, hash: &str) -> Option<Scanned> {
         let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
         let size = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(u64::MAX);
         let key = format!("{hash}:{size}:{ext}");
-        if let Some(hit) = self.entries.get(&key) {
-            self.used.lock().unwrap().insert(key, hit.clone());
-            return hit.clone();
+        let found = match self.entries.get(&key) {
+            Some(hit) => hit.clone().map(|specs| (specs, self.errors.get(&key).cloned())),
+            None => std::fs::read_to_string(abs).ok().and_then(|src| scan_file_checked(path, &src)),
+        };
+        let mut used = self.used.lock().unwrap();
+        if let Some(e) = found.as_ref().and_then(|(_, e)| e.clone()) {
+            used.errors.insert(key.clone(), e);
         }
-        let found = std::fs::read_to_string(abs).ok().and_then(|src| scan_file(path, &src));
-        self.used.lock().unwrap().insert(key, found.clone());
+        used.entries.insert(key, found.as_ref().map(|(specs, _)| specs.clone()));
         found
     }
 
@@ -50,10 +65,10 @@ impl ScanCache {
             return;
         }
         let used = self.used.lock().unwrap();
-        if used.len() == self.entries.len() && used.keys().all(|k| self.entries.contains_key(k)) {
+        if used.entries.len() == self.entries.len() && used.entries.keys().all(|k| self.entries.contains_key(k)) && used.errors.len() == self.errors.len() {
             return;
         }
-        let out = serde_json::json!({ "stamp": crate::workspace::stat_cache::build_stamp(), "entries": &*used });
+        let out = serde_json::json!({ "stamp": crate::workspace::stat_cache::build_stamp(), "entries": &used.entries, "errors": &used.errors });
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -62,6 +77,29 @@ impl ScanCache {
             let _ = std::fs::rename(&tmp, &self.path);
         }
     }
+}
+
+/// [`scan_file`], and whether legacy's detector fails to parse the file ([`parse_error`]): then the file has no
+/// imports, as legacy's (its dependency tree drops a file it can't parse).
+pub fn scan_file_checked(path: &str, src: &str) -> Option<Scanned> {
+    match parse_error(path, src) {
+        Some(e) => Some((Vec::new(), Some(e))),
+        None => scan_file(path, src).map(|specs| (specs, None)),
+    }
+}
+
+/// Why legacy's dependency detector can't parse the file, as its ParseErrors issue records it (a snap/tag blocker):
+/// a merge conflict marker left in its code (`bit merge --manual`, a lane merge with conflicts). Legacy parses only
+/// JS/TS sources (Babel, typescript-estree), and throws on a marker; its MDX detector is a regex and its CSS-family
+/// ones are tolerant, so markdown (a setext `=======` underline) and stylesheets never raise it, nor does a file
+/// with no detector or one opting out with `@bit-no-check`.
+pub fn parse_error(path: &str, src: &str) -> Option<String> {
+    let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts") || src.starts_with("// @bit-no-check") || src.starts_with("/* @bit-no-check") {
+        return None;
+    }
+    let (line, marker) = scan_js::conflict_marker(src)?;
+    Some(format!("Merge conflict marker \"{marker}\" encountered (line: {line}, column: 1)"))
 }
 
 /// Which scanner handles a file, by extension.
@@ -439,6 +477,29 @@ pub fn is_builtin(spec: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conflict_markers_in_code_are_parse_errors() {
+        let conflicted = "import a from 'a';\n<<<<<<< ours\nexport const x = 1;\n=======\nexport const x = 2;\n>>>>>>> theirs\n";
+        assert_eq!(super::parse_error("f.ts", conflicted).as_deref(), Some("Merge conflict marker \"<<<<<<<\" encountered (line: 2, column: 1)"));
+        assert!(super::parse_error("f.jsx", conflicted).is_some());
+        assert_eq!(super::scan_file_checked("f.js", conflicted).unwrap().0, Vec::<String>::new());
+        // diff3's base marker, a lone separator, CRLF
+        assert!(super::parse_error("f.mjs", "a;\r\n=======\r\nb;\r\n").is_some());
+        assert!(super::parse_error("f.cts", "a;\n||||||| base\nb;\n").is_some());
+        // not markers: in a template literal, a string, a comment; indented; eight characters; prose
+        let fixture = "const file = `x\n<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n`;\n/*\n=======\n*/\n// <<<<<<< ours\nconst s = '\\\n>>>>>>> theirs';\n  <<<<<<< x\n========\nconst y = a <<<<<<< b;\n";
+        assert_eq!(super::parse_error("fixture.spec.ts", fixture), None);
+        assert_eq!(super::scan_file_checked("fixture.spec.ts", fixture).unwrap().1, None);
+        // files legacy's detector doesn't parse: markdown (a setext heading), stylesheets, others; @bit-no-check
+        assert_eq!(super::parse_error("README.md", "Title\n=======\n"), None);
+        assert_eq!(super::parse_error("x.docs.mdx", conflicted), None);
+        assert_eq!(super::parse_error("x.scss", conflicted), None);
+        assert_eq!(super::parse_error("x.json", conflicted), None);
+        assert_eq!(super::parse_error("f.ts", &format!("// @bit-no-check\n{conflicted}")), None);
+        // a marker after a template literal on the lines above is still found, on its line
+        assert_eq!(super::parse_error("f.ts", "const t = `a\nb`;\n'x'\n>>>>>>> theirs\n").as_deref(), Some("Merge conflict marker \">>>>>>>\" encountered (line: 4, column: 1)"));
+    }
+
     #[test]
     fn mdx_export_inside_a_jsx_expression_is_not_esm() {
         let src = "import a from 'a';\n\n<code>\n  {\n`// ...\nexport class X extends Y {\n  mounter: require.resolve('./preview/mounter'),\n}\n  }`\n  }\n</code>\n\n<p>{`${b}`}</p>\nexport { c } from 'c';\n";

@@ -178,6 +178,9 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                         json!(s.issues.relative_imports.iter().map(|(f, list)| (f.clone(), json!(list.iter().map(|(spec, c)| json!({ "importSource": spec, "componentId": c, "relativePath": spec })).collect::<Vec<_>>()))).collect::<serde_json::Map<String, serde_json::Value>>())
                     } else if t == "MissingPackagesDependenciesOnFs" {
                         json!(missing_packages_by_file(&s.issues))
+                    } else if t == "ParseErrors" {
+                        // legacy's shape: { file: message }
+                        json!(s.issues.parse_errors)
                     } else {
                         json!(d)
                     };
