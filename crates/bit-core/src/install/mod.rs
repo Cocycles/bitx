@@ -2287,7 +2287,20 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                     ids_of.entry(name).or_default().entry(version).or_default().push(id);
                 }
             }
-            let mut starts: BTreeSet<String> = root_votes.values().filter_map(top_vote).map(|(id, _)| id.clone()).collect();
+            // (a graph's own direct dependencies are root votes too: one of a package a graph had pinned counts only when
+            // something here asks for that version - else it's the other workspace's choice, kept by nothing)
+            let mut asked: HashMap<&str, Vec<range::Range>> = HashMap::new();
+            let declared = status_report.components.iter().flat_map(|st| &st.issues.ordered.packages).filter(|p| !p.version.is_empty() && p.source != "auto").map(|p| (p.name.as_str(), p.version.as_str()));
+            for (name, raw) in root_wanted.iter().map(|(n, r)| (n.as_str(), r.as_str())).chain(declared) {
+                asked.entry(name).or_default().extend(range::Range::parse(raw));
+            }
+            let pinned_names: HashSet<&str> = pinned_peers.iter().flat_map(|(pkg, peer)| [pkg.rsplit_once('@').map_or(pkg.as_str(), |(n, _)| n), peer.as_str()]).collect();
+            let kept_vote = |name: &str, id: &str| {
+                !pinned_names.contains(name)
+                    || ws_packages.contains_key(name)
+                    || parse_node_id(peers::split_node_id(id).0).and_then(|(_, v)| crate::semver::Semver::parse(&v)).is_none_or(|v| asked.get(name).is_some_and(|rs| rs.iter().any(|r| r.satisfies(&v))))
+            };
+            let mut starts: BTreeSet<String> = root_votes.iter().filter_map(|(name, votes)| top_vote(votes).filter(|(id, _)| kept_vote(name, id))).map(|(id, _)| id.clone()).collect();
             for (_, name, _, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted) {
                 let Some(versions) = ids_of.get(name.as_str()) else { continue };
                 if let Some(v) = r.max_satisfying(versions.keys().copied()) {
@@ -2298,8 +2311,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 let version = if crate::hash::is_hash(&d.version) { format!("0.0.0-{}", d.version) } else { d.version.clone() };
                 starts.extend(ids_of.get(d.package_name.as_str()).and_then(|v| v.get(version.as_str())).into_iter().flatten().map(|id| id.to_string()));
             }
-            let at_root = |name: &str| root_votes.get(name).is_some_and(|v| !v.is_empty()) || ws_packages.contains_key(name);
-            let settled = foreign_overrides::settle_peers(&mut edges, starts.into_iter().collect(), &pinned_peers, &peer_ranges, &at_root);
+            let at_root = |name: &str| root_votes.get(name).is_some_and(|v| v.keys().any(|id| kept_vote(name, id))) || ws_packages.contains_key(name);
+            let provided = |name: &str| asked.contains_key(name) || ws_packages.contains_key(name);
+            let settled = foreign_overrides::settle_peers(&mut edges, starts.into_iter().collect(), &pinned_peers, &peer_ranges, &at_root, &provided);
             crate::progress::log(&format!("install: {} peer ranges a graph recorded pinned, read from the packages' manifests; {settled} peers settled", pinned_peers.len()));
         }
         fetch_planned(&edges, &integrity, &foreign)?;

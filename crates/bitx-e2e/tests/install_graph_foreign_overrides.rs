@@ -44,12 +44,13 @@ fn replace_in_objects(h: &Helper, from: &str, to: &str) -> usize {
 }
 
 /// The workspace's env `name` (its env.jsonc): its components get `reactish` and `styled` as peers, and the testing and
-/// events libraries.
-fn write_env(h: &Helper, name: &str, reactish: &str, styled: &str, testing: &str) {
-    let env_jsonc = json!({ "policy": {
+/// events libraries, and `dev`.
+fn write_env(h: &Helper, name: &str, reactish: &str, styled: &str, testing: &str, dev: &[(&str, &str)]) {
+    let mut env_jsonc = json!({ "policy": {
         "peers": [{ "name": "reactish", "version": reactish, "supportedRange": reactish }, { "name": "styled", "version": styled, "supportedRange": styled }],
         "dev": [{ "name": "testing", "version": testing }, { "name": "user-events", "version": "12.0.0" }]
     } });
+    env_jsonc["policy"]["dev"].as_array_mut().unwrap().extend(dev.iter().map(|(n, v)| json!({ "name": n, "version": v })));
     h.write(&format!("{name}/env.jsonc"), &serde_json::to_string_pretty(&env_jsonc).unwrap());
 }
 
@@ -62,8 +63,9 @@ fn packages() -> Vec<Package> {
     for v in ["8.0.0", "10.0.0"] {
         all.push(Package::new("domish", v).file("index.js", version));
     }
-    for (v, dom) in [("12.0.0", "^8.0.0"), ("13.0.0", "^8.0.0"), ("16.0.0", "^10.0.0")] {
-        all.push(Package::new("testing", v).manifest(json!({ "dependencies": { "domish": dom } })).file("index.js", "module.exports = { version: require('./package.json').version, dom: require('domish') };\n"));
+    // (16 has its domish as a peer, as @testing-library/react 16 does)
+    for (v, field, dom) in [("12.0.0", "dependencies", "^8.0.0"), ("13.0.0", "dependencies", "^8.0.0"), ("16.0.0", "peerDependencies", "^10.0.0")] {
+        all.push(Package::new("testing", v).manifest(json!({ field: { "domish": dom } })).file("index.js", "module.exports = { version: require('./package.json').version, dom: require('domish') };\n"));
     }
     all.push(Package::new("user-events", "12.0.0").manifest(json!({ "peerDependencies": { "domish": ">=7.0.0" } })).file("index.js", "module.exports = { dom: require('domish') };\n"));
     for v in ["11.0.0", "11.1.0"] {
@@ -81,6 +83,8 @@ fn packages() -> Vec<Package> {
             .manifest(json!({ "dependencies": { "reactish": "18.3.1" }, "peerDependencies": { "kit": "^9.0.0" } }))
             .file("index.js", "module.exports = { reactish: require('reactish'), kit: require('kit') };\n"),
     );
+    // peers on the testing library: the graphs link it to the other workspace's
+    all.push(Package::new("theme", "1.0.0").manifest(json!({ "peerDependencies": { "testing": ">=12.0.0" } })).file("index.js", "module.exports = require('testing').version;\n"));
     // pins the testing library
     all.push(Package::new("topbar", "3.0.0").manifest(json!({ "dependencies": { "testing": "12.0.0" } })).file("index.js", "module.exports = require('testing').version;\n"));
     all
@@ -114,24 +118,25 @@ fn tagged_with_overrides() -> Helper {
     for (_, env, styled) in COMPS {
         h.write(&format!("{env}/{env}.bit-env.ts"), "export class UiEnv {}\nexport default new UiEnv();\n");
         h.write(&format!("{env}/index.ts"), &format!("export {{ UiEnv }} from './{env}.bit-env';\n"));
-        write_env(&h, env, "18.3.1", styled, "16.0.0");
+        // (its domish a direct dependency there, so the graphs record it as one)
+        write_env(&h, env, "18.3.1", styled, "16.0.0", &[("domish", "10.0.0")]);
         h.bit(&format!("add {env}"));
     }
     for (c, env, _) in COMPS {
-        h.write(&format!("{c}/index.js"), "module.exports = [require('reactish'), require('styled'), require('kit'), require('illustrations'), require('topbar')];\n");
+        h.write(&format!("{c}/index.js"), "module.exports = [require('reactish'), require('styled'), require('kit'), require('illustrations'), require('topbar'), require('theme')];\n");
         h.write(&format!("{c}/index.spec.js"), "require('testing');\nrequire('user-events');\n");
         h.bit(&format!("add {c}"));
         h.bit(&format!("envs set {c} {env}"));
-        h.bit(&format!("deps set {c} kit@9.0.0 illustrations@1.0.0 topbar@3.0.0"));
+        h.bit(&format!("deps set {c} kit@9.0.0 illustrations@1.0.0 topbar@3.0.0 theme@1.0.0"));
     }
     h.bit("install");
     h.bit("tag --skip-build -m first");
-    for (from, to) in [("\"reactish\":\">=16.8.0\"", "\"reactish\":\"18.3.1\""), ("\"reactish\":\"^17.0.0 || ^18.0.0\"", "\"reactish\":\"18.3.1\""), ("\"domish\":\">=7.0.0\"", "\"domish\":\"10.0.0\"")] {
+    for (from, to) in [("\"reactish\":\">=16.8.0\"", "\"reactish\":\"18.3.1\""), ("\"reactish\":\"^17.0.0 || ^18.0.0\"", "\"reactish\":\"18.3.1\""), ("\"domish\":\">=7.0.0\"", "\"domish\":\"10.0.0\""), ("\"domish\":\"^10.0.0\"", "\"domish\":\"10.0.0\"")] {
         assert!(replace_in_objects(&h, from, to) >= 1, "no stored graph records {from}");
     }
     h.write("workspace.jsonc", &config);
     for (_, env, styled) in COMPS {
-        write_env(&h, env, "18.2.0", styled, "13.0.0");
+        write_env(&h, env, "18.2.0", styled, "13.0.0", &[]);
     }
     h.remove("bit.lock");
     h.remove("node_modules");
@@ -155,6 +160,7 @@ fn check(h: &Helper, step: &str, out: &str) {
     for (c, _, _) in COMPS {
         assert_eq!(node(h, c, "require('topbar')"), "12.0.0", "({step}) {c}: the testing library topbar pins:\n{out}");
         assert_eq!(node(h, c, "JSON.stringify(require('testing'))"), "{\"version\":\"13.0.0\",\"dom\":\"8.0.0\"}", "({step}) {c}:\n{out}");
+        assert_eq!(node(h, c, "require('theme')"), "13.0.0", "({step}) {c}: the workspace's testing library:\n{out}");
         assert_eq!(node(h, c, "require('user-events').dom"), "8.0.0", "({step}) {c}: the events library shares the testing library's domish:\n{out}");
     }
 }

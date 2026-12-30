@@ -84,8 +84,9 @@ pub fn dependencies_outside(edges: &Edges, manifest_of: ManifestOf, link_name: &
 /// not the root, which `starts` and `at_root` say - was the overrides' version: it goes to the highest version the
 /// install's other packages depend on that all of them accept, as pnpm resolves a peer nothing provides
 /// (user-event's `@testing-library/dom: >=7.21.4` is the dom the testing library has, not a second one). With none,
-/// it stays. (The ids naming the peer follow in the optional peers pass: `optional_peers::groups_following`.)
-pub fn settle_peers(edges: &mut Edges, starts: Vec<String>, pinned: &HashSet<(String, String)>, peer_ranges: &HashMap<String, Vec<(String, String)>>, at_root: &dyn Fn(&str) -> bool) -> usize {
+/// it stays. `provided`: a peer the workspace gives its packages - their recorded link to it isn't what they get, so it
+/// keeps nothing in use (`starts` has the workspace's version). (The ids naming the peer follow in the optional peers pass: `optional_peers::groups_following`.)
+pub fn settle_peers(edges: &mut Edges, starts: Vec<String>, pinned: &HashSet<(String, String)>, peer_ranges: &HashMap<String, Vec<(String, String)>>, at_root: &dyn Fn(&str) -> bool, provided: &dyn Fn(&str) -> bool) -> usize {
     if pinned.is_empty() {
         return 0;
     }
@@ -93,7 +94,9 @@ pub fn settle_peers(edges: &mut Edges, starts: Vec<String>, pinned: &HashSet<(St
     let mut stack = starts;
     while let Some(id) = stack.pop() {
         if reached.insert(id.clone()) {
-            stack.extend(edges.get(&id).into_iter().flatten().cloned());
+            let peers = peer_ranges.get(split_node_id(&id).0);
+            let given = |dep: &str| parse_node_id(split_node_id(dep).0).is_some_and(|(name, _)| provided(&name) && peers.is_some_and(|ps| ps.iter().any(|(p, _)| *p == name)));
+            stack.extend(edges.get(&id).into_iter().flatten().filter(|d| !given(d)).cloned());
         }
     }
     let is_pinned = |node: &str, name: &str| pinned.contains(&(split_node_id(node).0.to_string(), name.to_string()));
@@ -185,7 +188,7 @@ mod tests {
         let pinned = HashSet::from([("events@12.0.0".to_string(), "dom".to_string())]);
         let starts = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (events, dom8, dom10) = ("events@12.0.0(dom@10.0.0)", BTreeSet::from(["dom@8.0.0".to_string()]), BTreeSet::from(["dom@10.0.0".to_string()]));
-        let settle = |e: &mut Edges, s: &[&str], range: &str, at_root: bool| settle_peers(e, starts(s), &pinned, &ranges(&[("events@12.0.0", "dom", range)]), &|_| at_root);
+        let settle = |e: &mut Edges, s: &[&str], range: &str, at_root: bool| settle_peers(e, starts(s), &pinned, &ranges(&[("events@12.0.0", "dom", range)]), &|_| at_root, &|_| false);
         let mut e = graph();
         assert_eq!(settle(&mut e, &[events, "testing@13.0.0"], ">=7.0.0", false), 1);
         assert_eq!(e[events], dom8);
@@ -194,6 +197,13 @@ mod tests {
             let mut e = graph();
             assert_eq!(settle(&mut e, s, range, at_root), 0);
             assert_eq!(e[events], dom10);
+        }
+        // a theme's recorded link to the testing library it peers on keeps nothing in use when the workspace provides it
+        for (provided, moved) in [(true, 1), (false, 0)] {
+            let mut e = graph();
+            e.insert("theme@1.0.0".to_string(), BTreeSet::from(["testing@16.0.0".to_string()]));
+            let peers = ranges(&[("events@12.0.0", "dom", ">=7.0.0"), ("theme@1.0.0", "testing", ">=12.0.0")]);
+            assert_eq!(settle_peers(&mut e, starts(&[events, "testing@13.0.0", "theme@1.0.0"]), &pinned, &peers, &|_| false, &|name| provided && name == "testing"), moved);
         }
     }
 }
