@@ -18,7 +18,10 @@ fn workspace() -> Result<Workspace> {
 
 /// `bit dependents <id> [--json]`: the dependents from the workspace's graph and from the scope's.
 pub fn dependents(id: &str, json_out: bool) -> Result<()> {
-    let r = bit_core::dependents::dependents(&workspace()?, id)?;
+    // through the graph capability (docs/harmony-2.md), a read
+    let app = crate::cap_cmd::app()?;
+    let input = bitx_capabilities::impact::DependentsInput { id: id.to_string() };
+    let r = app.get::<bitx_capabilities::impact::Graph>()?.dependents(input, &harmony::Progress::silent())?.core;
     if json_out {
         // legacy's DependenciesInfo: `dependencyType` is only set for runtime and dev edges
         let info = |d: &DependentInfo| {
