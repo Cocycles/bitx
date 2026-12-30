@@ -735,24 +735,77 @@ fn package_json_about(pj: &Value) -> Vec<(&'static str, Value)> {
     out
 }
 
-/// `export const|function|let|var|class X` names, in source order.
+/// A module's exported names, in source order, as legacy's TypeScriptParser.getExports reads them (the compositions
+/// aspect's parser):
+/// - `export [default] [async|declare|abstract] const|let|var|function|class X` (a variable statement's first
+///   declaration, when it's a plain identifier);
+/// - `export { A, B as C }` and `export { A } from './x'` (the exported name, `type` or not; never `default`);
+/// - `export * as ns from './x'`.
+///
+/// Not `export default <expression>`, `export * from './x'`, enums, interfaces or types.
 fn exported_names(src: &str) -> Vec<String> {
+    fn ident(s: &str) -> &str {
+        let end = s.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(s.len());
+        &s[..end]
+    }
+    // `kw` followed by whitespace (or `extra`): what's after it
+    fn word<'a>(s: &'a str, kw: &str, extra: &[char]) -> Option<&'a str> {
+        let after = s.strip_prefix(kw)?;
+        after.starts_with(|c: char| c.is_whitespace() || extra.contains(&c)).then(|| after.trim_start())
+    }
     let mut out = Vec::new();
+    let mut push = |name: &str| {
+        let valid = name.starts_with(|c: char| !c.is_ascii_digit()) && ident(name) == name;
+        if valid && name != "default" && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    };
     // only code: an `export function X` inside a template literal or comment isn't an export
     let code = code_only(src);
-    for line in code.lines() {
-        let l = line.trim_start();
-        let Some(rest) = l.strip_prefix("export ") else { continue };
-        let rest = rest.trim_start().strip_prefix("async ").unwrap_or(rest.trim_start());
-        for kw in ["const ", "function ", "let ", "var ", "class "] {
-            if let Some(after) = rest.strip_prefix(kw) {
-                let name: String = after.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
-                if !name.is_empty() && !out.contains(&name) {
-                    out.push(name);
-                }
-                break;
-            }
+    let mut at = 0;
+    for line in code.split_inclusive('\n') {
+        let start = at + (line.len() - line.trim_start().len());
+        at += line.len();
+        // (the rest of the module, not the line: an export clause may span lines)
+        let Some(rest) = code[start..].strip_prefix("export") else { continue };
+        if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$') {
+            continue;
         }
+        let rest = rest.trim_start();
+        // `export type { A }` / `export type * as ns`: a type-only export declaration, listed all the same
+        let clause = word(rest, "type", &['{', '*']).filter(|r| r.starts_with(['{', '*'])).unwrap_or(rest);
+        if let Some(list) = clause.strip_prefix('{') {
+            let Some(end) = list.find('}') else { continue };
+            // `A`, `A as B`, `type A`, `type A as B`: the exported name is the last word
+            for element in list[..end].split(',') {
+                if let Some(name) = element.split_whitespace().last() {
+                    push(name);
+                }
+            }
+            continue;
+        }
+        if let Some(star) = clause.strip_prefix('*') {
+            if let Some(ns) = word(star.trim_start(), "as", &[]) {
+                push(ident(ns));
+            }
+            continue;
+        }
+        let mut decl = rest;
+        while let Some(r) = ["default", "async", "declare", "abstract"].iter().find_map(|m| word(decl, m, &[])) {
+            decl = r;
+        }
+        let name = if let Some(r) = word(decl, "function", &['*']) {
+            ident(r.trim_start_matches('*').trim_start())
+        } else if let Some(r) = ["const", "let", "var", "class"].iter().find_map(|kw| word(decl, kw, &['{', '['])) {
+            // (not `export const enum E`, nor an anonymous `export default class extends X`)
+            match ident(r) {
+                "enum" | "extends" | "implements" => "",
+                n => n,
+            }
+        } else {
+            ""
+        };
+        push(name);
     }
     out
 }
@@ -1055,5 +1108,17 @@ mod tests {
         let mixed = frontmatter("---\nlabels: [a, 'b, c', \"d\"]\n---\n");
         assert_eq!(mixed[0], ("labels".into(), json!(["a", "b, c", "d"])));
         assert_eq!(exported_names("export const A = 1;\nexport function B() {}\nconst c = 2;\nexport type T = {};"), vec!["A", "B"]);
+    }
+
+    /// #240: re-exports and export clauses are exports, as legacy's TypeScriptParser.getExports lists them.
+    #[test]
+    fn exported_names_include_re_exports_like_legacy() {
+        assert_eq!(exported_names("export { Basic } from './basic-composition';\n"), vec!["Basic"]);
+        let src = "import { X } from './x';\nconst Local = () => null;\nexport {\n  Local,\n  X as Renamed, // a comment\n  type T,\n  default as FromDefault,\n  Y as default,\n} from './y';\nexport type { OnlyType } from './t';\nexport * as ns from './ns';\nexport * from './all';\nexport{Tight}\n";
+        assert_eq!(exported_names(src), vec!["Local", "Renamed", "T", "FromDefault", "OnlyType", "ns", "Tight"]);
+        let decls = "export default function Named() {}\nexport default class extends Base {}\nexport async function Later() {}\nexport function* gen() {}\nexport abstract class Shape {}\nexport declare const D: number;\nexport const enum E { A }\nexport enum F { B }\nexport interface I {}\nexport default Thing;\nexport const { a, b } = obj;\nexport let first = 1, second = 2;\nexporter();\n";
+        assert_eq!(exported_names(decls), vec!["Named", "Later", "gen", "Shape", "D", "first"]);
+        // a clause inside a string or comment isn't one
+        assert!(exported_names("const s = `\nexport { Hidden } from './h'\n`;\n/* export * as no from './n' */\n").is_empty());
     }
 }

@@ -165,7 +165,6 @@ fn check_lane_components(remote: &Remote, scope: &str, lane: &str, lane_objs: &[
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| c["isDeleted"] != true)
         .filter_map(|c| Some((ComponentId::new(c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?), c["head"].as_str()?.to_string())))
         .collect();
     report.lock().unwrap().lane_components += comps.len();

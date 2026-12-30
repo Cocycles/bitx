@@ -170,7 +170,8 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     if let (Some(lane), false) = (lane, opts.original_scope) {
         crate::progress::phase(format!("importing the lane {lane} (the seeders of the sign)"), 0);
         let fetched = crate::import::fetch_lane(repo, remote, lane, true, true).with_context(|| format!("importing the lane {lane}"))?;
-        lane_heads = fetched.components.iter().map(|(id, head)| format!("{id}@{head}")).collect();
+        // (a component deleted on the lane has nothing to build or sign: left out, as before isDeleted entries were kept)
+        lane_heads = fetched.components.iter().filter(|(_, head)| !crate::import::head_is_deleted(repo, head)).map(|(id, head)| format!("{id}@{head}")).collect();
         // seeders the lane doesn't point at (earlier snaps of it): their objects from the lane's scope
         let missing: Vec<String> = ids.iter().filter_map(|s| s.rsplit_once('@').map(|(_, h)| h.to_string())).filter(|h| crate::hash::is_hash(h) && !repo.has(h)).collect();
         if !missing.is_empty() {
@@ -352,7 +353,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     // (a Java build's workspace-root component - its root pom or Gradle settings - has nothing of its own to build:
     // its modules' builds build with it. Not the env pipeline: its env's tasks would refuse the sign)
-    let (_java_roots, js_versions): (Vec<_>, Vec<_>) = js_versions.into_iter().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::workspace::manifest::is_java_root(&ws.root, &d)));
+    let (_java_roots, js_versions): (Vec<_>, Vec<_>) = js_versions.into_iter().partition(|(id, _, _)| bitmap.entries.iter().find(|e| e.id() == *id).is_some_and(|e| crate::workspace::manifest::is_java_root(&ws.root, e.root_dir(), e.main_file())));
     // the components' whole pipelines: those with a task bitx doesn't run natively are built through Bit's runtime -
     // their whole pipeline, as `bitx build` and `ci merge --build` run it. `--partial` builds them natively instead,
     // skipping those tasks (the build recorded as failed: a build that skipped one is never recorded as one)
