@@ -3499,7 +3499,10 @@ impl Cli {
                 DepsCmd::SetPeer { id, range } => crate::component_cmds::deps_peer(&id, range.as_deref(), false),
                 DepsCmd::UnsetPeer { id } => crate::component_cmds::deps_peer(&id, None, true),
                 DepsCmd::Usage { dependency, json } => crate::component_cmds::deps_usage(&dependency, json),
-                DepsCmd::Write { target } => crate::component_cmds::deps_write(target.as_deref()),
+                DepsCmd::Write { target } => {
+                    let _lock = crate::cap_cmd::lock_writes("deps.write")?;
+                    crate::component_cmds::deps_write(target.as_deref())
+                }
                 DepsCmd::Circular { json, include_deps } => crate::cloud_cmds::deps_circular(json, include_deps),
                 DepsCmd::Other(args) => bail!("bitx doesn't have \"deps {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             },

@@ -124,13 +124,14 @@ pub fn internalize(pattern: Option<&str>, revert: bool, list: bool, json: bool) 
     Ok(())
 }
 
+/// `bitx deps write`; the caller holds the workspace's write lock (`bitx import --write-deps` already does).
 pub fn deps_write(target: Option<&str>) -> Result<()> {
     let to_package_json = match target {
         None | Some("workspace.jsonc") => false,
         Some("package.json") => true,
         Some(t) => anyhow::bail!("--target is workspace.jsonc or package.json, got \"{t}\""),
     };
-    let (deps, _lock) = cap::<DepsCap>(Some("deps.write"))?;
+    let (deps, _) = cap::<DepsCap>(None)?;
     let deps = deps.write(bitx_capabilities::deps::WriteInput { to_package_json }, &harmony::Progress::silent())?;
     let st = Style::detect();
     println!(" {} {}", st.green("✓"), st.bold(&format!("{} dependencies written to {}", deps.len(), if to_package_json { "package.json" } else { "workspace.jsonc" })));
