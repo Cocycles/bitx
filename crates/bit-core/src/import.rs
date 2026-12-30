@@ -2488,6 +2488,32 @@ pub fn fetch_objects_into(repo: &Repository, remote: &Remote, scope: &str, lane:
     Ok(n)
 }
 
+/// A Version without a recorded build: no `buildStatus`, or `pending` (legacy BuildStatus.Pending).
+pub(crate) fn version_unbuilt(v: &Value) -> bool {
+    v["buildStatus"].as_str().is_none_or(|s| s == "pending")
+}
+
+/// The Versions among `hashes` the local scope has without a build, asked again from `scope` (legacy's importer
+/// with `reFetchUnBuiltVersion`: a Version whose build is pending may have been built on the remote since - Ripple's
+/// sign). The remote's copy replaces the local one when it's newer by its `modified` log ([`write_version`]), so
+/// a merge, a squash or an export afterwards starts from the signed Version, never from the stale local copy.
+/// Only for versions the remote has (exported ones); a failure to ask leaves the local copies as they are.
+pub(crate) fn refetch_unbuilt(repo: &Repository, remote: &Remote, scope: &str, lane: Option<&str>, hashes: &[String]) -> usize {
+    let mut unbuilt: Vec<String> = hashes.iter().filter(|h| Version::load(repo, h).ok().flatten().is_some_and(|v| version_unbuilt(&v.value))).cloned().collect();
+    unbuilt.sort();
+    unbuilt.dedup();
+    if unbuilt.is_empty() {
+        return 0;
+    }
+    match fetch_objects_into(repo, remote, scope, lane, &unbuilt) {
+        Ok(n) => n,
+        Err(e) => {
+            crate::progress::log(&format!("re-fetching {} unbuilt versions from {scope}: {e:#}", unbuilt.len()));
+            0
+        }
+    }
+}
+
 /// `import <ids> --dependents [--dependents-via <id>]` (legacy): the components on the dependency paths from the
 /// workspace's components down to `targets` (through `via` when given), each at the version its dependent uses -
 /// read from the local scope (fetch the workspace components' dependencies first). The targets included; the

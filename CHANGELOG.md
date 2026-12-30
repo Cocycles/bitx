@@ -67,6 +67,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Exporting main after a `lane merge` no longer replaces a signed lane snap on the remote with the workspace's
+  unbuilt copy. When a lane snap was built after its export (`sign --push`, as Ripple does) and then merged into main,
+  main's export sent the workspace's old Version, and the remote lost the build status and test results, on main
+  and on the lane. As in Bit, `lane merge` now takes the remote's copy of a lane head whose local copy has no build,
+  so a fast-forward or a squash starts from the signed Version. main's export also checks the remote's copies of the
+  versions a lane brought: one that differs only in its build isn't sent again, and a squashed one keeps the remote's
+  build. A scope directory or `bitx scope serve` that gets a squashed Version over a signed one keeps the build too.
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it

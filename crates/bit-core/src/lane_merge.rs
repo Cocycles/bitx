@@ -150,6 +150,12 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             let fetch = !opts.skip_fetch && local.as_ref().is_none_or(|x| !x.is_new);
             if fetch {
                 let fetched = crate::import::fetch_lane(&repo, remote, l, false, false)?;
+                // the lane's heads the local scope has unbuilt, as the remote has them now: a sign since the lane's
+                // export (Ripple) recorded their build there, and what this merge fast-forwards to, squashes and
+                // main's export sends must be that Version, not the stale local copy (legacy re-fetches unbuilt
+                // versions on import)
+                let heads: Vec<String> = fetched.components.iter().map(|(_, h)| h.clone()).collect();
+                crate::import::refetch_unbuilt(&repo, remote, &l.scope, Some(&l.to_string()), &heads);
                 match &local {
                     None => {
                         crate::import::register_lane(&repo, l, &fetched.hash, &fetched.components)?;
