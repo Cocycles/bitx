@@ -1,13 +1,17 @@
-// Light or dark: the user's pick, else the system's, on <html data-theme>.
+// Light or dark, on <html data-theme>: the app hosting this UI's (`?theme=light|dark`, as Hope's Components tab
+// passes it - the legacy workspace UI's parameter), else the user's pick, else the system's.
 import { useSyncExternalStore } from 'react';
 
 const KEY = 'bitx.theme';
+/// the host's theme for this tab: from `?theme=`, kept for navigation that drops the parameter (index.html sets it)
+const HOST_KEY = 'bitx.theme.host';
 type Theme = 'light' | 'dark';
 const system = (): Theme => (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
 const listeners = new Set<() => void>();
+const asTheme = (v: string | null): Theme | null => (v === 'light' || v === 'dark' ? v : null);
 
 export function currentTheme(): Theme {
-  return (localStorage.getItem(KEY) as Theme | null) ?? system();
+  return asTheme(sessionStorage.getItem(HOST_KEY)) ?? (localStorage.getItem(KEY) as Theme | null) ?? system();
 }
 
 export function applyTheme() {
@@ -16,6 +20,8 @@ export function applyTheme() {
 
 /** 'system' follows the OS (and its changes) instead of a fixed pick */
 export function setTheme(t: Theme | 'system') {
+  // the user's own pick wins over the host's for the rest of the tab
+  sessionStorage.removeItem(HOST_KEY);
   if (t === 'system') localStorage.removeItem(KEY);
   else localStorage.setItem(KEY, t);
   applyTheme();
@@ -28,7 +34,7 @@ export function themeChoice(): Theme | 'system' {
 }
 
 matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
-  if (!localStorage.getItem(KEY)) {
+  if (!localStorage.getItem(KEY) && !sessionStorage.getItem(HOST_KEY)) {
     applyTheme();
     listeners.forEach((l) => l());
   }
