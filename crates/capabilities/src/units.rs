@@ -1,4 +1,8 @@
-//! `cocycles.units`: the workspace and lanes.
+//! `cocycles.units`: the workspace, its units and their versions, and lanes.
+
+mod components;
+
+pub use components::*;
 
 use crate::scope::{Host, Store};
 use bit_core::heads::LaneId;
@@ -24,7 +28,9 @@ impl WriteGuard for WorkspaceWriteLock {
         let Some(ws) = &self.0 else { return Ok(Box::new(())) };
         let path = ws.ws.scope_path.join("bitx-write.lock");
         let io = |e: std::io::Error| Error::internal(format!("locking {}: {e}", path.display()));
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io)?;
+        // a local scope that isn't there (yet) or can't be written (read-only, shared): nothing to take, and the
+        // command reports what it always did - the lock never adds a failure of its own
+        let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else { return Ok(Box::new(())) };
         let what = "the workspace's write lock";
         let got = bit_core::diag::lock::flock(&file, &path, what, Some(WRITE_WAIT), || {
             let _ = progress.step("waiting for another write in this workspace");
@@ -68,6 +74,77 @@ impl Workspace {
             manifest_mode: ws.is_manifest_mode(),
         })
     }
+
+    /// Each component's state: new, modified, staged, outdated, and its issues.
+    pub fn status(&self, _: StatusInput, _: &Progress) -> anyhow::Result<Status> {
+        let r = bit_core::status::status(&self.ws)?;
+        Ok(Status {
+            lane: r.lane.as_ref().map(|l| l.to_string()),
+            components: r
+                .components
+                .iter()
+                .map(|c| UnitStatus {
+                    id: c.id.to_string(),
+                    version: c.version.clone(),
+                    new: c.is_new,
+                    modified: c.is_modified(),
+                    pending_delete: c.pending_delete,
+                    outdated_to: c.outdated_to.clone(),
+                    issues: c.issue_list().into_iter().map(|(t, details)| Issue { kind: t.to_string(), details }).collect(),
+                })
+                .collect(),
+            staged: r.staged.iter().map(|s| Staged { id: s.id.to_string(), versions: s.versions.clone() }).collect(),
+            during_merge: r.during_merge.iter().map(|i| i.to_string()).collect(),
+            report: r,
+        })
+    }
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct StatusInput {}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Status {
+    /// the checked-out lane, `scope/name`; absent on main
+    pub lane: Option<String>,
+    /// one per workspace component
+    pub components: Vec<UnitStatus>,
+    /// local versions not exported yet
+    pub staged: Vec<Staged>,
+    /// components in the middle of a merge (unresolved)
+    pub during_merge: Vec<String>,
+    /// bit-core's report, for the CLI's view
+    #[serde(skip)]
+    pub report: bit_core::status::StatusReport,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct UnitStatus {
+    pub id: String,
+    /// the version the workspace is on (empty for new)
+    pub version: String,
+    pub new: bool,
+    pub modified: bool,
+    /// deleted, recorded by the next snap or tag
+    pub pending_delete: bool,
+    /// a newer head the workspace isn't on
+    pub outdated_to: Option<String>,
+    /// blocking issues: snap and tag refuse until they're fixed
+    pub issues: Vec<Issue>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Issue {
+    pub kind: String,
+    pub details: Vec<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Staged {
+    pub id: String,
+    /// oldest first
+    pub versions: Vec<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -87,7 +164,7 @@ pub struct WorkspaceInfo {
 
 impl Capability for Workspace {
     const ID: &'static str = "cocycles.units/workspace";
-    const ALIASES: &'static [&'static str] = &["teambit.workspace/workspace"];
+    const ALIASES: &'static [&'static str] = &["teambit.workspace/workspace", "teambit.component/status"];
     type Deps = (Host, Store);
     type Config = serde_json::Value;
     fn new((host, store): (Arc<Host>, Arc<Store>), _: serde_json::Value) -> Result<Self> {
@@ -98,6 +175,7 @@ impl Capability for Workspace {
     }
     fn api(api: &mut Api<Self>) {
         api.read("workspace.info", Self::info);
+        api.read("workspace.status", Self::status);
     }
     fn contribute(c: &mut Contributions) {
         c.add::<WriteGuards>(|app| Ok(Arc::new(WorkspaceWriteLock(app.get::<Workspace>().ok()))));
@@ -252,11 +330,191 @@ impl Lanes {
         let report = bit_core::lanes::remove(self.workspace.core(), &input.names, input.force)?;
         Ok(report.removed.into_iter().map(|(id, exported)| Removed { lane: id.to_string(), exported }).collect())
     }
+
+    pub fn rename(&self, input: RenameLaneInput, p: &Progress) -> anyhow::Result<RenamedLane> {
+        p.step("renaming lane")?;
+        let old = bit_core::lane::rename(self.workspace.core(), &input.new_name, input.lane.as_deref())?;
+        Ok(RenamedLane { old, new: input.new_name })
+    }
+
+    /// A local name for a lane (never exported). Internal: CLI-only per docs/harmony-2.md.
+    pub fn alias(&self, input: AliasInput, p: &Progress) -> anyhow::Result<String> {
+        p.step("aliasing lane")?;
+        Ok(bit_core::lane::alias(self.workspace.core(), &input.lane, &input.alias)?.to_string())
+    }
+
+    pub fn switch(&self, input: SwitchInput, p: &Progress) -> anyhow::Result<Switched> {
+        p.step("switching")?;
+        let opts = bit_core::switch::SwitchOptions {
+            lane: input.lane,
+            skip_fetch: input.skip_fetch,
+            fetch: input.fetch,
+            strategy: CheckoutStrategy::core(input.strategy),
+            workspace_only: input.workspace_only,
+            pattern: input.pattern,
+            alias: input.alias,
+            scopes: input.scopes,
+        };
+        let r = bit_core::switch::switch(self.workspace.core(), &bit_core::remote::Remote::new(), &opts)?;
+        Ok(Switched {
+            lane: r.lane.as_ref().map(|l| l.to_string()),
+            fetched: r.fetched,
+            unavailable: r.unavailable.iter().map(|i| i.to_string()).collect(),
+            checkout: r.checkout.clone().into(),
+            report: r,
+        })
+    }
+
+    pub fn merge(&self, input: LaneMergeInput, p: &Progress) -> anyhow::Result<LaneMerged> {
+        p.step("merging lane")?;
+        let opts = bit_core::lane_merge::LaneMergeOptions {
+            lane: input.lane,
+            pattern: input.pattern,
+            workspace_only: input.workspace_only,
+            strategy: input.strategy.map(MergeStrategy::core),
+            no_snap: input.no_snap,
+            no_auto_snap: input.no_auto_snap,
+            message: input.message,
+            skip_fetch: input.skip_fetch,
+            squash: input.squash,
+            ignore_config_changes: input.ignore_config_changes,
+            defer_snap: input.defer_snap,
+            detach_head: input.detach_head,
+            resolve_unrelated: input.resolve_unrelated.map(MergeStrategy::core),
+            include_deps: input.include_deps,
+            exclude_non_lane_comps: input.exclude_non_lane_comps,
+        };
+        let r = bit_core::lane_merge::merge_lane(self.workspace.core(), &bit_core::remote::Remote::new(), &opts)?;
+        Ok(LaneMerged {
+            from: r.other.clone(),
+            into: r.current.clone(),
+            components: components::merged_units(&r.components),
+            added: r.added.iter().map(|i| i.to_string()).collect(),
+            removed: r.removed.iter().map(|i| i.to_string()).collect(),
+            snapped: components::snaps(&r.snapped),
+            snap_skipped: r.snap_skipped.clone(),
+            report: r,
+        })
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenameLaneInput {
+    pub new_name: String,
+    /// the lane to rename (default: the current one)
+    #[serde(default)]
+    pub lane: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct RenamedLane {
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AliasInput {
+    pub lane: String,
+    pub alias: String,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwitchInput {
+    /// `main`, a lane id (`scope/name`) or a local lane's name
+    pub lane: String,
+    /// use only what the local scope has, fetching nothing
+    pub skip_fetch: bool,
+    /// fetch the target's heads before switching
+    pub fetch: bool,
+    /// how conflicts with local changes resolve (absent: a conflict stops the switch)
+    pub strategy: Option<CheckoutStrategy>,
+    /// only the components already in the workspace
+    pub workspace_only: bool,
+    /// only the lane's components matching this pattern
+    pub pattern: Option<String>,
+    /// a local name for the lane, when switching to a remote one
+    pub alias: Option<String>,
+    /// only the lane's components of these scopes
+    pub scopes: Option<Vec<String>>,
+}
+
+impl From<&bit_core::switch::SwitchOptions> for SwitchInput {
+    fn from(o: &bit_core::switch::SwitchOptions) -> Self {
+        SwitchInput {
+            lane: o.lane.clone(),
+            skip_fetch: o.skip_fetch,
+            fetch: o.fetch,
+            strategy: CheckoutStrategy::of(o.strategy),
+            workspace_only: o.workspace_only,
+            pattern: o.pattern.clone(),
+            alias: o.alias.clone(),
+            scopes: o.scopes.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Switched {
+    /// the lane switched to; absent: main
+    pub lane: Option<String>,
+    /// the target's heads were fetched first
+    pub fetched: bool,
+    /// components the target doesn't have (their files stay)
+    pub unavailable: Vec<String>,
+    pub checkout: CheckedOut,
+    /// bit-core's report, for the CLI's view
+    #[serde(skip)]
+    pub report: bit_core::switch::SwitchReport,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct LaneMergeInput {
+    /// the lane to merge into the current one (`main` for main)
+    pub lane: String,
+    pub pattern: Option<String>,
+    /// only the components already in the workspace
+    pub workspace_only: bool,
+    pub strategy: Option<MergeStrategy>,
+    pub no_snap: bool,
+    /// don't snap dependents along
+    pub no_auto_snap: bool,
+    pub message: Option<String>,
+    pub skip_fetch: bool,
+    /// squash the other lane's snaps (absent: the default for the direction)
+    pub squash: Option<bool>,
+    pub ignore_config_changes: bool,
+    pub detach_head: bool,
+    /// two histories without a snap in common: resolve as ours or theirs
+    pub resolve_unrelated: Option<MergeStrategy>,
+    pub include_deps: bool,
+    pub exclude_non_lane_comps: bool,
+    /// leave the snap to the caller (`pending_snap` in bit-core's report): the CLI installs first (in-process only)
+    #[serde(skip)]
+    pub defer_snap: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct LaneMerged {
+    pub from: String,
+    pub into: String,
+    pub components: Vec<MergedUnit>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    /// snaps made: `id@hash`
+    pub snapped: Vec<String>,
+    pub snap_skipped: Option<String>,
+    /// bit-core's report, for the CLI's view
+    #[serde(skip)]
+    pub report: bit_core::lane_merge::LaneMergeReport,
 }
 
 impl Capability for Lanes {
     const ID: &'static str = "cocycles.units/lanes";
-    const ALIASES: &'static [&'static str] = &["teambit.lanes/lanes"];
+    const ALIASES: &'static [&'static str] = &["teambit.lanes/lanes", "teambit.lanes/merge-lanes"];
     type Deps = (Workspace,);
     type Config = serde_json::Value;
     fn new((workspace,): (Arc<Workspace>,), _: serde_json::Value) -> Result<Self> {
@@ -267,5 +525,8 @@ impl Capability for Lanes {
         api.read("lanes.show", Self::show);
         api.write("lanes.create", Self::create);
         api.sensitive_write("lanes.remove", Self::remove);
+        api.write("lanes.rename", Self::rename);
+        api.write("lanes.switch", Self::switch);
+        api.write("lanes.merge", Self::merge);
     }
 }

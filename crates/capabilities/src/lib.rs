@@ -23,6 +23,7 @@ pub fn app(cwd: PathBuf) -> harmony::Result<App> {
         .provide(scope::Host { cwd })
         .with::<scope::Store>()
         .with::<units::Workspace>()
+        .with::<units::Units>()
         .with::<units::Lanes>()
         .build()
 }
