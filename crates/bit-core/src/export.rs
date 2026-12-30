@@ -2018,8 +2018,9 @@ fn adopt_remote_builds(remote: &crate::remote::Remote, target: &Target, scope: &
 }
 
 /// `theirs` has a build `ours` should take: ours has none (no `buildStatus`, or pending), or theirs was signed later.
-/// Only the sign entries of their `modified` logs count (`sign. buildStatus: <status>`, as legacy's sign and bitx's
-/// record it) - a squash, a hidden flag or any other local change says nothing about whose build is newer: theirs is
+/// Only the sign entries of their `modified` logs count (`sign. buildStatus: <status>`: legacy's SignMain.getModifiedLog,
+/// teambit/bit scopes/scope/sign/sign.main.runtime.ts:202 before the sign aspect left the repository, which Ripple's
+/// builds record to this day; bitx's sign writes the same) - a squash, a hidden flag or any other local change says nothing about whose build is newer: theirs is
 /// newer when its last sign is later than ours, or (as late) when it has signs ours doesn't.
 fn remote_build_is_newer(theirs: &Value, ours: &Value) -> bool {
     if crate::import::version_unbuilt(theirs) {
@@ -2250,6 +2251,14 @@ mod sign_tests {
         // the same time, a sign ours doesn't have: theirs
         let other = json!({ "date": "3", "message": "sign. buildStatus: failed" });
         assert!(remote_build_is_newer(&v(json!([sign("3")])), &v(json!([other]))));
+        // ours failed (a sign, then the merge's squash), theirs signed again by Ripple's legacy sign and succeeded:
+        // the log entries as legacy writes them (getBasicLog's username, email, date)
+        let legacy = |d: &str, status: &str| json!({ "username": "ripple", "email": "ripple@bit.cloud", "date": d, "message": format!("sign. buildStatus: {status}") });
+        let ours_failed = json!({ "buildStatus": "failed", "modified": [legacy("100", "failed"), squash("200")] });
+        let theirs_succeed = json!({ "buildStatus": "succeed", "modified": [legacy("100", "failed"), legacy("300", "succeed")] });
+        assert!(remote_build_is_newer(&theirs_succeed, &ours_failed));
+        assert_eq!(with_remote_build(&theirs_succeed, &ours_failed).unwrap()["buildStatus"], "succeed");
+        assert!(!remote_build_is_newer(&ours_failed, &theirs_succeed));
         // ours never built: any build of theirs; theirs never built: never
         assert!(remote_build_is_newer(&v(json!([])), &json!({ "buildStatus": "pending" })));
         assert!(!remote_build_is_newer(&json!({ "buildStatus": "pending", "modified": [sign("9")] }), &v(json!([]))));
