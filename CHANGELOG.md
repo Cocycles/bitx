@@ -67,6 +67,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
+  from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
+  added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't
+  allow, so the hook was never installed. Before it starts Bit's runtime, bitx now fetches the missing files of the
+  envs and aspects that workspace.jsonc, .bitmap and component.json name, and of the env each workspace component's
+  version records. The check is cached in the local scope, so it costs a few milliseconds when nothing changed. A
+  version whose scope doesn't return its files is reported once and not asked again for a day. With `BITX_BIT_CLOUD=off`,
+  scopes on a server aren't asked. As a fallback, Bit's runtime fetches any files it still finds missing, at the point
+  every scope load goes through (`ModelComponent.toConsumerComponent`), from the component's scope and then the lane's.
+  `env get` shows what it fetched. `BITX_VERSION_SOURCES=off` turns off bitx's own check, and `=check` only reports.
+- A main head whose Version was already in the local scope without its files (for example, fetched as history by
+  `bitx log` or a merge) is fetched with its files before the component moves to it. If the scope no longer has those
+  files, `show --remote` and other head fetches no longer fail; the problem is logged to bitx.log. A lane's hidden
+  `updateDependents` versions now come with their files too. If those files can't be fetched, the lane fetch no longer
+  fails; the problem is logged to bitx.log.
+- When fetching objects by hash, the batches that arrive are kept even when another batch fails.
 - `bitx start` (and `start --next`) listens on localhost by default; `--host <addr>` or `BITX_START_HOST` to listen
   elsewhere (e.g. `0.0.0.0` in a container), which it notes when it starts. `BITX_START_BEHIND_PROXY=1` is for a UI
   served behind a proxy, and sets both the names it answers to and where it takes changes from: it answers to any Host

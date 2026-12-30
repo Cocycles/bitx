@@ -2130,6 +2130,8 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], compile_only: &[Capsule], root:
     // components only in its manifests, so their .bitmap is written for the run (the same components bitx sees) and
     // removed after it - the workspace stays manifest-only
     let _bitmap = LegacyBitmap::write(ws)?;
+    // (the files of the env and aspect versions Bit loads from the local scope: there before it loads them)
+    crate::version_sources::heal(ws);
     let _preview_bundle = PreviewBundle::bring(&ws.root, root);
     let bit = bit_package(ws)?;
     let script = std::env::temp_dir().join(format!("bitx-build-pipeline-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
