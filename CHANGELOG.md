@@ -57,10 +57,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- A crate's test results recorded by `sign` and `build` sometimes listed its tests under no file (the Tests tab
-  showing them unplaced): cargo's announcement of each test binary (on its stderr) and the binary's results (on its
-  stdout) were read from two pipes, in either order. `cargo test`'s output is one pipe now, read in the order written,
-  and shown on bitx's stdout.
+- A crate's test results recorded by `sign` and `build` sometimes listed its tests under no file, or another
+  binary's (the Tests tab showing them unplaced): cargo's announcement of each test binary (on its stderr) and the
+  binary's results (on its stdout) were read from two pipes, in either order. A crate's tests run binary by binary
+  now - cargo lists them with their source files first, the doc tests last - each one's results its own, and every
+  binary runs though one fails.
 - A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
   list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
   `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in

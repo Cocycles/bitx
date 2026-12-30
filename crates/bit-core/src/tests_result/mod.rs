@@ -972,11 +972,9 @@ fn parse_libtest(tagged: &[(Stream, &str)]) -> Vec<TestsFile> {
             };
             let mut text: Vec<&str> = Vec::new();
             while i < lines.len() && !ends_at(i) {
-                // (streams read apart, cargo's announcement of the next binary may come in between, on stderr: cargo's,
-                // not the test's - a stderr line that isn't one isn't the test's captured output either. In one stream
-                // in the order written, cargo announces the next binary only once this one has exited, after its
-                // failures: a line like cargo's here is the test's.)
-                if tagged[i].0 == Stream::Stderr {
+                // (cargo's announcement of the next binary may come in between - on stderr, or in one stream by its
+                // text: cargo's, not the test's; a stderr line that isn't one isn't the test's captured output either)
+                if cargo(i) {
                     if let Some(t) = cargo_target(lines[i]) {
                         announced = t;
                         i += 1;
@@ -1419,26 +1417,15 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
 
     #[test]
     fn a_failing_tests_output_cant_end_its_block_nor_move_the_next_run() {
-        // (a test printing `failures:` and `test result:`, then the next target announced)
-        let out = "     Running unittests src/lib.rs (target/debug/deps/x-1)\n\nrunning 2 tests\ntest a ... FAILED\ntest b ... FAILED\n\nfailures:\n\n---- a stdout ----\nfailures:\ntest result: ok. made up\nreal panic of a\n\n---- b stdout ----\npanic of b\n\nfailures:\n    a\n    b\n\ntest result: FAILED. 0 passed; 2 failed\n\n     Running tests/api.rs (target/debug/deps/api-3)\n\nrunning 1 test\ntest c ... ok\n\ntest result: ok. 1 passed\n";
+        // (a test printing `failures:` and `test result:`; the next target announced before this run's last lines, as
+        // a slow reader of stdout may see it)
+        let out = "     Running unittests src/lib.rs (target/debug/deps/x-1)\n\nrunning 2 tests\ntest a ... FAILED\ntest b ... FAILED\n\nfailures:\n\n---- a stdout ----\nfailures:\ntest result: ok. made up\nreal panic of a\n\n---- b stdout ----\npanic of b\n\n     Running tests/api.rs (target/debug/deps/api-3)\n\nfailures:\n    a\n    b\n\ntest result: FAILED. 0 passed; 2 failed\n\n\nrunning 1 test\ntest c ... ok\n\ntest result: ok. 1 passed\n";
         let files = libtest_results(out);
         let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
         assert_eq!(got, vec![("src/lib.rs", vec!["a", "b"]), ("tests/api.rs", vec!["c"])]);
         let a = files[0].tests[0].error.as_deref().unwrap();
         assert!(a.starts_with("failures:\ntest result: ok. made up\nreal panic of a"), "{a}");
         assert!(files[0].tests[1].error.as_deref().unwrap().starts_with("panic of b"));
-    }
-
-    #[test]
-    fn one_stream_in_the_order_written_places_each_run_and_keeps_a_tests_cargo_like_line() {
-        // (cargo test's stdout and stderr on one pipe: each announcement before its binary's run; a failed test's
-        // output with a line like cargo's)
-        let out = "   Compiling x v0.1.0\n     Running unittests src/lib.rs (target/debug/deps/x-1)\n\nrunning 2 tests\ntest tests::a ... FAILED\ntest tests::b ... ok\n\nfailures:\n\n---- tests::a stdout ----\n     Running tests/fake.rs (target/debug/deps/fake-9)\nthe real panic\n\nfailures:\n    tests::a\n\ntest result: FAILED. 1 passed; 1 failed\n\n     Running tests/api.rs (target/debug/deps/api-3)\n\nrunning 1 test\ntest c ... ok\n\ntest result: ok. 1 passed\n\n   Doc-tests x\n\nrunning 1 test\ntest src/lib.rs - add (line 1) ... ok\n\ntest result: ok. 1 passed\n";
-        let tagged: Vec<(Stream, String)> = out.lines().map(|l| (Stream::Either, l.to_string())).collect();
-        let files = libtest_lines(&tagged);
-        let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
-        assert_eq!(got, vec![("src/lib.rs", vec!["a", "b", "add (line 1)"]), ("tests/api.rs", vec!["c"])]);
-        assert_eq!(files[0].tests[0].error.as_deref(), Some("Running tests/fake.rs (target/debug/deps/fake-9)\nthe real panic"));
     }
 
     #[test]
@@ -1477,7 +1464,7 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
         assert_eq!(got, vec![("src/lib.rs", vec!["a", "b"]), ("tests/api.rs", vec!["c"])]);
         assert_eq!(files[0].tests[0].error.as_deref(), Some("Running tests/fake.rs (target/debug/deps/fake-9)\nthe real panic"));
-        // the same lines as one stream: told apart by their text (both lines inside a's failure block its text)
+        // the same lines as one stream: told apart by their text (the fake line then taken for cargo's)
         let merged: String = tagged.iter().map(|(_, l)| format!("{l}\n")).collect();
         assert_eq!(libtest_results(&merged).iter().map(|f| f.tests.len()).sum::<usize>(), 3);
     }

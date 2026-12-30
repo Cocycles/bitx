@@ -2083,6 +2083,54 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// a crate's tests, binary by binary: each under its file, and what a test writes to stderr (a child process's
+    /// line in the middle of libtest's, a report like libtest's) never its results
+    #[test]
+    fn a_crates_tests_run_binary_by_binary_each_under_its_file() {
+        if std::process::Command::new("cargo").arg("--version").output().map_or(true, |o| !o.status.success()) {
+            eprintln!("skipped: no cargo");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("bitx-cargo-tests-{}", uuid::Uuid::new_v4().simple()));
+        let w = |rel: &str, text: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        w("Cargo.toml", "[package]\nname = \"ledger-x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[test]]\nname = \"plain\"\nharness = false\n");
+        w("src/lib.rs", "/// ```\n/// assert_eq!(ledger_x::add(1, 2), 3);\n/// ```\npub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n    #[test]\n    fn child_warns() {\n        std::process::Command::new(\"sh\").args([\"-c\", \"sleep 0.2; echo 'warning: from a child' >&2\"]).status().ok();\n    }\n}\n");
+        w("tests/ui.rs", "use std::io::Write;\n#[test]\nfn ui() {\n    let _ = std::io::stderr().write_all(b\"\\ntest tests/ui/a.rs ... ok\\ntest tests/ui/b.rs ... ok\\n\");\n}\n#[test]\nfn fails() { panic!(\"no dollar\"); }\n");
+        w("tests/plain.rs", "fn main() { println!(\"custom harness\"); }\n");
+        let target = dir.join("target");
+        let cargo = || {
+            let mut c = std::process::Command::new("cargo");
+            c.current_dir(&dir).env("CARGO_TARGET_DIR", &target).env("RUST_TEST_THREADS", "1");
+            c
+        };
+        let base: Vec<String> = ["test", "--offline", "-p", "ledger-x"].iter().map(|s| s.to_string()).collect();
+        let (ok, output) = super::cargo_tests(&base, "ledger-x", &cargo);
+        let files = crate::tests_result::libtest_lines(&output);
+        let got: Vec<(String, Vec<(String, String)>)> = files.iter().map(|f| (f.file.clone(), f.tests.iter().map(|t| (t.name.clone(), t.status.clone())).collect())).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!ok, "a test failed: {got:?}");
+        let names = |file: &str| -> Vec<String> { got.iter().filter(|(f, _)| f == file).flat_map(|(_, t)| t.iter().map(|(n, _)| n.clone())).collect() };
+        let mut lib = names("src/lib.rs");
+        lib.sort();
+        assert_eq!(lib, vec!["add (line 1)", "adds", "child_warns"], "{got:?}");
+        let mut ui = names("tests/ui.rs");
+        ui.sort();
+        assert_eq!(ui, vec!["fails", "ui"], "{got:?}");
+        assert!(got.iter().all(|(f, _)| f == "src/lib.rs" || f == "tests/ui.rs"), "{got:?}");
+    }
+
+    #[test]
+    fn a_cargo_package_ids_name() {
+        assert_eq!(super::cargo_package_name("path+file:///x/ledger#0.1.0").as_deref(), Some("ledger"));
+        assert_eq!(super::cargo_package_name("path+file:///x/dir#ledger@0.1.0").as_deref(), Some("ledger"));
+        assert_eq!(super::cargo_package_name("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0").as_deref(), Some("serde"));
+        assert_eq!(super::cargo_package_name("ledger 0.1.0 (path+file:///x/ledger)").as_deref(), Some("ledger"));
+    }
+
     #[test]
     fn run_teed_returns_when_the_command_exits_though_a_process_it_left_holds_the_output() {
         let mut cmd = std::process::Command::new("sh");
@@ -2092,9 +2140,9 @@ mod tests {
         let (ok, output) = super::run_teed(cmd, std::time::Duration::from_millis(300)).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
         assert!(!ok);
-        let lines: Vec<(crate::tests_result::Stream, &str)> = output.iter().map(|(s, l)| (*s, l.as_str())).collect();
-        // (one pipe: in the order written)
-        assert_eq!(lines, vec![(crate::tests_result::Stream::Either, "out"), (crate::tests_result::Stream::Either, "err")]);
+        let mut lines: Vec<(crate::tests_result::Stream, &str)> = output.iter().map(|(s, l)| (*s, l.as_str())).collect();
+        lines.sort_by_key(|(_, l)| *l);
+        assert_eq!(lines, vec![(crate::tests_result::Stream::Stderr, "err"), (crate::tests_result::Stream::Stdout, "out")]);
     }
 
     use super::*;
@@ -2525,12 +2573,17 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                                 return None;
                             }
                             // (its own target dir: a CARGO_TARGET_DIR the caller set would take its build and package elsewhere)
-                            let mut cmd = std::process::Command::new("cargo");
-                            cmd.args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target"));
+                            let cargo = || {
+                                let mut cmd = std::process::Command::new("cargo");
+                                cmd.current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target"));
+                                cmd
+                            };
+                            let mut cmd = cargo();
+                            cmd.args(args(&krate));
                             let ok = if name == "test" {
                                 // (its tests' output read for their results as it's shown)
                                 let start = now();
-                                let (ok, output) = run_teed(cmd, TEED_DRAIN).unwrap_or_default();
+                                let (ok, output) = cargo_tests(&args(&krate), &krate, &cargo);
                                 tests_of.borrow_mut().insert(d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::libtest_lines(&output), ok, Some(start)));
                                 ok
                             } else {
@@ -2814,13 +2867,90 @@ fn artifact_file(how: &str, name: &str) -> bool {
     how != "wheel" || name.ends_with(".whl")
 }
 
+/// A crate's `cargo test` (`base`: `test --locked -p <krate>`) run test binary by test binary, so each binary's
+/// results are known to be its own: cargo lists them first (`--no-run --message-format=json`: each test target with
+/// its source file - the ones a plain `cargo test` runs), then each runs on its own (`--lib`, `--bin x`, `--test x`,
+/// ...), then the doc tests (`--doc`) when its library has them. Their stdout is kept (libtest's report; what a test
+/// writes to stderr isn't its results), each run after the announcement cargo makes for it - never cargo's stderr
+/// and the binaries' stdout read from two pipes, whose lines can come in either order. Whether every step succeeded,
+/// and that output. All the binaries run, though one fails (as `--no-fail-fast`).
+fn cargo_tests(base: &[String], krate: &str, cargo: &dyn Fn() -> std::process::Command) -> (bool, Vec<(crate::tests_result::Stream, String)>) {
+    use crate::tests_result::Stream;
+    let mut list = cargo();
+    list.args(base).args(["--no-run", "--message-format=json"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+    let Ok(listed) = list.output() else { return (false, Vec::new()) };
+    if !listed.status.success() {
+        return (false, Vec::new());
+    }
+    // (selector, announcement) per test binary, in cargo's order; the doc tests' when its library has them
+    let mut runs: Vec<(Vec<String>, String)> = Vec::new();
+    let mut doc = false;
+    let ours = |v: &Value| v["package_id"].as_str().is_some_and(|p| cargo_package_name(p).as_deref() == Some(krate));
+    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["reason"] != "compiler-artifact" || !ours(&v) {
+            continue;
+        }
+        let t = &v["target"];
+        let kinds: Vec<&str> = t["kind"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+        let lib = kinds.iter().any(|k| matches!(*k, "lib" | "rlib" | "dylib" | "proc-macro"));
+        if v["profile"]["test"] == true && v["executable"].is_string() {
+            let name = t["name"].as_str().unwrap_or_default().to_string();
+            let selector = match kinds.first().copied() {
+                Some("bin") => vec!["--bin".to_string(), name],
+                Some("test") => vec!["--test".to_string(), name],
+                Some("bench") => vec!["--bench".to_string(), name],
+                Some("example") => vec!["--example".to_string(), name],
+                _ => vec!["--lib".to_string()],
+            };
+            // (its source file as cargo names it: under its package's directory)
+            let src = std::path::Path::new(t["src_path"].as_str().unwrap_or_default());
+            let root = std::path::Path::new(v["manifest_path"].as_str().unwrap_or_default()).parent().unwrap_or(std::path::Path::new(""));
+            let rel = src.strip_prefix(root).unwrap_or(src).to_string_lossy().replace('\\', "/");
+            let announced = if lib { format!("     Running unittests {rel} (test)") } else { format!("     Running {rel} (test)") };
+            if !runs.iter().any(|(s, _)| *s == selector) {
+                runs.push((selector, announced));
+            }
+        } else if lib && t["doctest"] == true {
+            doc = true;
+        }
+    }
+    if doc {
+        runs.push((vec!["--doc".to_string()], format!("   Doc-tests {krate}")));
+    }
+    let mut ok = true;
+    let mut output: Vec<(Stream, String)> = Vec::new();
+    for (selector, announced) in runs {
+        let mut cmd = cargo();
+        cmd.args(base).args(&selector);
+        let (passed, lines) = run_teed(cmd, TEED_DRAIN).unwrap_or_default();
+        ok &= passed;
+        output.push((Stream::Stderr, announced));
+        output.extend(lines.into_iter().filter(|(s, _)| *s == Stream::Stdout));
+    }
+    (ok, output)
+}
+
+/// The package name in a `cargo --message-format=json` package id: `path+file:///x/ledger#0.1.0` (its directory's
+/// name), `path+file:///x/dir#ledger@0.1.0`, `registry+https://…#ledger@0.1.0`, or the older `ledger 0.1.0 (…)`.
+fn cargo_package_name(id: &str) -> Option<String> {
+    if let Some((_, frag)) = id.rsplit_once('#') {
+        if let Some((name, _)) = frag.split_once('@') {
+            return Some(name.to_string());
+        }
+        let before = &id[..id.len() - frag.len() - 1];
+        return before.rsplit(['/', '\\']).next().map(String::from);
+    }
+    id.split_whitespace().next().map(String::from)
+}
+
 /// How long [`run_teed`] still reads once its command exited: a process it left behind (a test's helper) may hold
 /// the output open.
 const TEED_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `cmd` run with its output - its stdout and stderr on one pipe - shown as it comes (on bitx's stdout) and kept line
-/// by line in the order written (cargo's announcement of a test binary before that binary's lines; each line
-/// `Stream::Either`): whether it succeeded, and that output. Done when the command exits - what its output brings within `drain`
+/// `cmd` run with its output shown as it comes (its stdout on bitx's stdout, its stderr on bitx's stderr) and kept
+/// as one stream, line by line in the order they came, each line with the stream it came on (cargo's announcement of a test binary before that binary's
+/// lines): whether it succeeded, and that output. Done when the command exits - what its output brings within `drain`
 /// after that is kept, a process it left holding the output doesn't hold the build.
 fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, Vec<(crate::tests_result::Stream, String)>)> {
     use crate::tests_result::Stream;
@@ -2832,13 +2962,8 @@ fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::
         Bytes(Stream, Vec<u8>),
         Flushed(mpsc::Sender<()>),
     }
-    // (stdout and stderr on one pipe: read in the order written - cargo's announcement of each test binary on its
-    // stderr before that binary's results on stdout - never two pipes read apart, whose lines can come in either order)
-    let (reader, writer) = std::io::pipe()?;
-    cmd.stdout(writer.try_clone()?).stderr(writer);
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
-    // (the parent's copies of the write end closed: the reader ends when the command - and what it left running - does)
-    drop(cmd);
     let kept: Kept = Arc::default();
     // the terminal written by its own thread: a reader never waits on a slow consumer of bitx's output, so the
     // two streams' lines are kept in the order they came
@@ -2883,9 +3008,13 @@ fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::
         });
         rx
     }
-    let out = tee(reader, Stream::Either, show.clone(), kept.clone());
+    let out = child.stdout.take().map(|s| tee(s, Stream::Stdout, show.clone(), kept.clone()));
+    let err = child.stderr.take().map(|s| tee(s, Stream::Stderr, show.clone(), kept.clone()));
     let status = child.wait();
-    let _ = out.recv_timeout(drain);
+    let until = std::time::Instant::now() + drain;
+    for rx in [out, err].into_iter().flatten() {
+        let _ = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+    }
     // (what was read shown before bitx goes on)
     let (done, flushed) = mpsc::channel();
     if show.send(Show::Flushed(done)).is_ok() {
