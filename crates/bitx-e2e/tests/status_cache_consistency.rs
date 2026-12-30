@@ -137,3 +137,24 @@ fn cached_status_and_api_diff_match_a_full_recomputation_after_every_kind_of_edi
     h.remove("comps/card/util.ts");
     assert_consistent(&h, "a deleted file");
 }
+
+/// A component moved into a sub-folder of another (.bitmap mode): the outer one's stored file there is gone from it -
+/// `status` reports it modified, as `diff` shows the file deleted and a tag records, and the moved one gained it.
+#[test]
+fn a_file_now_under_a_component_moved_inside_another_reads_as_gone_from_the_outer_one() {
+    let h = Helper::new();
+    h.write("comps/ui/index.ts", "export const ui = 1;\n");
+    h.write("comps/ui/sub/a.ts", "export const a = 2;\n");
+    h.bit("add comps/ui");
+    h.bit("tag -m first --skip-build --ignore-issues *");
+    h.write("comps/other/index.ts", "export const other = 4;\n");
+    h.bit("add comps/other");
+    h.bit("tag -m two --skip-build --ignore-issues *");
+    fs::rename(h.ws.join("comps/other/index.ts"), h.ws.join("comps/ui/sub/index.ts")).unwrap();
+    fs::remove_dir(h.ws.join("comps/other")).unwrap();
+    edit_bitmap_entry(&h, "comps/other", |e| e["rootDir"] = Value::from("comps/ui/sub"));
+    let status: Value = serde_json::from_str(&out(&h, "status --json", &[]).1).unwrap();
+    let modified: Vec<String> = status["modifiedComponents"].as_array().unwrap().iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+    assert!(modified.iter().any(|m| m.ends_with("/ui")), "{status}");
+    assert!(modified.iter().any(|m| m.ends_with("/other")), "{status}");
+}
