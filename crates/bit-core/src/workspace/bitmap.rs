@@ -79,6 +79,11 @@ impl BitMapEntry {
     pub fn is_soft_removed(&self) -> bool {
         self.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == true)
     }
+    /// Recovered locally, not yet snapped (`bitx recover`'s `{removed: false}`): not a deletion of some versions
+    /// (`delete --range`, `--snaps`), which carries `removed: false` too.
+    pub fn is_recovery_pending(&self) -> bool {
+        self.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(is_recovery_marker)
+    }
     /// pending, workspace-only aspect config (moves into the Version on snap)
     pub fn config(&self) -> Option<&Map<String, Value>> {
         self.value["config"].as_object().filter(|m| !m.is_empty())
@@ -227,4 +232,10 @@ mod tests {
         assert_eq!(BitMap::peek_lane(on_lane), BitMap::parse(on_lane).unwrap().lane_id());
         assert_eq!(BitMap::peek_lane(r#"{ "a": { "scope": "s" }, "$schema-version": "17.0.0" }"#), None);
     }
+}
+
+/// `bitx recover`'s marker (`teambit.component/remove: {removed: false}`), not a deletion of some versions (`delete
+/// --range` / `--snaps`: `removed: false` with the range or the snaps).
+pub fn is_recovery_marker(remove: &Value) -> bool {
+    remove["removed"] == false && remove.get("range").is_none() && remove.get("snaps").is_none()
 }

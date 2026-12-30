@@ -1489,14 +1489,17 @@ fn package_at(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, p
 
 fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
     let version = l["version"].as_str().filter(|v| !v.is_empty())?;
-    if l["exported"].as_bool() != Some(true) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
+    // (an exported one, or one `bitx delete` marked - tagged here, not exported yet: its deletion is snapped and
+    // exported with its versions, as in a .bitmap workspace; one git alone shows gone, never exported, is forgotten)
+    let marked = l["config"]["teambit.component/remove"]["removed"] == true;
+    if (l["exported"].as_bool() != Some(true) && !marked) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
         return None;
     }
     let id = l["id"].as_str()?;
     let (scope, name) = id.split_once('/')?;
     let mut value = Map::new();
     value.insert("name".into(), json!(name));
-    value.insert("scope".into(), json!(scope));
+    value.insert(if l["exported"].as_bool() == Some(true) { "scope" } else { "defaultScope" }.into(), json!(scope));
     value.insert("version".into(), json!(version));
     value.insert("mainFile".into(), json!(l["mainFile"].as_str().unwrap_or("index.ts")));
     value.insert("rootDir".into(), json!(path));
@@ -1571,7 +1574,7 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<
         // (the lane's head; a package the lane doesn't have is on main's version - bit.lock's: a recovery of a
         // deletion released on main, which the lane snaps - when `bitx recover` marked it so (`removed: false`),
         // not an old entry checked out with its directory)
-        let marked = l["config"]["teambit.component/remove"]["removed"] == false;
+        let marked = crate::workspace::bitmap::is_recovery_marker(&l["config"]["teambit.component/remove"]);
         let at = lane.head_of(&cid).cloned().or_else(|| {
             let v = l["version"].as_str().filter(|v| !v.is_empty() && marked)?;
             crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
@@ -1825,8 +1828,15 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
             if k == "config" {
                 let mut c = v.clone();
                 if let Some(m) = c.as_object_mut() {
+                    // the envs aspect stays when the component configures its implied env at another version
+                    // (`env update cocycles.envs/python@0.9.0`): without it a load implies the shipped version beside it
+                    let implied_env = implied.iter().find(|(k, _)| k == ENVS_ASPECT).and_then(|(_, v)| v["env"].as_str());
+                    let other_version = implied_env.is_some_and(|env| {
+                        let of_env = |k: &String| k.split('@').next() == Some(env) && k.as_str() != env;
+                        implied.iter().any(|(k, _)| of_env(k)) && m.keys().any(|k| of_env(k) && !implied.iter().any(|(ik, _)| ik == k))
+                    });
                     for (ik, iv) in &implied {
-                        if m.get(ik) == Some(iv) {
+                        if m.get(ik) == Some(iv) && !(other_version && ik == ENVS_ASPECT) {
                             m.shift_remove(ik);
                         }
                     }

@@ -391,24 +391,12 @@ fn str_array(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
-/// Bit's component patterns: `teambit.hope/*` (one level), `teambit.hope/**` (any depth), a name or a
-/// full id; matched against `scope/name` and the name alone. A `@version` suffix is ignored.
+/// Bit's component patterns (`crate::pattern`): ids, names and globs (`teambit.hope/*` one level,
+/// `teambit.hope/**` any depth) matched against `scope/name` and the name alone, a `@version` suffix ignored;
+/// comma-separated lists (`{a,b}` braces keep their commas), `!` exclusions and ` AND `, as `bitx pattern`
+/// reads them. `$` state filters need the workspace (`deprecation::filter_ids`) and match nothing here.
 pub fn matches_pattern(id: &ComponentId, pattern: &str) -> bool {
-    let p = match pattern.rfind('@').filter(|i| *i > 0) {
-        Some(i) => &pattern[..i],
-        None => pattern,
-    };
-    let full = id.to_string();
-    if !p.contains(['*', '?', '[']) {
-        return p == full || p == id.name;
-    }
-    match globset::GlobBuilder::new(p).literal_separator(true).build() {
-        Ok(g) => {
-            let m = g.compile_matcher();
-            m.is_match(&full) || m.is_match(&id.name)
-        }
-        Err(_) => false,
-    }
+    crate::pattern::Pattern::parse(pattern).matches(id)
 }
 
 #[cfg(test)]
@@ -424,6 +412,28 @@ mod pattern_tests {
         assert!(matches_pattern(&id, "actions/action-button"));
         assert!(matches_pattern(&id, "teambit.hope/actions/action-button@1.0.0"));
         assert!(matches_pattern(&ComponentId::new("teambit.hope", "hope"), "teambit.hope/*"));
+    }
+
+    #[test]
+    fn multi_term_patterns() {
+        let id = ComponentId::new("acme.design", "actions/action-button");
+        let other = ComponentId::new("acme.web", "pages/home");
+        // A list matches any of its terms.
+        assert!(matches_pattern(&id, "acme.web/pages/home, acme.design/actions/action-button"));
+        assert!(matches_pattern(&other, "acme.web/pages/home, acme.design/actions/action-button"));
+        assert!(!matches_pattern(&ComponentId::new("acme.design", "ui/card"), "acme.web/**,acme.design/actions/*"));
+        // `!` terms exclude, alone or after includes.
+        assert!(!matches_pattern(&id, "**, !acme.design/actions/action-button"));
+        assert!(matches_pattern(&other, "**, !acme.design/actions/action-button"));
+        assert!(!matches_pattern(&id, "!acme.design/**"));
+        assert!(matches_pattern(&other, "!acme.design/**"));
+        // AND narrows a term; braces keep their commas.
+        assert!(matches_pattern(&id, "acme.design/** AND actions/*"));
+        assert!(!matches_pattern(&other, "acme.web/** AND actions/*"));
+        assert!(matches_pattern(&id, "acme.design/{actions,ui}/**"));
+        assert!(!matches_pattern(&other, "acme.design/{actions,ui}/**"));
+        // State filters need the workspace.
+        assert!(!matches_pattern(&id, "$modified"));
     }
 }
 

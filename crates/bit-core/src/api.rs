@@ -28,6 +28,10 @@ pub struct ApiItem {
     pub type_only: bool,
     /// one line: `name(params): Return` for functions, the field names for interfaces…
     pub summary: String,
+    /// the declarations its parameters' default values name, untyped (`u = Unit.A`: `Unit`): their type is the
+    /// parameter's, so a change to one reaches it - never compared, its signature reads `u?` either way
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<String>,
     /// a class's or interface's members, one line each - a class's and an interface's inherited ones too (`from`
     /// names the base), so a member moved into a base it extends is still there
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -80,6 +84,9 @@ pub struct ApiMember {
     /// `_name`: internal by convention (or marked `@internal`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub internal: bool,
+    /// a class's `protected` member: API to subclasses only
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
     /// the base class or interface it's inherited from (none: declared in the item's own body)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -468,14 +475,103 @@ fn typed_entry(dir: &Path, main_file: &str, pj: &Value) -> String {
     let declared = ["types", "typings"].iter().filter_map(|k| pj[*k].as_str()).map(|t| t.trim_start_matches("./").to_string());
     if !js {
         // a TypeScript source entry whose package ships hand-written declarations instead (`"types":
-        // "types/index.d.ts"`, checked in, outside the build's output): those are what consumers compile against
-        const BUILD_DIRS: &[&str] = &["dist", "lib", "build", "out", "es", "esm", "cjs", "umd", "dts", "typings-out"];
+        // "types/index.d.ts"`, checked in, outside the build's output): those are what consumers compile against.
+        // Not the build's own declarations (`"types": "distribution/index.d.ts"`, emitted from the source): a tree
+        // without a build (a git revision, a version's files) reads the source, so this one must too - else the two
+        // sides of a comparison are two kinds of entry, and every type they name is a different declaration
+        const BUILD_DIRS: &[&str] = &["dist", "distribution", "lib", "build", "out", "es", "esm", "cjs", "umd", "dts", "typings-out"];
+        let outputs = declaration_output_dirs(dir);
         let hand_written = declared
             .filter(|t| t.ends_with(".d.ts") && !BUILD_DIRS.contains(&t.split('/').next().unwrap_or_default()) && t.contains('/'))
+            .filter(|t| !outputs.iter().any(|o| t.starts_with(&format!("{o}/"))))
             .find(|t| dir.join(t).is_file());
         return hand_written.unwrap_or_else(|| main_file.to_string());
     }
     declaration_beside(main_file).into_iter().chain(declared).find(|f| dir.join(f).is_file()).unwrap_or_else(|| main_file.to_string())
+}
+
+/// Where the package's own TypeScript builds write their declarations, relative to `dir`: the `declarationDir` and
+/// `outDir` of its tsconfig.json and of its build configs beside it (`tsconfig.build.json`, `tsconfig.dist.json`…),
+/// each with what it `extends` - a path in a config is relative to the config that sets it, `${configDir}` the
+/// package's. Empty without one.
+fn declaration_output_dirs(dir: &Path) -> Vec<String> {
+    let mut configs: Vec<PathBuf> = ["tsconfig.json", "tsconfig.build.json", "tsconfig.dist.json", "tsconfig.lib.json", "tsconfig.esm.json", "tsconfig.cjs.json", "tsconfig.types.json"].iter().map(|f| dir.join(f)).filter(|p| p.is_file()).collect();
+    configs.dedup();
+    // (by the paths as written, not the disk's: an old version's output directory isn't there)
+    let base = normalize_path(dir);
+    let mut out = Vec::new();
+    for config in configs {
+        for key in ["declarationDir", "outDir"] {
+            let Some(abs) = tsconfig_option_path(&config, dir, key, 0) else { continue };
+            let Ok(rel) = abs.strip_prefix(&base) else { continue };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !rel.is_empty() && !out.contains(&rel) {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
+/// A tsconfig's path option `key` (`outDir`), absolute: set by it, else by the config it `extends` (the first of a
+/// list that sets it, as TypeScript reads them: the last one wins), relative to the config that sets it.
+fn tsconfig_option_path(config: &Path, package_dir: &Path, key: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 8 {
+        return None;
+    }
+    let v = crate::workspace::jsonc::parse(&std::fs::read_to_string(config).ok()?).ok()?;
+    let here = config.parent()?;
+    if let Some(p) = v["compilerOptions"][key].as_str() {
+        let p = p.replace('\\', "/");
+        let abs = match p.strip_prefix("${configDir}") {
+            Some(rest) => package_dir.join(rest.trim_start_matches('/')),
+            None => here.join(&p),
+        };
+        return Some(normalize_path(&abs));
+    }
+    let extends: Vec<String> = match &v["extends"] {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    extends.iter().rev().filter_map(|e| extended_tsconfig(here, e)).find_map(|parent| tsconfig_option_path(&parent, package_dir, key, depth + 1))
+}
+
+/// The file a tsconfig's `extends` names, from the config's directory `here`: a path, or a package's config (its
+/// `tsconfig.json`, or the file named) found in the node_modules above.
+fn extended_tsconfig(here: &Path, name: &str) -> Option<PathBuf> {
+    let with_json = |p: PathBuf| if p.is_file() { Some(p) } else { let j = PathBuf::from(format!("{}.json", p.display())); j.is_file().then_some(j) };
+    if name.starts_with('.') || Path::new(name).is_absolute() {
+        return with_json(here.join(name));
+    }
+    let mut at = Some(here);
+    while let Some(d) = at {
+        let p = d.join("node_modules").join(name);
+        if p.is_dir() {
+            if let Some(f) = with_json(p.join("tsconfig.json")) {
+                return Some(f);
+            }
+        } else if let Some(f) = with_json(p) {
+            return Some(f);
+        }
+        at = d.parent();
+    }
+    None
+}
+
+/// `p` with its `.` and `..` segments resolved, without touching the disk.
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// The names the package's own TypeScript implements (`class X implements A, ns.B<T>` → `A`, `B`), from its source
@@ -528,7 +624,7 @@ pub fn select(ws: &crate::workspace::Workspace, pattern: Option<&str>, unmodifie
         .flatten()
         .and_then(|b| b.entries.iter().find(|e| e.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR).map(|e| e.id()));
     let wants_root = |root: &crate::models::ComponentId| match pattern {
-        Some(p) => p.split(',').map(str::trim).any(|p| crate::models::matches_pattern(root, p) || root.to_string() == p || root.name == p),
+        Some(p) => crate::models::matches_pattern(root, p),
         None => unmodified,
     };
     let mut ids = match crate::check_types::select(ws, pattern, unmodified) {
@@ -732,6 +828,10 @@ impl Extractor {
                 t.push('\n');
                 t.push_str(&m.signature);
             }
+            for r in &i.refs {
+                t.push('\n');
+                t.push_str(r);
+            }
             t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
         };
         let items: Vec<&ApiItem> = items.filter(|i| i.kind != "module" && i.kind != "namespace").collect();
@@ -752,13 +852,30 @@ impl Extractor {
             }
             let Some((module, tags)) = self.parse(&path) else { continue };
             let locals = self.locals(&path, &module, &file, &tags);
+            let mut imported: Vec<(String, String, String)> = Vec::new();
             for (name, b) in locals.0.iter() {
-                let Binding::Item(item) = b else { continue };
                 if !names.contains(name) || api.contains(name.as_str()) || !seen.insert((file.clone(), name.clone())) {
                     continue;
                 }
-                queue.push((file.clone(), words(item)));
-                out.push(item.clone());
+                match b {
+                    Binding::Item(item) => {
+                        queue.push((file.clone(), words(item)));
+                        out.push(item.clone());
+                    }
+                    // (one imported from another file of the package - `import { Ctx } from './ctx'` behind
+                    // `make(): Ctx` - is a declaration the export names as much as one beside it: its class's
+                    // methods, its enum's members changing change the export)
+                    Binding::Import { src, imported: from } if from != "*" && src.starts_with('.') => imported.push((name.clone(), src.clone(), from.clone())),
+                    Binding::Import { .. } => {}
+                }
+            }
+            for (name, src, from) in imported {
+                let Some(item) = self.import_item(&path, &src, &from, &name) else { continue };
+                if matches!(item.kind.as_str(), "asset" | "re-export" | "module") || !normalized(self.dir.join(&item.file)).starts_with(&self.dir) {
+                    continue;
+                }
+                queue.push((item.file.clone(), words(&item)));
+                out.push(item);
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name).then(a.file.cmp(&b.file)));
@@ -822,7 +939,7 @@ impl Extractor {
             // another workspace package (or one of its subpaths), read from its source; anything else is external -
             // but inside an installed package's types (a base class read there), its own imports are followed too
             let workspace = self.packages.entries.get(spec).filter(|f| f.is_file()).cloned();
-            let installed = || from.components().any(|c| c.as_os_str() == "node_modules").then(|| self.installed_types(from, spec)).flatten();
+            let installed = || self.in_installed_package(from).then(|| self.installed_types(from, spec)).flatten();
             return workspace.or_else(installed);
         }
         let base = from.parent()?.join(spec);
@@ -840,6 +957,15 @@ impl Extractor {
         }
         candidates.extend(exts.iter().map(|e| base.join(format!("index.{e}"))));
         candidates.into_iter().find(|c| c.is_file())
+    }
+
+    /// Whether `file` is an installed package's: under a `node_modules` of the package being read or of a workspace
+    /// package. Where those packages are themselves doesn't count - `impact --base` reads the base from a copy of the
+    /// repository under the workspace's `node_modules/.cache`.
+    fn in_installed_package(&self, file: &Path) -> bool {
+        let roots = std::iter::once(&self.dir).chain(self.packages.dirs.iter().map(|(_, d)| d));
+        let inside = roots.filter_map(|d| file.strip_prefix(d).ok()).min_by_key(|r| r.components().count()).unwrap_or(file);
+        inside.components().any(|c| c.as_os_str() == "node_modules")
     }
 
     /// `installed_types`, once per importing directory and specifier.
@@ -1572,21 +1698,25 @@ fn decl_items(decl: &Decl, file: &str, tags: &Tags) -> Vec<ApiItem> {
     let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), doc: doc.clone(), ..Default::default() };
     match decl {
         Decl::Fn(f) => {
+            let refs = function_refs(&f.function);
             let mut f = f.clone();
             strip_function(&mut f.function);
             f.declare = false;
             let mut i = item(f.ident.sym.to_string(), "function", code(&Decl::Fn(f.clone())));
             i.summary = fn_summary(&f.ident.sym, &f.function);
+            i.refs = refs;
             vec![i]
         }
         Decl::Class(c) => {
             // an untyped property holding a function (`static create = (p?: P): T => …`): its signature is read from
             // the declaration before stripping drops the value
             let with_values = class_members(&c.class, tags);
+            let refs = class_refs(&c.class);
             let mut c = c.clone();
             strip_class(&mut c.class);
             c.declare = false;
             let mut i = item(c.ident.sym.to_string(), "class", code(&Decl::Class(c.clone())));
+            i.refs = refs;
             i.members = class_members(&c.class, tags)
                 .into_iter()
                 .map(|m| match with_values.iter().find(|v| m.kind == "property" && v.kind == "property" && v.name == m.name && v.is_static == m.is_static && m.signature == m.name) {
@@ -1754,6 +1884,26 @@ fn value_keys(v: &ApiItem) -> Vec<(String, String, String)> {
 }
 
 /// Whitespace collapsed: a multi-line signature on one line.
+/// `s` (one line) with only the spaces that separate two words: `< const T extends X , U = Y >` →
+/// `<const T extends X,U=Y>` - written any way, the same text, and its words (`const`, `extends`) still apart.
+fn tight(s: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '\'');
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && word(c) && out.chars().last().is_some_and(word) {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    out
+}
+
 pub fn one_line(s: &str) -> String {
     let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
     joined.replace("{ }", "{}").replace(";}", " }").replace("; }", " }")
@@ -1820,11 +1970,17 @@ const VALUE_MAX: usize = 20_000;
 /// The keys of an object literal (`{ a: 1, b }`, `{…} as const`, `Object.freeze({…})`), each a member; none for
 /// anything else, or an object spreading another (its keys aren't all here).
 fn object_keys(e: &Expr) -> Vec<ApiMember> {
+    object_keys_of(e, false)
+}
+
+/// (`literal`: under `as const` - a key set to a literal has its literal's type: `a: 'x'`)
+fn object_keys_of(e: &Expr, literal: bool) -> Vec<ApiMember> {
+    let object_keys = |e: &Expr| object_keys_of(e, literal);
     let obj = match e {
         Expr::Object(o) => o,
         Expr::TsAs(a) => return object_keys(&a.expr),
         Expr::TsSatisfies(s) => return object_keys(&s.expr),
-        Expr::TsConstAssertion(a) => return object_keys(&a.expr),
+        Expr::TsConstAssertion(a) => return object_keys_of(&a.expr, true),
         Expr::Paren(p) => return object_keys(&p.expr),
         Expr::Call(c) if matches!(&c.callee, Callee::Expr(f) if code(&**f) == "Object.freeze") && c.args.len() == 1 => return object_keys(&c.args[0].expr),
         _ => return Vec::new(),
@@ -1843,7 +1999,15 @@ fn object_keys(e: &Expr) -> Vec<ApiMember> {
             },
         };
         if !out.iter().any(|m: &ApiMember| m.name == name) {
-            out.push(member(name.clone(), "key", name, false));
+            let value = match p {
+                PropOrSpread::Prop(p) if literal => match &**p {
+                    Prop::KeyValue(kv) => const_literal(&kv.value),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let sig = value.map(|v| format!("{name}: {v}")).unwrap_or_else(|| name.clone());
+            out.push(member(name, "key", sig, false));
         }
     }
     out
@@ -1871,7 +2035,7 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
                         };
                         let name = b.id.sym.to_string();
                         let ty = b.type_ann.as_ref().map(|t| format!(": {}", one_line(&code(&*t.type_ann)))).unwrap_or_default();
-                        out.push(member(name.clone(), "property", format!("{}{name}{}{ty}", if tp.readonly { "readonly " } else { "" }, if optional { "?" } else { "" }), false));
+                        out.push(ApiMember { protected: tp.accessibility == Some(Accessibility::Protected), ..member(name.clone(), "property", format!("{}{name}{}{ty}", if tp.readonly { "readonly " } else { "" }, if optional { "?" } else { "" }), false) });
                     }
                 }
                 let params: Vec<String> = k
@@ -1894,7 +2058,7 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
                     MethodKind::Setter => ("setter", "set "),
                     MethodKind::Method => ("method", ""),
                 };
-                out.push(member(name.clone(), kind, format!("{prefix}{}", fn_summary(&name, &m.function)), m.is_static));
+                out.push(ApiMember { protected: m.accessibility == Some(Accessibility::Protected), ..member(name.clone(), kind, format!("{prefix}{}", fn_summary(&name, &m.function)), m.is_static) });
             }
             ClassMember::ClassProp(p) => {
                 let name = prop_name(&p.key);
@@ -1904,7 +2068,7 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
                     (None, Some(v @ (Expr::Arrow(_) | Expr::Fn(_)))) => one_line(&var_init_signature(v)),
                     _ => String::new(),
                 };
-                out.push(member(name.clone(), "property", format!("{}{name}{}{ty}", if p.readonly { "readonly " } else { "" }, if p.is_optional { "?" } else { "" }), p.is_static));
+                out.push(ApiMember { protected: p.accessibility == Some(Accessibility::Protected), ..member(name.clone(), "property", format!("{}{name}{}{ty}", if p.readonly { "readonly " } else { "" }, if p.is_optional { "?" } else { "" }), p.is_static) });
             }
             ClassMember::TsIndexSignature(i) => out.push(member("[index]".into(), "index", one_line(&code(i)), i.is_static)),
             // `accessor x: T`: a property to its users
@@ -1912,7 +2076,7 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
                 if let Key::Public(k) = &a.key {
                     let name = prop_name(k);
                     let ty = a.type_ann.as_ref().map(|t| format!(": {}", one_line(&code(&*t.type_ann)))).unwrap_or_default();
-                    out.push(member(name.clone(), "property", format!("{name}{ty}"), a.is_static));
+                    out.push(ApiMember { protected: a.accessibility == Some(Accessibility::Protected), ..member(name.clone(), "property", format!("{name}{ty}"), a.is_static) });
                 }
             }
             _ => {}
@@ -1957,7 +2121,10 @@ fn interface_members(body: &[TsTypeElement], tags: &Tags) -> Vec<ApiMember> {
             // `get value(): T` / `set value(v: S)`: the property, as an accessor pair
             TsTypeElement::TsGetterSignature(g) => member(key(&g.key), "getter", one_line(&code(el)), false),
             TsTypeElement::TsSetterSignature(st) => member(key(&st.key), "setter", one_line(&code(el)), false),
-            other => member(String::new(), "index", one_line(&code(other)), false),
+            // a call signature (`{ (input: I): O; … }`): the type's overloads, under its own name - as a function's are
+            TsTypeElement::TsCallSignatureDecl(_) => member(String::new(), "overload", one_line(&code(el)), false),
+            TsTypeElement::TsConstructSignatureDecl(_) => member("constructor".into(), "constructor", one_line(&code(el)), false),
+            TsTypeElement::TsIndexSignature(_) => member("[index]".into(), "index", one_line(&code(el)), false),
         })
         .zip(body.iter())
         .map(|(mut m, el)| {
@@ -2002,6 +2169,9 @@ fn var_init_signature(init: &Expr) -> String {
             format!(": ({}) => {ret}", params.join(", "))
         }
         Expr::TsAs(a) => format!(": {}", code(&*a.type_ann)),
+        // (a literal `as const`: its literal type - `const D = 'a' as const` is `const D: 'a'`, what a parameter
+        // defaulted to it takes)
+        Expr::TsConstAssertion(a) if const_literal(&a.expr).is_some() => format!(": {}", const_literal(&a.expr).unwrap_or_default()),
         Expr::TsSatisfies(s) => format!(" satisfies {}", code(&*s.type_ann)),
         Expr::Lit(l) => format!(" = {}", code(l)),
         Expr::Call(c) => match &c.callee {
@@ -2013,6 +2183,17 @@ fn var_init_signature(init: &Expr) -> String {
         Expr::Ident(i) => format!(" = {}", i.sym),
         Expr::Member(m) if matches!(&*m.obj, Expr::Ident(_)) && matches!(&m.prop, MemberProp::Ident(_)) => format!(" = {}", code(m)),
         other => format!(" = {}", expr_kind(other)),
+    }
+}
+
+/// A literal's text as the type `as const` gives it (`'a'`, `1`, `-1`, `true`): None for anything else.
+fn const_literal(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Lit(Lit::Str(_) | Lit::Num(_) | Lit::Bool(_) | Lit::BigInt(_)) => Some(one_line(&code(e))),
+        Expr::Unary(u) if u.op == UnaryOp::Minus && matches!(&*u.arg, Expr::Lit(Lit::Num(_) | Lit::BigInt(_))) => Some(one_line(&code(e))),
+        Expr::Tpl(t) if t.exprs.is_empty() => Some(one_line(&code(e))),
+        Expr::Paren(p) => const_literal(&p.expr),
+        _ => None,
     }
 }
 
@@ -2063,11 +2244,69 @@ fn strip_function(f: &mut Function) {
 
 /// `x: T = value` is `x?: T` to a caller, and so is `{ a }: T = {}` (`{ a }?: T`). A default inside a
 /// destructuring pattern (`{ a = 1 }: T`) stays: the parameter itself is still required.
+/// The declaration an untyped parameter's default value names by a path (`u = Unit.A`, `size = DEFAULTS.size`): its
+/// root, `Unit` - the parameter's type comes from it.
+fn default_ref(pat: &Pat) -> Option<String> {
+    fn root(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Ident(i) if &*i.sym != "undefined" => Some(i.sym.to_string()),
+            Expr::Member(m) if matches!(m.prop, MemberProp::Ident(_)) => root(&m.obj),
+            Expr::Paren(p) => root(&p.expr),
+            _ => None,
+        }
+    }
+    match pat {
+        Pat::Assign(a) => match &*a.left {
+            Pat::Ident(b) if b.type_ann.is_none() => root(&a.right),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `default_ref` of each of a function's parameters
+fn function_refs(f: &Function) -> Vec<String> {
+    f.params.iter().filter_map(|p| default_ref(&p.pat)).collect()
+}
+
+/// `default_ref` of each of a class's methods' and constructor's parameters
+fn class_refs(c: &Class) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in &c.body {
+        match m {
+            ClassMember::Method(m) => out.extend(function_refs(&m.function)),
+            ClassMember::Constructor(k) => out.extend(k.params.iter().filter_map(|p| match p {
+                ParamOrTsParamProp::Param(p) => default_ref(&p.pat),
+                ParamOrTsParamProp::TsParamProp(_) => None,
+            })),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// (An untyped one set to a literal `as const` - `x = 'a' as const` - takes the literal's type: written `x?: 'a'`.)
 fn strip_default(pat: &mut Pat) {
     if let Pat::Assign(a) = pat {
         let mut left = (*a.left).clone();
         match &mut left {
-            Pat::Ident(b) => b.id.optional = true,
+            Pat::Ident(b) => {
+                b.id.optional = true;
+                if b.type_ann.is_none() {
+                    if let Expr::TsConstAssertion(c) = &*a.right {
+                        let lit = match &*c.expr {
+                            Expr::Lit(Lit::Str(s)) => Some(TsLit::Str(s.clone())),
+                            Expr::Lit(Lit::Num(n)) => Some(TsLit::Number(n.clone())),
+                            Expr::Lit(Lit::Bool(v)) => Some(TsLit::Bool(*v)),
+                            _ => None,
+                        };
+                        if let Some(lit) = lit {
+                            let span = a.span;
+                            b.type_ann = Some(Box::new(TsTypeAnn { span, type_ann: Box::new(TsType::TsLitType(TsLitType { span, lit })) }));
+                        }
+                    }
+                }
+            }
             Pat::Object(o) => o.optional = true,
             Pat::Array(a) => a.optional = true,
             _ => {}
@@ -2158,6 +2397,22 @@ mod tests {
         assert_eq!(call("fn t(input: &[u64])", "fn t<T: AsRef<[u64]>>(input: T)"), Some(REVIEW));
         assert_eq!(call("fn t<T>(x: T)", "fn t(x: u32)"), Some(REVIEW));
         assert_eq!(call_shapes_accepted("fn t<T: X>(a: u32)", &["fn t(a: u32)".into()]), None);
+        // a TypeScript function's type parameter added with a default: calls naming the type arguments still compile -
+        // read past its modifier and constraint (@trpc/client 11.33: `const TLinks extends … = …`)
+        let reason = |b: &str, a: &str| callable_verdict(b, a).map(|v| v.1).unwrap_or_default();
+        let trpc = (
+            "createTRPCClient<TRouter extends AnyRouter>(opts: O): C",
+            "createTRPCClient<TRouter extends AnyRouter, const TLinks extends readonly TRPCLink<TRouter, any>[] = TRPCLink<TRouter>[]>(opts: O): C",
+        );
+        assert_eq!(callable_verdict(trpc.0, trpc.1), Some((FEATURE, "type parameter `TLinks` added, with a default: calls naming the type arguments (`f<…>(…)`) still compile".into())));
+        assert_eq!(call("f<in out T>(a: T): R", "f<in out T, U = string>(a: T): R"), Some(FEATURE));
+        // without a default, TypeScript's form of naming them - not Rust's
+        assert_eq!(reason("f<T>(a: T): R", "f<T, U>(a: T): R"), "type parameter `U` added: calls naming the type arguments (`f<…>(…)`) must name it too");
+        assert_eq!(reason("f<T, U>(a: T): R", "f<T>(a: T): R"), "type parameter `U` removed: calls naming the type arguments (`f<…>(…)`) stop compiling");
+        assert!(reason("fn t(input: &[u64; 16])", "fn t<T: FastLanes>(input: &[u64; 16])").contains("(`f::<…>(…)`)"));
+        // spaces only where they part two words: written any way, the same type parameters
+        assert_eq!(tight("< const T extends X , U = Y [ ] >"), "<const T extends X,U=Y[]>");
+        assert_eq!(call("f<T extends A,U = B>(a: T): R", "f< T extends A, U=B >(a: T): R"), Some(COMPATIBLE));
         // a callback called with fewer arguments (class-transformer 0.3.2), a closure with another arity
         assert_eq!(call("Transform(transformFn: (value: any, obj: any, type: TransformationType) => any)", "Transform(transformFn: (params: TransformFnParams) => any)"), Some(BREAKING));
         assert_eq!(call("on(cb: (a: string) => void)", "on(cb: (a: string, b: number) => void)"), Some(REVIEW));
@@ -2960,6 +3215,32 @@ mod tests {
         assert_eq!(d.iter().find(|c| c.name == "Button.label").map(|c| c.verdict.as_str()), Some(REVIEW), "{d:#?}");
     }
 
+    /// a type an export names, exported too now (`interface CacheConfig` → `export interface CacheConfig`): only
+    /// added - what changed in it is still the export's change
+    #[test]
+    fn a_local_type_exported_now_isnt_removed() {
+        let root = std::env::temp_dir().join(format!("bitx-api-local-{}", uuid::Uuid::new_v4().simple()));
+        let api = |dir: &str, index: &str, cache: &str| {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.ts"), index).unwrap();
+            std::fs::write(dir.join("cache.ts"), cache).unwrap();
+            package_api("x", &dir, "index.ts")
+        };
+        let class = "export class Cache {\n  constructor(public config: CacheConfig) {}\n}\nexport type Options = CacheConfig & { name: string };\n";
+        let before = api("before", "export { Cache } from './cache';\nexport type { Options } from './cache';\n", &format!("interface CacheConfig {{\n  max?: number;\n  ttl?: number;\n}}\n{class}"));
+        assert!(before.locals.iter().any(|l| l.name == "CacheConfig"), "{:?}", before.locals);
+        let index = "export { Cache } from './cache';\nexport type { CacheConfig, Options } from './cache';\n";
+        let same = api("same", index, &format!("export interface CacheConfig {{\n  max?: number;\n  ttl?: number;\n}}\n{class}"));
+        let less = api("less", index, &format!("export interface CacheConfig {{\n  max?: number;\n}}\n{class}"));
+        std::fs::remove_dir_all(&root).ok();
+        let d = package_diff(&before, &same);
+        assert_eq!(d.iter().map(|c| (c.name.as_str(), c.change.as_str(), c.verdict.as_str())).collect::<Vec<_>>(), [("CacheConfig", "added", FEATURE)], "{d:#?}");
+        // exported and a property of it removed: breaking for the exports that include it, as when it isn't exported
+        let d = package_diff(&before, &less);
+        assert!(d.iter().any(|c| c.name == "Options.ttl" && c.change == "removed" && c.verdict == BREAKING), "{d:#?}");
+    }
+
     #[test]
     fn a_base_class_from_another_package_is_read() {
         let root = std::env::temp_dir().join(format!("bitx-api-base-{}", uuid::Uuid::new_v4().simple()));
@@ -2992,6 +3273,36 @@ mod tests {
         assert!(d.iter().all(|c| c.change == "changed" && !c.name.contains('.')), "only the classes' lines changed: {d:#?}");
         let panel = new.items.iter().find(|i| i.name == "Panel").unwrap();
         assert_eq!(panel.unresolved_bases, vec!["HTMLElement".to_string()], "a global base is named, not read");
+    }
+
+    /// the same package read from a copy under `node_modules/.cache` (`impact --base`'s) has the same API: an
+    /// `export *` of an installed package stays one line in both
+    #[test]
+    fn a_copy_under_node_modules_reads_the_same() {
+        let root = std::env::temp_dir().join(format!("bitx-api-copy-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, src: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        write("node_modules/chains/package.json", r#"{ "name": "chains", "types": "index.d.ts" }"#);
+        write("node_modules/chains/index.d.ts", "export declare const mainnet: number;\nexport declare const sepolia: number;\n");
+        let copy = "node_modules/.cache/bitx-base/tree";
+        for at in ["packages", &format!("{copy}/packages")] {
+            write(&format!("{at}/ui/index.ts"), "export * from 'chains';\nexport * from '@x/core';\n");
+            write(&format!("{at}/core/index.ts"), "export * from 'chains';\nexport const core = 1;\n");
+        }
+        let read = |base: PathBuf| {
+            let mut packages = WorkspacePackages::default();
+            packages.entries.insert("@x/core".into(), base.join("packages/core/index.ts"));
+            packages.dirs.push(("@x/core".into(), base.join("packages/core")));
+            package_api_in("x", &base.join("packages/ui"), "index.ts", &std::sync::Arc::new(packages))
+        };
+        let (now, before) = (read(root.clone()), read(root.join(copy)));
+        std::fs::remove_dir_all(&root).ok();
+        assert!(now.items.iter().any(|i| i.name == "* from chains") && now.items.iter().any(|i| i.name == "core"), "{:#?}", now.items);
+        let d = package_diff(&before, &now);
+        assert!(d.is_empty(), "{d:#?}");
     }
 
     /// a mixin (`extends Focusable(Base)`): Base's members are read, the mixin's can't be - a member "removed" that may
@@ -3144,6 +3455,123 @@ mod tests {
         assert_eq!(const_call_signatures("const f: { new (a: A): B }"), None);
         assert_eq!(const_call_signatures("const f: (A | B)[]"), None);
         assert_eq!(const_call_signatures("function f(a: A): B"), None);
+    }
+
+    /// A local class's `protected` member, a class consumers can't subclass: no API (extended by an export, or its
+    /// constructor handed out, it is). A local enum only returned losing a member: a feature (taken, a break).
+    #[test]
+    fn protected_members_of_sealed_local_classes_and_enums_only_read() {
+        let changes = |files0: &[(&str, &str)], files1: &[(&str, &str)]| {
+            let dir = std::env::temp_dir().join(format!("bitx-api-sealed-{}", uuid::Uuid::new_v4().simple()));
+            let write = |side: &str, files: &[(&str, &str)]| {
+                for (rel, src) in files {
+                    let p = dir.join(side).join(rel);
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(p, src).unwrap();
+                }
+            };
+            write("old", files0);
+            write("new", files1);
+            let (old, new) = (package_api("x", &dir.join("old"), "index.ts"), package_api("x", &dir.join("new"), "index.ts"));
+            std::fs::remove_dir_all(&dir).ok();
+            package_diff(&old, &new).into_iter().map(|c| (c.name, c.verdict)).collect::<Vec<_>>()
+        };
+        let ctx = |m: &str| format!("export class Ctx {{ name(): string {{ return ''; }} {m} }}\n");
+        let make = "import { Ctx } from './ctx';\nexport function make(): Ctx { return new Ctx(); }\n";
+        assert_eq!(changes(&[("index.ts", make), ("ctx.ts", &ctx("protected run(): void {}"))], &[("index.ts", make), ("ctx.ts", &ctx(""))]), vec![]);
+        let extended = "import { Ctx } from './ctx';\nexport class Sub extends Ctx {}\nexport function make(): Ctx { return new Ctx(); }\n";
+        let d = changes(&[("index.ts", extended), ("ctx.ts", &ctx("protected run(): void {}"))], &[("index.ts", extended), ("ctx.ts", &ctx(""))]);
+        assert!(d.iter().any(|(n, v)| n == "make" && v == BREAKING), "{d:?}");
+        let handed = "import { Ctx } from './ctx';\nexport function kind(): typeof Ctx { return Ctx; }\n";
+        let d = changes(&[("index.ts", handed), ("ctx.ts", &ctx("protected run(): void {}"))], &[("index.ts", handed), ("ctx.ts", &ctx(""))]);
+        assert!(d.iter().any(|(n, v)| n == "kind" && v == BREAKING), "{d:?}");
+        let unit = |m: &str| format!("export enum Unit {{ A = 'a'{m} }}\n");
+        let returned = "import { Unit } from './unit';\nexport function g(): Unit { return Unit.A; }\n";
+        assert_eq!(changes(&[("index.ts", returned), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", returned), ("unit.ts", &unit(""))]), vec![("g".to_string(), FEATURE.to_string())]);
+        let taken = "import { Unit } from './unit';\nexport function g(u: Unit): Unit { return u; }\n";
+        assert_eq!(changes(&[("index.ts", taken), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", taken), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
+        let factory = "import { Ctx } from './ctx';\nexport function factory(): abstract new () => Ctx { return Ctx; }\n";
+        let d = changes(&[("index.ts", factory), ("ctx.ts", &ctx("protected run(): void {}"))], &[("index.ts", factory), ("ctx.ts", &ctx(""))]);
+        assert!(d.iter().any(|(n, v)| n == "factory" && v == BREAKING), "{d:?}");
+        let numeric = "import { Unit } from './unit';\nexport function g(): Unit { return Unit.A; }\n";
+        assert_eq!(changes(&[("index.ts", numeric), ("unit.ts", "export enum Unit { A, B }\n")], &[("index.ts", numeric), ("unit.ts", "export enum Unit { A }\n")]), vec![("g".to_string(), BREAKING.to_string())]);
+        let defaulted = "import { Unit } from './unit';\nexport function g(u = Unit.A): void {}\n";
+        assert_eq!(changes(&[("index.ts", defaulted), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", defaulted), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
+        let callback = "import { Unit } from './unit';\nexport function g(): (u: Unit) => void { return () => {}; }\n";
+        assert_eq!(changes(&[("index.ts", callback), ("unit.ts", &unit(", B = 'b'"))], &[("index.ts", callback), ("unit.ts", &unit(""))]), vec![("g".to_string(), BREAKING.to_string())]);
+    }
+
+    /// `readonly` added breaks code writing to what it gets: a class's instances, a type the package hands out (also
+    /// inside another it hands out); an options type only handed in loses nothing, and removing `readonly` nothing
+    #[test]
+    fn readonly_added_or_removed() {
+        let a = api(&[("index.ts", "export interface Opts { a: number }\nexport interface Inner { b: number }\nexport interface Result { inner: Inner }\nexport function run(o: Opts): Result { return null as any; }\nexport class C { a = 1; }\n")]);
+        let pkg = PackageApi { items: a, ..Default::default() };
+        let received = received_types(&pkg);
+        assert!(received.contains("Result") && received.contains("Inner") && received.contains("C") && !received.contains("Opts"), "{received:?}");
+        assert_eq!(readonly_verdict("Opts", "interface", Some("a: number"), Some("readonly a: number"), &received).map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(readonly_verdict("Inner", "interface", Some("b: number"), Some("readonly b: number"), &received).map(|v| v.0), Some(BREAKING));
+        assert_eq!(readonly_verdict("C", "class", Some("readonly a"), Some("a"), &received).map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(readonly_verdict("C", "class", Some("a: number"), Some("readonly a: string"), &received), None);
+        // inside a member's type literal: a received type's breaks, a type consumers make loses nothing; a parameter's
+        // takes more
+        assert_eq!(readonly_verdict("Result", "interface", Some("inner: { v: string }"), Some("inner: { readonly v: string }"), &received).map(|v| v.0), Some(BREAKING));
+        assert_eq!(readonly_verdict("Opts", "interface", Some("inner: { v: string }"), Some("inner: { readonly v: string }"), &received).map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(readonly_verdict("Result", "interface", Some("inner: { readonly v: string }"), Some("inner: { v: string }"), &received).map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(readonly_verdict("Result", "interface", Some("run(x: string[]): void"), Some("run(x: readonly string[]): void"), &received), None);
+        assert_eq!(readonly_verdict("Result", "interface", Some("inner: { v: string }"), Some("inner: { readonly w: string }"), &received), None);
+        assert_eq!(without_readonly("{ readonly a: unreadonly b }"), (1, "{ a: unreadonly b }".to_string()));
+        let f = api(&[("index.ts", "export function f(x = 'a' as const) { return x; }\nexport function g(x = 1): number { return x; }\n")]);
+        let get = |n: &str| f.iter().find(|i| i.name == n).unwrap();
+        assert!(get("f").signature.contains("x?: 'a'") || get("f").signature.contains("x?: \"a\""), "{}", get("f").signature);
+        assert!(!result_written(get("f")) && result_written(get("g")));
+    }
+
+    /// a literal `as const` is its literal's type - the constant's, an object's key's - and an index signature added
+    /// to a type consumers hand in is a break, to one they only get a feature
+    #[test]
+    fn const_literals_and_index_signatures_added() {
+        let a = api(&[("index.ts", "export const D = 'a' as const;\nexport const N = -1 as const;\nexport const O = { a: 'x', b: f() } as const;\nexport const P = { a: 'x' };\nexport const W = make() as const;\nfunction f() { return 1; }\nfunction make() { return 1; }\n")]);
+        let get = |n: &str| a.iter().find(|i| i.name == n).unwrap();
+        assert_eq!(get("D").signature, "const D: 'a'");
+        assert_eq!(get("N").signature, "const N: -1");
+        assert_eq!(get("O").members.iter().map(|m| m.signature.as_str()).collect::<Vec<_>>(), vec!["a: 'x'", "b"]);
+        assert_eq!(get("P").members.iter().map(|m| m.signature.as_str()).collect::<Vec<_>>(), vec!["a"]);
+        assert!(!get("W").signature.contains(':'), "{}", get("W").signature);
+        let b = api(&[("index.ts", "export interface Opts { a: number }\nexport interface Inner { b: number }\nexport interface Result { inner: Inner }\nexport function run(o: Opts, cb: (r: Result) => void): Result { return null as any; }\nexport class C { set(x: Inner): void {} }\n")]);
+        let pkg = PackageApi { items: b, ..Default::default() };
+        let (received, passed) = (received_types(&pkg), passed_types(&pkg));
+        assert!(passed.contains("Opts") && passed.contains("Inner") && !passed.contains("Result"), "{passed:?}");
+        assert_eq!(index_added_verdict("Opts", "interface", &received, &passed).map(|v| v.0), Some(BREAKING));
+        assert_eq!(index_added_verdict("Inner", "interface", &received, &passed).map(|v| v.0), Some(BREAKING));
+        assert_eq!(index_added_verdict("Result", "interface", &received, &passed).map(|v| v.0), Some(FEATURE));
+        assert_eq!(index_added_verdict("C", "class", &received, &passed), None);
+    }
+
+    /// a constant's type as a parameter defaulted to it takes it
+    #[test]
+    fn a_default_constants_type() {
+        assert_eq!(default_value_type("const D = 10").as_deref(), Some("number"));
+        assert_eq!(default_value_type("export const D = -1.5").as_deref(), Some("number"));
+        assert_eq!(default_value_type("const S = 'x'").as_deref(), Some("string"));
+        assert_eq!(default_value_type("let B = true").as_deref(), Some("boolean"));
+        assert_eq!(default_value_type("const T: number | string").as_deref(), Some("number | string"));
+        assert_eq!(default_value_type("const O = object"), None);
+        assert_eq!(default_value_type("const N = 10n").as_deref(), Some("bigint"));
+    }
+
+    /// an untyped parameter set from a name or a property path takes that value's type: what it names is one of the
+    /// function's references (reached, never compared), its signature `u?` as before - a default switched to another
+    /// value of the same type is no change
+    #[test]
+    fn a_parameter_defaulted_from_a_path_names_it() {
+        let a = api(&[("index.ts", "enum Unit { A, B }\nexport function g(u = Unit.A, n = 1, v = undefined, k = make(), t: Unit = Unit.A): void {}\nfunction make() { return 1; }\nexport class C { m(u = Unit.A): void {} }\n")]);
+        let g = a.iter().find(|i| i.name == "g").unwrap();
+        assert_eq!(g.refs, vec!["Unit".to_string()], "{g:?}");
+        assert!(g.signature.contains("u?,") && !g.signature.contains("typeof"), "{}", g.signature);
+        assert_eq!(a.iter().find(|i| i.name == "C").unwrap().refs, vec!["Unit".to_string()]);
+        let b = api(&[("index.ts", "enum Unit { A, B }\nexport function g(u = Unit.B, n = 1, v = undefined, k = make(), t: Unit = Unit.A): void {}\nfunction make() { return 1; }\nexport class C { m(u = Unit.B): void {} }\n")]);
+        assert!(diff(&a, &b).is_empty(), "{:#?}", diff(&a, &b));
     }
 
     /// an export moved into a sibling package the package now re-exports (`export * from '@scope/core'`) is still
@@ -3410,6 +3838,38 @@ mod tests {
         assert_eq!(summary(&d), vec![("Options".to_string(), "removed".to_string(), BREAKING.to_string())], "{d:#?}");
     }
 
+    /// A TypeScript source entry whose `types` names its own build's declarations (sindresorhus' `distribution/`, a
+    /// tsconfig `outDir`): read from the source whether the build is there or not - a git revision or a version's
+    /// files have no build, and two kinds of entry compared name every type from a different declaration
+    #[test]
+    fn a_source_entry_is_read_from_source_when_types_names_its_build() {
+        let dir = std::env::temp_dir().join(format!("bitx-api-built-types-{}", uuid::Uuid::new_v4().simple()));
+        // (the output directory: a known build directory; the tsconfig's `outDir`; a build config's; one set by the
+        // config it extends, relative to that config; a shared config's, by `${configDir}`)
+        let cases: [(&str, &str, &[(&str, &str)]); 5] = [
+            ("distribution", "distribution", &[]),
+            ("own", "types-out", &[("tsconfig.json", r#"{ "compilerOptions": { "outDir": "./types-out" } }"#)]),
+            ("build", "types-out", &[("tsconfig.json", "{}"), ("tsconfig.build.json", r#"{ "compilerOptions": { "declarationDir": "types-out" } }"#)]),
+            ("extends", "types-out", &[("tsconfig.json", r#"{ "extends": "./config/base.json" }"#), ("config/base.json", r#"{ "compilerOptions": { "outDir": "../types-out" } }"#)]),
+            ("shared", "types-out", &[("tsconfig.json", r#"{ "extends": "@acme/tsconfig" }"#), ("node_modules/@acme/tsconfig/tsconfig.json", r#"{ "compilerOptions": { "outDir": "${configDir}/types-out" } }"#)]),
+        ];
+        for (pkg, out_dir, configs) in cases {
+            let d = dir.join(pkg);
+            std::fs::create_dir_all(d.join("source")).unwrap();
+            std::fs::create_dir_all(d.join(out_dir)).unwrap();
+            std::fs::write(d.join("source/index.ts"), "export const load = (n: number) => n;\n").unwrap();
+            std::fs::write(d.join(out_dir).join("index.d.ts"), "export declare const load: (n: number) => number;\n").unwrap();
+            std::fs::write(d.join("package.json"), format!(r#"{{ "name": "lib", "types": "./{out_dir}/index.d.ts" }}"#)).unwrap();
+            for (f, t) in configs {
+                std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+                std::fs::write(d.join(f), t).unwrap();
+            }
+            let a = package_api("x", &d, "source/index.ts");
+            assert_eq!(a.main_file, "source/index.ts", "{pkg}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// required type parameters added to a class, interface or type alias break references written without them; ones
     /// with defaults, or a function's (inferred at calls), don't. An object alias that became an alias of a generic
     /// base type leaves its members to review (TypeScript looks them up through the alias)
@@ -3569,6 +4029,31 @@ mod tests {
         let a = package_api("x", &dir, "index.ts");
         assert!(a.problems.is_empty(), "{:?}", a.problems);
         a.items
+    }
+
+    /// trpc: `createTRPCClient` gained a first overload, its old signature kept - re-exported as
+    /// `createTRPCProxyClient` too. Both names list the one overload added, nothing removed.
+    #[test]
+    fn an_overload_added_to_a_function_reads_the_same_under_its_alias() {
+        let alias = "export { create as createProxy };\n";
+        let old = api(&[("index.ts", &format!("export function create(opts: {{ links: string[] }}): string {{ return ''; }}\n{alias}"))]);
+        let new = api(&[("index.ts", &format!("export function create(opts: {{ router: number }}): string;\nexport function create(opts: {{ links: string[] }}): string;\nexport function create(opts: any): string {{ return ''; }}\n{alias}"))]);
+        let mut rows: Vec<(String, String)> = diff(&old, &new).into_iter().map(|c| (c.name, c.change)).collect();
+        rows.sort();
+        assert_eq!(rows, [("create".to_string(), "added".to_string()), ("createProxy".into(), "added".into())], "{rows:?}");
+    }
+
+    /// trpc: `type SubscriptionResolver<…> = { (input, opts): Unsubscribable; <TOpts>(input, opts?): … }` - its call
+    /// signatures are its overloads, listed under its name (not `SubscriptionResolver.`, kind `index`); construct and
+    /// index signatures by what they are
+    #[test]
+    fn call_construct_and_index_signatures_are_named() {
+        let old = api(&[("index.ts", "export type Resolver = { (input: string): number; <T>(input: string, opts?: T): string };\nexport interface Ctor { new (a: string): object; [key: string]: unknown }\n")]);
+        let new = api(&[("index.ts", "export type Resolver = { (input: string, ctx: object): number; <T>(input: string, opts?: T): string };\nexport interface Ctor { new (a: number): object; [key: number]: unknown }\n")]);
+        let mut rows: Vec<(String, String, String)> = diff(&old, &new).into_iter().map(|c| (c.name, c.kind, c.change)).collect();
+        rows.sort();
+        let row = |n: &str, k: &str| (n.to_string(), k.to_string(), "changed".to_string());
+        assert_eq!(rows, [row("Ctor.[index]", "index"), row("Ctor.constructor", "constructor"), row("Resolver", "overload")], "{rows:?}");
     }
 
     #[test]
@@ -4100,7 +4585,7 @@ fn callable(sig: &str) -> Option<(String, Vec<Param>, String)> {
     }
     let close = close?;
     let head = &s[..open];
-    let generics = head.find('<').map(|i| head[i..].replace(' ', "")).unwrap_or_default();
+    let generics = head.find('<').map(|i| tight(&head[i..])).unwrap_or_default();
     let ret = s[close + 1..].trim().trim_end_matches(';').trim();
     let ret = ret.strip_prefix("=>").or_else(|| ret.strip_prefix("->")).or_else(|| ret.strip_prefix(':')).unwrap_or(ret).trim();
     // (a union's members in any order are one type)
@@ -4458,27 +4943,34 @@ fn callback_arity_change(old: &str, new: &str) -> Option<String> {
 /// How a function's type parameters changed for its calls (`og`/`ng` as written, `<T: Bound>`). In Rust a call
 /// either lets every type parameter be inferred or names them all (`f::<T>(…)`), so: one removed that the arguments
 /// didn't determine was named by every call, and one added that neither the arguments nor the result determine must
-/// be named by every call - both break them. The rest (TypeScript's defaults to `unknown`) is to review.
+/// be named by every call - both break them. In TypeScript a call naming the type arguments (`f<A>(…)`) may leave out
+/// the ones with a default: one added with a default is a feature; the rest (an inferred one defaults to `unknown`) is
+/// to review.
 fn fn_generics_changes(og: &str, ng: &str, old_params: &str, new_params: &str, new_ret: &str, rust: bool) -> Vec<(&'static str, String)> {
-    let names = |g: &str| type_generics(&format!("f{g}")).unwrap_or_default().into_iter().map(|(n, _)| n).filter(|n| !n.starts_with('\'') && !n.is_empty()).collect::<Vec<_>>();
-    let (old, new) = (names(og), names(ng));
+    let params = |g: &str| type_generics(&format!("f{g}")).unwrap_or_default().into_iter().filter(|(n, _)| !n.starts_with('\'') && !n.is_empty()).collect::<Vec<_>>();
+    let (old, new) = (params(og), params(ng));
+    let named = |ps: &[(String, bool)], n: &str| ps.iter().any(|(p, _)| p == n);
     let uses = |s: &str, w: &str| replace_word(s, w, "\u{0}") != s;
+    // how a call names the type arguments, in the function's language
+    let call = if rust { "`f::<…>(…)`" } else { "`f<…>(…)`" };
     let mut out: Vec<(&'static str, String)> = Vec::new();
     if old.len() == new.len() {
         return vec![(REVIEW, "type parameters changed".into())];
     }
-    for o in old.iter().filter(|o| !new.contains(o)) {
+    for (o, _) in old.iter().filter(|(o, _)| !named(&new, o)) {
         if rust && !uses(old_params, o) {
-            out.push((BREAKING, format!("type parameter `{o}` removed: the arguments didn't determine it, so every call named it (`::<…>`)")));
+            out.push((BREAKING, format!("type parameter `{o}` removed: the arguments didn't determine it, so every call named it ({call})")));
         } else {
-            out.push((REVIEW, format!("type parameter `{o}` removed: calls naming the type parameters (`::<…>`) stop compiling")));
+            out.push((REVIEW, format!("type parameter `{o}` removed: calls naming the type arguments ({call}) stop compiling")));
         }
     }
-    for n in new.iter().filter(|n| !old.contains(n)) {
+    for (n, default) in new.iter().filter(|(n, _)| !named(&old, n)) {
         if rust && !uses(new_params, n) && !uses(new_ret, n) {
-            out.push((BREAKING, format!("type parameter `{n}` added that the arguments don't determine: every call must name it (`::<…>`)")));
+            out.push((BREAKING, format!("type parameter `{n}` added that the arguments don't determine: every call must name it ({call})")));
+        } else if !rust && *default {
+            out.push((FEATURE, format!("type parameter `{n}` added, with a default: calls naming the type arguments ({call}) still compile")));
         } else {
-            out.push((REVIEW, format!("type parameter `{n}` added: calls naming the type parameters (`::<…>`) must name it too")));
+            out.push((REVIEW, format!("type parameter `{n}` added: calls naming the type arguments ({call}) must name it too")));
         }
     }
     if out.is_empty() {
@@ -5022,7 +5514,9 @@ pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
                 if !summary_is_members && canon(&o.summary) != canon(&n.summary) {
                     out.push(change(n.name.clone(), &n.kind, "changed", Some(o.summary.clone()), Some(n.summary.clone())));
                 }
-                let key = |m: &ApiMember| format!("{}{}", if m.is_static { "static " } else { "" }, m.name);
+                // (a function's overloads are its own, whatever name they were read under - its local one, the
+                // name it's exported as: `export { create as createProxy }`)
+                let key = |m: &ApiMember| if m.kind == "overload" { String::new() } else { format!("{}{}", if m.is_static { "static " } else { "" }, m.name) };
                 let public = |ms: &[ApiMember]| ms.iter().filter(|m| !m.internal).cloned().collect::<Vec<_>>();
                 // a function without overloads is one signature: going to two overloads adds one
                 let overloads = |i: &ApiItem| if i.kind == "function" && i.members.is_empty() { vec![ApiMember { name: i.name.clone(), kind: "overload".into(), signature: one_line(&i.summary), is_static: false, internal: false, ..Default::default() }] } else { i.members.clone() };
@@ -5483,10 +5977,48 @@ fn classify_interface_additions(out: &mut [ApiChange], new: &[ApiItem]) {
                 // gone and none added - they must return less
                 let members = |t: &str| split_top(&canon_type(t), '|').into_iter().map(|m| m.trim().to_string()).collect::<HashSet<String>>();
                 let (o, n) = (members(&or), members(&nr));
-                if o == n && op != np {
+                // What they receive. A method (`run(x: X): R`) is compared both ways, as `implements` and an object
+                // literal are: each parameter the same type, or one with fewer or more union members (or object
+                // members, `?` aside: `{a: string}` and `{a?: string; b?: number}` relate), `y: X` and `...y: X[]`,
+                // a parameter added - an implementation's parameter still relates to it. A function-typed property
+                // (`run: (x: X) => R`) is compared strictly, as TypeScript does under `strictFunctionTypes`: what it
+                // now receives must fit what an implementation takes - fewer union members, more object members,
+                // a parameter no newly optional. A parameter of an unrelated type (`{a: string}` → `{b: number}`), or
+                // a required one no longer passed: left for TypeScript to judge.
+                let fields = |t: &str, plain: bool| {
+                    let t = t.trim();
+                    (t.starts_with('{') && t.ends_with('}')).then(|| {
+                        split_top(&t[1..t.len() - 1], ';')
+                            .into_iter()
+                            .flat_map(|f| split_top(&f, ','))
+                            .map(|f| f.trim().to_string())
+                            .filter(|f| !f.is_empty())
+                            .map(|f| if plain { f.replacen("?:", ":", 1) } else { f })
+                            .collect::<HashSet<String>>()
+                    })
+                };
+                let strict = c.kind == "property";
+                let rest_of = |rest: &Param, one: &Param| rest.rest && !one.rest && (rest.ty == format!("{}[]", one.ty) || rest.ty == format!("Array<{}>", one.ty) || rest.ty == format!("({})[]", one.ty));
+                let related = (0..op.len().max(np.len())).all(|i| match (op.get(i), np.get(i)) {
+                    (Some(a), Some(b)) if strict => {
+                        a.rest == b.rest && !(b.optional && !a.optional) && (a.ty == b.ty || {
+                            let (x, y) = (members(&a.ty), members(&b.ty));
+                            y.is_subset(&x) || matches!((fields(&a.ty, false), fields(&b.ty, false)), (Some(x), Some(y)) if x.is_subset(&y))
+                        })
+                    }
+                    (Some(a), Some(b)) => {
+                        rest_of(a, b) || rest_of(b, a) || a.rest == b.rest && {
+                            let (x, y) = (members(&a.ty), members(&b.ty));
+                            x.is_subset(&y) || y.is_subset(&x) || matches!((fields(&a.ty, true), fields(&b.ty, true)), (Some(x), Some(y)) if x.is_subset(&y) || y.is_subset(&x))
+                        }
+                    }
+                    (Some(a), None) => a.optional || a.rest,
+                    _ => true,
+                });
+                if o == n && op != np && related {
                     c.verdict = COMPATIBLE.into();
                     c.reason = Some(format!("what implementations of `{owner}` receive changed: they still compile"));
-                } else if o != n && o.is_subset(&n) {
+                } else if o != n && o.is_subset(&n) && related {
                     c.verdict = COMPATIBLE.into();
                     c.reason = Some(format!("what implementations of `{owner}` return still fits: the return type only got wider"));
                 } else if o != n && n.is_subset(&o) {
@@ -5811,6 +6343,19 @@ pub fn dependent_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiCha
                         grew = true;
                         continue;
                     }
+                    // a class's constructor naming one (`constructor(o: _Opts)`): the class compared - its constructor
+                    // with its members (a constructor isn't a member TypeScript looks up by name)
+                    if it.kind == "class" && !touched.contains(&n.name) {
+                        let ctor = it.members.iter().filter(|m| m.kind == "constructor").find(|m| o.members.iter().any(|om| om.kind == m.kind && om.signature == m.signature) && mentions(&m.signature, &others).is_some());
+                        if let Some(m) = ctor {
+                            let (_, via) = mentions(&m.signature, &others).unwrap_or_default();
+                            out.push(probe(format!("{prefix}{}", n.name), &it.kind, &it.signature, &via));
+                            probed.insert((n.name.clone(), value));
+                            reached.push((n.name.clone(), via));
+                            grew = true;
+                            continue;
+                        }
+                    }
                     // a class's or interface's own members naming one (a method taking it): each member compared
                     for m in it.members.iter().filter(|m| !m.internal && m.kind != "constructor") {
                         let full = format!("{}.{}", n.name, m.name);
@@ -6102,7 +6647,7 @@ pub fn additions_only(changes: &[ApiChange]) -> bool {
 
 /// `to` as a node_modules of links to what's in `from` (scoped packages one by one), `overrides` (package name →
 /// directory) linked instead of theirs.
-fn mirror_node_modules(from: &Path, to: &Path, overrides: &HashMap<String, PathBuf>) {
+pub(crate) fn mirror_node_modules(from: &Path, to: &Path, overrides: &HashMap<String, PathBuf>) {
     #[cfg(unix)]
     fn link(target: &Path, at: &Path) {
         let _ = std::os::unix::fs::symlink(target, at);
@@ -6222,6 +6767,8 @@ pub fn typescript_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiCh
 const DEPENDENT_PROBE_PREFIX: &str = "references `";
 /// What a dependent probe TypeScript found changed says, before TypeScript's reason: `through \`X\`: …`
 const DEPENDENT_LABEL: &str = "through `";
+/// What the TypeScript worker says of a comparison that crossed types it compares by identity (api_types.js)
+const IDENTITY_REASON: &str = "TypeScript compares the types it names by identity across the two versions";
 
 /// The names of `api`'s exports whose types are left to inference (what can't be compared without TypeScript)
 pub fn inferred_names(api: &PackageApi) -> Vec<String> {
@@ -6315,6 +6862,9 @@ pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiCha
                 REVIEW if c.reason.as_deref() == Some(INTERNAL_PROBE_REASON) => false,
                 // an export naming a changed declaration that TypeScript didn't compare: the change itself is listed
                 REVIEW if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_PROBE_PREFIX)) => false,
+                // (nor one it couldn't compare because that declaration is a class - compared by identity across the two
+                // versions: what changed is the declaration, listed with its own verdict)
+                REVIEW if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_LABEL) && r.contains(IDENTITY_REASON)) => false,
                 // one it found changed through that declaration: a change of its own, its reason saying through what
                 _ if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_LABEL) || r.strip_prefix(&format!("{INTERNAL_LABEL}: ")).is_some_and(|r| r.starts_with(DEPENDENT_LABEL))) => {
                     c.probe = false;
@@ -6396,6 +6946,27 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     for b in before.entries.iter().filter(|b| !served(&now.entries, &b.subpath)) {
         out.push(mark(entry(&b.subpath, "removed"), &b.subpath));
     }
+    // `readonly` added to an export's member, or removed (syntax's verdict: TypeScript's assignability ignores it)
+    let received = received_types(now);
+    let passed = passed_types(now);
+    for c in out.iter_mut().filter(|c| c.change == "added" && c.kind == "index") {
+        let name = c.name.rsplit_once(':').map(|(_, n)| n).unwrap_or(&c.name).to_string();
+        let Some((owner, _)) = name.split_once('.') else { continue };
+        let kind = all_declarations(before, now).find(|i| i.name == owner).map(|i| i.kind.clone()).unwrap_or_default();
+        if let Some((v, r)) = index_added_verdict(owner, &kind, &received, &passed) {
+            c.verdict = v.into();
+            c.reason = Some(r);
+        }
+    }
+    for c in out.iter_mut().filter(|c| c.change == "changed" && c.kind != "entry") {
+        let name = c.name.rsplit_once(':').map(|(_, n)| n).unwrap_or(&c.name).to_string();
+        let Some((owner, _)) = name.split_once('.') else { continue };
+        let kind = all_declarations(before, now).find(|i| i.name == owner).map(|i| i.kind.clone()).unwrap_or_default();
+        if let Some((v, r)) = readonly_verdict(owner, &kind, c.before.as_deref(), c.after.as_deref(), &received) {
+            c.verdict = v.into();
+            c.reason = Some(r);
+        }
+    }
     // a private package (never published): its API has no consumers outside the repository - its changes are
     // reported, not breaking
     if now.private {
@@ -6416,8 +6987,22 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
     if before.locals.is_empty() && now.locals.is_empty() {
         return Vec::new();
     }
+    // (one the package exports now isn't a local anymore, but still there: compared with its export)
+    let mut now_locals = now.locals.clone();
+    for l in before.locals.iter().filter(|l| !now.locals.iter().any(|n| n.name == l.name)) {
+        let exported = || now.items.iter().chain(now.entries.iter().flat_map(|e| e.items.iter())).filter(|i| i.name == l.name);
+        now_locals.extend(exported().find(|i| i.file == l.file).or_else(|| exported().next()).cloned());
+    }
     // (a declaration added changes nothing until an export names it - and then that export's text changed)
-    let changes: Vec<ApiChange> = diff(&before.locals, &now.locals).into_iter().filter(|c| c.change != "added" || c.name.contains('.')).collect();
+    // (compared by a name no convention reads: `_` marks an export as internal API, while a declaration that isn't
+    // exported is no API of its own whatever its name - `type _Mode` narrowed narrows the export naming it)
+    const LOCAL: &str = "local ";
+    let unmarked = |l: &[ApiItem]| -> Vec<ApiItem> { l.iter().map(|i| ApiItem { name: format!("{LOCAL}{}", i.name), ..i.clone() }).collect() };
+    let changes: Vec<ApiChange> = diff(&unmarked(&before.locals), &unmarked(&now_locals))
+        .into_iter()
+        .map(|c| ApiChange { name: c.name.strip_prefix(LOCAL).unwrap_or(&c.name).to_string(), ..c })
+        .filter(|c| c.change != "added" || c.name.contains('.'))
+        .collect();
     if changes.is_empty() {
         return Vec::new();
     }
@@ -6427,9 +7012,20 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
             t.push('\n');
             t.push_str(&m.signature);
         }
+        for r in &i.refs {
+            t.push('\n');
+            t.push_str(r);
+        }
         t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
     };
     let local_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), words(l))).collect();
+    // (the words of its types alone: no default value's references)
+    let typed_words = |i: &ApiItem| -> HashSet<String> { words(&ApiItem { refs: Vec::new(), ..i.clone() }) };
+    let local_typed_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), typed_words(l))).collect();
+    let sealed = sealed_local_classes(before, now);
+    let received = received_types(now);
+    let passed = passed_types(now);
+    let local_member = |local: &str, member: &str| now.locals.iter().chain(before.locals.iter()).filter(|l| l.name == local).flat_map(|l| l.members.iter()).filter(|m| m.name == member).collect::<Vec<_>>();
     let mut out: Vec<ApiChange> = Vec::new();
     for n in new {
         let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
@@ -6446,6 +7042,17 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
                 }
             }
         }
+        // (and those it reaches without its parameters' default values: one reached only through a default is that
+        // parameter's type - `f(x = D)` takes what `D` is)
+        let mut reached_typed: HashSet<String> = HashSet::new();
+        let mut stack: Vec<HashSet<String>> = vec![typed_words(n)];
+        while let Some(ws) = stack.pop() {
+            for (l, lw) in &local_typed_words {
+                if ws.contains(*l) && reached_typed.insert(l.to_string()) {
+                    stack.push(lw.clone());
+                }
+            }
+        }
         for c in &changes {
             let (local, member) = match c.name.split_once('.') {
                 Some((l, m)) => (l, Some(m)),
@@ -6454,19 +7061,395 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
             if !reached.contains(local) {
                 continue;
             }
-            let shape = n.kind == "interface" || n.kind == "type";
-            let why = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
+            // a constant reached only as a parameter's default value (`f(x = D)`), its type - declared, or its literal's
+            // widened as a parameter's is (`10` → `number`) - the same or wider: the parameter takes what it took, and
+            // a new default value is no API change
+            // (not when the export's result is left to inference: `f(x = D) { return x; }` returns what `D` is)
+            if member.is_none() && !reached_typed.contains(local) && c.change == "changed" && result_written(n) {
+                let is_variable = now.locals.iter().chain(before.locals.iter()).any(|l| l.name == local && l.kind == "variable");
+                if is_variable {
+                    if let (Some(o), Some(w)) = (c.before.as_deref().and_then(default_value_type), c.after.as_deref().and_then(default_value_type)) {
+                        if o == w || widens(&o, &w) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            // (a member of a type alias or interface it builds on is one of its own; a class's or an enum's isn't - the
+            // export changed as a whole, judged through it)
+            let local_kind = now.locals.iter().chain(before.locals.iter()).find(|l| l.name == local).map(|l| l.kind.as_str()).unwrap_or("");
+            // a `protected` member of a class consumers can't import, extend or get the constructor of: no subclass of
+            // it can be written outside the package - no more API than its statics or its constructor
+            if let Some(m) = member {
+                if local_kind == "class" && sealed.contains(local) && local_member(local, m).iter().any(|x| x.protected) {
+                    continue;
+                }
+            }
+            let shape = (n.kind == "interface" || n.kind == "type") && !matches!(local_kind, "class" | "enum");
+            let mut why = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
+            let mut verdict = c.verdict.clone();
+            // an enum member removed from an enum consumers can't import and only ever read (returned, a constant's
+            // type): nobody can name the one gone, and code reading it has fewer values to handle - as a same-name
+            // enum with fewer members swapped in. Taken anywhere, or exported, its removal stays a break.
+            if local_kind == "enum" && member.is_some() && c.change == "removed" && verdict == BREAKING && enum_only_read(local, before, now) {
+                verdict = FEATURE.into();
+                why = format!("{why}: only ever read, by code that can't name it - fewer values to handle");
+            }
+            // `readonly` added to or removed from a member (TypeScript's assignability ignores it): code writing it - to
+            // an object consumers get - stops compiling
+            if member.is_some() && c.change == "changed" {
+                if let Some((v, r)) = readonly_verdict(local, local_kind, c.before.as_deref(), c.after.as_deref(), &received) {
+                    verdict = v.into();
+                    why = r;
+                }
+            }
+            if member.is_some() && c.change == "added" && c.kind == "index" {
+                if let Some((v, r)) = index_added_verdict(local, local_kind, &received, &passed) {
+                    verdict = v.into();
+                    why = r;
+                }
+            }
             let reason = Some(format!("{why} (in `{local}`, which `{}` includes and isn't exported)", n.name));
             let change = match member {
-                Some(m) if shape => ApiChange { name: format!("{prefix}{}.{m}", n.name), reason, ..c.clone() },
-                _ => ApiChange { name: format!("{prefix}{}", n.name), kind: n.kind.clone(), change: "changed".into(), before: c.before.clone(), after: c.after.clone(), verdict: c.verdict.clone(), reason, probe: false },
+                Some(m) if shape => ApiChange { name: format!("{prefix}{}.{m}", n.name), reason, verdict, ..c.clone() },
+                _ => ApiChange { name: format!("{prefix}{}", n.name), kind: n.kind.clone(), change: "changed".into(), before: c.before.clone(), after: c.after.clone(), verdict, reason, probe: false },
             };
-            if !out.iter().any(|x| x.name == change.name) {
-                out.push(change);
+            // (one line per export: the most severe of the local changes it reaches - a class's type parameters
+            // renamed, compatible on their own, don't hide a member narrowed with them)
+            match out.iter_mut().find(|x| x.name == change.name) {
+                Some(x) if verdict_rank(&change.verdict) > verdict_rank(&x.verdict) => *x = change,
+                Some(_) => {}
+                None => out.push(change),
             }
         }
     }
     out
+}
+
+/// The types consumers get objects of from the package - and so can write to: what its functions, methods, getters
+/// and API objects' methods return, its classes (instances consumers make), its constants' and class properties' types
+/// and a callback's parameters - closed over the members of each (`Result { opts: Options }` hands out `Options`).
+/// Generous on purpose: a type named anywhere in such a position counts.
+fn received_types(api: &PackageApi) -> HashSet<String> {
+    let all: Vec<&ApiItem> = api.items.iter().chain(api.entries.iter().flat_map(|e| e.items.iter())).chain(api.locals.iter()).collect();
+    let idents = |t: &str| -> Vec<String> { t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect() };
+    // what a signature hands out: its result, and what a function-typed part of it passes to a callback
+    let handed = |sig: &str| -> Vec<String> {
+        match callable(sig) {
+            Some((_, params, ret)) => {
+                let mut out = idents(&ret);
+                for p in params.iter().filter(|p| p.ty.contains("=>")) {
+                    out.extend(idents(&p.ty));
+                }
+                out
+            }
+            None => sig.split_once(':').map(|(_, t)| idents(t)).unwrap_or_default(),
+        }
+    };
+    let mut out: HashSet<String> = HashSet::new();
+    for i in &all {
+        match i.kind.as_str() {
+            "function" => {
+                out.extend(handed(&i.signature));
+                for m in i.members.iter().filter(|m| m.kind == "overload") {
+                    out.extend(handed(&m.signature));
+                }
+            }
+            "variable" => out.extend(handed(&i.signature)),
+            "class" => {
+                out.insert(i.name.clone());
+            }
+            _ => {}
+        }
+    }
+    // closed over what the members of each type handed out hand out
+    loop {
+        let n = out.len();
+        for i in &all {
+            if !out.contains(&i.name) {
+                continue;
+            }
+            for m in i.members.iter().filter(|m| m.kind != "constructor") {
+                let more = match m.kind.as_str() {
+                    "method" | "getter" | "overload" => handed(&m.signature),
+                    _ => m.signature.split_once(':').map(|(_, t)| idents(t)).unwrap_or_else(|| idents(&m.signature)),
+                };
+                out.extend(more);
+            }
+            out.extend(idents(i.signature.split_once('=').map(|(_, t)| t).unwrap_or("")));
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
+}
+
+/// The types consumers hand to the package: named by a function's, a method's or a constructor's parameters (not a
+/// callback's - what it's passed is received), closed over the members and alias of each.
+fn passed_types(api: &PackageApi) -> HashSet<String> {
+    let all: Vec<&ApiItem> = api.items.iter().chain(api.entries.iter().flat_map(|e| e.items.iter())).chain(api.locals.iter()).collect();
+    let idents = |t: &str| -> Vec<String> { t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect() };
+    let given = |sig: &str| -> Vec<String> {
+        match callable(sig) {
+            Some((_, params, _)) => params.iter().filter(|p| !p.ty.contains("=>")).flat_map(|p| idents(&p.ty)).collect(),
+            None => Vec::new(),
+        }
+    };
+    let mut out: HashSet<String> = HashSet::new();
+    for i in &all {
+        if i.kind == "function" {
+            out.extend(given(&i.signature));
+        }
+        if matches!(i.kind.as_str(), "function" | "class" | "interface") {
+            for m in i.members.iter().filter(|m| matches!(m.kind.as_str(), "overload" | "method" | "constructor" | "setter")) {
+                out.extend(given(&m.signature));
+            }
+        }
+    }
+    loop {
+        let n = out.len();
+        for i in &all {
+            if !matches!(i.kind.as_str(), "interface" | "type") || !out.contains(&i.name) {
+                continue;
+            }
+            for m in i.members.iter().filter(|m| m.kind == "property") {
+                out.extend(m.signature.split_once(':').map(|(_, t)| idents(t)).unwrap_or_default());
+            }
+            out.extend(idents(i.signature.split_once('=').map(|(_, t)| t).unwrap_or("")));
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
+}
+
+/// An index signature added to an interface or a type: one consumers make or hand in (an argument, an object of a
+/// type they declared) no longer fits without one - `class X implements I`, a value of another interface passed for
+/// it; one they only get (`received_types`, never passed in) is a feature, more to read.
+fn index_added_verdict(owner: &str, owner_kind: &str, received: &HashSet<String>, passed: &HashSet<String>) -> Option<(&'static str, String)> {
+    if !matches!(owner_kind, "interface" | "type") {
+        return None;
+    }
+    if received.contains(owner) && !passed.contains(owner) {
+        return Some((FEATURE, format!("an index signature added: consumers only get `{owner}` - more to read")));
+    }
+    Some((BREAKING, format!("an index signature added: a `{owner}` consumers make or hand in without one (a class implementing it, a value of another type) no longer fits")))
+}
+
+/// A member's change that is only `readonly` added or removed (`a: T` → `readonly a: T`, an index signature's too):
+/// added, code writing it - to a class's instances, or an object of a type consumers get (`received_types`) - stops
+/// compiling: breaking; a type only consumers make and hand in (an options object) loses nothing. Removed: nothing.
+fn readonly_verdict(owner: &str, owner_kind: &str, before: Option<&str>, after: Option<&str>, received: &HashSet<String>) -> Option<(&'static str, String)> {
+    let strip = |s: &str| -> (bool, String) {
+        let s = one_line(s);
+        match s.strip_prefix("readonly ") {
+            Some(r) => (true, r.to_string()),
+            None => (false, s),
+        }
+    };
+    let ((ro_old, old), (ro_new, new)) = (strip(before?), strip(after?));
+    if old != new {
+        // (or inside the member's type literal - `inner: { v: string }` → `inner: { readonly v: string }`: an object
+        // code gets the member's value of - not inside a parameter's, where `readonly` only takes more)
+        let (n_old, bare_old) = without_readonly(&old);
+        let (n_new, bare_new) = without_readonly(&new);
+        if bare_old != bare_new || n_old == n_new || bare_old.contains('(') {
+            return None;
+        }
+        if n_new < n_old {
+            return Some((COMPATIBLE, "no longer readonly inside: code may now set it".into()));
+        }
+        return if owner_kind == "class" || received.contains(owner) {
+            Some((BREAKING, format!("now readonly inside: code setting it on a `{owner}` it gets no longer compiles")))
+        } else {
+            Some((COMPATIBLE, format!("now readonly inside: consumers only make `{owner}` and hand it in - nothing they write sets it afterwards")))
+        };
+    }
+    if ro_old == ro_new {
+        return None;
+    }
+    if ro_old {
+        return Some((COMPATIBLE, "no longer readonly: code may now set it".into()));
+    }
+    if owner_kind == "class" || received.contains(owner) {
+        Some((BREAKING, format!("now readonly: code setting it on a `{owner}` it gets no longer compiles")))
+    } else {
+        Some((COMPATIBLE, format!("now readonly: consumers only make `{owner}` and hand it in - nothing they write sets it afterwards")))
+    }
+}
+
+/// A type's text without its `readonly` modifiers, and how many it had.
+fn without_readonly(s: &str) -> (usize, String) {
+    let mut out = String::with_capacity(s.len());
+    let mut count = 0;
+    let mut rest = s;
+    while let Some(at) = rest.find("readonly ") {
+        let before = &rest[..at];
+        let word_start = before.chars().last().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        out.push_str(before);
+        if word_start {
+            count += 1;
+        } else {
+            out.push_str("readonly ");
+        }
+        rest = &rest[at + "readonly ".len()..];
+    }
+    out.push_str(rest);
+    (count, out)
+}
+
+/// Whether an export's result is written out - every function signature's return type, every method's and getter's
+/// of a class - not left to inference.
+fn result_written(i: &ApiItem) -> bool {
+    let written = |sig: &str| callable(sig).is_some_and(|(_, _, ret)| !ret.is_empty());
+    match i.kind.as_str() {
+        "function" => written(&i.signature) && i.members.iter().filter(|m| m.kind == "overload").all(|m| written(&m.signature)),
+        "class" => i.members.iter().filter(|m| matches!(m.kind.as_str(), "method" | "getter")).all(|m| written(&m.signature)),
+        _ => true,
+    }
+}
+
+/// The type a parameter defaulted to a constant takes from it: the constant's declared type (`const T: number`), or
+/// its literal's, widened as a parameter's is (`const D = 10`: `number`). None when neither can be read.
+fn default_value_type(sig: &str) -> Option<String> {
+    let s = one_line(sig);
+    let s = ["export ", "declare "].iter().fold(s.as_str(), |acc, p| acc.strip_prefix(p).unwrap_or(acc));
+    let rest = ["const ", "let ", "var "].iter().find_map(|k| s.strip_prefix(k))?;
+    let name_len = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').map(char::len_utf8).sum::<usize>();
+    let after = rest[name_len..].trim_start();
+    if let Some(t) = after.strip_prefix(':') {
+        let t = t.split(" = ").next().unwrap_or(t).trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    let v = after.strip_prefix('=')?.trim();
+    let quoted = |q: char| v.len() >= 2 && v.starts_with(q) && v.ends_with(q);
+    if quoted('\'') || quoted('"') || (quoted('`') && !v.contains("${")) {
+        Some("string".into())
+    } else if v == "true" || v == "false" {
+        Some("boolean".into())
+    } else if v.ends_with('n') && v[..v.len() - 1].chars().all(|c| c.is_ascii_digit() || c == '_') && v.len() > 1 {
+        Some("bigint".into())
+    } else if v.trim_start_matches('-').parse::<f64>().is_ok() || v.starts_with("0x") || v.starts_with("0b") || v.starts_with("0o") {
+        Some("number".into())
+    } else {
+        None
+    }
+}
+
+/// Every declaration of a package's API in both versions: each entry point's exports and the locals they reach.
+fn all_declarations<'a>(before: &'a PackageApi, now: &'a PackageApi) -> impl Iterator<Item = &'a ApiItem> {
+    [before, now].into_iter().flat_map(|a| a.items.iter().chain(a.entries.iter().flat_map(|e| e.items.iter())).chain(a.locals.iter()))
+}
+
+/// An item's text, its members' included, as words.
+fn item_words(i: &ApiItem) -> HashSet<String> {
+    let mut t = i.signature.clone();
+    for m in &i.members {
+        t.push('\n');
+        t.push_str(&m.signature);
+    }
+    for r in &i.refs {
+        t.push('\n');
+        t.push_str(r);
+    }
+    t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// The local classes (`PackageApi::locals`) consumers can't subclass, in either version: none of the package's
+/// declarations extends or implements one, hands out its constructor (`typeof Ctx`), or is a constant set from it
+/// (`const C = Ctx`) - they only ever get its instances.
+pub fn sealed_local_classes(before: &PackageApi, now: &PackageApi) -> HashSet<String> {
+    let mut out: HashSet<String> = before.locals.iter().chain(now.locals.iter()).filter(|l| l.kind == "class").map(|l| l.name.clone()).collect();
+    for i in all_declarations(before, now) {
+        let w = item_words(i);
+        let text = std::iter::once(i.signature.as_str()).chain(i.members.iter().map(|m| m.signature.as_str())).collect::<Vec<_>>().join("\n");
+        let head = one_line(&i.signature);
+        out.retain(|l| {
+            if !w.contains(l) {
+                return true;
+            }
+            let own = i.name == *l && i.kind == "class";
+            let heritage = !own && (head.contains(" extends ") || head.contains(" implements "));
+            // (`typeof Ctx`, or a construct signature in the same declaration - `new () => Ctx`, `abstract new () => Ctx`,
+            // `{ new (): Ctx }`: consumers can extend what it gives them)
+            let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            let constructor = text.contains(&format!("typeof {l}")) || squeezed.contains("new(") || squeezed.contains("new<");
+            let set_from = i.kind == "variable" && !head.contains(':');
+            !(heritage || constructor || set_from)
+        });
+    }
+    out
+}
+
+/// Whether a local enum is only ever read by consumers, in both versions: a string enum (every member set to a string
+/// literal - a numeric one's values are numbers consumers write and compare against: `g() === 1`), and every
+/// declaration naming it, in every entry point, is an exported function returning it (no parameter - its type or its
+/// default -, type parameter or function or object type naming it) or a constant of its type - no local type,
+/// interface or class passes it on, and nothing names it as `typeof` (`keyof typeof Unit` takes its keys).
+fn enum_only_read(local: &str, before: &PackageApi, now: &PackageApi) -> bool {
+    let plain = |t: &str| !t.contains("=>") && !t.contains('{') && !t.contains('(');
+    let named = |t: &str| t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == local);
+    // a type that hands out the enum's values and nothing keyed or shaped by it: the enum itself, an array of it or a
+    // `Promise` of either, in a union with types that don't name it (`Record<Unit, number>` - a key consumers read -
+    // or a template literal isn't)
+    let read_only_type = |t: &str| {
+        let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+        if !plain(&t) {
+            return false;
+        }
+        let l = local;
+        let forms = [l.to_string(), format!("{l}[]"), format!("Array<{l}>"), format!("ReadonlyArray<{l}>"), format!("readonly{l}[]")];
+        split_top(&t, '|').into_iter().map(|p| unwrap_parens(p.trim()).to_string()).all(|p| {
+            if !named(&p) {
+                return true;
+            }
+            let inner = p.strip_prefix("Promise<").and_then(|x| x.strip_suffix('>')).unwrap_or(&p);
+            forms.iter().any(|f| f == inner)
+        })
+    };
+    let string_valued = |m: &ApiMember| m.signature.split_once('=').is_some_and(|(_, v)| {
+        let v = v.trim();
+        (v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"')) || (v.starts_with('`') && v.ends_with('`') && !v.contains("${"))
+    });
+    let enums: Vec<&ApiItem> = all_declarations(before, now).filter(|i| i.name == local && i.kind == "enum").collect();
+    if enums.is_empty() || enums.iter().any(|e| e.members.is_empty() || !e.members.iter().all(string_valued)) {
+        return false;
+    }
+    let mut seen = false;
+    for i in all_declarations(before, now) {
+        if i.name == local && i.kind == "enum" {
+            continue;
+        }
+        if !item_words(i).contains(local) {
+            continue;
+        }
+        let text = std::iter::once(i.signature.as_str()).chain(i.members.iter().map(|m| m.signature.as_str())).collect::<Vec<_>>().join("\n");
+        // (named as `typeof`, or by a parameter's default value - `u = Unit.A` takes a `Unit`)
+        if text.contains(&format!("typeof {local}")) || i.refs.iter().any(|r| r == local) {
+            return false;
+        }
+        let ok = match i.kind.as_str() {
+            "function" => {
+                let sigs: Vec<&str> = std::iter::once(i.signature.as_str()).chain(i.members.iter().filter(|m| m.kind == "overload").map(|m| m.signature.as_str())).collect();
+                sigs.iter().all(|s| match callable(s) {
+                    // (the head as written - a constraint `<T extends Unit>` among its words)
+                    Some((_, params, ret)) => {
+                        let line = one_line(s);
+                        let head = line.split('(').next().unwrap_or(&line);
+                        !named(head) && params.iter().all(|p| !named(&p.ty) && !named(&p.name)) && read_only_type(&ret)
+                    }
+                    None => false,
+                })
+            }
+            "variable" => one_line(&i.signature).split_once(':').is_some_and(|(_, t)| read_only_type(t)),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        seen = true;
+    }
+    seen
 }
 
 /// An entry point named internal (`./internal`, `./utilities/internal`): not consumer API.
@@ -7055,7 +8038,9 @@ fn refine_with(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::
         crate::progress::log(&format!("api types: their imports and those packages' versions read in {:?}", started.elapsed()));
     }
     for (id, list) in changes.iter().filter_map(|(id, c)| c.as_ref().map(|c| (id, c))) {
-        let has_review = list.iter().any(|x| x.verdict == REVIEW);
+        // (an internal declaration changed - `_Opts` narrowed - is compared too: a public export naming it, its text the
+        // same, changed with it)
+        let has_review = list.iter().any(|x| x.verdict == REVIEW || (probes && x.verdict == INTERNAL));
         if !probes && !has_review {
             continue;
         }
@@ -7283,6 +8268,9 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
             entries.push((Some(n.subpath.as_str()), b.main_file.clone(), n.main_file.clone(), &n.items));
         }
     }
+    // (the classes consumers can't subclass: their `protected` members aren't compared)
+    let mut sealed: Vec<String> = sealed_local_classes(before, now).into_iter().collect();
+    sealed.sort();
     let mut out = Vec::new();
     for (sub, old_file, new_file, items) in entries {
         let kinds: HashMap<&str, &str> = items.iter().map(|i| (i.name.as_str(), i.kind.as_str())).collect();
@@ -7300,7 +8288,7 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
                 // who implements the interface a member is in: consumers (their side is judged), the package alone
                 // (only reading is), or unknown
                 let implemented_by = name.split_once('.').and_then(|(p, _)| owners.get(p)).copied().flatten();
-                Some(serde_json::json!({ "name": name, "orig": c.name, "kind": c.kind, "parentKind": parent, "change": c.change, "implementedBy": implemented_by }))
+                Some(serde_json::json!({ "name": name, "orig": c.name, "kind": c.kind, "parentKind": parent, "change": c.change, "implementedBy": implemented_by, "probe": c.probe }))
             })
             .collect();
         if !review.is_empty() {
@@ -7308,7 +8296,7 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
             // by its file's path - the entry files and the roots in one form, the real one TypeScript resolves the
             // rest to: on Windows a long name, not the temp dir's 8.3 short one, and without the verbatim prefix)
             let real = |p: &Path| crate::platform::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            out.push(serde_json::json!({ "id": id, "project": project, "oldMain": real(&before_dir.join(&old_file)), "newMain": real(&now_dir.join(&new_file)), "oldRoot": real(before_root), "newRoot": real(ws_root), "changes": review }));
+            out.push(serde_json::json!({ "id": id, "project": project, "oldMain": real(&before_dir.join(&old_file)), "newMain": real(&now_dir.join(&new_file)), "oldRoot": real(before_root), "newRoot": real(ws_root), "sealedLocals": sealed, "changes": review }));
         }
     }
     out
@@ -7493,7 +8481,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v20";
+const API_CACHE_VERSION: &str = "v23";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {

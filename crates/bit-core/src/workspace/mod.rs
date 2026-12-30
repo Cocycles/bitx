@@ -112,7 +112,15 @@ impl Workspace {
         let bitmap = if self.is_manifest_mode() {
             let config = self.config()?;
             let default_scope = self.default_scope()?.unwrap_or_else(|| "my-scope".into());
-            manifest::synthesize(&self.root, &self.scope_path, &default_scope, config.as_ref())?
+            let mut bitmap = manifest::synthesize(&self.root, &self.scope_path, &default_scope, config.as_ref())?;
+            // a command that only reads bit.lock: its released soft tags are the current versions here, in memory -
+            // bit.lock isn't rewritten for them (crate::read_only::settle_in_memory)
+            if crate::read_only::settles_in_memory() && (self.scope_path.join("objects").is_dir() || self.scope_path.join("scope.json").is_file()) {
+                if let Ok(repo) = crate::repo::Repository::open(&self.scope_path) {
+                    crate::snap::settle_in(&self.root, &mut bitmap, &repo);
+                }
+            }
+            bitmap
         } else {
             let mut bitmap = BitMap::load(&self.root.join(BITMAP))?;
             // a crate's, a Python project's, a Java module's component never versioned, configuring no env (nor its

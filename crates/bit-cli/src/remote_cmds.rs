@@ -1427,16 +1427,21 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         st.dim(&format!("{}{}", duration(total), if r.pnpm { " · pnpm" } else { "" }))
     );
 
-    // what happened to the packages, then bit.lock
+    // where the installed packages came from - adding up to the count above: each version from the store, downloaded or
+    // kept as an earlier install laid it out, and a version's copies for other peers; then bit.lock
     let mut packages: Vec<String> = Vec::new();
-    if r.resolved > 0 {
-        packages.push(format!("{} new from the registry", thousands(r.resolved)));
+    if r.packages_cached > 0 {
+        packages.push(format!("{} from the store", thousands(r.packages_cached)));
     }
     if r.packages_downloaded > 0 {
         packages.push(format!("{} downloaded ({:.1} MB)", thousands(r.packages_downloaded), r.bytes_downloaded as f64 / 1_000_000.0));
     }
-    if r.packages_cached > 0 {
-        packages.push(format!("{} from the cache", thousands(r.packages_cached)));
+    if r.packages_kept > 0 {
+        packages.push(format!("{} kept as installed", thousands(r.packages_kept)));
+    }
+    // (not alone: an install that laid out nothing itself - pnpm did - has no versions for them to be copies of)
+    if r.peer_variants > 0 && !packages.is_empty() {
+        packages.push(format!("{} peer variants", thousands(r.peer_variants)));
     }
     let mut cleanup: Vec<String> = Vec::new();
     if r.pruned > 0 {
@@ -1502,6 +1507,10 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         println!("   {} {}", label(if r.overridden.is_empty() { "overrides" } else { "" }), st.yellow(&format!("not applied: {w}")));
     }
     let mut lock: Vec<String> = Vec::new();
+    // (versions looked up on the registry: what bit.lock didn't settle)
+    if r.resolved > 0 {
+        lock.push(format!("{} {} resolved from the registry", thousands(r.resolved), plural(r.resolved, "version", "versions")));
+    }
     if let (Some(from), true) = (r.seeded_from, r.pnpm) {
         lock.push(format!("written by bitx from the {from} you had, with the same versions"));
     } else if let (Some(from), false) = (r.seeded_from, r.adopted_pnpm_edits) {
@@ -2763,7 +2772,7 @@ pub fn snap(ids: &[String], message: &str, ignore_issues: Option<&str>, unmodifi
         return Ok(());
     }
     let where_ = r.lane.as_ref().map(|l| format!("lane {l}")).unwrap_or_else(|| "main".into());
-    print_new_versions(&st, &format!("snapped {} component{} on {where_}", r.snapped.len(), if r.snapped.len() == 1 { "" } else { "s" }), &r.snapped, started, |s| {
+    print_new_versions(&st, &format!("snapped {} component{} on {where_}", r.snapped.len(), if r.snapped.len() == 1 { "" } else { "s" }), &r.snapped, started, builds_before_keeping(&local_build), |s| {
         let from = if s.previous.is_empty() { "new" } else { &s.previous[..7.min(s.previous.len())] };
         format!("{} → {}", st.dim(from), &s.hash[..7])
     });
@@ -2792,6 +2801,21 @@ pub(crate) fn split_tasks(list: Option<&str>) -> Vec<String> {
     list.unwrap_or_default().split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
 }
 
+/// Whether a tag's or snap's new versions are built before they're kept (`--build`, or the `force_local_build`
+/// config): a failed build resets them, so they're announced as pending, not done.
+fn builds_before_keeping(opts: &LocalBuild) -> bool {
+    opts.build || (force_local_build() && !opts.skip_build)
+}
+
+/// The mark and note a tag's or snap's summary line takes: done (✓), or pending its build (◇, kept once it passes).
+fn new_versions_mark(st: &Style, pending_build: bool) -> (String, &'static str) {
+    if pending_build {
+        (st.cyan("◇"), " · kept once the build passes")
+    } else {
+        (st.green("✓"), "")
+    }
+}
+
 /// Whether the `force_local_build` config (legacy's CFG_FORCE_LOCAL_BUILD) asks every tag and snap to build locally.
 pub(crate) fn force_local_build() -> bool {
     bit_core::remote::GlobalConfig::load().get("force_local_build").is_some_and(|v| v == "true")
@@ -2805,7 +2829,7 @@ pub(crate) fn force_local_build() -> bool {
 /// ever build them - unless `--skip-build`; their failures are warnings (the version is there, not installable as a
 /// package until built). Returns whether anything was built.
 pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core::snap::Snapped], opts: &LocalBuild, deploy: bit_core::build_pipeline::Deploy) -> Result<bool> {
-    let explicit = opts.build || (force_local_build() && !opts.skip_build);
+    let explicit = builds_before_keeping(opts);
     let file_scopes = bit_core::file_remote::remotes_at(&ws.root);
     let versions: Vec<(bit_core::models::ComponentId, String)> = snapped
         .iter()
@@ -3001,7 +3025,7 @@ fn print_build_task(st: &Style, t: &bit_core::local_build::TaskRun, loose: bool,
 
 /// The result of a snap or tag: the components changed in full (up to a dozen), the dependents
 /// snapped along with them as a count per scope - `bitx log` / `bitx export --dry-run` list them all.
-fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snapped], started: Instant, change: impl Fn(&bit_core::snap::Snapped) -> String) {
+fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snapped], started: Instant, pending_build: bool, change: impl Fn(&bit_core::snap::Snapped) -> String) {
     // dependents snapped along change no files (a component whose only change is config shows with them)
     let (direct, auto): (Vec<_>, Vec<_>) = snapped.iter().partition(|s| s.files_changed > 0 || s.removed);
     let mut counts = vec![format!("{} changed", direct.len())];
@@ -3009,7 +3033,8 @@ fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snappe
         counts.push(format!("{} dependent{}", auto.len(), if auto.len() == 1 { "" } else { "s" }));
     }
     counts.push(crate::progress_view::duration(started.elapsed()));
-    println!(" {} {}  {}", st.green("✓"), st.bold(title), st.dim(&counts.join(" · ")));
+    let (mark, note) = new_versions_mark(st, pending_build);
+    println!(" {mark} {}  {}{}", st.bold(title), st.dim(&counts.join(" · ")), st.dim(note));
     const SHOWN: usize = 12;
     for s in direct.iter().take(SHOWN) {
         println!("   {} {}  {}{}", st.cyan("◆"), s.id, change(s), if s.removed { st.dim(" (deleted)") } else { String::new() });
@@ -3137,7 +3162,8 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         println!("   {}", st.dim(bit_core::cmds!("{BIT} tag --persist tags them · {BIT} reset --soft drops them")));
         return Ok(());
     }
-    println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {n} component{}", if n == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())));
+    let (mark, note) = new_versions_mark(&st, builds_before_keeping(&local_build));
+    println!(" {mark} {}  {}{}", st.bold(&format!("tagged {n} component{}", if n == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())), st.dim(note));
     if !released.is_empty() {
         let list: Vec<String> = released.iter().take(3).map(|i| i.to_string()).collect();
         let more = if released.len() > 3 { format!(" +{} more", released.len() - 3) } else { String::new() };
@@ -3211,10 +3237,11 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     }
     // first tags with no release to compare the API with: bumped as a patch, which may be too little
     // (only those it did bump as a patch: not the exact version given, nor a pre-release released as its version -
-    // `9.0.0-dev` → `9.0.0`)
+    // `9.0.0-dev` → `9.0.0`; nor one tagged at the version given with its id - `tag acme.envs/python@1.0.0`)
+    let pinned = |id: &str| ids.iter().any(|i| i.rsplit_once('@').is_some_and(|(n, v)| !n.is_empty() && bit_core::semver::Semver::parse(v).is_some() && (n == id || id.ends_with(&format!("/{n}")))));
     let unjudged: Vec<&(String, String, Option<String>)> = no_release
         .iter()
-        .filter(|(id, v, _)| !api_bump.release_given && r.snapped.iter().any(|s| s.id.to_string() == *id && !s.auto && bumped_as_patch(v, s.tag.as_deref().unwrap_or_default())))
+        .filter(|(id, v, _)| !api_bump.release_given && !pinned(id) && r.snapped.iter().any(|s| s.id.to_string() == *id && !s.auto && bumped_as_patch(v, s.tag.as_deref().unwrap_or_default())))
         .collect();
     if !unjudged.is_empty() {
         let list: Vec<String> = unjudged.iter().take(3).map(|(id, v, why)| format!("{id} ({v}{})", why.as_deref().map(|w| format!(": comparing with its release failed - {w}")).unwrap_or_default())).collect();
@@ -3637,8 +3664,7 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
         for i in ids {
             let found = bit_core::deprecation::matching_any(&ws, &available, i)?;
             if found.is_empty() {
-                let is_pattern = i.contains(['*', '?', '{', '[', ',', '!', '$']);
-                if is_pattern {
+                if bit_core::pattern::is_pattern(i) {
                     println!(" {} no components match \"{i}\"", st.dim("·"));
                     return Ok(());
                 }
@@ -4238,10 +4264,7 @@ fn workspace_versions(ws: &Workspace, patterns: &[String]) -> Result<Vec<(bit_co
     let mut out = Vec::new();
     for e in ws.bitmap()?.entries.iter().filter(|e| !e.is_new() && !e.version().is_empty()) {
         let id = e.id();
-        let wanted = patterns.is_empty() || patterns.iter().any(|p| {
-            let p = p.split('@').next().unwrap_or(p);
-            *p == id.to_string() || p == id.name || bit_core::models::matches_pattern(&id, p)
-        });
+        let wanted = patterns.is_empty() || patterns.iter().any(|p| bit_core::models::matches_pattern(&id, p));
         if !wanted {
             continue;
         }
@@ -4453,7 +4476,7 @@ pub fn run_action(name: &str, remote_name: &str, options: Option<&str>) -> Resul
 /// An install whose workspace needs Bit's core aspects linked while Bit's runtime isn't on the machine (an install never
 /// downloads it)
 fn core_aspects_pending_note() -> &'static str {
-    bit_core::cmds!("Bit's core aspects are linked once Bit's runtime is installed: the first build, test or lint does it, or `{BIT} link` now (~1 GB, once per machine)")
+    bit_core::cmds!("Bit's core aspects are linked once Bit's runtime is installed: the first build, test or lint does it, or `{BIT} link` now (once per machine)")
 }
 
 /// The workspace's own lifecycle scripts that ran (`postinstall`, `prepare` …): one line each; a failed one with the

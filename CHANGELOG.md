@@ -8,6 +8,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
+- `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
+  (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
+  pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or
+  component.json), also when variants set its env, and the env is always written with its version. The version is
+  fetched with its files, so status and build work right after. Core envs are skipped without an env; bitx's own,
+  named (`env update cocycles.envs/python`), move to the version given, else this bitx's, as `env set` records it.
+- `bitx impact --fail-on breaking|review|never` exits 1 when the report reaches the level: `breaking` on a breaking
+  API change or a consumer (`--repo`, `--package`) that breaks; `review` also on a change or consumer to review, a
+  consumer TypeScript checked none of (`not-checked`), or one that couldn't be read (`unknown`). An API that couldn't
+  be worked out fails either, as in `bitx ci`. The default is `never`: the exit stays 0 for existing callers. The
+  report is unchanged, with one final line on failure (`failing: 2 breaking (--fail-on breaking)`), on stderr after
+  `--json` or `--markdown` so stdout stays the document. `bitx ci`'s check run reads `--impact-repo` consumers the
+  same way: under `--fail-on review` a not-checked or unknown consumer fails the check, and a consumer that breaks
+  fails it under `breaking`.
 - A Python, Java or Rust component's Overview on Bit Cloud shows its README as docs: `tag --build` and `sign` write
   it as the component's preview, one static page rendered at build time (GitHub-flavored Markdown, highlighted code,
   images from the component's files inlined, a README's image sizes and alignment kept as GitHub shows them),
@@ -35,12 +49,99 @@ version this file doesn't describe, and the section becomes the GitHub release's
   README's frontmatter sets them; without a README the manifest is the doc. The workspace UI's env badge falls back
   to the core env's icon for versions tagged before.
 
+### Changed
+
+- The builds bitx runs natively - `sign`'s, the crates, Python projects and Java modules of `ci pr/merge --build` and
+  `snap/tag --build`, a snap or tag's build for a `file://` scope - show their tasks' output (the env's tester, the
+  TypeScript compiler's and the preview bundler's warnings, the linter's report of warnings, schema warnings) as it's
+  printed, the way the build through Bit's runtime already shows its tasks': in CI and other redirected output, with
+  `--log` or `BITX_BUILD_OUTPUT=all`. Each task's output is under legacy's task line
+  (`[Tester: JestTest] testing components`, a collapsible group in CI) with its result after it (`✔ [Tester: JestTest]
+  Completed successfully in 1.2s`), and a crate's, Python project's or Java module's build tasks get the same lines.
+  A failed task's output isn't printed again with the failure. The native tasks' output now goes to
+  `~/.bitx/logs/build-output.log` too, the same log as the runtime build's (a sign that builds both ways keeps both).
+  In a terminal without `--log` nothing changes.
+- The line `bitx install` (or a first build, test or lint) shows while it sets up Bit's runtime says
+  `setting up Bit's runtime (first time only)`, without a size: most of it is linked from bitx's package store rather
+  than downloaded, and it happens once per machine. The docs still give its size on disk (~1 GB).
+
 ### Fixed
 
 - Compositions a composition file re-exports (`export { Basic } from './basic'`, `export { Local as Renamed }`,
   `export * as ns from './x'`) are recorded in the tagged or snapped version, under that file, as Bit records them
   (#240); so are `export default function X` and `export abstract class X`. `export const enum` is no longer taken
   for a composition named `enum`.
+- `bitx status` reports a workspace component pinned as a peer (`deps set <comp> <pkg>@<version> --peer`) as
+  PinnedDependencies, as legacy Bit does: the next tag records the pinned version, not the workspace's. Component
+  peers weren't looked at, so the pin went unreported. A pin set by a workspace variant is reported right away, not
+  only after the next tag, and a dependency set to `*` or `latest` is no longer reported as pinned (it follows the
+  workspace version). The warning now also names each pinned `package@version`, in legacy's order (`--warnings`,
+  and `--json`'s `data`), instead of just saying there is one. (#247)
+- `env update cocycles.envs/python` (or `java`, `rust`) moves a component set to another version of the env back to
+  this bitx's, as `env set` does, and .bitmap or bit.lock ends as it was before. It said the component was already up
+  to date and kept the other version: that version loads as this bitx's, so it looked current.
+- In a bit.lock workspace, a new Python, Java or Rust component set to another version of its core env keeps
+  `teambit.envs/envs` in bit.lock, so it's read with that version alone, not with this bitx's beside it. `env set` to
+  the env then moves it back, where it said "nothing to change: already on it" and kept the other version; a bit.lock
+  an older bitx wrote that way moves back too.
+- A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
+  list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
+  `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in
+  an enclosing Cargo workspace, is left as before: no lock is written or rewritten. `tag --soft` doesn't touch the
+  lock.
+- A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
+  `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
+  request it from the registry. As legacy Bit resolves it (sass-lookup), the import names that file when it's there,
+  in the importing file's directory or the component's root; one that names no local file is still a package (#239).
+- A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
+  of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
+  stalls until the timeout with its output cut short: its output is always read and kept in full.
+- An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
+  overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
+  read as gone.
+- A type's call signatures (`type Resolver = { (input: I): O; <T>(input: I, opts?: T): R }`) are listed as its
+  overloads, under its name; construct and index signatures as `constructor` and `[index]`. All three were listed as
+  `Resolver.`, a member without a name.
+- `status` warns about a version recorded with a newer core env than the bitx running it (built with this bitx's
+  own env until bitx is upgraded), as `sign` does. An env version deleted on its scope no longer counts for
+  `export`'s check that the env is on its scope.
+- `lane merge <lane> "a/x, b/y"` (or `"**, !scope/z"`) merges the components the pattern matches. It used to read the
+  pattern as a single id, match nothing and report "nothing to merge … already has" its changes. Every command
+  that takes a component pattern (`lane merge`, `_merge-lane`, `pattern`, `export`, `reset`, `remove`, `switch
+  --pattern`, `lane diff`, `fork`, `checkout`, `test`, `lint`, …) now reads it the same way: a
+  comma-separated list, with `!` exclusions (exclusions alone mean everything but them), ` AND ` between
+  conditions, and `{a,b}` braces that keep their commas. A pattern that matches nothing is an error (`unable to
+  find any component matching the "<p>" pattern`) in `lane merge`, `lane diff`, `switch --pattern`, `fork`,
+  `export` and `test`, rather than a silent success. `remove`, `delete` and `reset` refuse a pattern of only
+  exclusions (`"!x"`), which would match every component: add what to include, e.g. `"**, !x"`.
+- `install` no longer resolves an aspect's pinned versions from the registry on every install. An aspect is installed
+  once per workspace, at the highest version referenced; when the components pinned only older versions, the next
+  install dropped that version from bit.lock's roots (no pin matched it), resolved each pin again with its whole
+  dependency tree, then replaced them all with the same version. A workspace of imported components spent 10-40 s
+  per install on this. bitx now keeps the aspect's version while every pin is at or below it. A newer pin, or a range,
+  is still resolved.
+- `install`'s summary now adds up. The packages line counts each version taken from the store, downloaded, or kept as
+  an earlier install laid it out, plus the extra copies of a version linked for other peer dependencies
+  (`7,409 packages` is `6,839 from the store · 570 peer variants`). Versions resolved from the registry are listed on
+  the bit.lock line (`910 versions resolved from the registry`). Before, "new from the registry" sat next to the
+  download counts and was added to them by readers, "from the cache" meant the package store, and packages downloaded
+  while planning (to read their manifests) were counted as from the store.
+- `status` shows a Maven module that takes its parent's version (or a crate taking its workspace's) at the version
+  it was tagged at, not the parent's: a tag can't write that version into the module's own manifest.
+- `tag <id>@<version>` no longer warns "first tag, no release to compare the API with - bumped as a patch": the
+  version was given, so nothing was bumped.
+- `tag --build` and `snap --build` show their new versions as pending ("kept once the build passes") rather than done,
+  since a failed build resets them.
+- An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
+  followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
+- `bitx impact` and `bitx api --diff` read a TypeScript function's type parameters past their modifiers and
+  constraints (`const T extends X = Y`, `in out T`): a type parameter added with a default is a feature, since calls
+  naming the type arguments (`f<A>(…)`) still compile. It was a run-on name (`constTextendsX`) to review. The reason
+  for a TypeScript function shows how its calls name type arguments (`f<…>(…)`), not Rust's `f::<…>(…)`.
+- `delete` in a bit.lock workspace: `delete --range` is recorded by the next snap or tag. Before, its pending
+  deletion was taken for a recovery and cleared, leaving nothing to snap. `delete` of a package that was tagged but
+  not exported yet is recorded too, as in a .bitmap workspace. Before, the package was dropped along with its
+  directory. `recover` undoes a pending `delete --range` too. Before, it said the component "wasn't deleted".
 - Two `bitx start`s in one workspace (`start --next` beside `start`, or on two ports) no longer break the first one's
   previews ("Module not found: Can't resolve …/compositions-….js"). Each start removed every other start's preview
   link files as an earlier run's; the files now carry the process id, so a start removes only its own earlier ones,
@@ -232,7 +333,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   package is imported into a `.bitmap` workspace with its own package.json and its `exports`; a runtime file reaching
   itself by its package name still is, and so is any other `.bitmap` component's test.
 - A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
-  no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
+  or a PDF with no NUL byte at all and lone CR bytes (#238), no longer has its line endings rewritten when it's
+  tagged or snapped, so an import gives back the same bytes. bitx now decides
   which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),
   so both store the same files with the same hashes. Some files hash differently than with an older bitx, and a
   component tagged with one shows as modified once (tag it again):
@@ -258,6 +360,87 @@ version this file doesn't describe, and the section becomes the GitHub release's
   A locally edited file that the target deleted is kept in every mode (with `theirs` it used to be deleted). That part
   departs from Bit on purpose: Bit is inconsistent here, deleting the file on checkout but keeping it on lane merge.
   bitx keeps it in both, so local work isn't lost.
+- `install` no longer plans a package bare from a component's own peer context. When a component has its own
+  version of a peer, the registry packages that peer on it are planned as variants, and those variants' dependencies
+  were added to the plan wholesale. A dependency the plan had left out was planned with none of its own dependencies,
+  for example another platform's binary or an id with no planned node. Now an edge target the plan left out is taken
+  from its planned copy (the same package and version), another platform's binary and a workspace component's link
+  stay out, and anything else, along with every variant made there, goes through the same healing as other nodes, so
+  each one gets the dependencies its bit.lock entry, stored graphs or manifest declare. When the plan has no version
+  of a dependency the manifest declares, healing now plans the exact version the manifest pins if that version is
+  recorded; before, the dependency was left out. This targets the "N packages planned without a dependency they
+  declare" warning.
+- A fresh clone of a repository whose release pull request was merged keeps a clean `bit.lock`. Its soft tags
+  (`nextVersion`) were already released, and the first `bitx status` (or `list`, `impact`, `import`, `install`)
+  rewrote `bit.lock` to record that, so `git checkout <branch>` then failed on the modified file. Released soft tags
+  are now read as the current versions in memory, and settling them is never a reason to write `bit.lock`: the next
+  release pull request carries it settled, as before. A command that writes `bit.lock` for its own reasons (a tag,
+  a recovery) writes the released versions with it. `bitx ci` runs still settle on disk and say so.
+- `bitx test` with a Vitest tester works in a pnpm workspace whose packages point `main` or `exports` at `dist/`.
+  A package's own `node_modules` links its workspace dependencies to their source folders, which Vite followed to a
+  `dist/` nothing compiled there ("Failed to resolve entry for package"). Workspace components' packages now resolve
+  to the packages bitx links and compiles at the workspace root, wherever they're imported from.
+- `bitx run` says the port the app is served on. When the port was taken, Vite moved to the next free one while
+  the app type returned the port it asked for, and bitx printed that one ("running on http://localhost:3001" for a
+  server on 3002). bitx now reads the port from the servers still listening when the app has started.
+- `bitx impact --offline` no longer says "nothing changed" when the versions bit.lock (or .bitmap) records aren't in
+  the local scope yet, as in a fresh clone: their files couldn't be compared, so every change was missed. It now
+  fails with which versions are missing and how to fetch them (`bitx impact` without `--offline`, or `bitx import`).
+  When other changes were measured, it warns which components weren't, and `--json` lists them as `baseMissing`.
+- `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
+  names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
+  tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
+  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source
+  (the build's output directory found through the tsconfig, its `extends` and its build configs too), and the
+  files a version has byte for byte - with everything they import - are one declaration for both versions, so an
+  unchanged class with private members compares as itself. A file that a module augmentation reaches stays each
+  version's own, as does one adding to the globals; an augmentation of an installed package doesn't matter.
+- API verdicts no longer miss breaking changes next to a class with private members: a type that only reads the
+  same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
+  changed class is compared member by member - protected and static members and its constructor's parameters too.
+  A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
+  narrowed is compared through the public exports naming it. A method of an interface consumers implement, its
+  parameter now of an unrelated type (`run(ctx: {a: string})` → `run(ctx: {b: number})`), is breaking: their
+  implementations stop compiling. With method syntax, a parameter widened or narrowed is still compatible; a member
+  written as a function-typed property (`run: (x: string) => void`) is compared strictly, as TypeScript does under
+  `strictFunctionTypes`, so widening what it receives is breaking. A class or enum the package doesn't export, reached
+  only through an export's type (`make(): Ctx`, an interface's property), counts as part of that export: a method
+  narrowed or removed, an enum member removed or revalued is a major, no longer a patch. A generic class's member
+  naming its type parameter (`get(): T` → `get(): T | undefined`) is compared with the parameter matched by
+  position, renamed or not, so a change that breaks callers is a major (it was a review). The `protected` members of
+  such a class are ignored when consumers can't subclass it, like its statics. An enum member removed from such an
+  enum that consumers only ever read (it's returned) is a feature. If an export takes it, or the enum is exported,
+  the removal stays a major. A class whose constructor an export hands out (`new () => Ctx`, `abstract new`, a
+  type's `new (): Ctx`) can be subclassed, so its protected members count. A numeric enum, one named through
+  `typeof`, or one a parameter's default value uses is never treated as read-only. An untyped parameter whose default
+  is a name or property path (`u = Unit.A`) now reaches the declaration it names, so changes to that declaration
+  are compared. Its signature still reads `u?`, so switching the default to another value is no API change. A string
+  enum used as a generic constraint, or wrapped in a returned type other than an array or `Promise` of it
+  (`Record<Unit, number>`), also isn't read-only.
+- API verdicts compare index signatures, `readonly` and dependency classes more soundly:
+  - **Index signatures:** a changed value type (`[k: string]: number` → `boolean`, widened or narrowed) is compared
+    through the type's index signatures, so it's a major. Before, it was a patch: "not a member TypeScript sees".
+  - **Index signatures added:** adding one to a type consumers make or pass in is a major, since a class
+    implementing it or a value of another type no longer fits. On a type consumers only get, it stays a minor.
+  - **`readonly` added:** adding `readonly` to a property or index signature is a major when consumers can write to
+    it, meaning a class's instances or an object of a type the package hands out. This includes a type literal nested
+    in such a type. On a type consumers only make and pass in, it's a patch, as `readonly` removed is.
+  - **Defaults:** a constant behind a default no longer counts as "only a default" when the function's return type
+    is inferred. An `as const` literal default is now compared as the literal type, also when it's behind a constant
+    (`const D = 'a' as const`, or a key of an `as const` object).
+  - **Dependency classes:** a dependent that takes a dependency's class with private members, such as a Harmony
+    `provider([logger]: [LoggerMain])`, is no longer made a major by that class losing a method. Callers pass the
+    instance they already have.
+  - **Tuples and library generics:** a tuple is compared element by element, and an array, `Promise`, `Map` or
+    `Set` by its type arguments, only where the whole type no longer fits, so a generic that takes its argument in
+    (`Handler<T> { (x: T): void }`) narrowed is no major. Their own members, such as `sort`, are never compared.
+    Before, a provider taking a long tuple of classes could get a false major from them. A returned tuple's rest
+    element removed is a major.
+  - **No tsconfig above a component:** TypeScript's checks use a current lib instead of its default ES5 one, where
+    `Map`, `Set` and `Iterable` don't resolve. Before, a dependent handing out a `Map` of a dependency's type that
+    lost a field was left to review ("with `any` in it") and got a patch.
+  - **Large components:** when the type walk runs out of budget, a type that may hold a type parameter, a class or a
+    conditional type is left to review. Before, it could get a false major.
 
 ## [0.1.0-beta.7] - 2026-12-28
 
