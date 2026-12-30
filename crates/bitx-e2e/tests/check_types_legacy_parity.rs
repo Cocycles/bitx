@@ -116,6 +116,33 @@ fn a_root_tsconfig_checks_only_the_files_it_includes() {
     assert!(outside.contains(&7006) && !outside.contains(&1259), "{found:?}");
 }
 
+/// #245: with writing on, legacy's install writes the tsconfig each core env's `workspaceConfig()` names - the React
+/// env's `tsconfig.cjs.json` (`module: CommonJS`), also for node and mdx (merged with the React env): an
+/// `import x = require(…)` / `export =` module isn't TS1202/TS1203 (what the compile tsconfig's `es2020` reports), and a
+/// default import of an `export =` module isn't TS1259 on node and mdx either. With writing off: the inferred project's
+/// TS1259 on all three.
+#[test]
+fn core_env_components_get_their_env_writer_s_tsconfig() {
+    let h = Helper::new();
+    for (c, env) in [("react-comp", "teambit.react/react"), ("node-comp", "teambit.harmony/node"), ("mdx-comp", "teambit.mdx/mdx")] {
+        h.write(&format!("{c}/cjs-only.d.ts"), "declare function cjsOnly(input: string): string;\nexport = cjsOnly;\n");
+        h.write(&format!("{c}/legacy-cjs.ts"), "import cjs = require('./cjs-only');\nexport = cjs;\n");
+        h.write(&format!("{c}/{c}.ts"), "import cjsOnly from './cjs-only';\nexport const out = cjsOnly('x');\n");
+        h.write(&format!("{c}/index.ts"), &format!("export * from './{c}';\n"));
+        h.bit(&format!("add {c}"));
+        h.bit(&format!("env set {c} {env}"));
+    }
+    h.bit("install");
+    let found = diagnostics(&h);
+    assert!(found.is_empty(), "writing on: {found:?}");
+    let jsonc = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &jsonc.replace("\"enableWorkspaceConfigWrite\": true", "\"enableWorkspaceConfigWrite\": false"));
+    let found = diagnostics(&h);
+    for c in ["react-comp", "node-comp", "mdx-comp"] {
+        assert!(codes_in(&found, c).contains(&1259), "writing off, {c}: {found:?}");
+    }
+}
+
 /// #245: an env component (on `teambit.envs/env`) default-importing a `module.exports` file, and a component on that
 /// env, which the root tsconfig.json includes - the env's files aren't. Legacy's install also writes the env env's
 /// tsconfig over the env component (writing on), so its tsserver reports no TS1259 there.

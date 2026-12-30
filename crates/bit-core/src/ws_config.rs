@@ -657,9 +657,21 @@ mod tests {
 
 const TS_PROJECTS_FILE: &str = "bitx-ts-projects.json";
 /// bump when what ts_projects adds to the env's config changes (types, paths…)
-const TS_PROJECTS_VERSION: &str = "12";
-/// The core envs whose tsconfig legacy's install writes over their components when workspace config writing is on.
-const CORE_ENVS_WRITING_TSCONFIG: [&str; 3] = ["teambit.envs/env", "teambit.harmony/aspect", "teambit.react/react"];
+const TS_PROJECTS_VERSION: &str = "13";
+/// The core envs whose tsconfig legacy's install writes over their components when workspace config writing is on, and
+/// the file their `workspaceConfig()`'s TypescriptConfigWriter writes (under Bit's `@teambit`): the aspect env's own
+/// tsconfig (the env env composes the aspect env); the React env's `tsconfig.cjs.json` (`module: CommonJS`, not the
+/// compile tsconfig's `es2020`) for React and the envs merged with it - node and mdx on React's, readme on mdx's.
+/// (`teambit.html/html`, `teambit.react/react-native` and `teambit.harmony/bit-custom-aspect` aren't in Bit's runtime;
+/// `teambit.harmony/empty-env` writes nothing.)
+const CORE_ENV_WRITER_TSCONFIG: [(&str, &str); 6] = [
+    ("teambit.envs/env", "aspect/dist/typescript/tsconfig.json"),
+    ("teambit.harmony/aspect", "aspect/dist/typescript/tsconfig.json"),
+    ("teambit.react/react", "react/dist/typescript/tsconfig.cjs.json"),
+    ("teambit.harmony/node", "react/dist/typescript/tsconfig.cjs.json"),
+    ("teambit.mdx/mdx", "react/dist/typescript/tsconfig.cjs.json"),
+    ("teambit.mdx/readme", "react/dist/typescript/tsconfig.cjs.json"),
+];
 
 /// Each component dir → the tsconfig of its env's TypeScript project (the env writer's real file, in the configs
 /// dir). Written automatically and cached by the workspace's envs fingerprint, so a check doesn't load envs
@@ -696,10 +708,10 @@ pub fn ts_projects(ws: &Workspace) -> Result<(BTreeMap<String, PathBuf>, Vec<(St
     if enabled(ws) {
         for (env_id, (_, _, paths)) in &by_env {
             let bare = env_id.split('@').next().unwrap_or(env_id);
-            if !CORE_ENVS_WRITING_TSCONFIG.contains(&bare) {
+            if !CORE_ENV_WRITER_TSCONFIG.iter().any(|(e, _)| *e == bare) {
                 continue;
             }
-            let Some(t) = core_env_tsconfig(ws, &configs_root, bare, &all_types)? else { continue };
+            let Some(t) = core_env_tsconfig(ws, &configs_root, bare, &all_types, true)? else { continue };
             envs_failed.retain(|(e, _)| e != env_id);
             for p in paths {
                 projects.insert(p.clone(), t.clone());
@@ -721,7 +733,7 @@ pub fn ts_projects(ws: &Workspace) -> Result<(BTreeMap<String, PathBuf>, Vec<(St
             if job["aspectEnvDir"].is_null() {
                 continue;
             }
-            let Some(t) = core_env_tsconfig(ws, &configs_root, "teambit.react/react", &all_types)? else { continue };
+            let Some(t) = core_env_tsconfig(ws, &configs_root, "teambit.react/react", &all_types, false)? else { continue };
             envs_failed.retain(|(e, _)| e != env_id);
             for p in paths {
                 projects.insert(p.clone(), t.clone());
@@ -787,19 +799,18 @@ fn save_ts_projects(state_path: &Path, fingerprint: &str, projects: BTreeMap<Str
 /// compilerOptions from the installed Bit runtime (the aspect env's own; react's for react and node), with the react
 /// env's global declarations (style/asset modules). Only the options: the runtime file's `include` would pull Bit's
 /// own sources into every check.
-fn core_env_tsconfig(ws: &Workspace, configs_root: &Path, env_id: &str, types: &[String]) -> Result<Option<PathBuf>> {
+/// `writer`: the file the env's workspace config writer writes (legacy `workspaceConfig()`'s TypescriptConfigWriter,
+/// see `CORE_ENV_WRITER_TSCONFIG`), rather than the env's compile tsconfig.
+fn core_env_tsconfig(ws: &Workspace, configs_root: &Path, env_id: &str, types: &[String], writer: bool) -> Result<Option<PathBuf>> {
     let Ok(bit) = ws.root.join("node_modules").join(crate::install::BIT_RUNTIME).canonical() else { return Ok(None) };
     let Some(teambit) = bit.parent() else { return Ok(None) };
-    let file = match env_id {
-        "teambit.harmony/aspect" | "teambit.harmony/envs/core-aspect-env" | "teambit.envs/env" => teambit.join("aspect/dist/typescript/tsconfig.json"),
-        _ => teambit.join("react/dist/typescript/tsconfig.json"),
+    let written = writer.then(|| CORE_ENV_WRITER_TSCONFIG.iter().find(|(e, _)| *e == env_id).map(|(_, f)| teambit.join(f))).flatten();
+    let file = match (written, env_id) {
+        (Some(f), _) => f,
+        (None, "teambit.harmony/aspect" | "teambit.harmony/envs/core-aspect-env" | "teambit.envs/env") => teambit.join("aspect/dist/typescript/tsconfig.json"),
+        (None, _) => teambit.join("react/dist/typescript/tsconfig.json"),
     };
-    let Ok(text) = fs::read_to_string(&file) else { return Ok(None) };
-    let Ok(base) = crate::workspace::jsonc::parse(&text) else { return Ok(None) };
-    let mut options = base["compilerOptions"].clone();
-    if !options.is_object() {
-        return Ok(None);
-    }
+    let Some(mut options) = compiler_options_with_extends(&file, 0) else { return Ok(None) };
     if options.get("types").is_none() {
         options["types"] = json!(types);
     }
@@ -812,6 +823,25 @@ fn core_env_tsconfig(ws: &Workspace, configs_root: &Path, env_id: &str, types: &
     let path = configs_root.join(format!("tsconfig.bit.core.{}.json", &crate::hash::sha1_hex(format!("{env_id}\n{content}").as_bytes())[..8]));
     put(&path, &content, false, &mut WsConfigReport::default())?;
     Ok(Some(path))
+}
+
+/// A tsconfig's compilerOptions, through a relative `extends` (the base's first, the file's over them).
+fn compiler_options_with_extends(file: &Path, depth: usize) -> Option<Value> {
+    let v = crate::workspace::jsonc::parse(&fs::read_to_string(file).ok()?).ok()?;
+    let own = v["compilerOptions"].as_object().cloned().unwrap_or_default();
+    let mut options = match v["extends"].as_str().filter(|e| e.starts_with('.') && depth < 5) {
+        Some(base) => {
+            let base = file.parent()?.join(base);
+            let base = if base.extension().is_none() { base.with_extension("json") } else { base };
+            compiler_options_with_extends(&base, depth + 1)?
+        }
+        None if v["compilerOptions"].is_object() => json!({}),
+        None => return None,
+    };
+    for (k, val) in own {
+        options[k] = val;
+    }
+    Some(options)
 }
 
 /// `@types/*` packages in a node_modules (scoped ones as `scope__name`, how TypeScript names them), ordered.

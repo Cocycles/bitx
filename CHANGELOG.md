@@ -60,11 +60,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `compile` of a component on an env that extends another env without a `compiler()` of its own uses the parent's
   compiler with the parent's tsconfig, as legacy Bit does. Before, the env's own `config/tsconfig.json` (often there
   only for its build task) was used instead. For example, `"target": "es6"` lowered `async` and `?.`. The env's own
-  tsconfig is used only when the env overrides the property the parent's compiler reads (`tsconfigPath`) (#246).
+  tsconfig is used only when the env overrides the property that the inherited compiler reads (`tsconfigPath`, or
+  whichever property the first `compiler()` up the env chain reads). A `compiler()` that names its tsconfig by path
+  ignores any such property, as in legacy (#246).
 - `check-types` no longer reports TS1259 ("can only be default-imported using the 'esModuleInterop' flag") on the
-  files of a component on a core env (`teambit.envs/env`, `teambit.harmony/aspect`, `teambit.react/react`) that the
-  root tsconfig.json doesn't include. With workspace config writing on (`init`'s default), legacy's install writes the
-  core env's tsconfig over those components, and its check-types uses those options. bitx's check now does the same.
+  files of a component on a core env that the root tsconfig.json doesn't include. With workspace config writing on
+  (`init`'s default), legacy's install writes the tsconfig each core env's workspace config writer names over its
+  components, and its check-types uses those options. bitx's check now does the same: the aspect env's tsconfig for
+  `teambit.harmony/aspect` and `teambit.envs/env`; the React env's `tsconfig.cjs.json` (`module: CommonJS`) for
+  `teambit.react/react` and the envs built on it, `teambit.harmony/node`, `teambit.mdx/mdx` and `teambit.mdx/readme`.
   With writing off, these files are still checked with TypeScript's defaults (#245).
 - A Sass or Less file's bare `@use 'extends.scss'` or `@import 'theme'` of a file next to it (or of its partial,
   `_theme.scss`) is no longer reported as a missing package, which blocked `snap`, `tag` and `ci`, and made `install`
