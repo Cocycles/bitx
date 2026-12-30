@@ -142,10 +142,13 @@ pub fn scan_js(src: &str) -> Vec<String> {
 /// after a line break; `=======` followed by anything). A cheap gate, no lexing: a line in a string or a comment
 /// passes it too - the caller confirms with a real parse. A file without any (all but a conflicted one) stops here.
 pub fn may_have_conflict_marker(src: &str) -> bool {
-    src.split('\n').any(|line| {
-        let l = line.trim_start_matches([' ', '\t', '\u{feff}']).as_bytes();
-        matches!(l.first(), Some(b'<' | b'|' | b'=' | b'>')) && l.len() >= 7 && l[..7].iter().all(|c| *c == l[0])
-    })
+    src.split('\n').any(looks_like_conflict_marker)
+}
+
+/// Whether the line looks like a merge conflict marker ([`may_have_conflict_marker`]'s test).
+pub fn looks_like_conflict_marker(line: &str) -> bool {
+    let l = line.trim_start_matches([' ', '\t', '\u{feff}']).as_bytes();
+    matches!(l.first(), Some(b'<' | b'|' | b'=' | b'>')) && l.len() >= 7 && l[..7].iter().all(|c| *c == l[0])
 }
 
 /// CSS / SCSS / Sass / Less: `@import 'x';`, `@use 'x'`, `@forward 'x'`.

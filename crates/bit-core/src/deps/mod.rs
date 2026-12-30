@@ -97,10 +97,11 @@ pub fn scan_file_checked(path: &str, src: &str) -> Option<Scanned> {
 /// Only a file with a line that looks like a marker ([`scan_js::may_have_conflict_marker`], a cheap pass over its
 /// lines) is parsed, with swc (the syntax by extension, JSX in JS files as Babel's): a marker in a string, a template
 /// literal, a comment or JSX text parses fine, one in code is swc's TS1185 (TypeScript's "Merge conflict marker
-/// encountered."), the message, with legacy's ` (line: N, column: M)`. Only that: no other parse failure raises it.
+/// encountered."), the message, with legacy's ` (line: N, column: M)`. Only that, or another parse error on a marker
+/// line itself (a marker in JSX children, where swc's lexer reads JSX text): no other parse failure raises it.
+/// A panic in the parser is caught and logged (`diag::caught`) and counts as no error: one file must not crash every
+/// command (its result is cached by content).
 pub fn parse_error(path: &str, src: &str) -> Option<String> {
-    use swc_common::{sync::Lrc, FileName, SourceMap, Spanned};
-    use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
     let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     if !matches!(ext.as_str(), "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts") || src.starts_with("// @bit-no-check") || src.starts_with("/* @bit-no-check") {
@@ -109,7 +110,24 @@ pub fn parse_error(path: &str, src: &str) -> Option<String> {
     if !scan_js::may_have_conflict_marker(src) {
         return None;
     }
-    let syntax = match ext.as_str() {
+    crate::diag::caught(|| conflict_marker_error(path, &ext, src)).unwrap_or(None)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A panic in [`conflict_marker_error`], for the test of its catching.
+    static PANIC_IN_PARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`parse_error`]'s parse, of a JS/TS source with a line that looks like a marker.
+fn conflict_marker_error(path: &str, ext: &str, src: &str) -> Option<String> {
+    use swc_common::{sync::Lrc, FileName, SourceMap, Spanned};
+    use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
+    #[cfg(test)]
+    if PANIC_IN_PARSE.with(|p| p.get()) {
+        panic!("injected parser panic");
+    }
+    let syntax = match ext {
         "ts" | "mts" | "cts" => Syntax::Typescript(TsSyntax { decorators: true, dts: path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts"), ..Default::default() }),
         "tsx" => Syntax::Typescript(TsSyntax { tsx: true, decorators: true, ..Default::default() }),
         _ => Syntax::Es(EsSyntax { jsx: true, decorators: true, decorators_before_export: true, export_default_from: true, import_attributes: true, explicit_resource_management: true, allow_return_outside_function: true, ..Default::default() }),
@@ -120,10 +138,22 @@ pub fn parse_error(path: &str, src: &str) -> Option<String> {
     // only a marker (TS1185) counts: a recoverable error to swc (it skips the line, as TypeScript does) or the fatal
     // one (`|||||||`). Any other failure is syntax swc may not support (Flow in a .js file, a new proposal) in a file
     // whose marker-looking line sits in a string or a comment: never a block. (The lexer stops at a fatal error, so a
-    // marker after another syntax error goes unreported - missed rather than a false block.)
+    // marker after another syntax error goes unreported - missed rather than a false block.) Or else an error
+    // (recoverable or fatal) on a line that is a marker itself: in JSX children swc reads JSX text, so a marker there
+    // is an unexpected `<` (and a bare `<<<<<<<`, without the space TS1185 wants, is too). A marker-looking line in a
+    // string, a template literal, a comment or JSX text never holds an error.
     let is_marker = |e: &swc_ecma_parser::error::Error| matches!(e.kind(), swc_ecma_parser::error::SyntaxError::TS1185);
-    let fatal = parser.parse_program().err().filter(is_marker);
-    let error = parser.take_errors().into_iter().find(is_marker).or(fatal)?;
+    let on_marker_line = |e: &swc_ecma_parser::error::Error| {
+        let line = cm.lookup_char_pos(e.span().lo).line;
+        src.split('\n').nth(line.saturating_sub(1)).is_some_and(scan_js::looks_like_conflict_marker)
+    };
+    let fatal = parser.parse_program().err();
+    let mut errors = parser.take_errors();
+    errors.extend(fatal);
+    let error = match errors.iter().position(is_marker) {
+        Some(i) => errors.swap_remove(i),
+        None => errors.into_iter().find(on_marker_line)?,
+    };
     let pos = cm.lookup_char_pos(error.span().lo);
     Some(format!("{} (line: {}, column: {})", error.kind().msg(), pos.line, pos.col.0))
 }
@@ -558,6 +588,35 @@ mod tests {
         assert_eq!(super::parse_error("a.js", "// @flow\ntype T = { a: number };\n"), None);
     }
 
+    /// A conflict in JSX children: swc reads them as JSX text, so the marker is an unexpected `<` on the marker line
+    /// itself (not TS1185, or TS1185 only on a later marker) - a parse error there counts. Legacy flags it too.
+    #[test]
+    fn a_marker_in_jsx_children_is_a_parse_error() {
+        let srcs = [
+            "export const A = () => (\n  <pre>\n<<<<<<< ours\n    a\n=======\n    b\n>>>>>>> theirs\n  </pre>\n);\n",
+            "export const A = () => <pre>\n<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n</pre>;\n",
+            "export const A = () => (\n  <div>\n<<<<<<< HEAD\n    <span>a</span>\n=======\n    <span>b</span>\n>>>>>>> main\n  </div>\n);\n",
+        ];
+        for src in srcs {
+            for f in ["a.tsx", "a.jsx"] {
+                assert!(super::parse_error(f, src).is_some(), "{f}: {src}");
+            }
+        }
+    }
+
+    /// A panic in swc's parser is caught (and logged) and counts as no error: one file must not crash every command.
+    #[test]
+    fn a_parser_panic_is_no_error() {
+        let conflicted = "a;\n<<<<<<< ours\nb;\n";
+        super::PANIC_IN_PARSE.with(|p| p.set(true));
+        let caught = super::parse_error("f.ts", conflicted);
+        let scanned = super::scan_file_checked("f.ts", conflicted);
+        super::PANIC_IN_PARSE.with(|p| p.set(false));
+        assert_eq!(caught, None);
+        assert_eq!(scanned.map(|(_, e)| e), Some(None));
+        assert!(super::parse_error("f.ts", conflicted).is_some());
+    }
+
     /// A real marker in a file with another syntax error: swc's lexer reports TS1185 as it reaches the marker, so one
     /// before the other error is found; the lexer stops at a fatal error, so one after it is missed (missed rather
     /// than a false block). And swc's marker rules, TypeScript's: `<<<<<<<` / `>>>>>>>` need a space after them
@@ -571,7 +630,8 @@ mod tests {
         assert_eq!(super::parse_error("f.ts", "<<<<<<< ours\na;\n").as_deref(), Some("Merge conflict marker encountered. (line: 1, column: 0)"));
         assert_eq!(super::parse_error("f.ts", "a;\n  <<<<<<< ours\nb;\n").as_deref(), Some("Merge conflict marker encountered. (line: 2, column: 2)"));
         assert!(super::parse_error("f.ts", "a;\n||||||| base\nb;\n").is_some());
-        assert_eq!(super::parse_error("f.ts", "a;\n<<<<<<<\nb;\n"), None);
+        // (a bare `<<<<<<<` isn't TS1185 to swc, but its parse error is on the marker line: it counts)
+        assert!(super::parse_error("f.ts", "a;\n<<<<<<<\nb;\n").is_some());
     }
 
     /// REVIEW: an apostrophe in JSX text before a template on the same line
