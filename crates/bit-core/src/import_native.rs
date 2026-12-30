@@ -693,9 +693,11 @@ pub(crate) fn relative(from: &str, to: &str) -> String {
     if parts.is_empty() { ".".into() } else { parts.join("/") }
 }
 
-/// `dirs` added to the `members` list of the `section` table in `file`, as text (the file's formatting and comments
-/// kept): into its `members = [ … ]`, else a `members` line under the section; the file written from `fresh` when
-/// absent (an empty `fresh`: left alone). None when nothing changed; else what was done.
+/// `dirs` added to the `members` list of the `section` table in `file`, as text (the file's formatting, comments and
+/// line endings kept - `crate::toml_text`): into its `members = [ … ]` where it is, one line or several, else a
+/// `members` line under the section; the file written from `fresh` when absent (an empty `fresh`: left alone). An
+/// edit that wouldn't read as the members added (a section written another way) isn't made: said, with what to add.
+/// None when nothing changed; else what was done.
 pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fresh: &str) -> Result<Option<String>> {
     let src = match fs::read_to_string(file) {
         Ok(s) => s,
@@ -721,28 +723,95 @@ pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fres
         }
         return Ok(None);
     }
-    let quoted: Vec<String> = new.iter().map(|d| format!("\"{d}\"")).collect();
-    let Some(at) = src.find(section) else { return Ok(Some(format!("{} has no {section}: add {} to its members", file.display(), quoted.join(", ")))) };
-    let after = &src[at + section.len()..];
-    let end = after.find("\n[").map(|i| at + section.len() + i).unwrap_or(src.len());
-    let table = &src[at..end];
-    let out = if let Some(m) = table.find("members") {
-        let open = at + m + table[m..].find('[').unwrap_or(0) + 1;
-        let close = at + m + table[m..].find(']').unwrap_or(table.len() - m);
-        let inner = src[open..close].trim();
-        let joined = if inner.is_empty() { quoted.join(", ") } else { format!("{}, {}", inner.trim_end_matches(','), quoted.join(", ")) };
-        format!("{}{}{}", &src[..open], joined, &src[close..])
-    } else {
-        let line_end = at + src[at..].find('\n').unwrap_or(src.len() - at);
-        format!("{}\nmembers = [{}]{}", &src[..line_end], quoted.join(", "), &src[line_end..])
+    let quoted: Vec<String> = new.iter().map(|d| toml::Value::String(d.to_string()).to_string()).collect();
+    let name = file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let not_edited = || Ok(Some(format!("{} has no {section} bitx can add to as text: add {} to its members", file.display(), quoted.join(", "))));
+    // the section's header line (`[ workspace ]  # the build` too) and where its body ends: the next header
+    let header_of = |line: &str| -> Option<String> {
+        let t = line[..crate::toml_text::code_end(line)].trim();
+        (t.starts_with('[') && !t.starts_with("[[") && t.ends_with(']')).then(|| format!("[{}]", t[1..t.len() - 1].split('.').map(str::trim).collect::<Vec<_>>().join(".")))
     };
+    let (mut pos, mut body, mut end) = (0, None, src.len());
+    for line in src.split_inclusive('\n') {
+        let start = pos;
+        pos += line.len();
+        match (body, header_of(line)) {
+            (None, Some(h)) if h == section => body = Some(pos),
+            (Some(_), Some(_)) => {
+                end = start;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(body) = body else { return not_edited() };
+    // into its `members = [ … ]` where it is - its layout and comments kept - else a `members` line under the header
+    let out = match crate::toml_text::key_line(&src, body, end, "members") {
+        Some(at) => match crate::toml_text::array_span(&src, at).and_then(|(open, close)| crate::toml_text::append_to_array(&src, open, close, &quoted)) {
+            Some(out) => out,
+            None => return not_edited(),
+        },
+        None => {
+            let nl = crate::toml_text::line_ending(&src);
+            let header_end = if src[..body].ends_with('\n') { body } else { return not_edited() };
+            format!("{}members = [{}]{nl}{}", &src[..header_end], quoted.join(", "), &src[header_end..])
+        }
+    };
+    // (what it reads as: the members added, nothing else - else the file left as it was, and said)
+    let reads = |text: &str| -> Option<Vec<String>> {
+        let mut v: toml::Value = toml::Value::Table(toml::from_str::<toml::Table>(text).ok()?);
+        for k in section.trim_matches(['[', ']']).split('.') {
+            v = v.get(k)?.clone();
+        }
+        Some(v.get("members")?.as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+    };
+    let expected: Vec<String> = listed.iter().cloned().chain(new.iter().map(|d| d.to_string())).collect();
+    if reads(&out) != Some(expected) {
+        return not_edited();
+    }
     fs::write(file, out)?;
-    Ok(Some(format!("added {} to {}'s members", quoted.join(", "), file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())))
+    Ok(Some(format!("added {} to {name}'s members", quoted.join(", "))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// members added to a root its author wrote, as text: a multi-line `members` with a comment after its last item
+    /// (it was joined onto one line, the comment swallowing the rest: the file no longer parsed), a `#` inside a
+    /// string, an item elsewhere starting like `members`, CRLF line endings - each kept as written
+    #[test]
+    fn members_are_added_where_the_author_wrote_them() {
+        let d = std::env::temp_dir().join(format!("bitx-members-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("pyproject.toml");
+        let add = |src: &str, dirs: &[&str]| -> (String, Option<String>) {
+            fs::write(&f, src).unwrap();
+            let note = register_members(&f, "[tool.uv.workspace]", &dirs.iter().map(|x| x.to_string()).collect::<Vec<_>>(), "").unwrap();
+            (fs::read_to_string(&f).unwrap(), note)
+        };
+        let (out, note) = add("[tool.uv.workspace]\nmembers = [\n    \"x/*\",  # globbed\n]\n", &["remote/acme-money", "remote/acme-tax"]);
+        assert_eq!(out, "[tool.uv.workspace]\nmembers = [\n    \"x/*\",  # globbed\n    \"remote/acme-money\",\n    \"remote/acme-tax\",\n]\n");
+        assert!(note.unwrap().starts_with("added "));
+        // a `#` in a string, and an exclude list whose item starts like the key, before it
+        let src = "[tool.uv.workspace]\nexclude = [\n    \"members = old\",\n]\nmembers = [\n    \"libs/a#1\"  # odd name\n]\n";
+        let (out, _) = add(src, &["remote/b"]);
+        assert_eq!(out, src.replace("    \"libs/a#1\"  # odd name\n", "    \"libs/a#1\",  # odd name\n    \"remote/b\",\n"));
+        // CRLF: the added lines too
+        let (out, _) = add("[tool.uv.workspace]\r\nmembers = [\r\n    \"x/*\",  # globbed\r\n]\r\n", &["remote/b"]);
+        assert_eq!(out, "[tool.uv.workspace]\r\nmembers = [\r\n    \"x/*\",  # globbed\r\n    \"remote/b\",\r\n]\r\n");
+        let (out, _) = add("# root\r\n[tool.uv.workspace]  # ours\r\n\r\n[tool.ruff]\r\nx = 1\r\n", &["remote/b"]);
+        assert_eq!(out, "# root\r\n[tool.uv.workspace]  # ours\r\nmembers = [\"remote/b\"]\r\n\r\n[tool.ruff]\r\nx = 1\r\n");
+        // one line, as before; a glob covering it: nothing
+        let (out, _) = add("[tool.uv.workspace]\nmembers = [\"libs/*\"]\n", &["libs/a", "remote/b"]);
+        assert_eq!(out, "[tool.uv.workspace]\nmembers = [\"libs/*\", \"remote/b\"]\n");
+        // a section it can't edit as text (an inline table): said, the file left as it was
+        let src = "[tool.uv]\nworkspace = { members = [\"a\"] }\n";
+        let (out, note) = add(src, &["remote/b"]);
+        assert_eq!(out, src);
+        assert!(note.unwrap().contains("add \"remote/b\" to its members"));
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_crates_own_manifest_is_edited_as_text_only_where_it_cant_build() {

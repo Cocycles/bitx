@@ -75,6 +75,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `import` adds Python and Rust components to a uv workspace's or Cargo workspace's `members` where the root's author
+  wrote them. A multi-line `members` array keeps its layout, with each new member on its own line, and the comments
+  and line endings (CRLF too) stay. Before, the array was joined onto one line: a comment after its last item then
+  swallowed the added members, the file no longer parsed, and `install` failed. A `#` or `]` inside a string, or a
+  key's name inside another value, is no longer taken for syntax. A root `import` can't edit as text (an inline
+  table) is left as it was, and the import says what to add.
 - `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
   from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
   added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't

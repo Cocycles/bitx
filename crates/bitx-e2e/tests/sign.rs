@@ -1000,6 +1000,26 @@ fn an_imported_python_project_joins_the_importing_uv_workspace() {
     assert!(root.contains(&format!("\"{R}/billing\"")) && root.contains(&format!("\"{R}/money\"")), "{root}");
 }
 
+/// The importing workspace's uv root as its author wrote it - a multi-line `members` with a comment after its last
+/// item, CRLF line endings: the imported projects are added on lines of their own, the comment and line endings kept
+/// (they were joined onto the comment's line: the file no longer parsed, and install failed).
+#[test]
+fn an_imported_python_project_joins_a_commented_uv_workspace() {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(a):\n    return a\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("tag --skip-build -m first");
+    export_without_envs(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# our projects\r\n[tool.uv.workspace]\r\nmembers = [\r\n    \"libs/*\",  # globbed\r\n]\r\n\r\n[tool.ruff]\r\nline-length = 100\r\n";
+    b.write("pyproject.toml", root);
+    let out = b.bit(&format!("import {R}/money -x"));
+    assert_eq!(b.read("pyproject.toml"), root.replace("  # globbed\r\n", &format!("  # globbed\r\n    \"{R}/money\",\r\n")), "{out}");
+}
+
 /// my-env: an env component (`teambit.envs/env`) whose env.jsonc names a peer, `@ci/env-peer`, that the components on
 /// it don't depend on themselves.
 const MY_ENV: &str = "export class MyEnv {\n  name = 'my-env';\n}\n\nexport default new MyEnv();\n";
