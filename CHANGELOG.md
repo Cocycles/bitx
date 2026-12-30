@@ -92,6 +92,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
   of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
   stalls until the timeout with its output cut short: its output is always read and kept in full.
+- An install no longer takes another workspace's `overrides` for the packages' own. A component's stored dependency graph
+  records them as every package's peer ranges and as versions their dependents never asked for (`react: 18.3.1` for a
+  package declaring `>=16.8.0`), so in a workspace on another React some packages were built against a second copy of it
+  ("Invalid hook call"), and `@testing-library/user-event` got another `@testing-library/dom` than
+  `@testing-library/react`'s (its events never reached the rendered tree). The packages' published manifests decide
+  now, as in Bit; this workspace's own overrides still apply. (#242)
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.
