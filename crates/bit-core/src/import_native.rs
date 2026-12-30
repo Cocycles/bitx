@@ -194,48 +194,121 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     // Python projects: members of the workspace's uv workspace - one made, as a Cargo workspace or a Maven build is,
     // when a project resolves others through it (`[tool.uv.sources] x = { workspace = true }`: uv refuses to build it
     // outside one). Not a project that is a uv workspace root itself (a repository's virtual root): uv has no nested
-    // workspaces - its dev groups, its members' test tooling (pytest), go to the root made for them.
+    // workspaces.
     let (python_members, roots): (Vec<String>, Vec<String>) = python_members.into_iter().partition(|d| crate::python::uv_workspace(&ws.root.join(d)).is_none());
     let pyproject = ws.root.join(crate::python::PYPROJECT);
     if !python_members.is_empty() && !pyproject.exists() && python_members.iter().any(|d| crate::python::uses_workspace_sources(&ws.root.join(d))) {
-        fs::write(&pyproject, uv_workspace_root(&ws.root, &roots))?;
+        fs::write(&pyproject, "[tool.uv.workspace]\nmembers = []\n")?;
         notes.push("created pyproject.toml, a uv workspace of the Python projects".into());
     }
-    if !python_members.is_empty() && crate::python::uv_workspace(&ws.root).is_some() {
-        if let Some(n) = register_members(&pyproject, "[tool.uv.workspace]", &python_members, "")? {
+    if crate::python::uv_workspace(&ws.root).is_some() {
+        if !python_members.is_empty() {
+            if let Some(n) = register_members(&pyproject, "[tool.uv.workspace]", &python_members, "")? {
+                notes.push(n);
+            }
+        }
+        // the members' test tooling, which their repository's root held (pytest in its `dev` group) and `uv sync`
+        // installs here from this root: an imported root's dependency groups, else what the members' versions
+        // recorded of them (their dev edges)
+        let tooling = test_tooling(ws, results, &graphs, &roots, &python_members);
+        if let Some(n) = merge_dependency_groups(&pyproject, &tooling)? {
             notes.push(n);
         }
     }
     Ok(notes)
 }
 
-/// The pyproject.toml of a uv workspace made for imported Python projects: its members (registered after), and the
-/// dependency groups of the imported projects at `roots` (uv workspace roots of their own repositories, which uv can't
-/// nest), merged: what a workspace root holds for its members - their test tooling - held here.
-fn uv_workspace_root(root: &Path, roots: &[String]) -> String {
-    let mut groups = toml::Table::new();
+/// The dependency groups a uv workspace root here takes for imported Python projects (group → requirements): the
+/// groups of the imported repository roots at `roots`, then their members' recorded dev dependencies (a member's tag
+/// records its root's groups as its own: `name==version`, at what it was tested with) - never a requirement on a
+/// workspace project (a root's group naming one of its members: no source here resolves it).
+fn test_tooling(ws: &Workspace, results: &[Imported], graphs: &[Option<(Version, serde_json::Value)>], roots: &[String], members: &[String]) -> Vec<(String, Vec<toml::Value>)> {
+    let name_of = |req: &str| crate::python::normalize_name(req.trim().split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))).next().unwrap_or(""));
+    // the workspace projects: the imported ones, and those a root resolves through its workspace
+    let mut projects: BTreeSet<String> = BTreeSet::new();
+    for d in roots.iter().chain(members) {
+        let Some(v) = crate::python::read_pyproject(&ws.root.join(d)) else { continue };
+        projects.extend(crate::python::project_name(&v).map(|n| crate::python::normalize_name(&n)));
+        let sources = v.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("sources")).and_then(|s| s.as_table());
+        projects.extend(sources.into_iter().flatten().filter(|(_, s)| s.get("workspace").and_then(|w| w.as_bool()) == Some(true)).map(|(n, _)| crate::python::normalize_name(n)));
+    }
+    let mut out: Vec<(String, Vec<toml::Value>)> = Vec::new();
+    let add = |out: &mut Vec<(String, Vec<toml::Value>)>, group: &str, req: toml::Value| {
+        if req.as_str().is_some_and(|r| projects.contains(&name_of(r))) {
+            return;
+        }
+        match out.iter_mut().find(|(g, _)| g == group) {
+            Some((_, list)) => list.push(req),
+            None => out.push((group.to_string(), vec![req])),
+        }
+    };
     for d in roots {
-        let Some(v) = crate::python::read_pyproject(&root.join(d)) else { continue };
-        for (name, list) in v.get("dependency-groups").and_then(|g| g.as_table()).into_iter().flatten() {
-            let Some(list) = list.as_array() else { continue };
-            let have = groups.entry(name.clone()).or_insert_with(|| toml::Value::Array(Vec::new()));
-            if let Some(have) = have.as_array_mut() {
-                for x in list {
-                    if !have.contains(x) {
-                        have.push(x.clone());
-                    }
+        let Some(v) = crate::python::read_pyproject(&ws.root.join(d)) else { continue };
+        for (group, list) in v.get("dependency-groups").and_then(|g| g.as_table()).into_iter().flatten() {
+            for req in list.as_array().into_iter().flatten() {
+                add(&mut out, group, req.clone());
+            }
+        }
+    }
+    // (a recorded requirement an imported root's group has by name: the root's; one locked at several versions - uv's
+    // forks, each for some Pythons - every one, with its markers)
+    let from_roots: BTreeSet<(String, String)> = out.iter().flat_map(|(g, l)| l.iter().filter_map(|r| r.as_str()).map(move |r| (g.clone(), name_of(r)))).collect();
+    for (r, graph) in results.iter().zip(graphs) {
+        if !members.contains(&r.root_dir) {
+            continue;
+        }
+        let Some((_, g)) = graph else { continue };
+        let Some(root) = g["root"].as_str() else { continue };
+        for e in g["packages"][root]["dependencies"].as_array().into_iter().flatten().filter(|e| e["kind"] == "dev") {
+            let Some(id) = e["id"].as_str() else { continue };
+            if g["packages"][id].get("component").is_some() {
+                continue;
+            }
+            let Some((name, version)) = id.strip_prefix("pkg:pypi/").and_then(|x| x.rsplit_once('@')) else { continue };
+            let marker = e["markers"].as_str().map(|m| format!(" ; {m}")).unwrap_or_default();
+            let group = e["group"].as_str().unwrap_or("dev");
+            if !from_roots.contains(&(group.to_string(), crate::python::normalize_name(name))) {
+                let req = toml::Value::String(format!("{name}=={version}{marker}"));
+                if !out.iter().any(|(g, l)| g == group && l.contains(&req)) {
+                    add(&mut out, group, req);
                 }
             }
         }
     }
-    let mut out = "[tool.uv.workspace]\nmembers = []\n".to_string();
-    if !groups.is_empty() {
-        let mut t = toml::Table::new();
-        t.insert("dependency-groups".into(), toml::Value::Table(groups));
-        out.push('\n');
-        out.push_str(&toml::to_string(&t).unwrap_or_default());
-    }
     out
+}
+
+/// `groups` merged into the `[dependency-groups]` of the pyproject.toml at `file`: each requirement a group doesn't
+/// have yet - none whose name the group had before (an imported root's `pytest>=7` there: a member's recorded
+/// `pytest==8.3.4` isn't added), a table entry (`{ include-group = … }`) unless the same. What was added, for the import's report.
+fn merge_dependency_groups(file: &Path, groups: &[(String, Vec<toml::Value>)]) -> Result<Option<String>> {
+    let name_of = |req: &toml::Value| req.as_str().map(|r| crate::python::normalize_name(r.trim().split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))).next().unwrap_or("")));
+    let Ok(src) = fs::read_to_string(file) else { return Ok(None) };
+    let Ok(doc) = toml::from_str::<toml::Table>(&src) else { return Ok(None) };
+    let have = doc.get("dependency-groups").and_then(|g| g.as_table()).cloned().unwrap_or_default();
+    let mut changed: Vec<(String, toml::Value)> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
+    for (group, reqs) in groups {
+        let mut list: Vec<toml::Value> = have.get(group).and_then(|l| l.as_array()).cloned().unwrap_or_default();
+        let before = list.len();
+        // (by name only against what the file had: requirements given together are distinct - a forked lock's pins)
+        let had: Vec<String> = list.iter().filter_map(name_of).collect();
+        for req in reqs {
+            let dup = list.contains(req) || name_of(req).is_some_and(|n| had.contains(&n));
+            if !dup {
+                added.push(format!("{} ({group})", req.as_str().map(String::from).unwrap_or_else(|| req.to_string())));
+                list.push(req.clone());
+            }
+        }
+        if list.len() != before {
+            changed.push((group.clone(), toml::Value::Array(list)));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    fs::write(file, with_table_entries(&src, "dependency-groups", &changed))?;
+    Ok(Some(format!("added the Python projects' test tooling to pyproject.toml's dependency groups: {}", added.join(", "))))
 }
 
 /// The imported Maven modules whose parent pom is a component of this workspace (imported with them, or before):
@@ -783,10 +856,10 @@ pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fres
 mod tests {
     use super::*;
 
-    /// The uv workspace made for imported Python projects: its members' list, registered into, and the dev groups of
-    /// an imported repository root (a uv workspace itself) merged in
+    /// The uv workspace root for imported Python projects: its members' list, registered into, and their test tooling
+    /// merged into its dependency groups - each requirement once, by name
     #[test]
-    fn a_uv_workspace_made_for_imported_projects_takes_their_roots_dev_groups() {
+    fn a_uv_workspace_root_here_takes_the_imported_projects_test_tooling_once() {
         let d = std::env::temp_dir().join(format!("bitx-uv-root-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(d.join("s/root")).unwrap();
         fs::create_dir_all(d.join("s/money")).unwrap();
@@ -794,13 +867,20 @@ mod tests {
         fs::write(d.join("s/money/pyproject.toml"), "[project]\nname = \"money\"\nversion = \"1.0.0\"\n\n[tool.uv.sources]\ntax = { workspace = true }\n").unwrap();
         assert!(crate::python::is_virtual(&d.join("s/root")) && !crate::python::is_virtual(&d.join("s/money")));
         assert!(crate::python::uses_workspace_sources(&d.join("s/money")) && !crate::python::uses_workspace_sources(&d.join("s/root/x")));
-        let src = uv_workspace_root(&d, &["s/root".to_string()]);
-        fs::write(d.join("pyproject.toml"), &src).unwrap();
+        let src = "[tool.uv.workspace]\nmembers = []\n";
+        fs::write(d.join("pyproject.toml"), src).unwrap();
         register_members(&d.join("pyproject.toml"), "[tool.uv.workspace]", &["s/money".to_string()], "").unwrap();
-        let t: toml::Table = toml::from_str(&fs::read_to_string(d.join("pyproject.toml")).unwrap()).unwrap();
-        assert_eq!(t["tool"]["uv"]["workspace"]["members"].as_array().unwrap(), &vec![toml::Value::String("s/money".into())], "{src}");
-        assert_eq!(t["dependency-groups"]["dev"].as_array().unwrap(), &vec![toml::Value::String("pytest>=8".into())], "{src}");
-        assert!(t.get("project").is_none(), "{src}");
+        let s = |x: &str| toml::Value::String(x.into());
+        assert!(merge_dependency_groups(&d.join("pyproject.toml"), &[("dev".into(), vec![s("pytest>=7")])]).unwrap().is_some());
+        // again, and a member's recorded pin of it: nothing twice; a new one added
+        assert!(merge_dependency_groups(&d.join("pyproject.toml"), &[("dev".into(), vec![s("pytest>=7")])]).unwrap().is_none());
+        assert!(merge_dependency_groups(&d.join("pyproject.toml"), &[("dev".into(), vec![s("pytest==8.3.4"), s("ruff")]), ("tests".into(), vec![s("pytest-cov")])]).unwrap().is_some());
+        let out = fs::read_to_string(d.join("pyproject.toml")).unwrap();
+        let t: toml::Table = toml::from_str(&out).unwrap();
+        assert_eq!(t["tool"]["uv"]["workspace"]["members"].as_array().unwrap(), &vec![s("s/money")], "{out}");
+        assert_eq!(t["dependency-groups"]["dev"].as_array().unwrap(), &vec![s("pytest>=7"), s("ruff")], "{out}");
+        assert_eq!(t["dependency-groups"]["tests"].as_array().unwrap(), &vec![s("pytest-cov")], "{out}");
+        assert!(t.get("project").is_none(), "{out}");
         let _ = fs::remove_dir_all(&d);
     }
 

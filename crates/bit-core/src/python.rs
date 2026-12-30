@@ -600,10 +600,13 @@ pub fn uv_workspace(root: &Path) -> Option<(Vec<String>, Vec<String>)> {
     Some((list("members"), list("exclude")))
 }
 
-/// A project uv never packages (`[tool.uv] package = false`: a uv workspace's virtual root): no wheel, nothing to
-/// install of its own - only its dependencies.
+/// A uv workspace's virtual root (`[tool.uv] package = false` beside `[tool.uv.workspace]`): no wheel, nothing to
+/// install of its own - only its members and groups. A project on its own with `package = false` isn't: it's
+/// installed and built as any other.
 pub fn is_virtual(dir: &Path) -> bool {
-    read_pyproject(dir).and_then(|v| v.get("tool")?.get("uv")?.get("package")?.as_bool()) == Some(false)
+    let Some(v) = read_pyproject(dir) else { return false };
+    let uv = v.get("tool").and_then(|t| t.get("uv"));
+    uv.and_then(|u| u.get("package")).and_then(|p| p.as_bool()) == Some(false) && uv.and_then(|u| u.get("workspace")).is_some()
 }
 
 /// Whether the project resolves a dependency through its uv workspace (`[tool.uv.sources] x = { workspace = true }`):
@@ -1719,7 +1722,7 @@ wheels = [{ url = "https://files.pythonhosted.org/uvloop.whl", hash = "sha256:dd
     #[test]
     fn a_uv_workspace_members_graph_has_the_roots_dev_groups() {
         let d = tmp();
-        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\npackage = false\n").unwrap();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n").unwrap();
         std::fs::write(d.join("uv.lock"), r#"version = 1
 requires-python = ">=3.10"
 
@@ -1771,10 +1774,27 @@ source = { registry = "https://pypi.org/simple" }
         // the root as it is: its own groups, docs among them
         assert!(g["packages"]["pkg:pypi/root@0.0.0"]["dependencies"].as_array().unwrap().iter().any(|e| e["id"] == "pkg:pypi/mkdocs@1.6.0"));
         // default-groups naming others: those (and test / tests)
-        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\ndefault-groups = [\"docs\"]\n").unwrap();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\ndefault-groups = [\"docs\"]\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n").unwrap();
         let g = lock_graph(&d).unwrap();
         let ids: Vec<&str> = g["packages"]["pkg:pypi/money@1.0.0"]["dependencies"].as_array().unwrap().iter().filter_map(|e| e["id"].as_str()).collect();
         assert_eq!(ids, vec!["pkg:pypi/mkdocs@1.6.0", "pkg:pypi/pytest-cov@6.0.0"]);
+        // no uv workspace - a project whose editable path dependencies the lock has too: their nodes as they are
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv.sources]\nmoney = { path = \"packages/money\", editable = true }\n").unwrap();
+        let g = lock_graph(&d).unwrap();
+        assert_eq!(g["packages"]["pkg:pypi/money@1.0.0"], serde_json::json!({ "workspace": true }));
+        assert_eq!(g["packages"]["pkg:pypi/tax@1.0.0"]["dependencies"], serde_json::json!([{ "id": "pkg:pypi/money@1.0.0" }]));
+    }
+
+    /// only a uv workspace's root is virtual: a project on its own with `package = false` installs and builds
+    #[test]
+    fn only_a_uv_workspace_root_is_virtual() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"app\"\nversion = \"1.0.0\"\n\n[tool.uv]\npackage = false\n").unwrap();
+        assert!(!is_virtual(&d));
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"app\"\nversion = \"1.0.0\"\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n").unwrap();
+        assert!(is_virtual(&d));
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"app\"\nversion = \"1.0.0\"\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n").unwrap();
+        assert!(!is_virtual(&d));
     }
 
     /// uv's forked resolution: a package locked at two versions, each for some Python versions - the graph keeps each
@@ -2047,9 +2067,16 @@ pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
     // the members' test tooling (pytest in the root's `dev`): each member's graph records them as its own dev edges,
     // so a member built on its own (a sign without the root) has them. Never a workspace project through them.
     let at_root = |p: &toml::Value| p.get("source").and_then(|s| s.as_table()).is_some_and(|s| ["editable", "virtual"].iter().any(|k| s.get(*k).and_then(|v| v.as_str()) == Some(".")));
+    // (only a uv workspace's - its root pyproject.toml's `[tool.uv.workspace]` - and only for its members, uv.lock's
+    // `[manifest] members`: never a project's editable path dependency)
+    let members: std::collections::HashSet<String> = if uv_workspace(root).is_some() {
+        lock.get("manifest").and_then(|m| m.get("members")).and_then(|m| m.as_array()).into_iter().flatten().filter_map(|m| m.as_str().map(normalize_name)).collect()
+    } else {
+        Default::default()
+    };
     let root_project = packages.iter().find(|p| at_root(p));
     let mut shared_dev: Vec<serde_json::Value> = Vec::new();
-    if let Some(rp) = root_project.filter(|_| packages.iter().filter(|p| workspace.contains(&p.get("name").and_then(|n| n.as_str()).map(normalize_name).unwrap_or_default())).count() > 1) {
+    if let Some(rp) = root_project.filter(|_| !members.is_empty()) {
         let defaults = read_pyproject(root).and_then(|v| v.get("tool")?.get("uv")?.get("default-groups").cloned());
         let installed = |g: &str| match &defaults {
             Some(toml::Value::String(all)) if all == "all" => true,
@@ -2112,7 +2139,7 @@ pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
             }
             deps.extend(list.as_array().into_iter().flatten().filter_map(|d| edge(d, extra.clone())));
         }
-        if workspace.contains(&normalize_name(name)) && !at_root(p) {
+        if members.contains(&normalize_name(name)) && !at_root(p) {
             deps.extend(shared_dev.iter().cloned());
         }
         crate::toolchain::sort_edges(&mut deps);

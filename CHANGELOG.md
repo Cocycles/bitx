@@ -73,13 +73,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   build them ("references a workspace in `tool.uv.sources` … but is not a workspace member") and every test failed
   with `ModuleNotFoundError`. `import` of such members into a workspace without a uv workspace writes one at its
   root (`pyproject.toml` with `[tool.uv.workspace] members`), as it writes a Cargo workspace or a root pom; an
-  imported repository root that is a uv workspace itself isn't made a member (uv can't nest workspaces), and its
-  dependency groups (the members' pytest) go to the new root. A member's tag records the workspace root's default
-  dependency groups (`dev`, or `[tool.uv] default-groups`, plus `test` / `tests`), what `uv sync` installs for it,
-  as its own dev dependencies, so a member signed on its own (as Ripple and `ci` sign only what changed) installs
-  its test tooling.
-- `build` and `sign` skip the wheel of a uv workspace's virtual root (`[tool.uv] package = false`): it has nothing to
-  package. Before, setuptools built it from the workspace folder and failed on the members' and `node_modules`
+  imported repository root that is a uv workspace itself isn't made a member (uv can't nest workspaces). A member's
+  tag records the workspace root's default dependency groups (`dev`, or `[tool.uv] default-groups`, plus `test` /
+  `tests`), what `uv sync` installs for it, as its own dev dependencies, so a member signed on its own (as Ripple
+  and `ci` sign only what changed) installs its test tooling. Import adds the members' test tooling to the
+  workspace's uv root, new or existing: an imported root's dependency groups (without the workspace members they
+  name), else what the members' versions recorded, each requirement once.
+- `build` and `sign` skip the wheel of a uv workspace's virtual root (`[tool.uv] package = false` beside
+  `[tool.uv.workspace]`): it has nothing to package. A project on its own with `package = false` is installed and
+  built as before. Before, setuptools built it from the workspace folder and failed on the members' and `node_modules`
   folders ("Multiple top-level packages discovered in a flat-layout"). Its API schema is no longer read from its
   `pyproject.toml` as if it were Python ("cannot assign to expression here").
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion

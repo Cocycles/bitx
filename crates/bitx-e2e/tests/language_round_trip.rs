@@ -775,7 +775,8 @@ fn a_java_root_tagged_on_its_own_line_rejoins_its_modules() {
 }
 
 /// A uv workspace as uv's docs lay one out: a virtual root (`[tool.uv] package = false`, no build system) whose dev
-/// group has pytest, and three members under `packages/`, each depending on the ones before through
+/// group has pytest (and a member, as a root's group may name one), a `lint` group uv doesn't install by default, and
+/// three members under `packages/`, each depending on the ones before through
 /// `[tool.uv.sources] … = { workspace = true }`, each with its tests. Locked by `uv lock` (None without uv, or when it
 /// can't lock - offline), tagged and exported.
 pub(crate) fn uv_workspace() -> Option<Helper> {
@@ -793,7 +794,7 @@ pub(crate) fn uv_workspace() -> Option<Helper> {
     let tax = member("acme-tax", &["acme-money"]);
     let invoice = member("acme-invoice", &["acme-money", "acme-tax"]);
     let h = repository(&[
-        ("pyproject.toml", "[project]\nname = \"acme-workspace\"\nversion = \"0.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"acme-money\", \"acme-tax\", \"acme-invoice\"]\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n[tool.uv.sources]\nacme-money = { workspace = true }\nacme-tax = { workspace = true }\nacme-invoice = { workspace = true }\n\n[dependency-groups]\ndev = [\"pytest>=7\"]\n"),
+        ("pyproject.toml", "[project]\nname = \"acme-workspace\"\nversion = \"0.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"acme-money\", \"acme-tax\", \"acme-invoice\"]\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n[tool.uv.sources]\nacme-money = { workspace = true }\nacme-tax = { workspace = true }\nacme-invoice = { workspace = true }\n\n[dependency-groups]\ndev = [\"pytest>=7\", \"acme-money\"]\nlint = [\"iniconfig\"]\n"),
         ("packages/acme-money/pyproject.toml", &money),
         ("packages/acme-money/src/acme_money/__init__.py", "def cents(amount: str) -> int:\n    units, _, frac = amount.partition('.')\n    return int(units) * 100 + int((frac + '00')[:2])\n"),
         ("packages/acme-money/tests/test_money.py", "from acme_money import cents\n\n\ndef test_cents():\n    assert cents('1.5') == 150\n"),
@@ -832,7 +833,10 @@ fn imported_uv_workspace_members_install_build_and_test() {
     for m in ["acme-money", "acme-tax", "acme-invoice"] {
         assert!(root.contains(&format!("\"{R}/{m}\"")), "{root}\n{out}");
     }
-    assert!(!root.contains(&format!("\"{R}/acme-workspace\"")) && root.contains("pytest>=7"), "the root's dev group:\n{root}\n{out}");
+    assert!(!root.contains(&format!("\"{R}/acme-workspace\"")), "{root}\n{out}");
+    // the imported root's groups, without the member its dev group names (no source here resolves it)
+    let groups = dependency_groups(&b);
+    assert_eq!((groups["dev"].as_array().map(|a| a.len()), groups["dev"][0].as_str(), groups["lint"][0].as_str()), (Some(1), Some("pytest>=7"), Some("iniconfig")), "{root}\n{out}");
     // each member's pyproject.toml as exported
     assert_eq!(b.read(&format!("{R}/acme-tax/pyproject.toml")), h.read("packages/acme-tax/pyproject.toml"), "{out}");
     assert_clean(&b, &out);
@@ -854,4 +858,98 @@ fn build_skips_the_wheel_of_a_uv_workspaces_virtual_root() {
     let r = h.run("build --unmodified");
     assert!(r.ok && !r.out.contains("Multiple top-level packages"), "bitx build failed:\n{}", r.out);
     assert!(!r.out.contains("cannot assign to expression"), "the root's pyproject.toml read as Python:\n{}", r.out);
+}
+
+/// The workspace root pyproject.toml's `[dependency-groups]`.
+fn dependency_groups(b: &Helper) -> toml::Value {
+    let t: toml::Table = toml::from_str(&b.read("pyproject.toml")).unwrap();
+    t.get("dependency-groups").cloned().unwrap_or(toml::Value::Table(Default::default()))
+}
+
+/// Some of the uv workspace's members imported (acme-tax, acme-money along with it), not their root: their versions
+/// recorded the root's test tooling (pytest), which the uv workspace made for them takes - install, then `bitx test`
+/// runs their tests. The root imported later: its groups merged into that root, nothing twice.
+#[test]
+fn imported_uv_workspace_members_get_their_roots_test_tooling() {
+    let Some(h) = uv_workspace() else { return };
+    let (b, out) = import_fresh(&h, &["acme-tax"]);
+    let groups = dependency_groups(&b);
+    let dev: Vec<&str> = groups["dev"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
+    // (each version the lock has - one per Python fork - with its markers)
+    assert!(!dev.is_empty() && dev.iter().all(|r| r.starts_with("pytest==")), "{}\n{out}", b.read("pyproject.toml"));
+    let dev_before = groups["dev"].clone();
+    assert!(groups.get("lint").is_none(), "{}\n{out}", b.read("pyproject.toml"));
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+    let r = b.run("test --unmodified");
+    assert!(r.ok && r.out.contains("2 spec files") && !r.out.contains("pytest isn't installed"), "bitx test failed:\n{}\n{out}", r.out);
+    // the root, imported later: its lint group added; pytest there already
+    let out = b.bit(&format!("import {R}/acme-workspace -x"));
+    let groups = dependency_groups(&b);
+    assert_eq!(groups["dev"], dev_before, "{}\n{out}", b.read("pyproject.toml"));
+    assert_eq!(groups["lint"].as_array().unwrap(), &vec![toml::Value::String("iniconfig".into())], "{}\n{out}", b.read("pyproject.toml"));
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+}
+
+/// A project (no uv workspace) whose editable path dependency uv.lock has too: the dependency's graph records none of
+/// the project's dev group - those are no workspace root's.
+#[test]
+fn an_editable_path_dependency_takes_none_of_the_projects_dev_group() {
+    if !has("uv") {
+        eprintln!("skipped: no uv on this machine");
+        return;
+    }
+    let h = repository(&[
+        ("pyproject.toml", "[project]\nname = \"app\"\nversion = \"1.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"lib\"]\n\n[tool.uv.sources]\nlib = { path = \"libs/lib\", editable = true }\n\n[dependency-groups]\ndev = [\"pytest>=7\"]\n"),
+        ("src/app/__init__.py", "from lib import one\n"),
+        ("libs/lib/pyproject.toml", "[project]\nname = \"lib\"\nversion = \"1.0.0\"\nrequires-python = \">=3.9\"\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/lib\"]\n"),
+        ("libs/lib/src/lib/__init__.py", "def one() -> int:\n    return 1\n"),
+    ]);
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    let locked = Command::new("uv").args(["lock", "--quiet"]).current_dir(&h.ws).output().unwrap();
+    if !locked.status.success() {
+        eprintln!("skipped: uv can't lock (offline?): {}", String::from_utf8_lossy(&locked.stderr));
+        return;
+    }
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "lock"]);
+    let out = h.bit("tag -m first --skip-build");
+    let json = |line: &str| -> serde_json::Value {
+        let r = h.run(line);
+        serde_json::from_str(&r.out[r.out.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("{line}: {e}\n{}\n{out}", r.out))
+    };
+    let head = json(&format!("cat-component {R}/app"))["head"].as_str().map(String::from).unwrap_or_else(|| panic!("{out}"));
+    let v = json(&format!("cat-component {R}/app@{head}"));
+    let graph = json(&format!("cat-object {}", v["dependenciesGraphRef"].as_str().unwrap_or_else(|| panic!("no graph: {v}"))));
+    // the project's own dev edge to pytest; its path dependency's node as uv.lock has it, no dev edge of the project's
+    let root = graph["root"].as_str().unwrap();
+    assert!(graph["packages"][root]["dependencies"].as_array().unwrap().iter().any(|e| e["kind"] == "dev"), "{graph}");
+    let lib = graph["packages"].as_object().unwrap().iter().find(|(k, _)| k.starts_with("pkg:pypi/lib@")).map(|(_, n)| n.clone()).unwrap_or_else(|| panic!("{graph}"));
+    assert!(lib.get("dependencies").is_none(), "{graph}");
+}
+
+/// A project on its own with `[tool.uv] package = false` (no uv workspace): installed with its dependencies and built
+/// to a wheel like any other - only a uv workspace's root is virtual.
+#[test]
+fn a_standalone_package_false_project_installs_and_builds() {
+    if !has("uv") {
+        eprintln!("skipped: no uv on this machine");
+        return;
+    }
+    let h = repository(&[
+        ("pyproject.toml", "[project]\nname = \"app\"\nversion = \"1.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"iniconfig\"]\n\n[tool.uv]\npackage = false\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/app\"]\n"),
+        ("src/app/__init__.py", "import iniconfig\n"),
+    ]);
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    let r = h.run("install");
+    assert!(r.ok && !r.out.contains("Python install failed"), "bitx install failed:\n{}", r.out);
+    let python = if cfg!(windows) { h.ws.join(".venv/Scripts/python.exe") } else { h.ws.join(".venv/bin/python") };
+    run_ok(&h.ws, python.to_str().unwrap(), &["-c", "import iniconfig, app"]);
+    let r = h.run("build --unmodified");
+    assert!(r.ok && r.out.contains("wheel"), "bitx build failed:\n{}", r.out);
 }
