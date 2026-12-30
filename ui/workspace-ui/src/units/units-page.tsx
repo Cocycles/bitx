@@ -15,6 +15,11 @@ import { useMasonry } from '../shell/masonry';
 
 const STATES = ['code changed', 'deps updated', 'new', 'to export', 'issues'] as const;
 const LIVE = 'bitx.gallery.live';
+const GROUP = 'bitx.gallery.group';
+/** what the gallery's sections are: auto picks namespace, else scope, else none (by how many units each holds) */
+const GROUPINGS = ['auto', 'namespace', 'scope', 'kind', 'env', 'none'] as const;
+type Grouping = (typeof GROUPINGS)[number];
+const OTHER = 'Other';
 const SMALL = 4;
 
 export function UnitsPage({ units, info }: { units: Unit[]; info?: WorkspaceInfo }) {
@@ -22,6 +27,10 @@ export function UnitsPage({ units, info }: { units: Unit[]; info?: WorkspaceInfo
   const [kind, setKind] = useState<string>();
   const [state, setState] = useState<string>();
   const [live, setLive] = useState(() => localStorage.getItem(LIVE) !== 'off');
+  const [grouping, setGrouping] = useState<Grouping>(() => {
+    const g = localStorage.getItem(GROUP) as Grouping | null;
+    return g && GROUPINGS.includes(g) ? g : 'auto';
+  });
   const kinds = useMemo(() => [...new Set(units.map((u) => u.kind))].sort(), [units]);
   const matchesQ = (u: Unit) => !q || u.id.toLowerCase().includes(q.toLowerCase());
   const inState = (u: Unit, s: string) =>
@@ -37,23 +46,35 @@ export function UnitsPage({ units, info }: { units: Unit[]; info?: WorkspaceInfo
       for (const u of shown) m.set(key(u), [...(m.get(key(u)) ?? []), u]);
       return m;
     };
-    // sections by namespace (scope + folder); when those are mostly one or two units (folders finer than the
-    // workspace's shape, e.g. many scopes of a few units each), by scope - as the sidebar groups - and only when
-    // scopes are that thin too, one list
-    const thin = (m: Map<string, Unit[]>) => m.size > 1 && shown.length / m.size < 3;
-    let m = by((u) => (u.name.includes('/') ? `${u.scope}/${u.name.slice(0, u.name.lastIndexOf('/'))}` : u.scope));
-    if (thin(m)) m = by((u) => u.scope);
-    if (thin(m)) return [['', [...shown].sort((a, b) => a.id.localeCompare(b.id))] as [string, Unit[]]];
-    // a section of one or two cards leaves the rest of its row empty: small groups share one section at the end
-    // (each card still names its namespace)
+    const flat = [['', [...shown].sort((a, b) => a.id.localeCompare(b.id))] as [string, Unit[]]];
+    const namespace = (u: Unit) => (u.name.includes('/') ? `${u.scope}/${u.name.slice(0, u.name.lastIndexOf('/'))}` : u.scope);
+    const keys: Record<Exclude<Grouping, 'auto' | 'none'>, (u: Unit) => string> = {
+      namespace,
+      scope: (u) => u.scope,
+      kind: (u) => plural(u.kind),
+      env: (u) => shortEnv(u.env) || 'no env',
+    };
+    if (grouping === 'none') return flat;
+    let m: Map<string, Unit[]>;
+    if (grouping === 'auto') {
+      // by namespace; when those are mostly one or two units (folders finer than the workspace's shape, e.g. many
+      // scopes of a few units each), by scope - as the sidebar groups - and only when scopes are that thin too, one list
+      const thin = (x: Map<string, Unit[]>) => x.size > 1 && shown.length / x.size < 3;
+      m = by(namespace);
+      if (thin(m)) m = by(keys.scope);
+      if (thin(m)) return flat;
+    } else m = by(keys[grouping]);
     const entries = [...m.entries()]
       .map(([k, l]) => [k, [...l].sort((a, b) => a.id.localeCompare(b.id))] as [string, Unit[]])
       .sort(([a], [b]) => a.localeCompare(b));
+    // a section of one or two cards leaves the rest of its row empty: small groups share one section at the end
+    // (each card still names its namespace) - not for a chosen grouping by kind or env, whose names say what they are
+    if (grouping === 'kind' || grouping === 'env') return entries;
     const small = entries.filter(([, l]) => l.length < SMALL);
     if (small.length < 2) return entries;
     const rest = small.flatMap(([, l]) => l).sort((a, b) => a.id.localeCompare(b.id));
-    return [...entries.filter(([, l]) => l.length >= SMALL), ['Other namespaces', rest] as [string, Unit[]]];
-  }, [shown]);
+    return [...entries.filter(([, l]) => l.length >= SMALL), [OTHER, rest] as [string, Unit[]]];
+  }, [shown, grouping]);
   const code = units.filter((u) => u.status.change === 'code').length;
   const deps = units.filter((u) => u.status.change === 'deps' || u.status.change === 'config').length;
   const byKind = kinds.map((k) => `${units.filter((u) => u.kind === k).length} ${plural(k)}`).join(' · ');
@@ -111,6 +132,24 @@ export function UnitsPage({ units, info }: { units: Unit[]; info?: WorkspaceInfo
         </div>
         <div className="grow" />
         <label className="toggle">
+          Group by
+          <select
+            className="group-by"
+            value={grouping}
+            onChange={(e) => {
+              const g = e.target.value as Grouping;
+              setGrouping(g);
+              localStorage.setItem(GROUP, g);
+            }}
+          >
+            {GROUPINGS.map((g) => (
+              <option key={g} value={g}>
+                {g === 'auto' ? 'auto' : g}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="toggle">
           <input
             type="checkbox"
             checked={live}
@@ -126,7 +165,15 @@ export function UnitsPage({ units, info }: { units: Unit[]; info?: WorkspaceInfo
         <section key={ns}>
           {groups.length > 1 && ns && (
             <h2 className="ns-title mono">
-              {ns === 'Other namespaces' ? ns : <><ScopeIcon scope={ns.split('/')[0]!} /> {ns}</>}
+              {ns === OTHER || grouping === 'kind' || grouping === 'env' ? (
+                <>
+                  {ns} <span className="muted">{list.length}</span>
+                </>
+              ) : (
+                <>
+                  <ScopeIcon scope={ns.split('/')[0]!} /> {ns} <span className="muted">{list.length}</span>
+                </>
+              )}
             </h2>
           )}
           <Gallery>
