@@ -99,9 +99,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   - A hidden updateDependent left behind main (deleted on one side, no snap in common with main's history, or
     `--no-snap`/`--workspace-only`) is listed as skipped, with a note that the lane can't be merged into main until
     it is.
-  - `reset` after `lane merge main` undoes the merge snaps of the hidden updateDependents too, and `lane
-    merge-abort` forgets them. When those snaps fail, nothing of the lane's hidden part changes and the error says to
-    undo the workspace's part with `lane merge-abort`.
+  - `reset` after `lane merge main` undoes the merge snaps of the hidden updateDependents too (`reset --head` only
+    the last snap: a merge snap a later snap cascaded onto stays), and `lane merge-abort` forgets them. They're
+    recorded per lane, so another lane's export or reset leaves them alone. Each write of the hidden merge is recorded
+    before it's committed, so whatever fails, `reset` or `lane merge-abort` undoes what's on the lane; the error
+    says to undo the workspace's part with `lane merge-abort`.
   - A lane entry whose head records a deletion is marked `isDeleted` whenever bitx moves it (snap, checkout, merge),
     as Bit does.
   - Behaviour change, as in Bit: merging a lane into main no longer deletes on main a component the lane deleted

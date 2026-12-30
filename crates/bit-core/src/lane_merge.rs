@@ -1181,7 +1181,7 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Mer
         repo.write_compressed(&lane.hash, &bytes)?;
         // the hidden snaps the merge made are gone with it
         let hidden: Vec<String> = repo.load_required(&lane.hash)?.json_value()?["updateDependents"].as_array().into_iter().flatten().filter_map(|u| u.as_str().map(String::from)).collect();
-        crate::cascade::keep_only(&repo, &hidden)?;
+        crate::cascade::keep_only(&repo, l, &hidden)?;
     }
     restore_or_remove(&dir, "staged-snaps", &repo.path.join("staged-snaps"))?;
     // main's heads as they were (a merge into main moved them)

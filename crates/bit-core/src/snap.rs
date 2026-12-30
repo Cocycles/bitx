@@ -2617,8 +2617,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let manifest_notes = manifest_edits.notes.clone();
     let t_commit = std::time::Instant::now();
     txn.commit(&repo)?;
-    if let Some((cascades, by)) = &pending_cascades {
-        crate::cascade::record(&repo, cascades, by)?;
+    if let (Some((cascades, by)), Some(lid)) = (&pending_cascades, &lane_id) {
+        crate::cascade::record(&repo, lid, cascades, by)?;
     }
     // the merge snaps consumed their unmerged.json entries
     for id in &merge_snapped {

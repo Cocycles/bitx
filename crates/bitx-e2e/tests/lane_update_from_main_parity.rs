@@ -537,3 +537,84 @@ fn a_deletion_snapped_on_the_lane_is_marked_is_deleted() {
     h.bit("export");
     assert_eq!(remote_lane_entry(&h, &h.root.join(R), "comp3")["isDeleted"], true);
 }
+
+/// `lane merge main` (hidden comp1 merge-snapped to M), then comp2 changed and snapped (cascading comp1 to C on M),
+/// then `reset --head --all`: only the last snap is undone - comp1 goes back to M, not to its pre-merge head. A second
+/// `reset --head --all` undoes the merge snap (comp1's last snap now).
+#[test]
+fn reset_head_after_merge_and_another_snap_keeps_the_merge() {
+    let (_h, c, hidden, _main_head) = hidden_dependent_and_main_moved();
+    sw(&c, &format!("lane merge {R}/main -x"));
+    let m = hidden_head(&c.json("cat-lane dev"), "comp1");
+    c.write(&format!("{R}/comp2/index.js"), "module.exports = () => 'comp2-lane-2';\n");
+    c.bit("snap -m lane-2");
+    let after_snap = hidden_head(&c.json("cat-lane dev"), "comp1");
+    eprintln!("R1 hidden {hidden} merged {m} after snap {after_snap}");
+    let r = c.run("reset --head --all");
+    eprintln!("R1 reset --head: ok={} {}", r.ok, r.out);
+    let now = hidden_head(&c.json("cat-lane dev"), "comp1");
+    eprintln!("R1 now {now}");
+    assert_eq!(now, m, "R1: reset --head took comp1 back past the merge (pre-merge head {hidden})");
+    let r = c.run("reset --head --all");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(hidden_head(&c.json("cat-lane dev"), "comp1"), hidden);
+}
+
+/// `lane merge main` then `reset <comp2>` (a pattern that doesn't match the hidden comp1): comp1's merge snap stays.
+#[test]
+fn reset_of_another_component_keeps_the_hidden_merge() {
+    let (_h, c, hidden, _main_head) = hidden_dependent_and_main_moved();
+    let comp2_before = head_of_lane(&c, "dev", "comp2");
+    sw(&c, &format!("lane merge {R}/main -x"));
+    let m = hidden_head(&c.json("cat-lane dev"), "comp1");
+    let comp2_after = head_of_lane(&c, "dev", "comp2");
+    let r = c.run(&format!("reset {R}/comp2"));
+    eprintln!("R2 comp2 {comp2_before} -> {comp2_after}; reset: ok={} {}", r.ok, r.out);
+    let now = hidden_head(&c.json("cat-lane dev"), "comp1");
+    eprintln!("R2 comp1 hidden {hidden} merged {m} now {now}; comp2 now {}", head_of_lane(&c, "dev", "comp2"));
+    assert_eq!(now, m);
+}
+
+/// The hidden merge snap is recorded for its lane: another lane exported meanwhile doesn't forget it, so back on the
+/// lane `reset --all` still undoes it.
+#[test]
+fn another_lanes_export_keeps_the_hidden_merge_snap_local() {
+    let (_h, c, hidden, _main_head) = hidden_dependent_and_main_moved();
+    sw(&c, &format!("lane merge {R}/main -x"));
+    let m = hidden_head(&c.json("cat-lane dev"), "comp1");
+    assert_ne!(m, hidden);
+    let staged = c.read(".bit/staged-cascades.json");
+    assert!(staged.contains(&format!("\"{R}/dev\"")), "{staged}");
+    sw(&c, "switch main");
+    sw(&c, "lane create other");
+    c.write(&format!("{R}/comp2/index.js"), "module.exports = () => 'comp2-other';\n");
+    c.bit("snap -m other");
+    sw(&c, "export");
+    let staged = c.read(".bit/staged-cascades.json");
+    assert!(staged.contains(&m), "dev's hidden merge snap forgotten by other's export: {staged}");
+    sw(&c, &format!("switch {R}/dev"));
+    let r = c.run("reset --all");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(hidden_head(&c.json("cat-lane dev"), "comp1"), hidden);
+}
+
+/// A deletion snapped on the lane, exported (isDeleted), then recovered and snapped: the flag is cleared, and a fresh
+/// `lane import` brings the component.
+#[test]
+fn recover_clears_is_deleted() {
+    let (h, _m) = lane_then_main(|h| h.write("comp3/index.js", &c3("lane", "base")), |_m| {});
+    h.bit("delete comp3 --silent --lane");
+    h.bit("snap -m deleted");
+    h.bit("export");
+    let r = h.run(&format!("recover {R}/comp3"));
+    eprintln!("R4 recover: ok={} {}", r.ok, r.out);
+    let r = h.run("snap -m recovered --unmodified");
+    eprintln!("R4 snap: ok={} {}", r.ok, r.out);
+    h.bit("export");
+    let e = remote_lane_entry(&h, &h.root.join(R), "comp3");
+    eprintln!("R4 remote entry {e}");
+    assert!(e.get("isDeleted").is_none(), "R4: {e}");
+    let f = fresh(&h, "fresh");
+    sw(&f, &format!("lane import {R}/dev -x"));
+    assert!(bitmap_has(&f, "comp3"), "R4: recovered comp3 not imported");
+}

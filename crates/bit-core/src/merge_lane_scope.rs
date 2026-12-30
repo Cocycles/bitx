@@ -1033,7 +1033,9 @@ pub(crate) fn apply_hidden_merge(scope_dir: &Path, remote: &Remote, hm: HiddenMe
     let lane = Lane::load(&repo, &hm.lane)?.ok_or_else(|| anyhow!("the lane {} vanished", hm.lane))?;
     let before = lane.update_dependents.clone();
     let mut moved: Vec<(ComponentId, String)> = Vec::new();
-    // the merge snaps first: nothing of the lane changes when they fail
+    // two writes, each recorded (`cascade`) before it commits and forgotten when it fails: whatever fails, what's on
+    // the lane is recorded, so `reset` and `lane merge-abort` undo it. The merge snaps first (snap_merged records them
+    // with `hidden_only`): nothing of the lane changes when they fail
     if !hm.diverged.is_empty() {
         let updated: Vec<(ComponentId, String)> = hm.fast_forward.iter().cloned().chain(hm.diverged.iter().map(|d| (d.id.clone(), d.current.clone()))).collect();
         let ctx = SnapContext { scope_dir, remote, lane: &lane, updated: &updated, other_lane: None, message, build: false, partial: false, who, hidden_only: true };
@@ -1041,18 +1043,21 @@ pub(crate) fn apply_hidden_merge(scope_dir: &Path, remote: &Remote, hm: HiddenMe
         moved.extend(snapped.merged);
         moved.extend(snapped.auto);
     }
-    let mut txn = Transaction::new();
     if !hm.fast_forward.is_empty() {
         let mut lv = repo.load_required(&lane.hash)?.json_value()?;
         for (id, head) in &hm.fast_forward {
             add_to_lane(&mut lv, id, head, true);
         }
+        let mut txn = Transaction::new();
         txn.replace_object(RawObject::json(ObjectType::Lane, lane.hash.clone(), &lv)?);
+        let cascades: Vec<(String, String, String)> = hm.fast_forward.iter().filter_map(|(id, h)| Some((id.to_string(), h.clone(), before.get(id)?.clone()))).collect();
+        crate::cascade::record(&repo, &hm.lane, &cascades, &[])?;
+        if let Err(e) = txn.commit(&repo) {
+            crate::cascade::forget(&repo, &cascades.iter().map(|(_, h, _)| h.clone()).collect::<Vec<_>>());
+            return Err(e);
+        }
         moved.extend(hm.fast_forward.iter().cloned());
     }
-    txn.commit(&repo)?;
-    let cascades: Vec<(String, String, String)> = moved.iter().filter_map(|(id, h)| Some((id.to_string(), h.clone(), before.get(id)?.clone()))).collect();
-    crate::cascade::record(&repo, &cascades, &[])?;
     Ok(moved)
 }
 
@@ -1691,7 +1696,18 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
     }
     let edges = crate::from_scope::flatten(repo, &mut planned)?;
     let mut undo = crate::from_scope::Undo::default();
-    crate::from_scope::write_versions(repo, &planned, edges, Some(ctx.lane), false, &mut undo)?;
+    // (a workspace's hidden merge: each snap recorded as made here before it's written, forgotten if the write fails -
+    // see apply_hidden_merge)
+    let recorded: Vec<(String, String, String)> = if ctx.hidden_only {
+        planned.iter().filter_map(|p| Some((p.id.to_string(), p.hash.clone(), ctx.lane.update_dependents.get(&p.id)?.clone()))).collect()
+    } else {
+        vec![]
+    };
+    crate::cascade::record(repo, &ctx.lane.id, &recorded, &[])?;
+    if let Err(e) = crate::from_scope::write_versions(repo, &planned, edges, Some(ctx.lane), false, &mut undo) {
+        crate::cascade::forget(repo, &recorded.iter().map(|(_, h, _)| h.clone()).collect::<Vec<_>>());
+        return Err(e);
+    }
     // --build: the merge snaps built as sign builds them; a failed build saves none of them (legacy throws before
     // persisting)
     if ctx.build {
