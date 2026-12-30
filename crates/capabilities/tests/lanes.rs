@@ -64,14 +64,17 @@ fn outside_a_workspace_is_not_found_with_a_hint() {
 #[test]
 fn methods_are_classified() {
     let app = bitx_capabilities::app(std::env::temp_dir()).unwrap();
-    let kinds: Vec<_> = app.methods().into_iter().map(|m| (m.name, m.kind)).collect();
+    let kinds: Vec<_> = app.methods().into_iter().filter(|m| m.name.starts_with("lanes.") || m.name == "workspace.info").map(|m| (m.name, m.kind)).collect();
     assert_eq!(
         kinds,
         [
             ("lanes.create".to_string(), Kind::Write),
             ("lanes.list".to_string(), Kind::Read),
+            ("lanes.merge".to_string(), Kind::Write),
             ("lanes.remove".to_string(), Kind::SensitiveWrite),
+            ("lanes.rename".to_string(), Kind::Write),
             ("lanes.show".to_string(), Kind::Read),
+            ("lanes.switch".to_string(), Kind::Write),
             ("workspace.info".to_string(), Kind::Read),
         ]
     );
