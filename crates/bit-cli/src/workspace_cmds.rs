@@ -967,7 +967,7 @@ pub fn debug_component(id: &str) -> Result<()> {
     println!("\nstored:     {:#?}", stored);
     println!("\nfilesystem: {:#?}", fs);
     println!("\ndifferences:");
-    for d in stored.diff(&fs) {
+    for d in stored.diff_with(&version, &fs, &ctx.root, &ctx.root.join(entry.root_dir())) {
         println!("  {d}");
     }
     let peers: Vec<String> = version.value["peerDependencies"].as_array().into_iter().flatten()
