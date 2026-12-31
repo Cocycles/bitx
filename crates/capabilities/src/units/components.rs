@@ -1,5 +1,5 @@
 //! `cocycles.units/units`: the workspace's units and their versions - snap, tag, export, import, checkout, reset,
-//! remove, delete, eject, fork, rename and merge.
+//! remove, delete, eject, fork, rename and merge; and the reads show, log and diff (`reads.rs`).
 //!
 //! Each method wraps the bit-core function the CLI called before, unchanged. An output carries a serializable
 //! summary (what HTTP and MCP return) and, where the CLI's view needs more, bit-core's own report in a field that
@@ -14,6 +14,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+mod reads;
+
+pub use reads::*;
 
 /// The workspace's units and their versions.
 pub struct Units {
@@ -940,5 +944,8 @@ impl Capability for Units {
         api.write("units.fork", Self::fork);
         api.write("units.rename", Self::rename);
         api.write("units.merge", Self::merge);
+        api.read("units.show", Self::show);
+        api.read("units.log", Self::log);
+        api.read("units.diff", Self::diff);
     }
 }

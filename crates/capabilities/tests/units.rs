@@ -116,6 +116,9 @@ fn units_methods_are_classified() {
         ("units.fork", Kind::Write),
         ("units.rename", Kind::Write),
         ("units.merge", Kind::Write),
+        ("units.show", Kind::Read),
+        ("units.log", Kind::Read),
+        ("units.diff", Kind::Read),
         ("lanes.switch", Kind::Write),
         ("lanes.merge", Kind::Write),
         ("lanes.rename", Kind::Write),
@@ -126,4 +129,40 @@ fn units_methods_are_classified() {
     }
     // a CLI-only action isn't exposed
     assert!(!kinds.contains_key("lanes.alias"));
+}
+
+#[test]
+fn show_log_and_diff_read_a_unit() {
+    let dir = workspace_with_component();
+    let app = app(&dir);
+    let p = Progress::silent();
+
+    // legacy's `show --json`: its fragments, the id first; bit-core's report stays in-process
+    let shown = app.call("units.show", json!({ "id": "comp1" }), &p).unwrap();
+    assert_eq!(shown[0]["title"], "id", "{shown}");
+    assert_eq!(shown[0]["json"], "acme.web/comp1");
+
+    // a new unit has no history
+    assert_eq!(app.call("units.log", json!({ "id": "comp1" }), &p).unwrap(), json!([]));
+    app.call("units.snap", json!({ "message": "first", "ignore_issues": "*" }), &p).unwrap();
+    let log = app.call("units.log", json!({ "id": "comp1" }), &p).unwrap();
+    assert_eq!(log.as_array().unwrap().len(), 1, "{log}");
+    assert_eq!(log[0]["message"], "first");
+    assert_eq!(log[0]["onLane"], false);
+
+    // nothing changed since the snap: no diff; then one line changed
+    let none = app.call("units.diff", json!({}), &p).unwrap();
+    assert!(none["components"].as_array().unwrap().iter().all(|c| c["has_diff"] == false), "{none}");
+    std::fs::write(dir.path().join("comp1/index.js"), "module.exports = () => 2;\n").unwrap();
+    let diff = app.call("units.diff", json!({ "patterns": ["comp1"] }), &p).unwrap();
+    let c = &diff["components"][0];
+    assert_eq!(c["id"], "acme.web/comp1", "{diff}");
+    assert_eq!(c["has_diff"], true);
+    assert_eq!(c["files"][0]["path"], "index.js");
+    assert_eq!(c["files"][0]["status"], "modified");
+    let patch: Vec<&str> = c["files"][0]["patch"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    assert!(patch.contains(&"+module.exports = () => 2;") && patch.contains(&"-module.exports = () => 1;"), "{patch:?}");
+    assert!(diff.get("core").is_none());
+
+    assert_eq!(app.call("units.log", json!({}), &p).unwrap_err().code, Code::InvalidInput);
 }

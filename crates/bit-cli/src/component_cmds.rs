@@ -1346,7 +1346,10 @@ pub fn check_types(pattern: Option<&str>, unmodified: bool, strict: bool, json_o
 /// per export (and per class or interface member) by default; `full`: the complete signatures.
 pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, syntax: bool, base: Option<&str>, json_out: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
+    // through the api capability (docs/harmony-2.md), a read; `--diff` isn't a capability method yet and reads its
+    // workspace
+    let (api_cap, _) = cap::<bitx_capabilities::impact::PublicApi>(None)?;
+    let ws = api_cap.workspace();
     let started = std::time::Instant::now();
     // --diff against git: an explicit --base, or where the branch left main while no component has a version
     // (impact's default), so a repository never versioned with bitx still gets its API changes
@@ -1389,7 +1392,12 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
             return print_api_diff(changes, r.types, json_out, started);
         }
     }
-    let ids = bit_core::api::select(&ws, pattern, unmodified)?;
+    // (the APIs read only once a component is selected: none selected, nothing read)
+    let shown = if diff { None } else { Some(api_cap.show(bitx_capabilities::impact::ApiShowInput { pattern: pattern.map(String::from), unmodified }, &harmony::Progress::silent())?) };
+    let ids = match &shown {
+        Some(s) => s.ids.clone(),
+        None => bit_core::api::select(ws, pattern, unmodified)?,
+    };
     if ids.is_empty() {
         // --json is for machines: an empty list, never a sentence
         if json_out {
@@ -1399,10 +1407,8 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
         }
         return Ok(());
     }
-    if diff {
-        return api_diff(&ws, &ids, syntax, json_out, started);
-    }
-    let apis = bit_core::api::workspace_api(&ws, &ids)?;
+    let Some(shown) = shown else { return api_diff(ws, &ids, syntax, json_out, started) };
+    let apis = shown.units;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&apis)?);
         return Ok(());

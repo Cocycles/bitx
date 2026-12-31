@@ -64,6 +64,60 @@ impl Graph {
     }
 }
 
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnitsGraphInput {
+    /// also what the workspace's units depend on outside it, and their dependencies (slower: their recorded
+    /// graphs are read, fetched when missing)
+    pub include_dependencies: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct UnitsGraph {
+    /// `scope/name@version`, sorted
+    pub nodes: Vec<String>,
+    /// sorted by `source->target`
+    pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    /// the edge: `prod`, `dev`, `peer` or `ext`
+    pub kind: String,
+}
+
+/// `graph.units` for a caller holding bit-core's workspace (the CLI's graph views, the IDE server): the nodes and
+/// the edges `(source, target, kind)`, sorted by `source->target`; only the workspace's units unless
+/// `include_dependencies`.
+pub fn units_graph(ws: &bit_core::workspace::Workspace, include_dependencies: bool) -> anyhow::Result<(Vec<String>, Vec<(String, String, String)>)> {
+    let remote = bit_core::remote::Remote::new();
+    // the workspace components only: what's outside it isn't walked (its recorded graphs fetched and read), as
+    // none of it is shown
+    let g = if include_dependencies { bit_core::comp_graph::DepsGraph::build_workspace(ws, &remote)? } else { bit_core::comp_graph::DepsGraph::build_workspace_local(ws, &remote)? };
+    let local: Option<std::collections::HashSet<String>> = (!include_dependencies).then(|| ws.bitmap().map(|b| b.entries.iter().map(|e| e.id_with_version()).collect())).transpose()?;
+    let keep = |n: &str| local.as_ref().is_none_or(|l| l.contains(n));
+    let nodes: Vec<String> = g.nodes.iter().filter(|n| keep(n)).cloned().collect();
+    let mut edges: Vec<(String, String, String)> =
+        g.edges.iter().flat_map(|(s, ts)| ts.iter().map(move |(t, k)| (s.clone(), t.clone(), k.clone()))).filter(|(s, t, _)| keep(s) && keep(t)).collect();
+    edges.sort_by(|a, b| format!("{}->{}", a.0, a.1).cmp(&format!("{}->{}", b.0, b.1)));
+    Ok((nodes, edges))
+}
+
+impl Graph {
+    /// bit-core's workspace, for the CLI's views of the graph.
+    pub fn workspace(&self) -> &bit_core::workspace::Workspace {
+        self.workspace.core()
+    }
+
+    /// The workspace's units and the dependencies between them.
+    pub fn units(&self, input: UnitsGraphInput, _: &Progress) -> anyhow::Result<UnitsGraph> {
+        let (nodes, edges) = units_graph(self.workspace.core(), input.include_dependencies)?;
+        Ok(UnitsGraph { nodes, edges: edges.into_iter().map(|(source, target, kind)| GraphEdge { source, target, kind }).collect() })
+    }
+}
+
 impl Capability for Graph {
     const ID: &'static str = "cocycles.impact/graph";
     const ALIASES: &'static [&'static str] = &["teambit.component/graph"];
@@ -74,6 +128,65 @@ impl Capability for Graph {
     }
     fn api(api: &mut Api<Self>) {
         api.read("graph.dependents", Self::dependents);
+        api.read("graph.units", Self::units);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// api
+
+/// Each unit's public API, read natively from its source (`bitx api`, alias `schema`).
+pub struct PublicApi {
+    workspace: Arc<Workspace>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiShowInput {
+    /// a unit id or pattern (default: the new and modified units)
+    pub pattern: Option<String>,
+    /// without a pattern: every unit, not only the new and modified ones
+    pub unmodified: bool,
+}
+
+/// One entry per selected unit: its id, main file and exported items (kind, name, signature), its other entry
+/// points and what couldn't be read. Empty when nothing is selected.
+#[derive(Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ApiShown {
+    #[schemars(with = "Vec<Value>")]
+    pub units: Vec<bit_core::api::PackageApi>,
+    /// the units selected, for the CLI's view
+    #[serde(skip)]
+    pub ids: Vec<bit_core::models::ComponentId>,
+}
+
+impl PublicApi {
+    /// bit-core's workspace, for the CLI's API views not exposed yet (`--diff`).
+    pub fn workspace(&self) -> &bit_core::workspace::Workspace {
+        self.workspace.core()
+    }
+
+    pub fn show(&self, input: ApiShowInput, _: &Progress) -> anyhow::Result<ApiShown> {
+        let ws = self.workspace.core();
+        let ids = bit_core::api::select(ws, input.pattern.as_deref(), input.unmodified)?;
+        if ids.is_empty() {
+            return Ok(ApiShown { units: Vec::new(), ids });
+        }
+        Ok(ApiShown { units: bit_core::api::workspace_api(ws, &ids)?, ids })
+    }
+}
+
+impl Capability for PublicApi {
+    const ID: &'static str = "cocycles.impact/api";
+    const ALIASES: &'static [&'static str] = &["teambit.semantics/schema"];
+    type Deps = (Workspace,);
+    type Config = Value;
+    fn new((workspace,): (Arc<Workspace>,), _: Value) -> Result<Self> {
+        Ok(PublicApi { workspace })
+    }
+    fn api(api: &mut Api<Self>) {
+        api.read("api.show", Self::show);
     }
 }
 

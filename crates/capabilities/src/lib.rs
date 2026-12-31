@@ -39,6 +39,7 @@ pub fn app(cwd: PathBuf) -> harmony::Result<App> {
         .with::<deps::Deps>()
         .with::<deps::Install>()
         .with::<impact::Graph>()
+        .with::<impact::PublicApi>()
         .with::<impact::Impact>()
         .with::<build::Compile>()
         .with::<build::Quality>()

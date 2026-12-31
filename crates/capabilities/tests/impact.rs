@@ -15,7 +15,48 @@ fn workspace() -> (tempfile::TempDir, harmony::App) {
 fn methods_are_reads() {
     let app = bitx_capabilities::app(std::env::temp_dir()).unwrap();
     let kinds: Vec<_> = app.methods().into_iter().filter(|m| m.capability.starts_with("cocycles.impact/")).map(|m| (m.name, m.kind)).collect();
-    assert_eq!(kinds, [("graph.dependents".to_string(), Kind::Read), ("impact.check".to_string(), Kind::Read)]);
+    let names = |n: &[&str]| n.iter().map(|n| (n.to_string(), Kind::Read)).collect::<Vec<_>>();
+    assert_eq!(kinds, names(&["api.show", "graph.dependents", "graph.units", "impact.check"]));
+}
+
+/// A workspace with two new components, `acme.web/app` using `acme.web/lib`.
+fn workspace_with_two_components() -> (tempfile::TempDir, harmony::App) {
+    let (dir, app) = workspace();
+    for (name, body) in [("lib", "export const one = () => 1;\n"), ("app", "import { one } from '@acme/web.lib';\nexport const two = () => one() + 1;\n")] {
+        let comp = dir.path().join(name);
+        std::fs::create_dir_all(&comp).unwrap();
+        std::fs::write(comp.join("index.ts"), body).unwrap();
+    }
+    let ws = bit_core::workspace::Workspace::find(dir.path()).unwrap();
+    let opts = bit_core::add::AddOptions { paths: vec!["lib".into(), "app".into()], cwd: dir.path().to_path_buf(), id: None, main: None, namespace: None, scope: None, env: None, root: false };
+    bit_core::add::add(&ws, &opts).unwrap();
+    (dir, app)
+}
+
+#[test]
+fn units_graph_lists_the_workspace_units() {
+    let (_dir, app) = workspace_with_two_components();
+    let g = app.call("graph.units", json!({}), &Progress::silent()).unwrap();
+    assert_eq!(g["nodes"], json!(["acme.web/app", "acme.web/lib"]), "{g}");
+    let edges = g["edges"].as_array().unwrap();
+    assert!(edges.iter().all(|e| e["source"].is_string() && e["target"].is_string() && e["kind"].is_string()), "{g}");
+    // the workspace's own units only, unless include_dependencies
+    assert!(edges.iter().all(|e| e["target"].as_str().unwrap().starts_with("acme.web/")), "{g}");
+}
+
+#[test]
+fn api_show_reads_each_units_exports() {
+    let (_dir, app) = workspace_with_two_components();
+    let p = Progress::silent();
+    let r = app.call("api.show", json!({ "pattern": "acme.web/lib" }), &p).unwrap();
+    let units = r.as_array().unwrap();
+    assert_eq!(units.len(), 1, "{r}");
+    assert_eq!(units[0]["id"], "acme.web/lib");
+    assert!(units[0]["items"].as_array().unwrap().iter().any(|i| i["name"] == "one"), "{r}");
+    // the selection stays in-process
+    assert!(r.get("ids").is_none());
+    let err = app.call("api.show", json!({ "pattern": 3 }), &p).unwrap_err();
+    assert_eq!(err.code, harmony::Code::InvalidInput);
 }
 
 #[test]
