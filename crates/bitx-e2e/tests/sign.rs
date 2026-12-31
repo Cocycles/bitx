@@ -896,6 +896,77 @@ fn sign_builds_a_workspace_whose_root_is_a_crate_from_a_bare_scope() {
     }
 }
 
+/// A uv workspace's members signed from a bare scope with its virtual root (whose dev group has their pytest), as
+/// Ripple signs them: there's no uv workspace around them in the build, yet their `[tool.uv.sources] … = { workspace =
+/// true }` don't stop the install - each installs, builds and tests, and its test results are recorded; the root
+/// builds no wheel and has no API read from its pyproject.toml.
+#[test]
+fn sign_builds_and_tests_uv_workspace_members_from_a_bare_scope() {
+    let Some(h) = crate::language_round_trip::uv_workspace() else { return };
+    let remote = crate::language_round_trip::R;
+    let ids: Vec<String> = ["acme-money", "acme-tax", "acme-invoice", "acme-workspace"]
+        .iter()
+        .map(|n| {
+            let comp = cat(&h, &h.ws, &format!("cat-component {remote}/{n}"));
+            format!("{remote}/{n}@{}", comp["head"].as_str().unwrap_or_else(|| panic!("{comp}")))
+        })
+        .collect();
+    let scope = signer_of_round_trip(&h);
+    let (ok, out) = bitx(&h, &scope, &format!("sign {} --save-locally", ids.join(" ")));
+    assert!(ok && !out.contains("not a workspace member") && !out.contains("ModuleNotFoundError"), "{out}");
+    assert!(!out.contains("cannot assign to expression") && !out.contains("Multiple top-level packages"), "{out}");
+    let root = version(&h, &scope, &ids[3]);
+    assert_eq!(root["buildStatus"], "succeed", "{out}");
+    assert!(!builder_data(&root)["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "wheel"), "the virtual root has no wheel:\n{out}");
+    for id in &ids[..3] {
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "succeed", "{id}\n{out}");
+        let data = builder_data(&v);
+        let tests = recorded_tests(&data);
+        assert_eq!(tests["success"], true, "{id}: {tests}");
+        let files = tests["testFiles"].as_array().unwrap();
+        assert!(files.len() == 1 && files[0]["pass"].as_u64() == Some(1), "{id}: {tests}");
+    }
+}
+
+/// A uv workspace member signed on its own, as Ripple and `ci` sign only what changed: acme-money alone, then acme-tax
+/// alone with acme-money from its build in the scope. pytest is only in the workspace root's dev group - each member's
+/// tag recorded it as its own (what `uv sync` gives it), so each installs it, tests, and records the results. The tag
+/// left the workspace clean, and a tag of the unchanged workspace records the same graph.
+#[test]
+fn sign_builds_a_lone_uv_workspace_member_with_the_roots_test_tooling() {
+    let Some(h) = crate::language_round_trip::uv_workspace() else { return };
+    let remote = crate::language_round_trip::R;
+    let status = h.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    let head = |n: &str| {
+        let comp = cat(&h, &h.ws, &format!("cat-component {remote}/{n}"));
+        format!("{remote}/{n}@{}", comp["head"].as_str().unwrap_or_else(|| panic!("{comp}")))
+    };
+    let graph_ref = |id: &str| cat(&h, &h.ws, &format!("cat-component {id}"))["dependenciesGraphRef"].as_str().unwrap_or_else(|| panic!("no graph: {id}")).to_string();
+    let (money, tax) = (head("acme-money"), head("acme-tax"));
+    let graph = cat(&h, &h.ws, &format!("cat-object {}", graph_ref(&tax)));
+    let root = graph["root"].as_str().unwrap();
+    assert!(graph["packages"][root]["dependencies"].as_array().unwrap().iter().any(|e| e["id"].as_str().is_some_and(|i| i.starts_with("pkg:pypi/pytest@")) && e["kind"] == "dev"), "{graph}");
+    let out = h.bit("tag --unmodified -m second --skip-build");
+    assert_ne!(head("acme-tax"), tax, "{out}");
+    // (acme-money's graph the same object; acme-tax's the same but for acme-money's version in it)
+    assert_eq!(graph_ref(&head("acme-money")), graph_ref(&money), "{out}");
+    let again = cat(&h, &h.ws, &format!("cat-object {}", graph_ref(&head("acme-tax"))));
+    assert_eq!(again.to_string().replace("@1.0.2", "@1.0.1"), graph.to_string(), "{out}");
+    let status = h.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    let scope = signer_of_round_trip(&h);
+    for id in [&money, &tax] {
+        let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+        assert!(ok && !out.contains("pytest isn't installed") && !out.contains("not a workspace member"), "{out}");
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "succeed", "{id}\n{out}");
+        let tests = recorded_tests(&builder_data(&v));
+        assert!(tests["success"] == true && tests["testFiles"][0]["pass"].as_u64() == Some(1), "{id}: {tests}\n{out}");
+    }
+}
+
 /// A cargo step every crate shares failing (here cargo can't read its configuration): its error recorded on every
 /// crate, each failed - none failed without one.
 #[test]

@@ -105,6 +105,25 @@ version this file doesn't describe, and the section becomes the GitHub release's
   served behind a proxy, and sets both the names it answers to and where it takes changes from: it answers to any Host
   name (the proxy's) and takes changes from its own page through the proxy. Use it only where the port is reachable
   through an authenticating proxy alone. The previews' dev servers listen on localhost too: `bitx start` serves them.
+- uv workspace members (`[tool.uv.sources] x = { workspace = true }`) now build outside their repository. `sign` of
+  members from a bare scope installs them without uv reading their sources (the recorded graph is installed as it
+  is), so each member installs, its tests import the others, and the results are recorded. Before, uv refused to
+  build them ("references a workspace in `tool.uv.sources` … but is not a workspace member") and every test failed
+  with `ModuleNotFoundError`. `import` of such members into a workspace without a uv workspace writes one at its
+  root (`pyproject.toml` with `[tool.uv.workspace] members`), as it writes a Cargo workspace or a root pom; an
+  imported repository root that is a uv workspace itself isn't made a member (uv can't nest workspaces). A member's
+  tag records the workspace root's default dependency groups (`dev`, or `[tool.uv] default-groups`, plus `test` /
+  `tests`), what `uv sync` installs for it, as its own dev dependencies, so a member signed on its own (as Ripple
+  and `ci` sign only what changed) installs its test tooling. Import adds the members' test tooling to the
+  workspace's uv root, new or existing: an imported root's dependency groups (without the workspace members they
+  name), else what the members' versions recorded (per package, the pins of the most recently tagged member). A
+  package any of the root's groups already names isn't added, and the root's text is appended to, never rewritten:
+  its comments and order stay.
+- `build` and `sign` skip the wheel of a uv workspace's virtual root (`[tool.uv] package = false` beside
+  `[tool.uv.workspace]`): it has nothing to package. A project on its own with `package = false` is installed and
+  built as before. Before, setuptools built it from the workspace folder and failed on the members' and `node_modules`
+  folders ("Multiple top-level packages discovered in a flat-layout"). Its API schema is no longer read from its
+  `pyproject.toml` as if it were Python ("cannot assign to expression here").
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
