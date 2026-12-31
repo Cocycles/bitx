@@ -72,10 +72,6 @@ fn files(h: &Helper, id: &str) -> Vec<String> {
     files
 }
 
-fn has_python() -> bool {
-    common::python().arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
 #[test]
 fn every_language_is_a_unit_of_the_workspace() {
     let h = mixed_workspace();
@@ -139,8 +135,7 @@ fn a_pep440_pre_release_version_is_tagged_from_not_from_scratch() {
 #[cfg(unix)]
 fn a_python_api_read_past_its_time_limit_is_not_compared_as_an_empty_one() {
     use std::os::unix::fs::PermissionsExt;
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = mixed_workspace();
@@ -163,8 +158,7 @@ fn a_python_api_read_past_its_time_limit_is_not_compared_as_an_empty_one() {
 #[cfg(unix)]
 fn a_first_tag_whose_api_read_timed_out_is_not_compared_with_its_release() {
     use std::os::unix::fs::PermissionsExt;
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = mixed_workspace();
@@ -193,8 +187,7 @@ fn a_python_projects_generated_files_are_not_its_files() {
 
 #[test]
 fn compile_fails_only_the_python_project_with_a_syntax_error() {
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = mixed_workspace();
@@ -394,19 +387,13 @@ fn a_java_import_of_an_undeclared_workspace_module_is_an_issue() {
 
 /// rustup's and cargo's homes as the developer has them (the helper gives bitx a scratch HOME)
 fn rust_env() -> Option<Vec<(&'static str, String)>> {
-    let home = std::env::var("HOME").ok()?;
-    let rustup = std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{home}/.rustup"));
-    let cargo = std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{home}/.cargo"));
-    Command::new("cargo").arg("--version").env("RUSTUP_HOME", &rustup).env("CARGO_HOME", &cargo).output().ok().filter(|o| o.status.success())?;
-    Some(vec![("RUSTUP_HOME", rustup), ("CARGO_HOME", cargo)])
+    let env: Vec<(&'static str, String)> = common::toolchain_env().into_iter().map(|(k, v)| (k, v.display().to_string())).collect();
+    common::require("cargo", common::succeeds(Command::new("cargo").arg("--version").envs(env.iter().map(|(k, v)| (*k, v.as_str()))))).then_some(env)
 }
 
 #[test]
 fn bitx_test_runs_a_crates_tests_with_cargo() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
@@ -427,10 +414,7 @@ fn bitx_test_runs_a_crates_tests_with_cargo() {
 /// run, still run after the build - and fail the verify.
 #[test]
 fn ci_verify_runs_a_crates_tests_after_the_build() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
@@ -737,8 +721,7 @@ fn has_pytest() -> bool {
 /// workspace.jsonc and bit.lock), and compile byte-compiles it like any other project.
 #[test]
 fn a_root_python_project_compiles_and_bitxs_own_files_dont_modify_it() {
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -767,8 +750,7 @@ fn a_root_python_project_compiles_and_bitxs_own_files_dont_modify_it() {
 /// and a file in a folder named like a test file (`tests/test_apps/app.py`) isn't a test file.
 #[test]
 fn pytest_runs_each_project_from_its_own_folder() {
-    if !has_python() || !has_pytest() {
-        eprintln!("skipped: no Python with pytest on this machine");
+    if !common::require("python", common::has_python()) || !common::require("pytest", has_pytest()) {
         return;
     }
     let h = Helper::new();
@@ -815,7 +797,7 @@ fn a_java_builds_root_component_builds_nothing() {
     assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
     assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
     // a tag with its build: the module built by Maven, the root by nothing - never Bit's runtime - and kept
-    if std::process::Command::new("mvn").arg("-v").output().is_ok_and(|o| o.status.success()) {
+    if common::require("mvn", common::has("mvn")) {
         let out = h.run("tag --build -m first");
         assert!(out.ok, "{}", out.out);
         assert!(!out.out.contains("Bit's runtime") && !out.out.contains("loading Bit"), "{}", out.out);
@@ -862,8 +844,7 @@ fn a_gradle_settings_only_root_builds_nothing() {
 /// own package. `bitx test` runs what the project's own `pytest` runs - its testpaths, never an example's tests.
 #[test]
 fn bitx_test_runs_what_the_projects_own_pytest_runs() {
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -886,8 +867,7 @@ fn bitx_test_runs_what_the_projects_own_pytest_runs() {
     assert!(venv.status.success(), "{}", String::from_utf8_lossy(&venv.stderr));
     let pip = if cfg!(windows) { h.ws.join(".venv/Scripts/python.exe") } else { h.ws.join(".venv/bin/python") };
     let installed = Command::new(&pip).args(["-m", "pip", "install", "-q", "--disable-pip-version-check", "pytest"]).current_dir(&h.ws).output().unwrap();
-    if !installed.status.success() {
-        eprintln!("skipped: pytest couldn't be installed (offline?): {}", String::from_utf8_lossy(&installed.stderr));
+    if !common::require_with("pypi", installed.status.success(), &String::from_utf8_lossy(&installed.stderr)) {
         return;
     }
     let out = h.run("test -u");
@@ -905,7 +885,7 @@ fn bitx_test_runs_what_the_projects_own_pytest_runs() {
 #[test]
 fn install_makes_the_venv_with_the_python_the_project_requires() {
     let Some((other, default)) = common::other_python() else {
-        eprintln!("skipped: only one Python on this machine");
+        common::require("second-python", false);
         return;
     };
     let h = Helper::new();
@@ -925,7 +905,7 @@ fn install_makes_the_venv_with_the_python_the_project_requires() {
     let version = cfg.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| matches!(k.trim(), "version" | "version_info")).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     assert!(version.starts_with(&format!("{other}.")), "the venv is {version}, not {other} (default {default})\n{cfg}");
     // nothing on PATH has it (and no uv to fetch one): failed, and why
-    if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join("uv").is_file()) {
+    if common::has("uv") {
         return;
     }
     h.write("backend/pyproject.toml", "[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \">=9.0\"\n");
@@ -936,10 +916,7 @@ fn install_makes_the_venv_with_the_python_the_project_requires() {
 
 #[test]
 fn a_crate_not_in_cargo_lock_yet_records_its_graph() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
@@ -960,10 +937,7 @@ fn a_crate_not_in_cargo_lock_yet_records_its_graph() {
 
 #[test]
 fn a_soft_tag_never_touches_cargo_lock() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
@@ -983,10 +957,7 @@ fn a_soft_tag_never_touches_cargo_lock() {
 
 #[test]
 fn a_patch_crate_cargo_keeps_unused_never_resolves_the_lock_again() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");

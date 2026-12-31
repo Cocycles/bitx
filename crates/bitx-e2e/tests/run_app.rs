@@ -300,7 +300,10 @@ fn on_a_terminal(cmd: &mut Command) -> (std::process::Child, std::fs::File, std:
 fn an_app_continued_in_the_background_leaves_the_shell_its_terminal() {
     use std::io::Write;
     let bash = ["/bin/bash", "/usr/bin/bash"].into_iter().find(|b| std::path::Path::new(b).exists());
-    let (Some(bash), true) = (bash, Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())) else { return };
+    if !common::require("bash", bash.is_some()) || !common::require("node", common::has("node")) {
+        return;
+    }
+    let bash = bash.unwrap();
     let h = Helper::new();
     stand_in_bit(&h);
     // the app: ready, then running until told to exit (`exit.txt`), never reading the terminal

@@ -367,7 +367,7 @@ fn a_private_ca_from_cafile() {
         art.publish(&h, &Package::new(n, "1.0.0"));
     }
     let Some(tls) = TlsFront::start(&h.root.join("tls"), &art.url) else {
-        eprintln!("skipped: openssl isn't available to make the certificates");
+        common::require("openssl", false);
         return;
     };
     h.write(".npmrc", &format!("registry={}/\n", tls.url));

@@ -7,10 +7,6 @@ use crate::common;
 use common::Helper;
 use std::process::Command;
 
-fn has(tool: &str, arg: &str) -> bool {
-    Command::new(tool).args(arg.split_whitespace()).output().is_ok_and(|o| o.status.success())
-}
-
 fn manifest_ws() -> Helper {
     let h = Helper::new();
     h.remove(".bitmap");
@@ -26,7 +22,7 @@ fn a_python_project_is_linted_by_ruff_or_said_why_not() {
     h.write("money/pyproject.toml", "[project]\nname = \"money\"\nversion = \"1.0.0\"\n\n[tool.ruff]\nline-length = 100\n");
     h.write("money/src/money/__init__.py", "import os\n\n\ndef add(a, b):\n    return a + b\n");
     let out = h.run("lint").out;
-    if has("ruff", "--version") {
+    if common::require("ruff", common::has("ruff")) {
         assert!(out.contains("F401") && out.contains("1 errors"), "configured ruff: its findings are errors\n{out}");
     } else {
         assert!(out.contains("money") && out.contains("its repository configures ruff, which isn't installed"), "{out}");
@@ -35,8 +31,7 @@ fn a_python_project_is_linted_by_ruff_or_said_why_not() {
 
 #[test]
 fn a_maven_module_is_linted_by_its_builds_checkstyle() {
-    if !has("mvn", "--version") {
-        eprintln!("skipped: no mvn");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = manifest_ws();
@@ -52,8 +47,7 @@ fn a_maven_module_is_linted_by_its_builds_checkstyle() {
 
 #[test]
 fn a_crate_is_linted_by_clippy_or_said_why_not() {
-    if !has("cargo", "--version") {
-        eprintln!("skipped: no cargo");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = manifest_ws();
@@ -61,7 +55,7 @@ fn a_crate_is_linted_by_clippy_or_said_why_not() {
     h.write("ledger/Cargo.toml", "[package]\nname = \"ledger\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     h.write("ledger/src/lib.rs", "pub fn same(a: u32) -> bool {\n    a == a\n}\n");
     let out = h.run("lint").out;
-    if has("cargo", "clippy --version") {
+    if common::require("clippy", common::succeeds(Command::new("cargo").args(["clippy", "--version"]))) {
         assert!(out.contains("ledger") && out.contains("eq_op") || out.contains("equal expressions"), "clippy's finding:\n{out}");
     } else {
         assert!(out.contains("ledger") && out.contains("clippy isn't installed"), "{out}");

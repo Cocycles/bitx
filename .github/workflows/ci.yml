@@ -147,6 +147,13 @@ jobs:
           df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # a case skips a missing tool only through common::require: a hand-rolled skip would pass unrun in CI
+      - name: no hand-rolled skips in the suite
+        if: runner.os == 'Linux'
+        run: |
+          if grep -rnE 'print(ln)?!\(\s*"[Ss]kip' crates/bitx-e2e/tests --include='*.rs' --exclude-dir=common; then
+            echo "::error::skip through common::require (it fails the case in CI), not eprintln!"; exit 1
+          fi
       - name: build bitx and the suite's test binaries
         shell: bash
         env:
@@ -183,6 +190,9 @@ jobs:
       BITX_BIT_CLOUD: "off"
       # (the binary carries the workspace UI: `start --next`'s case checks it, not skips)
       BITX_REQUIRE_UI: 1
+      # a case missing a tool fails in CI (common::require), unless its runner lacks it on purpose: no legacy Bit
+      # anywhere; no uv on macOS (see the toolchains step), nor a second Python; no C++ toolchain node-gyp knows on Windows
+      BITX_E2E_SKIP_TOOLS: ${{ matrix.os == 'macos-latest' && 'uv,second-python,legacy-bit' || (matrix.os == 'windows-latest' && 'legacy-bit,node-gyp-toolchain' || 'legacy-bit') }}
     steps:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)
@@ -195,11 +205,37 @@ jobs:
             sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
           fi
           df -h /
-      # (cases build Cargo crates: the toolchain, not a build of bitx)
+      # (cases build Cargo crates: the toolchain, not a build of bitx; clippy for `bitx lint`'s case)
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # the language cases' tools, pinned, from PyPI (uv's own Python, Gradle's distribution): every case runs. No uv on
+      # macOS: with uv on PATH bitx takes uv for Python - macOS keeps the pip path
+      - name: language toolchains
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then PY="py -3"; cygpath -w "$HOME/.local/bin" >> "$GITHUB_PATH"; else PY=python3; echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+          export PATH="$HOME/.local/bin:$PATH"
+          pipx install ruff==0.17.8
+          # (into the system Python, not the user's site: the cases run with a HOME of their own)
+          SUDO=""; if [ "$RUNNER_OS" = Linux ]; then SUDO=sudo; fi
+          $SUDO $PY -m pip install --break-system-packages --disable-pip-version-check pytest==9.2.0
+          if [ "$RUNNER_OS" != macOS ]; then
+            pipx install uv==0.14.0
+            # a second Python on PATH (python3.N in ~/.local/bin), older than the default: `py -3` still takes the newest
+            uv python install "$($PY -c 'import sys; print("3.%d" % (sys.version_info[1] - 1))')"
+            ls "$HOME/.local/bin"
+          fi
+          # the Gradle wrapper case's pinned distribution, unpacked in ~/.gradle
+          if command -v gradle; then
+            mkdir -p "$RUNNER_TEMP/gradle-9.5.1" && cd "$RUNNER_TEMP/gradle-9.5.1" && touch settings.gradle.kts
+            gradle wrapper --gradle-version 9.5.1 && ./gradlew --version
+          fi
+          ruff --version && $PY -m pytest --version
       - uses: actions/download-artifact@v4
         with:
           name: e2e-${{ matrix.os }}

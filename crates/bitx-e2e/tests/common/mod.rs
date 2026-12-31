@@ -201,6 +201,8 @@ pub fn other_python() -> Option<(String, String)> {
     for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_string();
+            // (`python3.13.exe` on Windows)
+            let name = name.strip_suffix(".exe").unwrap_or(&name);
             if name.strip_prefix("python3.").is_some_and(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit())) {
                 if let Some(m) = minor(&mut Command::new(e.path())).filter(|m| *m != default && !others.contains(m)) {
                     others.push(m);
@@ -211,6 +213,68 @@ pub fn other_python() -> Option<(String, String)> {
     let key = |m: &str| m.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     others.sort_by_key(|m| key(m));
     others.pop().map(|m| (m, default))
+}
+
+/// Whether every case has to run (`CI` or `BITX_E2E_REQUIRE_TOOLS` set, not `0` / `false`): a missing tool fails
+/// the case ([`require`]) instead of skipping it.
+pub fn tools_required() -> bool {
+    ["CI", "BITX_E2E_REQUIRE_TOOLS"].iter().any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0" && v != "false"))
+}
+
+/// Whether a case (or a part of one) that needs `tool` runs: `present`, it does. Missing, it fails the case when
+/// [`tools_required`] - a passing case's stderr isn't shown, so a skip there would pass unseen - unless `tool` is
+/// one of `BITX_E2E_SKIP_TOOLS` (comma-separated: what a runner may lack); else a loud banner, and false.
+pub fn require(tool: &str, present: bool) -> bool {
+    require_with(tool, present, "")
+}
+
+/// [`require`], with what was seen (a failed command's output) in the banner or the failure.
+pub fn require_with(tool: &str, present: bool, detail: &str) -> bool {
+    if present {
+        return true;
+    }
+    let listed = std::env::var("BITX_E2E_SKIP_TOOLS").unwrap_or_default().split(',').any(|t| t.trim() == tool);
+    let detail = if detail.trim().is_empty() { String::new() } else { format!("\n{}", detail.trim_end()) };
+    if tools_required() && !listed {
+        panic!("no {tool} on this machine, and CI / BITX_E2E_REQUIRE_TOOLS is set: the case would pass without running (BITX_E2E_SKIP_TOOLS lists what a runner may lack){detail}");
+    }
+    eprintln!("\n*** SKIPPED: no {tool} on this machine - this case (or part of it) did NOT run ***{detail}\n");
+    false
+}
+
+/// `name` as a program to run: on Windows its `.cmd` / `.bat` shim when there's no `.exe` (`mvn.cmd`,
+/// `gradle.bat`), which a process started without a shell only finds by its full name.
+pub fn tool(name: &str) -> Command {
+    if cfg!(windows) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            if dir.join(format!("{name}.exe")).is_file() {
+                break;
+            }
+            for ext in ["cmd", "bat"] {
+                let shim = dir.join(format!("{name}.{ext}"));
+                if shim.is_file() {
+                    return Command::new(shim);
+                }
+            }
+        }
+    }
+    Command::new(name)
+}
+
+/// Whether `cmd` runs and succeeds.
+pub fn succeeds(cmd: &mut Command) -> bool {
+    cmd.stdin(std::process::Stdio::null()).output().is_ok_and(|o| o.status.success())
+}
+
+/// Whether `name --version` runs ([`tool`]: a Windows `.cmd` / `.bat` too).
+pub fn has(name: &str) -> bool {
+    succeeds(tool(name).arg("--version"))
+}
+
+/// Whether Python 3 runs ([`python`]: `py -3` on Windows, where `python3` is the Store's stub).
+pub fn has_python() -> bool {
+    succeeds(python().arg("--version"))
 }
 
 /// A program printing the SHA-1 of its stdin (`<hex>  -`): `shasum`, which macOS has; `sha1sum` from Git on

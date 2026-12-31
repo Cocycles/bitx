@@ -230,7 +230,7 @@ fn an_https_scope_with_a_private_ca_is_trusted_from_network_cafile() {
     let server = exported(&h);
     h.bit("export");
     let Some(tls) = TlsFront::start(&h.root.join("tls"), &server.url) else {
-        eprintln!("skipped: no openssl to make the certificates");
+        common::require("openssl", false);
         return;
     };
 

@@ -273,7 +273,8 @@ fn start_next_serves_the_workspace_ui_from_the_binary() {
     let s = start_with(&h, &["--next"], |s| s.console().contains(NO_UI) || s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
     if s.console().contains(NO_UI) {
         assert!(std::env::var("BITX_REQUIRE_UI").map_or(true, |v| v.is_empty() || v == "0"), "BITX_REQUIRE_UI is set but this bitx has no workspace UI");
-        eprintln!("skipped: this bitx was built without its workspace UI (scripts/build-ui.sh)");
+        // (this bitx was built without its workspace UI: scripts/build-ui.sh)
+        common::require("workspace-ui", false);
         return;
     }
     let page = s.request("GET", "/", "").unwrap_or_default();
@@ -320,7 +321,7 @@ fn start_listens_on_this_machine_only_by_default() {
     let (status, _) = s.request_at(lo, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[("Host", "127.0.0.1")]).expect("an answer");
     assert_eq!(status, 200);
     let Some(ip) = non_loopback_ip() else {
-        eprintln!("skipped: this machine has no address but loopback");
+        common::require("non-loopback-address", false);
         return;
     };
     assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]), None, "the UI answered on {ip}:{}", s.port);
@@ -352,7 +353,7 @@ fn start_listens_on_this_machine_only_by_default() {
 #[test]
 fn start_next_accepts_changes_only_from_this_machine() {
     let Some(ip) = non_loopback_ip() else {
-        eprintln!("skipped: this machine has no address but loopback");
+        common::require("non-loopback-address", false);
         return;
     };
     let h = Helper::new();
@@ -363,7 +364,8 @@ fn start_next_accepts_changes_only_from_this_machine() {
     if s.console().contains(NO_UI) {
         // (CI's binary carries the app: there this case runs, never skips)
         assert!(std::env::var("BITX_REQUIRE_UI").map_or(true, |v| v.is_empty() || v == "0"), "BITX_REQUIRE_UI is set but this bitx has no workspace UI");
-        eprintln!("skipped: this bitx was built without its workspace UI (scripts/build-ui.sh)");
+        // (this bitx was built without its workspace UI: scripts/build-ui.sh)
+        common::require("workspace-ui", false);
         return;
     }
     // asked as another name: not even the reads (who's logged in, a component's files)
