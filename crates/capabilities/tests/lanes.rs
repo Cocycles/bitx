@@ -64,8 +64,9 @@ fn outside_a_workspace_is_not_found_with_a_hint() {
 #[test]
 fn methods_are_classified() {
     let app = bitx_capabilities::app(std::env::temp_dir()).unwrap();
-    // (this file's capabilities: each one's tests classify its own methods; workspace.status is units')
-    let kinds: Vec<_> = app.methods().into_iter().filter(|m| m.name.starts_with("lanes.") || m.name == "workspace.info").map(|m| (m.name, m.kind)).collect();
+    // (this file's capabilities: each one's tests classify its own methods; workspace.status is units',
+    // lanes.remove-remote remote-scopes')
+    let kinds: Vec<_> = app.methods().into_iter().filter(|m| (m.name.starts_with("lanes.") && m.capability == "cocycles.units/lanes") || m.name == "workspace.info").map(|m| (m.name, m.kind)).collect();
     assert_eq!(
         kinds,
         [

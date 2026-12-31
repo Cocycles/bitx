@@ -178,6 +178,76 @@ pub struct SearchResult {
     pub remote_available: bool,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeCreateInput {
+    /// the scope, `owner.name`
+    pub scope: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// public (default: private)
+    #[serde(default)]
+    pub public: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ScopeCreated {
+    pub scope: String,
+    /// bit.cloud created it now
+    pub created: bool,
+    /// it was there already (not an error)
+    pub already_exists: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeUpdateInput {
+    /// the scope, `owner.name`
+    pub scope: String,
+    /// absent: left as it is
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// absent: left as it is
+    #[serde(default)]
+    pub description: Option<String>,
+    /// true: public, false: private; absent: left as it is
+    #[serde(default)]
+    pub public: Option<bool>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ScopeUpdated {
+    pub scope: String,
+    /// false: the scope already had those settings, and nothing was sent
+    pub changed: bool,
+    /// the settings before: displayName, description, visibility
+    pub before: Value,
+    /// the settings after
+    pub after: Value,
+    /// bit-core's outcome, the CLI prints from
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub core: bit_core::scope_update::Outcome,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteLanesRemoveInput {
+    /// the lanes, by full id: `scope/name`
+    pub lanes: Vec<String>,
+    /// delete even when the remote lane has changes main doesn't have
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct RemoteLanesRemoved {
+    /// the lanes their remote deleted (archived), `scope/name`; a lane it doesn't have isn't here
+    pub removed: Vec<String>,
+}
+
 #[derive(Serialize, JsonSchema)]
 pub struct QueryResult {
     pub query: String,
@@ -288,6 +358,63 @@ impl RemoteScopes {
         })
     }
 
+    /// Creates a scope on bit.cloud (only an admin of its owner may); one that's there already isn't an error. In a
+    /// workspace, bit.cloud describes the scope from the packages of the workspace's components on it.
+    pub fn create(&self, input: ScopeCreateInput, p: &Progress) -> anyhow::Result<ScopeCreated> {
+        use bit_core::scope_create::{create_one, NewScope, Outcome};
+        let ScopeCreateInput { scope, description, display_name, public } = input;
+        let remote = bit_core::remote::Remote::new();
+        if !remote.cloud_api_allowed() {
+            anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not creating scope {scope}");
+        }
+        // the workspace's components on that scope, if run in one (bit.cloud describes the scope from them)
+        let packages = workspace_at(&self.host.cwd)
+            .ok()
+            .and_then(|ws| Some(bit_core::package_naming::package_hints(&ws.root, &ws.bitmap().ok()?.entries, |id| id.scope == scope).remove(&scope).unwrap_or_default()))
+            .unwrap_or_default();
+        p.step("creating the scope")?;
+        let outcome = create_one(&remote, &scope, &NewScope { description, display_name, public, packages })?;
+        Ok(ScopeCreated { created: outcome == Outcome::Created, already_exists: outcome == Outcome::AlreadyExists, scope })
+    }
+
+    /// Changes a bit.cloud scope's display name, description or visibility (a scope admin's).
+    pub fn update(&self, input: ScopeUpdateInput, p: &Progress) -> anyhow::Result<ScopeUpdated> {
+        use bit_core::scope_update::{update_one, Changes};
+        let ScopeUpdateInput { scope, display_name, description, public } = input;
+        let remote = bit_core::remote::Remote::new();
+        if !remote.cloud_api_allowed() {
+            anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not updating scope {scope}");
+        }
+        if !remote.is_logged_in() {
+            anyhow::bail!("not logged in: run `{} login`", bit_core::program::BIT);
+        }
+        p.step("updating the scope")?;
+        let out = update_one(&remote, &scope, &Changes { display_name, description, public })?;
+        Ok(ScopeUpdated { scope, changed: out.changed, before: out.before.to_json(), after: out.after.to_json(), core: out })
+    }
+
+    /// Deletes (archives) lanes on their remote: bit.cloud's, or a file remote's. Works outside a workspace.
+    pub fn remove_lanes(&self, input: RemoteLanesRemoveInput, p: &Progress) -> anyhow::Result<RemoteLanesRemoved> {
+        let ids = input
+            .lanes
+            .iter()
+            .map(|n| bit_core::heads::LaneId::parse(n).filter(|l| !l.scope.is_empty()).ok_or_else(|| anyhow::anyhow!("\"{n}\": a remote lane is named by its full id, scope/name")))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        p.step("deleting remote lanes")?;
+        Ok(RemoteLanesRemoved { removed: bit_core::remote::Remote::new().delete_lanes(&ids, input.force)? })
+    }
+
+    fn remove_lanes_api(&self, input: RemoteLanesRemoveInput, p: &Progress) -> Result<RemoteLanesRemoved> {
+        self.remove_lanes(input, p).map_err(classify)
+    }
+
+    fn create_api(&self, input: ScopeCreateInput, p: &Progress) -> Result<ScopeCreated> {
+        self.create(input, p).map_err(classify)
+    }
+    fn update_api(&self, input: ScopeUpdateInput, p: &Progress) -> Result<ScopeUpdated> {
+        self.update(input, p).map_err(classify)
+    }
+
     fn set_api(&self, input: ScopeSetInput, p: &Progress) -> Result<ScopeSet> {
         self.set(input, p).map_err(classify)
     }
@@ -324,6 +451,9 @@ impl Capability for RemoteScopes {
         api.write("scope.rename", Self::rename_api);
         api.write("scope.rename-owner", Self::rename_owner_api);
         api.write("scope.fork", Self::fork_api);
+        api.sensitive_write("scope.create", Self::create_api);
+        api.sensitive_write("scope.update", Self::update_api);
+        api.sensitive_write("lanes.remove-remote", Self::remove_lanes_api);
         api.read("units.search", Self::search_api);
     }
 }
@@ -331,7 +461,7 @@ impl Capability for RemoteScopes {
 // ---------------------------------------------------------------------------------------------------------------
 // ripple
 
-/// Ripple CI: bit.cloud's builds of exported components. Reads only here; retry, stop and simulate aren't wrapped yet.
+/// Ripple CI: bit.cloud's builds of exported components: reading jobs, and retrying, stopping and simulating them.
 pub struct Ripple {
     host: Arc<Host>,
 }
@@ -427,7 +557,100 @@ pub struct JobErrors {
     pub report: Option<JobBuildReport>,
 }
 
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobActionInput {
+    /// the job's ID, slug or bit.cloud URL; absent: the current lane's latest job, else the last export's
+    pub job: Option<String>,
+    /// the lane whose latest job to act on, `scope/name`
+    pub lane: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct JobAction {
+    /// the job's ID acted on; absent when none was found
+    pub job_id: Option<String>,
+    /// bit.cloud's answer (retry: the new job); absent when it refused, or no job was found
+    #[schemars(with = "Option<Value>")]
+    pub job: Option<RippleJob>,
+    /// the answered job's page on bit.cloud
+    pub url: Option<String>,
+    /// why no job was found (or why it can't be acted on): nothing was sent
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SimulateInput {
+    /// the lane, `scope/name` (default: the current lane, which must have been exported)
+    pub lane: Option<String>,
+    /// comma-separated scopes to search for the lane's dependents (default: the lane's scope)
+    pub scopes: Option<String>,
+    /// comma-separated owners to search for the lane's dependents
+    pub owners: Option<String>,
+    /// comma-separated scopes to leave out
+    pub exclude_scopes: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Simulation {
+    /// the simulated lane, `scope/name`
+    pub lane_id: String,
+    /// the started job, as bit.cloud returned it
+    #[schemars(with = "Value")]
+    pub job: RippleJob,
+    /// where Ripple searches for the lane's dependents
+    #[schemars(with = "Value")]
+    pub network: bit_core::ripple::SimulateNetwork,
+    /// the job's page on bit.cloud
+    pub url: String,
+    /// no scopes or owners given: the search is the lane's own scope
+    pub defaulted_to_lane_scope: bool,
+}
+
 impl Ripple {
+    /// Asks Ripple to run a failed job again.
+    pub fn retry(&self, input: JobActionInput, _: &Progress) -> anyhow::Result<JobAction> {
+        self.act(input, bit_core::ripple::RETRYABLE, |c, id| c.retry_job(id))
+    }
+
+    /// Stops a running job.
+    pub fn stop(&self, input: JobActionInput, _: &Progress) -> anyhow::Result<JobAction> {
+        self.act(input, bit_core::ripple::STOPPABLE, |c, id| c.stop_job(id))
+    }
+
+    fn act(&self, input: JobActionInput, check: bit_core::ripple::PhaseCheck, send: impl Fn(&Client, &str) -> anyhow::Result<Option<RippleJob>>) -> anyhow::Result<JobAction> {
+        let client = Client::new()?;
+        let resolved = match client.resolve_job_id(&self.context(), input.job.as_deref(), input.lane.as_deref(), Some(check))? {
+            Ok(r) => r,
+            Err(e) => return Ok(JobAction { job_id: None, job: None, url: None, error: Some(e) }),
+        };
+        let job = send(&client, &resolved.id)?;
+        Ok(JobAction { url: job.as_ref().map(|j| client.job_url(j)), job, job_id: Some(resolved.id), error: None })
+    }
+
+    /// Starts a simulation of a lane: Ripple builds the lane components' dependents against the lane, publishing
+    /// nothing.
+    pub fn simulate(&self, input: SimulateInput, _: &Progress) -> anyhow::Result<Simulation> {
+        let SimulateInput { lane, scopes, owners, exclude_scopes } = input;
+        let plan = bit_core::ripple::plan_simulation(&self.context(), &bit_core::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes })?;
+        let client = Client::new()?;
+        let Some(job) = client.simulate_lane(&plan.lane_id, &plan.network)? else {
+            anyhow::bail!("failed to start a simulation for lane \"{}\"", plan.lane_id);
+        };
+        Ok(Simulation { url: client.job_url(&job), job, lane_id: plan.lane_id, network: plan.network, defaulted_to_lane_scope: plan.defaulted_to_lane_scope })
+    }
+
+    fn retry_api(&self, input: JobActionInput, p: &Progress) -> Result<JobAction> {
+        self.retry(input, p).map_err(classify)
+    }
+    fn stop_api(&self, input: JobActionInput, p: &Progress) -> Result<JobAction> {
+        self.stop(input, p).map_err(classify)
+    }
+    fn simulate_api(&self, input: SimulateInput, p: &Progress) -> Result<Simulation> {
+        self.simulate(input, p).map_err(classify)
+    }
+
     fn context(&self) -> WorkspaceContext {
         WorkspaceContext::detect(&self.host.cwd)
     }
@@ -531,15 +754,81 @@ impl Capability for Ripple {
         api.read("ripple.list", Self::list_api);
         api.read("ripple.status", Self::status_api);
         api.read("ripple.errors", Self::errors_api);
+        api.sensitive_write("ripple.retry", Self::retry_api);
+        api.sensitive_write("ripple.stop", Self::stop_api);
+        api.sensitive_write("ripple.simulate", Self::simulate_api);
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // change requests
 
-/// Change requests: a lane proposed for merging on bit.cloud. Reads only here; creating one stays in `ci`'s flows.
+/// Change requests: a lane proposed for merging on bit.cloud. Reading a lane's, and creating, editing, closing and
+/// reopening them (`ci`'s flows keep them in step with pull requests through these).
 pub struct ChangeRequestsCap {
     _account: Arc<Account>,
+    /// bit.cloud's change request API, made on first use and kept: a flow's calls share one client (one config
+    /// read, one token lookup, one connection pool), as when the flow held the client itself
+    client: std::sync::Mutex<Option<Arc<ChangeRequests>>>,
+}
+
+/// A change request, by its lane and per-scope number.
+#[derive(Deserialize, JsonSchema, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CrRef {
+    /// its lane, `scope/name` (the change request's scope is the lane's)
+    pub lane: String,
+    /// its per-scope number
+    pub number: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CrCreateInput {
+    /// the lane, `scope/name`: it must be on bit.cloud
+    pub lane: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// the git pull request it mirrors (sent only with BITX_CR_GIT_SOURCE=1)
+    #[serde(default)]
+    pub git: Option<CrGitSource>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CrGitSource {
+    /// github, gitlab, azure-devops, bitbucket…
+    pub provider: String,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    pub branch: String,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CrEditInput {
+    /// its lane, `scope/name`
+    pub lane: String,
+    /// its per-scope number
+    pub number: u64,
+    pub title: String,
+    pub description: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct CrChanged {
+    /// the change request as bit.cloud returned it after the change
+    #[schemars(with = "Value")]
+    pub change_request: ChangeRequest,
+    /// its page on bit.cloud
+    pub url: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -559,15 +848,86 @@ pub struct CrStatus {
 }
 
 impl ChangeRequestsCap {
+    /// bit.cloud's change request API (bit-core's error when it can't be made: bit.cloud off).
+    fn client(&self) -> anyhow::Result<Arc<ChangeRequests>> {
+        let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = slot.as_ref() {
+            return Ok(c.clone());
+        }
+        let c = Arc::new(ChangeRequests::new()?);
+        *slot = Some(c.clone());
+        Ok(c)
+    }
+
+    /// There's a token to send.
+    pub fn logged_in(&self) -> anyhow::Result<bool> {
+        Ok(self.client()?.logged_in())
+    }
+
+    /// The bit.cloud domain change request pages are on.
+    pub fn cloud_domain(&self) -> anyhow::Result<String> {
+        Ok(self.client()?.cloud_domain().to_string())
+    }
+
     pub fn status(&self, input: CrStatusInput, _: &Progress) -> anyhow::Result<CrStatus> {
-        let crs = ChangeRequests::new()?;
+        let crs = self.client()?;
         let change_request = crs.find_by_lane(&input.lane)?;
         Ok(CrStatus { url: change_request.as_ref().map(|c| c.url(crs.cloud_domain())), change_request })
+    }
+
+    /// Opens a change request of a lane on bit.cloud.
+    pub fn create(&self, input: CrCreateInput, _: &Progress) -> anyhow::Result<CrChanged> {
+        let crs = self.client()?;
+        let git = input.git.map(|g| bit_core::change_request::GitSource { provider: g.provider, repo: g.repo, pr_number: g.pr_number, pr_url: g.pr_url, branch: g.branch, base_branch: g.base_branch });
+        let cr = crs.create(&input.lane, &input.title, &input.description, git.as_ref())?;
+        Ok(changed(&crs, cr))
+    }
+
+    /// Changes a change request's title and description.
+    pub fn edit(&self, input: CrEditInput, _: &Progress) -> anyhow::Result<CrChanged> {
+        let crs = self.client()?;
+        let cr = crs.edit(&by_ref(&CrRef { lane: input.lane, number: input.number }), &input.title, &input.description)?;
+        Ok(changed(&crs, cr))
+    }
+
+    /// Closes a change request.
+    pub fn close(&self, input: CrRef, _: &Progress) -> anyhow::Result<CrChanged> {
+        let crs = self.client()?;
+        let cr = crs.close(&by_ref(&input))?;
+        Ok(changed(&crs, cr))
+    }
+
+    /// Opens a closed change request again.
+    pub fn reopen(&self, input: CrRef, _: &Progress) -> anyhow::Result<CrChanged> {
+        let crs = self.client()?;
+        let cr = crs.reopen(&by_ref(&input))?;
+        Ok(changed(&crs, cr))
     }
 
     fn status_api(&self, input: CrStatusInput, p: &Progress) -> Result<CrStatus> {
         self.status(input, p).map_err(classify)
     }
+    fn create_api(&self, input: CrCreateInput, p: &Progress) -> Result<CrChanged> {
+        self.create(input, p).map_err(classify)
+    }
+    fn edit_api(&self, input: CrEditInput, p: &Progress) -> Result<CrChanged> {
+        self.edit(input, p).map_err(classify)
+    }
+    fn close_api(&self, input: CrRef, p: &Progress) -> Result<CrChanged> {
+        self.close(input, p).map_err(classify)
+    }
+    fn reopen_api(&self, input: CrRef, p: &Progress) -> Result<CrChanged> {
+        self.reopen(input, p).map_err(classify)
+    }
+}
+
+/// bit-core's change request for a reference: its mutations take only the scope (the lane's) and the number.
+fn by_ref(r: &CrRef) -> ChangeRequest {
+    ChangeRequest { number: r.number, slug: String::new(), name: String::new(), description: String::new(), status: String::new(), lane: r.lane.clone(), lane_hash: None }
+}
+
+fn changed(crs: &ChangeRequests, cr: ChangeRequest) -> CrChanged {
+    CrChanged { url: cr.url(crs.cloud_domain()), change_request: cr }
 }
 
 impl Capability for ChangeRequestsCap {
@@ -575,9 +935,13 @@ impl Capability for ChangeRequestsCap {
     type Deps = (Account,);
     type Config = serde_json::Value;
     fn new((account,): (Arc<Account>,), _: serde_json::Value) -> Result<Self> {
-        Ok(ChangeRequestsCap { _account: account })
+        Ok(ChangeRequestsCap { _account: account, client: Default::default() })
     }
     fn api(api: &mut Api<Self>) {
         api.read("cr.status", Self::status_api);
+        api.sensitive_write("cr.create", Self::create_api);
+        api.sensitive_write("cr.edit", Self::edit_api);
+        api.sensitive_write("cr.close", Self::close_api);
+        api.sensitive_write("cr.reopen", Self::reopen_api);
     }
 }

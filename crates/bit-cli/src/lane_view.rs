@@ -659,7 +659,11 @@ fn remove_remote(names: &[String], force: bool, silent: bool, st: &Style) -> Res
             return Ok(());
         }
     }
-    let removed = bit_core::remote::Remote::new().delete_lanes(&ids, force)?;
+    // through the remote-scopes capability (docs/harmony-2.md): the same bit-core deletion (the ids checked above,
+    // before the question, as the capability checks them). A write to the remote only: no workspace lock
+    drop(ids);
+    let input = bitx_capabilities::cloud::RemoteLanesRemoveInput { lanes: names.to_vec(), force };
+    let removed = crate::cap_cmd::app()?.get::<bitx_capabilities::cloud::RemoteScopes>()?.remove_lanes(input, &harmony::Progress::silent())?.removed;
     for id in names {
         if removed.iter().any(|r| r == id) {
             println!(" {} {}", st.green("✓"), st.bold(&format!("deleted {id} on the remote")));

@@ -24,7 +24,8 @@
 
 use anyhow::{anyhow, bail, Result};
 use bit_core::program::BIT;
-use bit_core::change_request::{ChangeRequest, ChangeRequests, GitSource};
+use bit_core::change_request::ChangeRequest;
+use bitx_capabilities::cloud::{ChangeRequestsCap, CrCreateInput, CrEditInput, CrGitSource, CrRef, CrStatusInput};
 use bit_core::ci_event::{self, Action, Detected, PullRequest};
 use bit_core::heads::LaneId;
 
@@ -305,7 +306,7 @@ fn archived_lane_hash(st: &Style, lane: &LaneId, pr_action: &str) -> Option<Stri
     if remote_has_lane(lane).unwrap_or(true) {
         return None;
     }
-    let api = ChangeRequests::new().ok().filter(|a| a.logged_in())?;
+    let api = CrApi::new().ok().filter(|a| a.logged_in())?;
     let cr = match api.find_by_lane(&lane.to_string()) {
         Ok(cr) => cr?,
         Err(e) => {
@@ -363,13 +364,57 @@ fn describe(pull: &PullRequest, det: &Detected) -> String {
     d
 }
 
-fn git_source(pull: &PullRequest, det: &Detected) -> GitSource {
-    GitSource { provider: det.repo_provider.to_string(), repo: det.repo.clone(), pr_number: pull.number, pr_url: pull.url.clone(), branch: pull.head_ref.clone(), base_branch: pull.base_ref.clone() }
+fn git_source(pull: &PullRequest, det: &Detected) -> CrGitSource {
+    CrGitSource { provider: det.repo_provider.to_string(), repo: det.repo.clone(), pr_number: pull.number, pr_url: pull.url.clone(), branch: pull.head_ref.clone(), base_branch: pull.base_ref.clone() }
+}
+
+/// bit.cloud's change requests through the change-requests capability (docs/harmony-2.md): the same bit-core calls,
+/// on one client for the flow. Writes to bit.cloud only: the workspace lock is the `ci` command's own (its dispatch).
+struct CrApi {
+    cap: std::sync::Arc<ChangeRequestsCap>,
+    progress: harmony::Progress,
+}
+
+impl CrApi {
+    fn new() -> Result<Self> {
+        let cap = crate::cap_cmd::app()?.get::<ChangeRequestsCap>()?;
+        // (bit-core's error when there's no client to make: bit.cloud off, as `ChangeRequests::new` said it)
+        cap.logged_in()?;
+        Ok(CrApi { cap, progress: harmony::Progress::silent() })
+    }
+
+    fn logged_in(&self) -> bool {
+        self.cap.logged_in().unwrap_or(false)
+    }
+
+    fn cloud_domain(&self) -> String {
+        self.cap.cloud_domain().unwrap_or_default()
+    }
+
+    fn find_by_lane(&self, lane: &str) -> Result<Option<ChangeRequest>> {
+        Ok(self.cap.status(CrStatusInput { lane: lane.to_string() }, &self.progress)?.change_request)
+    }
+
+    fn create(&self, lane: &str, title: &str, description: &str, git: Option<&CrGitSource>) -> Result<ChangeRequest> {
+        Ok(self.cap.create(CrCreateInput { lane: lane.to_string(), title: title.to_string(), description: description.to_string(), git: git.cloned() }, &self.progress)?.change_request)
+    }
+
+    fn edit(&self, cr: &ChangeRequest, title: &str, description: &str) -> Result<ChangeRequest> {
+        Ok(self.cap.edit(CrEditInput { lane: cr.lane.clone(), number: cr.number, title: title.to_string(), description: description.to_string() }, &self.progress)?.change_request)
+    }
+
+    fn close(&self, cr: &ChangeRequest) -> Result<ChangeRequest> {
+        Ok(self.cap.close(CrRef { lane: cr.lane.clone(), number: cr.number }, &self.progress)?.change_request)
+    }
+
+    fn reopen(&self, cr: &ChangeRequest) -> Result<ChangeRequest> {
+        Ok(self.cap.reopen(CrRef { lane: cr.lane.clone(), number: cr.number }, &self.progress)?.change_request)
+    }
 }
 
 /// bit.cloud's change request API, when there's a token; None (said so) without one.
-fn api(st: &Style, sum: &mut Summary) -> Result<Option<ChangeRequests>> {
-    let api = ChangeRequests::new()?;
+fn api(st: &Style, sum: &mut Summary) -> Result<Option<CrApi>> {
+    let api = CrApi::new()?;
     if !api.logged_in() {
         println!(" {} not logged in to bit.cloud ({BIT} login, or BIT_CLOUD_TOKEN in CI): the change request is skipped", st.yellow("⚠"));
         sum.change_request = Some(CrOutcome { note: Some("not logged in".into()), ..CrOutcome::new("skipped") });
@@ -378,8 +423,8 @@ fn api(st: &Style, sum: &mut Summary) -> Result<Option<ChangeRequests>> {
     Ok(Some(api))
 }
 
-fn outcome(result: &str, cr: &ChangeRequest, api: &ChangeRequests) -> CrOutcome {
-    CrOutcome { result: result.into(), number: Some(cr.number), url: Some(cr.url(api.cloud_domain())), note: None }
+fn outcome(result: &str, cr: &ChangeRequest, api: &CrApi) -> CrOutcome {
+    CrOutcome { result: result.into(), number: Some(cr.number), url: Some(cr.url(&api.cloud_domain())), note: None }
 }
 
 /// The lane's change request in step with the pull request: created when the lane has none (or only finished ones),
@@ -488,7 +533,7 @@ pub(super) fn close_merged_change_request(st: &Style, sum: &mut Summary, lane: &
         api.edit(&cr, &cr.name, &description)?;
     }
     let closed = api.close(&cr)?;
-    println!(" {} change request #{} closed as merged  {}", st.green("✓"), closed.number, st.dim(&closed.url(api.cloud_domain())));
+    println!(" {} change request #{} closed as merged  {}", st.green("✓"), closed.number, st.dim(&closed.url(&api.cloud_domain())));
     sum.change_request = Some(CrOutcome { note: Some("bit.cloud has no external \"mark merged\": closed with a merge note".into()), ..outcome("closed-as-merged", &closed, &api) });
     Ok(())
 }

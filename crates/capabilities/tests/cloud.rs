@@ -144,6 +144,41 @@ fn ripple_with_bit_cloud_off_is_unavailable() {
 }
 
 #[test]
+fn cloud_writes_with_bit_cloud_off_are_unavailable() {
+    let ws = workspace();
+    let app = app(ws.path());
+    let p = Progress::silent();
+    let calls = [
+        ("ripple.retry", json!({ "job": "job-1" })),
+        ("ripple.stop", json!({ "job": "job-1" })),
+        ("ripple.simulate", json!({ "lane": "acme.web/fix-cart" })),
+        ("cr.create", json!({ "lane": "acme.web/fix-cart", "title": "Cart fix" })),
+        ("cr.edit", json!({ "lane": "acme.web/fix-cart", "number": 7, "title": "t", "description": "d" })),
+        ("cr.close", json!({ "lane": "acme.web/fix-cart", "number": 7 })),
+        ("cr.reopen", json!({ "lane": "acme.web/fix-cart", "number": 7 })),
+    ];
+    for (method, input) in calls {
+        let err = app.call(method, input, &p).unwrap_err();
+        assert_eq!(err.code, Code::Unavailable, "{method}: {}", err.message);
+        assert!(err.message.contains("bit.cloud is off"), "{method}: {}", err.message);
+    }
+    // bit-core's message, as `bitx scope create|update` prints it
+    let err = app.call("scope.create", json!({ "scope": "acme.new" }), &p).unwrap_err();
+    assert_eq!((err.code, err.message.as_str()), (Code::Unavailable, "bit.cloud is off (BITX_BIT_CLOUD=off): not creating scope acme.new"));
+    let err = app.call("scope.update", json!({ "scope": "acme.new", "public": true }), &p).unwrap_err();
+    assert_eq!((err.code, err.message.as_str()), (Code::Unavailable, "bit.cloud is off (BITX_BIT_CLOUD=off): not updating scope acme.new"));
+}
+
+#[test]
+fn remote_lanes_are_named_by_full_id() {
+    let ws = workspace();
+    let app = app(ws.path());
+    // checked before anything is sent, with the message `bitx lane remove --remote` prints
+    let err = app.call("lanes.remove-remote", json!({ "lanes": ["fix-cart"] }), &Progress::silent()).unwrap_err();
+    assert_eq!((err.code, err.message.as_str()), (Code::Internal, "\"fix-cart\": a remote lane is named by its full id, scope/name"));
+}
+
+#[test]
 fn search_locally() {
     let ws = workspace();
     let app = app(ws.path());
@@ -180,7 +215,7 @@ fn scope_set_default() {
 fn cloud_methods_are_classified() {
     offline();
     let app = bitx_capabilities::app(std::env::temp_dir()).unwrap();
-    let ours = ["account.", "config.", "cr.", "remote.", "ripple.", "scope.", "units.search"];
+    let ours = ["account.", "config.", "cr.", "lanes.remove-remote", "remote.", "ripple.", "scope.", "units.search"];
     let kinds: Vec<_> = app.methods().into_iter().filter(|m| ours.iter().any(|p| m.name.starts_with(p))).map(|m| (m.name, m.kind)).collect();
     let expected = [
         ("account.whoami", Kind::Read),
@@ -188,17 +223,27 @@ fn cloud_methods_are_classified() {
         ("config.get", Kind::Read),
         ("config.list", Kind::Read),
         ("config.set", Kind::SensitiveWrite),
+        ("cr.close", Kind::SensitiveWrite),
+        ("cr.create", Kind::SensitiveWrite),
+        ("cr.edit", Kind::SensitiveWrite),
+        ("cr.reopen", Kind::SensitiveWrite),
         ("cr.status", Kind::Read),
+        ("lanes.remove-remote", Kind::SensitiveWrite),
         ("remote.add", Kind::Write),
         ("remote.list", Kind::Read),
         ("remote.remove", Kind::Write),
         ("ripple.errors", Kind::Read),
         ("ripple.list", Kind::Read),
+        ("ripple.retry", Kind::SensitiveWrite),
+        ("ripple.simulate", Kind::SensitiveWrite),
         ("ripple.status", Kind::Read),
+        ("ripple.stop", Kind::SensitiveWrite),
+        ("scope.create", Kind::SensitiveWrite),
         ("scope.fork", Kind::Write),
         ("scope.rename", Kind::Write),
         ("scope.rename-owner", Kind::Write),
         ("scope.set", Kind::Write),
+        ("scope.update", Kind::SensitiveWrite),
         ("units.search", Kind::Read),
     ];
     assert_eq!(kinds, expected.map(|(n, k)| (n.to_string(), k)));
