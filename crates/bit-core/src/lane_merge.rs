@@ -1099,8 +1099,7 @@ pub fn merge_move(ws: &Workspace, new_name: &str, scope: Option<&str>) -> Result
     let before = std::fs::read(dir.join("lane")).map_err(|_| anyhow!("unable to merge-move: there's no lane-merge to move (or {BIT} export ran since)"))?;
     // the new lane starts from the current state, then the current lane is put back
     let created = crate::lane::create(ws, new_name, scope)?;
-    let path = repo.object_path(&lane.hash);
-    let _ = std::fs::remove_file(&path);
+    // (written over in place: the rename replaces the object, never a moment without one)
     repo.write_compressed(&lane.hash, &before)?;
     Ok(created)
 }
