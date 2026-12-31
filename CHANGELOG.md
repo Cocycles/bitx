@@ -75,6 +75,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `lane merge-abort` now puts back the Versions the merge squashed. A merge into main rewrites the lane head's
+  Version in place (its parents, `squashed`, and a `modified` entry), and the abort left that rewrite behind: a
+  second merge then recorded the first squash's parents as the lane's history, and the lane's export could send the
+  squashed copy. The merge now keeps a copy of every object it rewrites, and the abort restores them: the squashed
+  Version and its VersionHistory, and the lane's history, which loses the merge's "merge from" entry. A history the
+  merge created (one the scope didn't have before) is deleted.
 - A crate's version records the crates of its workspace it depends on as component dependencies, as Python
   projects' and Java modules' versions do: a path dependency (directly, through `workspace = true` or a `[patch]`
   path) on another crate tracked as a component is recorded at the version the same tag gives it, a
