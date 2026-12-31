@@ -4,19 +4,15 @@
 //! Like legacy, a job that can't be found or acted on is a red message on a successful exit; a transport or
 //! API failure, or bad flags, is an error.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use bit_core::program::BIT;
-use bit_core::ripple::{self, Client, CiGraphNode, ComponentBuildSummary, JobSource, LastExport, RippleJob, SimulateFlags, WorkspaceContext};
+use bit_core::ripple::{self, CiGraphNode, ComponentBuildSummary, JobSource, LastExport, RippleJob, SimulateFlags};
 use serde_json::{json, Map, Value};
 
 use crate::pretty::Style;
 
 fn gray(st: &Style, s: &str) -> String {
     st.paint("90", s)
-}
-
-fn context() -> WorkspaceContext {
-    std::env::current_dir().map(|d| WorkspaceContext::detect(&d)).unwrap_or_default()
 }
 
 fn print_json(v: &Value) -> Result<()> {
@@ -102,8 +98,8 @@ pub struct ListFlags {
     pub json: bool,
 }
 
-/// The Ripple capability (docs/harmony-2.md): list, log and errors go through it (the same bit-core calls); retry, stop
-/// and simulate act on bit.cloud and aren't moved yet.
+/// The Ripple capability (docs/harmony-2.md): every subcommand goes through it (the same bit-core calls). Retry, stop
+/// and simulate write to bit.cloud only, not the workspace: no workspace lock.
 fn ripple() -> Result<std::sync::Arc<bitx_capabilities::cloud::Ripple>> {
     Ok(crate::cap_cmd::app()?.get::<bitx_capabilities::cloud::Ripple>()?)
 }
@@ -378,65 +374,65 @@ pub fn errors(job_id: Option<&str>, lane: Option<&str>, full_log: bool, json_out
 }
 
 pub fn retry(job_id: Option<&str>, lane: Option<&str>, json_out: bool) -> Result<()> {
-    let client = Client::new()?;
+    let input = bitx_capabilities::cloud::JobActionInput { job: job_id.map(String::from), lane: lane.map(String::from) };
+    let r = ripple()?.retry(input, &harmony::Progress::silent())?;
     let st = Style::detect();
-    let resolved = match client.resolve_job_id(&context(), job_id, lane, Some(ripple::RETRYABLE))? {
-        Ok(r) => r,
-        Err(e) if json_out => return print_json(&json!({ "error": e })),
-        Err(e) => {
-            println!("{}", st.red(&e));
+    let resolved = match (r.job_id, r.error) {
+        (Some(id), None) => id,
+        (_, e) if json_out => return print_json(&json!({ "error": e.unwrap_or_default() })),
+        (_, e) => {
+            println!("{}", st.red(&e.unwrap_or_default()));
             return Ok(());
         }
     };
-    let result = client.retry_job(&resolved.id)?;
+    let result = r.job;
     if json_out {
         return print_json(&json!({ "job": result }));
     }
     let Some(job) = result else {
-        println!("{}", st.red(&format!("Failed to retry job \"{}\". Make sure the job exists and has failed.", resolved.id)));
+        println!("{}", st.red(&format!("Failed to retry job \"{resolved}\". Make sure the job exists and has failed.")));
         return Ok(());
     };
-    let mut lines = vec![st.green(&format!("Successfully retried job \"{}\".", resolved.id))];
+    let mut lines = vec![st.green(&format!("Successfully retried job \"{resolved}\"."))];
     if let Some(id) = job.id.as_deref().filter(|i| !i.is_empty()) {
         lines.push(format!("  {} {id}", st.cyan("New Job ID:")));
     }
     if let Some(p) = job.phase().filter(|p| !p.is_empty()) {
         lines.push(format!("  {}     {p}", st.cyan("Status:")));
     }
-    lines.push(format!("  {}        {}", st.cyan("URL:"), client.job_url(&job)));
+    lines.push(format!("  {}        {}", st.cyan("URL:"), r.url.unwrap_or_default()));
     println!("{}", lines.join("\n"));
     Ok(())
 }
 
 pub fn stop(job_id: Option<&str>, lane: Option<&str>, json_out: bool) -> Result<()> {
-    let client = Client::new()?;
+    let input = bitx_capabilities::cloud::JobActionInput { job: job_id.map(String::from), lane: lane.map(String::from) };
+    let r = ripple()?.stop(input, &harmony::Progress::silent())?;
     let st = Style::detect();
-    let resolved = match client.resolve_job_id(&context(), job_id, lane, Some(ripple::STOPPABLE))? {
-        Ok(r) => r,
-        Err(e) if json_out => return print_json(&json!({ "error": e })),
-        Err(e) => {
-            println!("{}", st.red(&e));
+    let resolved = match (r.job_id, r.error) {
+        (Some(id), None) => id,
+        (_, e) if json_out => return print_json(&json!({ "error": e.unwrap_or_default() })),
+        (_, e) => {
+            println!("{}", st.red(&e.unwrap_or_default()));
             return Ok(());
         }
     };
-    let result = client.stop_job(&resolved.id)?;
+    let result = r.job;
     if json_out {
         return print_json(&json!({ "job": result }));
     }
     match result {
-        Some(_) => println!("{}", st.green(&format!("Successfully stopped job \"{}\".", resolved.id))),
-        None => println!("{}", st.red(&format!("Failed to stop job \"{}\". Make sure the job exists and is currently running.", resolved.id))),
+        Some(_) => println!("{}", st.green(&format!("Successfully stopped job \"{resolved}\"."))),
+        None => println!("{}", st.red(&format!("Failed to stop job \"{resolved}\". Make sure the job exists and is currently running."))),
     }
     Ok(())
 }
 
 pub fn simulate(flags: SimulateFlags, json_out: bool) -> Result<()> {
-    let plan = ripple::plan_simulation(&context(), &flags)?;
-    let client = Client::new()?;
-    let Some(job) = client.simulate_lane(&plan.lane_id, &plan.network)? else {
-        bail!("failed to start a simulation for lane \"{}\"", plan.lane_id);
-    };
-    let url = client.job_url(&job);
+    let SimulateFlags { lane, scopes, owners, exclude_scopes } = flags;
+    let input = bitx_capabilities::cloud::SimulateInput { lane, scopes, owners, exclude_scopes };
+    let plan = ripple()?.simulate(input, &harmony::Progress::silent())?;
+    let (job, url) = (&plan.job, &plan.url);
     if json_out {
         return print_json(&json!({ "laneId": plan.lane_id, "job": job, "network": plan.network, "url": url }));
     }

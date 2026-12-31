@@ -1865,7 +1865,10 @@ fn remote_has_lane(lane: &LaneId) -> Result<bool> {
 /// Delete the lane on its remote (legacy's archiveLane); `Ok(false)` when the remote doesn't have it.
 fn archive_lane(st: &Style, lane: &LaneId) -> Result<bool> {
     note(st, &format!("archiving lane {lane}"));
-    let removed = Remote::new().delete_lanes(std::slice::from_ref(lane), true).with_context(|| format!("Failed to delete remote lane '{lane}'"))?;
+    // through the remote-scopes capability (docs/harmony-2.md): the same bit-core deletion; under the `ci` command's
+    // lock (its dispatch), none taken here
+    let input = bitx_capabilities::cloud::RemoteLanesRemoveInput { lanes: vec![lane.to_string()], force: true };
+    let removed = crate::cap_cmd::app()?.get::<bitx_capabilities::cloud::RemoteScopes>()?.remove_lanes(input, &harmony::Progress::silent()).map(|r| r.removed).with_context(|| format!("Failed to delete remote lane '{lane}'"))?;
     Ok(removed.iter().any(|r| *r == lane.to_string()))
 }
 
