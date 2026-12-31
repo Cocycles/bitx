@@ -1158,7 +1158,7 @@ fn component_status(
     {
         let (fs_c, issues) = from_filesystem(ctx, entry, &on_disk, &hashes, &version)?;
         extension_deps = fs_c.extension_dependencies.iter().cloned().collect();
-        st.modified_reasons = Comparable::from_version(&version).diff(&fs_c).into_iter().filter(|r| r != "files").collect();
+        st.modified_reasons = Comparable::from_version(&version).diff_with(&version, &fs_c, &ctx.root, &ctx.root.join(entry.root_dir())).into_iter().filter(|r| r != "files").collect();
         st.issues = issues;
         if st.issues.missing_packages_soft && !st.issues.missing_packages.is_empty() {
             st.warnings.push("MissingPackagesDependenciesOnFs");

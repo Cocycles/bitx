@@ -223,7 +223,7 @@ pub fn build_from_workspace(
         Some(v) => {
             let stored_files: BTreeMap<String, String> = v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
             let (fs_c, _) = crate::fs_version::from_filesystem(ctx, entry, &files, &hashes, v)?;
-            stored_files != hashes || !crate::fs_version::Comparable::from_version(v).diff(&fs_c).is_empty()
+            stored_files != hashes || !crate::fs_version::Comparable::from_version(v).diff_with(v, &fs_c, &ctx.root, &ctx.root.join(entry.root_dir())).is_empty()
         }
     };
     Ok(Built { value, files, hashes, stored, modified, missing_packages, issues })
