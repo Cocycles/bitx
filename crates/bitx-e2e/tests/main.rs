@@ -305,6 +305,7 @@ mod remove_on_lanes;
 mod remove_rename;
 mod rename_lane_legacy;
 mod rename_legacy;
+mod rename_safety;
 mod repository_hooks_aspects_legacy;
 mod require_resolve_legacy;
 mod reset_after_merge_main_legacy;
