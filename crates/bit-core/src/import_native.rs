@@ -70,7 +70,8 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     // dependencies named it (else its graph): from its graph - only those it needs here, its dependencies and, with
     // `with_dev`, its own dev ones, not every component its graph names through others' tests or optional extras (one
     // airflow provider isn't all 137 projects) - or, for a crate whose version has no graph (cargo couldn't resolve it
-    // at the tag: offline, an unreachable git dependency, a timeout), the component dependencies its Version records
+    // at the tag: offline, an unreachable git dependency, a timeout), the component dependencies its Version records,
+    // dev ones included
     let wanted = |r: &Imported, graph: &Option<(Version, serde_json::Value)>, with_dev: bool, out: &mut Vec<(String, bool)>| {
         let mut add = |c: String, recorded: bool| {
             let (cid, _) = ComponentId::parse(&c);
@@ -95,8 +96,9 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
             }
             None if crate::toolchain::Toolchain::of_dir(&ws.root.join(&r.root_dir)) == Some(crate::toolchain::Toolchain::Cargo) => {
                 let Some(v) = ModelComponent::load(repo, &r.id).ok().flatten().and_then(|m| m.resolve(&r.version)).and_then(|h| Version::load(repo, &h).ok().flatten()) else { return };
-                let fields: &[&str] = if with_dev { &["dependencies", "devDependencies"] } else { &["dependencies"] };
-                for d in fields.iter().flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default()) {
+                // (its dev dependencies too, whichever crate it is: Cargo resolves every workspace member's
+                // dev-dependencies, so a crate brought along needs its own as much as one asked for)
+                for d in ["dependencies", "devDependencies"].iter().flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default()) {
                     let id = &d["id"];
                     let (Some(name), Some(version)) = (id["name"].as_str(), id["version"].as_str()) else { continue };
                     add(format!("{}@{version}", ComponentId::new(id["scope"].as_str().unwrap_or_default(), name)), true);

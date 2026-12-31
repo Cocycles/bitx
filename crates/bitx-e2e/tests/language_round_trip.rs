@@ -1108,6 +1108,38 @@ fn recorded_and_graph_dependencies_are_brought_together() {
     assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
 }
 
+/// Crates without graphs (the workspace unresolvable: an unreachable git dependency, no lock), a brought crate with a
+/// dev-dependency: Cargo resolves every member's dev-dependencies, so importing the first brings the dev dependency of
+/// the one it depends on too, and status is clean.
+#[test]
+fn a_brought_crates_recorded_dev_dependencies_come_too() {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/app\", \"libs/util\", \"libs/core\", \"libs/testkit\"]\nresolver = \"2\"\n");
+    let krate = |dir: &str, name: &str, deps: &str| {
+        h.write(&format!("{dir}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{deps}"));
+        h.write(&format!("{dir}/src/lib.rs"), "pub fn f() {}\n");
+        h.bit(&format!("add {dir} --main src/lib.rs"));
+    };
+    krate("crates/app", "app", "[dependencies]\nutil = { path = \"../../libs/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }\n");
+    krate("libs/util", "util", "[dependencies]\ncore = { path = \"../core\" }\n\n[dev-dependencies]\ntestkit = { path = \"../testkit\" }\n");
+    krate("libs/core", "core", "");
+    krate("libs/testkit", "testkit", "");
+    h.bit("tag -m first --skip-build");
+    let (dev, v) = version_deps(&h, &format!("{R}/util"), "devDependencies");
+    assert_eq!(dev, vec![format!("{R}/testkit@{}", bitmap_version(&h, "testkit"))], "{v}");
+    assert!(v.get("dependenciesGraphRef").is_none_or(|g| g.is_null()), "no graph: {v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    for id in ["app", "util", "core", "testkit"] {
+        assert!(map[id]["rootDir"].is_string(), "{id} brought:\n{map}\n{out}");
+    }
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
 /// A recorded dependency that can't be had (here: one the scope doesn't have) is said, and the import goes on: the
 /// crate and its other dependencies come.
 #[test]
