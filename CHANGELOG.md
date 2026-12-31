@@ -72,8 +72,28 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - The line `bitx install` (or a first build, test or lint) shows while it sets up Bit's runtime says
   `setting up Bit's runtime (first time only)`, without a size: most of it is linked from bitx's package store rather
   than downloaded, and it happens once per machine. The docs still give its size on disk (~1 GB).
+- `rename --preserve --path <dir>` moves a new component's directory while keeping its file names and identifiers;
+  `--path` used to be ignored with `--preserve`, so keeping the files meant a separate `move`. `--preserve` alone
+  still keeps the directory, as in Bit. `rename --dry-run` (new) lists every file it would rename and the directory
+  the component would move to, and changes nothing. A rename that moves the directory says so (`moved a → b`).
 
 ### Fixed
+
+- `rename` no longer overwrites files. Renaming a component after a name one of its files already has
+  (`card` → `tile` with a `tile.tsx` next to `card.tsx`) replaced that file; two files renamed onto one name kept
+  one of them; and `--path` inside the component's own directory deleted the component's files with the old
+  directory. The rename is now refused before anything changes, listing each collision
+  (`card.tsx → tile.tsx (tile.tsx already exists)`): a file renamed onto another file of the
+  component, onto an untracked file, or onto a name another file gets too (also differing only in case), and a
+  destination that is a file, a non-empty directory, inside another component or inside the component itself. An
+  empty destination directory is accepted, as in Bit. `scope rename` checks every component before renaming any.
+- `status` names every issue: a warning whose type had no short name (a relative import of a directory,
+  `ImportFromDirectory`) showed as just `issue`. It now reads `relative import from a directory: bar.ts -> .`, and
+  every warning in `status --warnings` (and `--classic`, and `ci`'s strict verification) shows its detail - the
+  files and imports, the pinned or deprecated dependencies - as blocking issues already did. An issue type without a
+  short name falls back to its description, never a bare `issue`. `status --json` gives DeprecatedDependencies' data
+  as the deprecated dependencies and a soft MissingPackagesDependenciesOnFs' as the missing packages per file, as
+  Bit does, instead of `true`.
 
 - `lane merge-abort` now puts back the Versions the merge squashed. A merge into main rewrites the lane head's
   Version in place (its parents, `squashed`, and a `modified` entry), and the abort left that rewrite behind: a
