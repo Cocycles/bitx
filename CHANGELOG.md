@@ -75,6 +75,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Exporting main after a `lane merge` no longer replaces a signed lane snap on the remote with the workspace's
+  unbuilt copy. When a lane snap was built after its export (`sign --push`, as Ripple does) and then merged into main,
+  main's export sent the workspace's old Version, and the remote lost the build status and test results, on main
+  and on the lane. As in Bit, `lane merge` now takes the remote's copy of a lane head that isn't built successfully
+  locally (pending, failed or never built), so a fast-forward or a squash starts from the signed Version. main's
+  export, `--all-versions` too, also checks the remote's copies of the versions a lane brought: when the remote's
+  build is newer (the workspace's copy has none, or the remote's last sign is later - a squash doesn't count), a
+  copy that differs only in its build isn't sent again, and a squashed one goes with the remote's build. A scope
+  directory or `bitx scope serve` that gets a squashed Version over a copy with a newer build keeps that build too.
 - `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
   from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
   added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't
