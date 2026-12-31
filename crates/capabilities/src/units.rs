@@ -23,6 +23,37 @@ const WRITE_WAIT: Duration = Duration::from_secs(300);
 /// locks. Outside a workspace there's nothing to protect.
 struct WorkspaceWriteLock(Option<Arc<Workspace>>);
 
+/// The lock file of the workspace whose write lock a parent bitx holds: set for the processes a lock holder starts
+/// (a git hook, a build or lifecycle script, a test) - their own bitx writes in that workspace are part of the
+/// parent's, and waiting on it would only time out.
+const HELD_ENV: &str = "BITX_WRITE_LOCK_HELD";
+
+/// [`HELD_ENV`] as this process got it from its parent - read before this process sets it for its own children.
+static INHERITED: std::sync::LazyLock<Option<std::ffi::OsString>> = std::sync::LazyLock::new(|| std::env::var_os(HELD_ENV));
+
+/// A process serving many callers at once (`bitx start`'s `/api/v1`): one call holding the lock doesn't make another
+/// call's child processes part of it, so the lock isn't passed down there.
+static SHARED_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark this process as serving many callers at once (see [`SHARED_PROCESS`]).
+pub fn serving_many_callers() {
+    SHARED_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The held lock: its file, and - when it passed the lock down to child processes - that undone on release.
+struct HeldWriteLock {
+    _file: std::fs::File,
+    passed_down: bool,
+}
+
+impl Drop for HeldWriteLock {
+    fn drop(&mut self) {
+        if self.passed_down {
+            std::env::remove_var(HELD_ENV);
+        }
+    }
+}
+
 impl WriteGuard for WorkspaceWriteLock {
     fn acquire(&self, method: &str, progress: &Progress) -> Result<Box<dyn Any + Send>> {
         let Some(ws) = &self.0 else { return Ok(Box::new(())) };
@@ -31,6 +62,11 @@ impl WriteGuard for WorkspaceWriteLock {
         // a local scope that isn't there (yet) or can't be written (read-only, shared): nothing to take, and the
         // command reports what it always did - the lock never adds a failure of its own
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else { return Ok(Box::new(())) };
+        let held = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        // started by the bitx holding this workspace's lock: part of its write
+        if INHERITED.as_deref() == Some(held.as_os_str()) {
+            return Ok(Box::new(()));
+        }
         let what = "the workspace's write lock";
         let got = bit_core::diag::lock::flock(&file, &path, what, Some(WRITE_WAIT), || {
             // (on stderr, as bitx's other locks say it: a command that waits silently looks hung)
@@ -42,7 +78,11 @@ impl WriteGuard for WorkspaceWriteLock {
             return Err(Error::conflict(format!("{method}: another write has held this workspace for over {} s", WRITE_WAIT.as_secs()))
                 .hint("retry when it finishes"));
         }
-        Ok(Box::new(file))
+        let passed_down = !SHARED_PROCESS.load(std::sync::atomic::Ordering::Relaxed);
+        if passed_down {
+            std::env::set_var(HELD_ENV, &held);
+        }
+        Ok(Box::new(HeldWriteLock { _file: file, passed_down }))
     }
 }
 
