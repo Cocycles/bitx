@@ -996,6 +996,7 @@ pub fn start_native(host: Option<std::net::IpAddr>, port: Option<u16>, no_browse
     };
     // the Harmony capabilities at /api/v1 (docs/harmony-2.md)
     if let Ok(app) = bitx_capabilities::app(ws.root.clone()) {
+        bitx_capabilities::units::serving_many_callers();
         bit_core::ui::set_api_handler(move |req| bitx_capabilities::http::handle(&app, req));
     }
     bit_core::ui::start(ws, host, port, next, ready, |url| {
