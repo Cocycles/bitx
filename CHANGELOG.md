@@ -75,6 +75,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `import` adds the imported Python projects' test tooling to a uv workspace root's `[dependency-groups]` as TOML
+  reads the file. Before, a `#` inside a string in a group's last item (a URL's `#egg=` fragment) was taken for a
+  comment, an item in another group that starts like the group's name (`"dev==1.0"`) was taken for the group's key,
+  and a CRLF file got LF-only lines. Each edit is now checked against the whole document; one that would read as
+  anything but the groups added isn't made, and `import` says what to add instead.
+
 - `import` adds Python and Rust components to a uv workspace's or Cargo workspace's `members` where the root's author
   wrote them. A multi-line `members` array keeps its layout, with each new member on its own line, and the comments
   and line endings (CRLF too) stay. Before, the array was joined onto one line: a comment after its last item then

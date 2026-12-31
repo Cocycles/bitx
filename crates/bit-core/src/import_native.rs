@@ -343,20 +343,19 @@ fn merge_dependency_groups(file: &Path, groups: &[(String, Vec<toml::Value>)]) -
     }
     let shown = |reqs: &[toml::Value]| reqs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
     let said: Vec<String> = adds.iter().map(|(g, reqs)| format!("{g} = [{}]", shown(reqs))).collect();
-    // the expected document: the file's, its groups with the additions
+    // each edit verified as it's made: the whole document reads as the file's, its groups with the additions so far -
+    // no other string or value changed
     let mut expected = doc.clone();
     let mut groups_t = have.clone();
+    let mut text = Some(src.clone());
     for (g, reqs) in &adds {
         let mut list = groups_t.get(g).and_then(|l| l.as_array()).cloned().unwrap_or_default();
         list.extend(reqs.iter().cloned());
         groups_t.insert(g.clone(), toml::Value::Array(list));
+        expected.insert("dependency-groups".into(), toml::Value::Table(groups_t.clone()));
+        text = text.and_then(|t| append_to_group(&t, g, reqs)).filter(|t| toml::from_str::<toml::Table>(t).ok().as_ref() == Some(&expected));
     }
-    expected.insert("dependency-groups".into(), toml::Value::Table(groups_t));
-    let mut text = Some(src.clone());
-    for (g, reqs) in &adds {
-        text = text.and_then(|t| append_to_group(&t, g, reqs));
-    }
-    match text.filter(|t| toml::from_str::<toml::Table>(t).ok().as_ref() == Some(&expected)) {
+    match text {
         Some(t) => {
             fs::write(file, t)?;
             Ok(Some(format!("added the Python projects' test tooling to pyproject.toml's [dependency-groups]: {}", said.join("; "))))
@@ -365,121 +364,62 @@ fn merge_dependency_groups(file: &Path, groups: &[(String, Vec<toml::Value>)]) -
     }
 }
 
-/// `src` (a pyproject.toml's text) with `reqs` appended to its `[dependency-groups]` array `group`, as text: in the
-/// array where it is (one line or several), else a `group = [...]` line under the table's header, else the table added
-/// at the end. None where it can't be found as text (a dotted key, an inline table): the caller says what to add.
+/// `src` (a pyproject.toml's text) with `reqs` appended to its `[dependency-groups]` array `group`, as text
+/// (`crate::toml_text`: strings, comments and line endings read as TOML reads them): in the array where it is (one line
+/// or several), else a `group = [...]` line under the table's header, else the table added at the end. None where it
+/// can't be found as text (a dotted key, an inline table): the caller says what to add.
 fn append_to_group(src: &str, group: &str, reqs: &[toml::Value]) -> Option<String> {
+    use crate::toml_text::{append_to_array, array_span, code_end, key_line, line_ending};
     let items: Vec<String> = reqs.iter().map(|r| r.to_string()).collect();
+    // a header line (`[ dependency-groups ]  # ours` too); an array of tables' (`[[tool.uv.index]]`) ends a body too
     let header_of = |line: &str| -> Option<String> {
-        let t = line.trim();
-        if !t.starts_with('[') || t.starts_with("[[") {
-            return None;
+        let t = line[..code_end(line)].trim();
+        if t.starts_with("[[") {
+            return Some(t.to_string());
         }
-        let end = t.find(']')?;
-        Some(t[1..end].split('.').map(|p| p.trim()).collect::<Vec<_>>().join("."))
+        (t.starts_with('[') && t.ends_with(']')).then(|| t[1..t.len() - 1].split('.').map(str::trim).collect::<Vec<_>>().join("."))
     };
-    let key_line = |k: &str| if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { k.to_string() } else { toml::Value::String(k.to_string()).to_string() };
-    // the table's header and where its body ends
-    let mut pos = 0;
-    let mut body: Option<(usize, usize)> = None;
+    let group_key = if group.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { group.to_string() } else { toml::Value::String(group.to_string()).to_string() };
+    // the table's header and where its body ends: the next header
+    let (mut pos, mut body, mut end) = (0, None, src.len());
     for line in src.split_inclusive('\n') {
         let start = pos;
         pos += line.len();
-        match (&mut body, header_of(line)) {
-            (None, Some(h)) if h == "dependency-groups" => body = Some((pos, src.len())),
-            (Some((b, e)), Some(_)) if *e == src.len() && start >= *b => *e = start,
+        match (body, header_of(line)) {
+            (None, Some(h)) if h == "dependency-groups" => body = Some(pos),
+            (Some(_), Some(_)) => {
+                end = start;
+                break;
+            }
             _ => {}
         }
     }
-    let Some((b, e)) = body else {
+    let Some(body) = body else {
         // (the table defined another way - inline, dotted keys: a header would define it twice)
         if toml::from_str::<toml::Table>(src).ok().is_some_and(|t| t.contains_key("dependency-groups")) {
             return None;
         }
-        return Some(format!("{}\n\n[dependency-groups]\n{} = [{}]\n", src.trim_end(), key_line(group), items.join(", ")));
+        let nl = line_ending(src);
+        return Some(format!("{}{nl}{nl}[dependency-groups]{nl}{group_key} = [{}]{nl}", src.trim_end(), items.join(", ")));
     };
-    // the group's key line in the table
-    let mut at = b;
-    let mut found: Option<usize> = None;
-    for line in src[b..e].split_inclusive('\n') {
-        let k = line.split('=').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'');
-        if line.contains('=') && k == group && !line.trim_start().starts_with('#') {
-            found = Some(at);
-            break;
+    match key_line(src, body, end, group) {
+        Some(at) => {
+            let (open, close) = array_span(src, at)?;
+            append_to_array(src, open, close, &items)
         }
-        at += line.len();
-    }
-    let Some(line_at) = found else {
-        return Some(format!("{}{} = [{}]\n{}", &src[..b], key_line(group), items.join(", "), &src[b..]));
-    };
-    // its array: the matching `]` (strings and comments skipped)
-    let open = line_at + src[line_at..].find('=')? + 1;
-    let open = open + src[open..].find(|c: char| !c.is_whitespace())?;
-    if src.as_bytes()[open] != b'[' {
-        return None;
-    }
-    let bytes = src.as_bytes();
-    let (mut i, mut depth, mut close) = (open, 0usize, None);
-    while i < e {
-        match bytes[i] {
-            b'"' | b'\'' => {
-                let q = bytes[i];
-                i += 1;
-                while i < e && bytes[i] != q {
-                    if bytes[i] == b'\\' && q == b'"' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            b'#' => {
-                while i < e && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let close = close?;
-    let inner = &src[open + 1..close];
-    let empty = inner.lines().map(|l| l.split('#').next().unwrap_or("").trim()).all(|l| l.is_empty());
-    if !inner.contains('\n') {
-        let sep = if empty { "" } else if inner.trim_end().ends_with(',') { " " } else { ", " };
-        let before = open + 1 + inner.trim_end().len();
-        return Some(format!("{}{sep}{}{}", &src[..before], items.join(", "), &src[before..]));
-    }
-    // several lines: each item on its own line before the closing bracket's, indented as the last one, the last one
-    // given its comma (where it ends before a comment, if any)
-    let indent: String = inner.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).collect()).unwrap_or_else(|| "    ".into());
-    let line_start = src[..close].rfind('\n').map(|i| i + 1).unwrap_or(close);
-    if !src[line_start..close].trim().is_empty() {
-        return None;
-    }
-    let mut head = src[..line_start].to_string();
-    if !empty {
-        // the last item's end: the last line with content, before any comment on it
-        let last_nl = head.trim_end_matches('\n').rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let last = head[last_nl..].trim_end_matches('\n').to_string();
-        let code = last.split('#').next().unwrap_or("").trim_end();
-        if last.contains('#') && last.matches('"').count() % 2 == 1 {
-            return None;
-        }
-        if !code.is_empty() && !code.ends_with(',') && !code.ends_with('[') {
-            let rest = &last[code.len()..];
-            head = format!("{}{code},{rest}\n", &head[..last_nl]);
+        None => {
+            // (in the header line's ending; a header ending the file gets one)
+            let nl = if src[..body].ends_with("\r\n") {
+                "\r\n"
+            } else if src[..body].ends_with('\n') {
+                "\n"
+            } else {
+                line_ending(src)
+            };
+            let eof = if src[..body].ends_with('\n') { "" } else { nl };
+            Some(format!("{}{eof}{group_key} = [{}]{nl}{}", &src[..body], items.join(", "), &src[body..]))
         }
     }
-    let lines: String = items.iter().map(|x| format!("{indent}{x},\n")).collect();
-    Some(format!("{head}{lines}{}", &src[line_start..]))
 }
 
 /// The imported Maven modules whose parent pom is a component of this workspace (imported with them, or before):
@@ -1168,6 +1108,59 @@ mod tests {
         fs::write(d.join("pyproject.toml"), "dependency-groups = { lint = [\"ruff\"] }\n\n[tool.uv.workspace]\nmembers = []\n").unwrap();
         let note = merge_dependency_groups(&d.join("pyproject.toml"), &[("dev".into(), vec![s("pytest")])]).unwrap().unwrap();
         assert!(note.contains("add the Python projects' test tooling") && note.contains("dev = [\"pytest\"]"), "{note}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// a root's groups edited through `crate::toml_text`: a `#` inside the last item's string (a URL's fragment) isn't
+    /// a comment, an item of another group starting like the group's key isn't its key line, a CRLF file's added lines
+    /// end in CRLF; an edit reading as anything but the groups added isn't made
+    #[test]
+    fn groups_are_appended_as_toml_reads_them() {
+        let s = |x: &str| toml::Value::String(x.into());
+        // (a) a `#` in the last item's string
+        let src = "[dependency-groups]\ndev = [\n    \"foo @ https://h/x#egg=foo\"  # pinned\n]\n";
+        assert_eq!(append_to_group(src, "dev", &[s("bar")]).unwrap(), "[dependency-groups]\ndev = [\n    \"foo @ https://h/x#egg=foo\",  # pinned\n    \"bar\",\n]\n");
+        // (b) an item of another group starting like the key
+        let src = "[dependency-groups]\nlint = [\n    \"dev==1.0\",\n]\ndev = [\"pytest\"]\n";
+        assert_eq!(append_to_group(src, "dev", &[s("ruff")]).unwrap(), "[dependency-groups]\nlint = [\n    \"dev==1.0\",\n]\ndev = [\"pytest\", \"ruff\"]\n");
+        // (c) CRLF: into an array, a new group line, a new table
+        let src = "[dependency-groups]\r\ndev = [\r\n    \"pytest\",  # ours\r\n]\r\n";
+        assert_eq!(append_to_group(src, "dev", &[s("ruff")]).unwrap(), "[dependency-groups]\r\ndev = [\r\n    \"pytest\",  # ours\r\n    \"ruff\",\r\n]\r\n");
+        assert_eq!(append_to_group(src, "lint", &[s("ruff")]).unwrap(), "[dependency-groups]\r\nlint = [\"ruff\"]\r\ndev = [\r\n    \"pytest\",  # ours\r\n]\r\n");
+        assert_eq!(append_to_group("[tool.uv.workspace]\r\nmembers = []\r\n", "dev", &[s("x")]).unwrap(), "[tool.uv.workspace]\r\nmembers = []\r\n\r\n[dependency-groups]\r\ndev = [\"x\"]\r\n");
+        // the header ending the file; a later array of tables isn't the table's body
+        assert_eq!(append_to_group("[dependency-groups]", "dev", &[s("x")]).unwrap(), "[dependency-groups]\ndev = [\"x\"]\n");
+        let src = "[dependency-groups]\n\n[[tool.uv.index]]\ndev = 1\n";
+        assert_eq!(append_to_group(src, "dev", &[s("x")]).unwrap(), "[dependency-groups]\ndev = [\"x\"]\n\n[[tool.uv.index]]\ndev = 1\n");
+        // through the merge, each edit verified: a group under a dotted key (`dev.x`) - said, the file untouched
+        let d = std::env::temp_dir().join(format!("bitx-uv-groups-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("pyproject.toml");
+        let src = "[dependency-groups]\nlint = [\"ruff\"]\ndev.x = 1\n";
+        fs::write(&f, src).unwrap();
+        let note = merge_dependency_groups(&f, &[("lint".into(), vec![s("mypy")]), ("dev".into(), vec![s("pytest")])]).unwrap().unwrap();
+        assert!(note.contains("add the Python projects' test tooling"), "{note}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), src);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// one import's two edits of a root its author wrote - members, then the test tooling's group - each made on the
+    /// other's result: a commented CRLF root keeps its text, both added in CRLF
+    #[test]
+    fn members_and_groups_compose_in_one_root() {
+        let s = |x: &str| toml::Value::String(x.into());
+        let d = std::env::temp_dir().join(format!("bitx-uv-both-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("pyproject.toml");
+        let src = "# our projects\r\n[tool.uv.workspace]\r\nmembers = [\r\n    \"libs/*\",  # globbed\r\n]\r\n\r\n[dependency-groups]  # ours\r\nlint = [\r\n    \"dev==1.0\",\r\n    \"ruff @ https://h/x#egg=ruff\"  # pinned\r\n]\r\n\r\n[tool.ruff]\r\nline-length = 100\r\n";
+        fs::write(&f, src).unwrap();
+        assert!(register_members(&f, "[tool.uv.workspace]", &["s/money".to_string()], "").unwrap().unwrap().starts_with("added "));
+        assert!(merge_dependency_groups(&f, &[("dev".into(), vec![s("pytest==8.3.4")]), ("lint".into(), vec![s("mypy")])]).unwrap().unwrap().starts_with("added "));
+        let want = src
+            .replace("  # globbed\r\n", "  # globbed\r\n    \"s/money\",\r\n")
+            .replace("[dependency-groups]  # ours\r\n", "[dependency-groups]  # ours\r\ndev = [\"pytest==8.3.4\"]\r\n")
+            .replace("egg=ruff\"  # pinned\r\n", "egg=ruff\",  # pinned\r\n    \"mypy\",\r\n");
+        assert_eq!(fs::read_to_string(&f).unwrap(), want);
         let _ = fs::remove_dir_all(&d);
     }
 
