@@ -94,10 +94,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   its repository did, rather than crates.io's, and status reads it as recorded.
 - Importing a crate whose version has no dependency graph (cargo couldn't resolve its workspace at the tag: offline,
   an unreachable git dependency, a timeout) brings along the crates it depends on, from the component dependencies its
-  version records, placed where its path dependencies have them. Before, only the crate came: status showed a
-  dependency update on every run, importing it again was refused for local changes, and Cargo failed on the missing
-  path. A tag in a Cargo workspace without a Cargo.lock now warns when cargo can't resolve one, with cargo's error, as
-  it does when a committed lock can't be brought up to date.
+  version records, placed where its path dependencies have them, and what those need in turn (from their own graph,
+  else their recorded dependencies). Before, only the crate came: status showed a dependency update on every run,
+  importing it again was refused for local changes, and Cargo failed on the missing path. A recorded dependency that
+  can't be fetched (a lane's snap, a version never exported) is named in a note, and the rest is imported. A tag in a
+  Cargo workspace without a Cargo.lock now warns when cargo can't resolve one, naming the crates tagged and with
+  cargo's error, as it does when a committed lock can't be brought up to date.
 - The `[patch]` an import adds to the root Cargo.toml uses the file's line endings (a CRLF file stays CRLF), and a
   `[patch.…]` line inside a multi-line string is no longer taken for the table's header.
 - `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing

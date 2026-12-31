@@ -66,64 +66,96 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     // (a sign checks out everything its versions build with itself)
     let along = ALONG.with(|a| a.get()) || opts.as_in_repository;
     let tracked: BTreeSet<ComponentId> = ws.bitmap()?.entries.iter().map(|e| e.id()).collect();
-    let mut missing: Vec<String> = Vec::new();
-    // a crate whose version has no graph (cargo couldn't resolve it at the tag: offline, an unreachable git
-    // dependency, a timeout): the component dependencies its Version records instead - its crates' path dependencies
-    let recorded_missing = |r: &Imported, graph: &Option<(Version, serde_json::Value)>, missing: &mut Vec<String>| {
-        if graph.is_some() || crate::toolchain::Toolchain::of_dir(&ws.root.join(&r.root_dir)) != Some(crate::toolchain::Toolchain::Cargo) {
-            return;
-        }
-        let Some(v) = ModelComponent::load(repo, &r.id).ok().flatten().and_then(|m| m.resolve(&r.version)).and_then(|h| Version::load(repo, &h).ok().flatten()) else { return };
-        for d in ["dependencies", "devDependencies"].iter().flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default()) {
-            let id = &d["id"];
-            let (Some(name), Some(version)) = (id["name"].as_str(), id["version"].as_str()) else { continue };
-            let cid = ComponentId::new(id["scope"].as_str().unwrap_or_default(), name);
-            let c = format!("{cid}@{version}");
-            if cid != r.id && !tracked.contains(&cid) && !missing.contains(&c) {
-                missing.push(c);
+    // what a component needs here that the workspace doesn't have (`id@version`), and whether its Version's recorded
+    // dependencies named it (else its graph): from its graph - only those it needs here, its dependencies and, with
+    // `with_dev`, its own dev ones, not every component its graph names through others' tests or optional extras (one
+    // airflow provider isn't all 137 projects) - or, for a crate whose version has no graph (cargo couldn't resolve it
+    // at the tag: offline, an unreachable git dependency, a timeout), the component dependencies its Version records
+    let wanted = |r: &Imported, graph: &Option<(Version, serde_json::Value)>, with_dev: bool, out: &mut Vec<(String, bool)>| {
+        let mut add = |c: String, recorded: bool| {
+            let (cid, _) = ComponentId::parse(&c);
+            // (a scope without an owner - `remote/core` - parses as part of the name: compared whole too)
+            let bare = c.split('@').next().unwrap_or(&c).to_string();
+            let here = |t: &ComponentId| (t.name == cid.name && (cid.scope.is_empty() || t.scope == cid.scope)) || t.to_string() == bare;
+            if bare != r.id.to_string() && !tracked.iter().any(here) && !out.iter().any(|(m, _)| *m == c) {
+                out.push((c, recorded));
             }
+        };
+        match graph {
+            Some((_, g)) => {
+                let needed = crate::core_envs::for_dir(&ws.root, &ws.root.join(&r.root_dir)).and_then(|env| env.needed_packages(std::slice::from_ref(g), with_dev));
+                for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
+                    if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
+                        continue;
+                    }
+                    if let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) {
+                        add(c.to_string(), false);
+                    }
+                }
+            }
+            None if crate::toolchain::Toolchain::of_dir(&ws.root.join(&r.root_dir)) == Some(crate::toolchain::Toolchain::Cargo) => {
+                let Some(v) = ModelComponent::load(repo, &r.id).ok().flatten().and_then(|m| m.resolve(&r.version)).and_then(|h| Version::load(repo, &h).ok().flatten()) else { return };
+                let fields: &[&str] = if with_dev { &["dependencies", "devDependencies"] } else { &["dependencies"] };
+                for d in fields.iter().flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default()) {
+                    let id = &d["id"];
+                    let (Some(name), Some(version)) = (id["name"].as_str(), id["version"].as_str()) else { continue };
+                    add(format!("{}@{version}", ComponentId::new(id["scope"].as_str().unwrap_or_default(), name)), true);
+                }
+            }
+            None => {}
         }
     };
+    let mut missing: Vec<(String, bool)> = Vec::new();
     for (r, graph) in results.iter().zip(&graphs).filter(|_| !along) {
-        recorded_missing(r, graph, &mut missing);
-        let Some((_, g)) = graph else { continue };
-        // (only those it needs here: its dependencies and its own dev ones - not every component its graph names
-        // through others' tests or optional extras: one airflow provider isn't all 137 projects)
-        let needed = crate::core_envs::for_dir(&ws.root, &ws.root.join(&r.root_dir)).and_then(|env| env.needed_packages(std::slice::from_ref(g), true));
-        for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
-            if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
-                continue;
-            }
-            let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) else { continue };
-            let (cid, _) = ComponentId::parse(c);
-            // (a scope without an owner - `remote/core` - parses as part of the name: compared whole too)
-            let bare = c.split('@').next().unwrap_or(c);
-            let here = |t: &ComponentId| (t.name == cid.name && (cid.scope.is_empty() || t.scope == cid.scope)) || t.to_string() == bare;
-            if !tracked.iter().any(here) && !missing.iter().any(|m| m == c) {
-                missing.push(c.to_string());
-            }
-        }
+        wanted(r, graph, true, &mut missing);
     }
-    // (a graph's walk is whole: its components' own dependencies are in it, the nested import doesn't look again -
-    // with their dev dependencies it would bring every project their tests use. A crate brought for a recorded
-    // dependency, without a graph of its own, has its recorded ones brought in turn)
+    // to a fixed point: a graph's walk is whole (its components' own dependencies are in it: not walked again - with
+    // their dev dependencies it would bring every project their tests use); a component brought for a recorded
+    // dependency has what it needs brought in turn - from its graph when it has one (a crate tagged with a graph
+    // before its dependent was tagged without), else from its own recorded dependencies
     let mut requested: BTreeSet<String> = BTreeSet::new();
     let mut rounds = 0;
     while !missing.is_empty() && rounds < 64 {
         rounds += 1;
-        ALONG.with(|a| a.set(true));
-        let more = crate::import::import(ws, remote, &missing, &ImportOptions { objects_only: false, lane_snaps: opts.lane_snaps, ..Default::default() });
-        ALONG.with(|a| a.set(false));
-        let more = more?;
-        notes.push(format!("imported what they build with: {}", more.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")));
-        let more_graphs = graphs_of(&more);
-        requested.extend(missing.iter().cloned());
-        let brought: BTreeSet<String> = results.iter().chain(more.iter()).map(|r| r.id.to_string()).collect();
-        let mut next: Vec<String> = Vec::new();
-        for (r, graph) in more.iter().zip(&more_graphs) {
-            recorded_missing(r, graph, &mut next);
+        requested.extend(missing.iter().map(|(c, _)| c.clone()));
+        let (from_graphs, from_records): (Vec<String>, Vec<String>) = {
+            let (g, r): (Vec<_>, Vec<_>) = missing.iter().partition(|(_, recorded)| !recorded);
+            (g.into_iter().map(|(c, _)| c.clone()).collect(), r.into_iter().map(|(c, _)| c.clone()).collect())
+        };
+        let import_along = |ids: &[String]| -> Result<Vec<Imported>> {
+            ALONG.with(|a| a.set(true));
+            let more = crate::import::import(ws, remote, ids, &ImportOptions { objects_only: false, lane_snaps: opts.lane_snaps, ..Default::default() });
+            ALONG.with(|a| a.set(false));
+            more
+        };
+        let mut more: Vec<Imported> = if from_graphs.is_empty() { Vec::new() } else { import_along(&from_graphs)? };
+        let graph_brought = more.len();
+        // (a recorded dependency that can't be had - a lane's snap, a version never exported - is said, not the
+        // import's failure: the others still come)
+        if !from_records.is_empty() {
+            match import_along(&from_records) {
+                Ok(m) => more.extend(m),
+                Err(_) => {
+                    for id in &from_records {
+                        match import_along(std::slice::from_ref(id)) {
+                            Ok(m) => more.extend(m),
+                            Err(e) => notes.push(format!("couldn't import {id}, a dependency a crate's version records (its version has no dependency graph): {}", format!("{e:#}").lines().next().unwrap_or_default())),
+                        }
+                    }
+                }
+            }
         }
-        next.retain(|c| !brought.contains(c.split('@').next().unwrap_or(c)) && !requested.contains(c));
+        if !more.is_empty() {
+            notes.push(format!("imported what they build with: {}", more.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")));
+        }
+        let more_graphs = graphs_of(&more);
+        let brought: BTreeSet<String> = results.iter().chain(more.iter()).map(|r| r.id.to_string()).collect();
+        let mut next: Vec<(String, bool)> = Vec::new();
+        // (those a graph's walk brought: theirs are in that walk already)
+        for (r, graph) in more.iter().zip(&more_graphs).skip(graph_brought) {
+            wanted(r, graph, false, &mut next);
+        }
+        next.retain(|(c, _)| !brought.contains(c.split('@').next().unwrap_or(c)) && !requested.contains(c));
         graphs.extend(more_graphs);
         results.extend(more);
         missing = next;

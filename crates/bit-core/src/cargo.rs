@@ -1062,10 +1062,8 @@ fn locked_workspace_crates(lock: &str) -> std::collections::HashSet<String> {
 /// repository that commits none) nothing is written: `lock_text` resolves a temporary one. Nor in a member of an
 /// enclosing Cargo workspace, whose lock is the enclosing one's. Best effort: when cargo can't, a warning and the lock
 /// stays as it was.
-pub fn ensure_lock_covers_workspace(root: &Path) {
-    let names = || -> Vec<String> {
-        crate::workspace::manifest::discover(root, None).unwrap_or_default().into_iter().filter(|d| d.source == "cargo").filter_map(|d| crate_name(&root.join(&d.path))).collect()
-    };
+/// `snapped`: the crates the snap records (named when no lock can be resolved).
+pub fn ensure_lock_covers_workspace(root: &Path, snapped: &[String]) {
     let lock = match std::fs::read_to_string(root.join("Cargo.lock")) {
         Ok(lock) => lock,
         // no lock (a repository that commits none): the versions' graphs come from one resolved for the snap - said
@@ -1074,14 +1072,19 @@ pub fn ensure_lock_covers_workspace(root: &Path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if root.join("Cargo.toml").is_file() && workspace_rooted_here(root) {
                 if let Err(failure) = generated_lock(root) {
-                    eprintln!("{}", no_lock_warning(&names(), &failure));
+                    eprintln!("{}", no_lock_warning(snapped, &failure));
                 }
             }
             return;
         }
         Err(_) => return,
     };
-    let names = names();
+    let names: Vec<String> = crate::workspace::manifest::discover(root, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.source == "cargo")
+        .filter_map(|d| crate_name(&root.join(&d.path)))
+        .collect();
     let locked = locked_workspace_crates(&lock);
     let missing: Vec<&String> = names.iter().filter(|n| !locked.contains(*n)).collect();
     if missing.is_empty() || !workspace_rooted_here(root) {

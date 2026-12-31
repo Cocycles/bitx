@@ -846,8 +846,13 @@ fn a_crates_version_records_the_workspace_crates_it_depends_on() {
 
 /// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
 fn edit_local_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+    edit_object_in(&h.ws.join(".bit").join("objects"), hash, edit)
+}
+
+/// Rewrite a JSON object of the scope whose objects are in `objects` (in place, under its hash) with `edit`.
+fn edit_object_in(objects: &std::path::Path, hash: &str, edit: impl FnOnce(&mut serde_json::Value)) {
     use std::io::{Read, Write};
-    let path = h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..]);
+    let path = objects.join(&hash[..2]).join(&hash[2..]);
     let mut raw = Vec::new();
     flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
     let nul = raw.iter().position(|b| *b == 0).unwrap();
@@ -1062,4 +1067,67 @@ fn an_imported_crates_patch_keeps_a_crlf_root_and_skips_strings() {
     assert!(!after.replace("\r\n", "").contains('\n'), "CRLF throughout:\n{after:?}");
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// A crate tagged without a graph (an unreachable git dependency) depending on one tagged with a graph, which depends
+/// on a third: importing the first brings both others - the second for the first's recorded dependency, the third from
+/// the second's graph - and status is clean.
+#[test]
+fn recorded_and_graph_dependencies_are_brought_together() {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n");
+    for (name, dep) in [("a", "b = { path = \"../b\" }\n"), ("b", "c = { path = \"../c\" }\n"), ("c", "")] {
+        h.write(&format!("{name}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dep}"));
+        h.write(&format!("{name}/src/lib.rs"), "pub fn f() {}\n");
+        h.bit(&format!("add {name} --main src/lib.rs"));
+    }
+    h.bit("tag -m first --skip-build");
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let head = |id: &str| parse(h.bit(&format!("cat-object {}", parse(h.bit(&format!("cat-component {R}/{id}")))["head"].as_str().unwrap())));
+    if !has("cargo") {
+        eprintln!("skipped: no cargo on this machine (the graphs come from a lock cargo resolves)");
+        return;
+    }
+    for id in ["a", "b", "c"] {
+        assert!(head(id)["dependenciesGraphRef"].is_string(), "{id} tagged with a graph: {}", head(id));
+    }
+    // a, tagged again without a graph
+    h.write("a/Cargo.toml", &h.read("a/Cargo.toml").replace("[dependencies]\n", "[dependencies]\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }\n"));
+    let r = h.run("tag -m gone --skip-build");
+    // (the warning names the crates tagged, not the workspace's others)
+    assert!(r.ok && r.out.contains("the versions of a record no dependency graph"), "{}", r.out);
+    let a = head("a");
+    assert!(a.get("dependenciesGraphRef").is_none_or(|g| g.is_null()) && a["dependencies"].to_string().contains("\"b\""), "{a}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/a -x"));
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    assert!(map["b"]["rootDir"].is_string() && map["c"]["rootDir"].is_string(), "b and c brought:\n{map}\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// A recorded dependency that can't be had (here: one the scope doesn't have) is said, and the import goes on: the
+/// crate and its other dependencies come.
+#[test]
+fn a_recorded_dependency_that_cant_be_fetched_is_a_note() {
+    let h = app_and_util("util = { version = \"0.1\", path = \"../crates/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }", "");
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    // app's version in the remote, recording a dependency the remote doesn't have
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let head = parse(h.bit(&format!("cat-component {R}/app")))["head"].as_str().unwrap().to_string();
+    let remote = h.root.join(R);
+    let objects = [remote.join("objects"), remote.join(".bit").join("objects")].into_iter().find(|d| d.join(&head[..2]).join(&head[2..]).is_file()).unwrap_or_else(|| panic!("app's version in {}", remote.display()));
+    edit_object_in(&objects, &head, |v| {
+        v["dependencies"].as_array_mut().unwrap().push(serde_json::json!({ "id": { "scope": R, "name": "ghost", "version": "0.0.1" }, "relativePaths": [] }));
+    });
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let r = b.run(&format!("import {R}/app -x"));
+    assert!(r.ok, "the import goes on:\n{}", r.out);
+    assert!(r.out.contains(&format!("couldn't import {R}/ghost@0.0.1")), "said:\n{}", r.out);
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    assert!(map["app"]["rootDir"].is_string() && map["util"]["rootDir"].is_string() && map.get("ghost").is_none(), "{map}\n{}", r.out);
 }
