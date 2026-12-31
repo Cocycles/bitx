@@ -967,7 +967,7 @@ pub fn debug_component(id: &str) -> Result<()> {
     println!("\nstored:     {:#?}", stored);
     println!("\nfilesystem: {:#?}", fs);
     println!("\ndifferences:");
-    for d in stored.diff(&fs) {
+    for d in stored.diff_with(&version, &fs, &ctx.root, &ctx.root.join(entry.root_dir())) {
         println!("  {d}");
     }
     let peers: Vec<String> = version.value["peerDependencies"].as_array().into_iter().flatten()
@@ -1084,7 +1084,9 @@ pub fn move_component(from: &str, to: &str) -> Result<()> {
 }
 
 /// `bitx start [pattern]`: the workspace UI.
-pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool, next: bool) -> Result<()> {
+pub fn start_native(host: Option<std::net::IpAddr>, port: Option<u16>, no_browser: bool, skip_compilation: bool, next: bool) -> Result<()> {
+    // (before compiling: a bad BITX_START_HOST fails right away)
+    let host = bit_core::ui::server::listen_host(host, std::env::var(bit_core::ui::server::HOST_ENV).ok().as_deref())?;
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = crate::pretty::Style::detect();
     // the preview servers the last start warmed load their envs while this compiles and loads the workspace
@@ -1113,7 +1115,7 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool,
             eprintln!(" {} {id} failed to compile: {}", st.red("✗"), err.lines().next().unwrap_or(err));
         }
     };
-    bit_core::ui::start(ws, port, next, ready, |url| {
+    bit_core::ui::start(ws, host, port, next, ready, |url| {
         if !no_browser {
             crate::account_cmds::open_browser(url);
         }
