@@ -351,67 +351,90 @@ impl Quality {
         if !invalid.is_empty() {
             return Err(harmony::Error::invalid_input(format!("unknown skip-tasks: {}. available tasks: {}", invalid.join(", "), VALIDATE_TASKS.join(", "))).into());
         }
-        let ws = self.workspace.core();
-        let ids = bit_core::check_types::select(ws, input.pattern.as_deref(), input.unmodified && input.pattern.is_none())?;
+        let ids = self.validate_select(input.pattern.as_deref(), input.unmodified)?;
         let mut out = Validated { components: ids_of(&ids), checks: Vec::new(), failed: false };
         if ids.is_empty() {
             return Ok(out);
         }
         for task in VALIDATE_TASKS.iter().filter(|t| !input.skip_tasks.iter().any(|s| s == *t)) {
             p.step(task)?;
-            let (failed, message) = match *task {
-                "check-types" => match bit_core::check_types::check(ws, &ids) {
-                    Err(e) => (true, format!("type checking failed: {e:#}")),
-                    Ok(r) => {
-                        let mut files: Vec<&str> = r.diagnostics.iter().map(|d| d.file.as_str()).collect();
-                        files.dedup();
-                        let lines: String = r.diagnostics.iter().map(|d| format!("{}({},{}): {} TS{}: {}\n", d.file, d.line, d.col, d.category, d.code, d.text)).collect();
-                        (!files.is_empty(), if files.is_empty() { "no type errors found".into() } else { format!("{lines}found errors in {} files", files.len()) })
-                    }
-                },
-                "lint" => {
-                    let r = bit_core::defender::run(ws, &bit_core::defender::Tool::Lint { fix: false, fix_types: None }, &ids)?;
-                    let (errors, warnings) = r.results.iter().fold((0, 0), |a, c| (a.0 + c.errors, a.1 + c.warnings));
-                    let mut message: String = r.results.iter().filter(|c| c.errors > 0).map(|c| format!("{}\n{}\n\n", c.id, c.output.trim_end())).collect();
-                    for (env, m) in &r.error_messages {
-                        message.push_str(&format!("linting failed ({env}): {m}\n\n"));
-                    }
-                    message.push_str(&if errors > 0 {
-                        format!("found {errors} error(s) and {warnings} warning(s)")
-                    } else if warnings > 0 {
-                        format!("found {warnings} warning(s), no errors")
-                    } else {
-                        "no linting issues found".into()
-                    });
-                    (errors > 0 || !r.errors.is_empty(), message)
-                }
-                _ => {
-                    let names = ids_of(&ids);
-                    let groups = bit_core::test_runner::plan(ws, &names, true)?;
-                    if groups.iter().any(|g| matches!(g.runner, bit_core::test_runner::Runner::Jest { .. })) {
-                        bit_core::compile::compile(ws, &[], false)?;
-                    }
-                    let mut failed = false;
-                    let mut notes = String::new();
-                    for g in &groups {
-                        p.check()?;
-                        if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
-                            notes.push_str(&format!("{}: not run ({why})\n", g.label));
-                            continue;
-                        }
-                        failed |= !bit_core::test_runner::run_legacy_json(ws, g, None)?.0;
-                    }
-                    (failed, format!("{notes}{}", if failed { "tests failed".to_string() } else { format!("all tests passed for {} component(s)", ids.len()) }))
-                }
-            };
+            // (an env that can't run its tests: said before the check's own summary)
+            let mut notes = String::new();
+            let mut r = validate_check(self.workspace.core(), task, &ids, false, &mut |n| notes.push_str(&format!("{n}\n")), p)?;
+            r.message.insert_str(0, &notes);
+            let failed = r.failed;
             out.failed |= failed;
-            out.checks.push(CheckResult { task: task.to_string(), failed, message });
+            out.checks.push(r);
             if failed && input.fail_fast {
                 break;
             }
         }
         Ok(out)
     }
+
+    /// The units `validate.run` checks: the pattern's, else the new and modified ones (every one with `unmodified`).
+    pub fn validate_select(&self, pattern: Option<&str>, unmodified: bool) -> anyhow::Result<Vec<ComponentId>> {
+        bit_core::check_types::select(self.workspace.core(), pattern, unmodified && pattern.is_none())
+    }
+
+    /// One of `validate.run`'s checks (`check-types`, `lint` or `test`) on `ids`, as a terminal runs it: the testers'
+    /// output goes to the process's stdout, and an env that can't run its tests is told to `note` when the run
+    /// reaches it (it isn't in the message). A failing check is `failed`, not an error.
+    pub fn validate_check(&self, task: &str, ids: &[ComponentId], note: &mut dyn FnMut(String), p: &Progress) -> anyhow::Result<CheckResult> {
+        validate_check(self.workspace.core(), task, ids, true, note, p)
+    }
+}
+
+/// One validate check. `streamed`: the testers' output to the process's stdout; else kept out of it (each runner's
+/// results read from its JSON).
+fn validate_check(ws: &bit_core::workspace::Workspace, task: &str, ids: &[ComponentId], streamed: bool, note: &mut dyn FnMut(String), p: &Progress) -> anyhow::Result<CheckResult> {
+    let (failed, message) = match task {
+        // a type checker that can't run fails this check, not the call (legacy catches tsserver's errors)
+        "check-types" => match bit_core::check_types::check(ws, ids) {
+            Err(e) => (true, format!("type checking failed: {e:#}")),
+            Ok(r) => {
+                let mut files: Vec<&str> = r.diagnostics.iter().map(|d| d.file.as_str()).collect();
+                files.dedup();
+                let lines: String = r.diagnostics.iter().map(|d| format!("{}({},{}): {} TS{}: {}\n", d.file, d.line, d.col, d.category, d.code, d.text)).collect();
+                (!files.is_empty(), if files.is_empty() { "no type errors found".into() } else { format!("{lines}found errors in {} files", files.len()) })
+            }
+        },
+        "lint" => {
+            let r = bit_core::defender::run(ws, &bit_core::defender::Tool::Lint { fix: false, fix_types: None }, ids)?;
+            let (errors, warnings) = r.results.iter().fold((0, 0), |a, c| (a.0 + c.errors, a.1 + c.warnings));
+            let mut message: String = r.results.iter().filter(|c| c.errors > 0).map(|c| format!("{}\n{}\n\n", c.id, c.output.trim_end())).collect();
+            for (env, m) in &r.error_messages {
+                message.push_str(&format!("linting failed ({env}): {m}\n\n"));
+            }
+            message.push_str(&if errors > 0 {
+                format!("found {errors} error(s) and {warnings} warning(s)")
+            } else if warnings > 0 {
+                format!("found {warnings} warning(s), no errors")
+            } else {
+                "no linting issues found".into()
+            });
+            (errors > 0 || !r.errors.is_empty(), message)
+        }
+        "test" => {
+            let names = ids_of(ids);
+            let groups = bit_core::test_runner::plan(ws, &names, true)?;
+            if groups.iter().any(|g| matches!(g.runner, bit_core::test_runner::Runner::Jest { .. })) {
+                bit_core::compile::compile(ws, &[], false)?;
+            }
+            let mut failed = false;
+            for g in &groups {
+                p.check()?;
+                if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
+                    note(format!("{}: not run ({why})", g.label));
+                    continue;
+                }
+                failed |= !if streamed { bit_core::test_runner::run(ws, g, None)? } else { bit_core::test_runner::run_legacy_json(ws, g, None)?.0 };
+            }
+            (failed, if failed { "tests failed".to_string() } else { format!("all tests passed for {} component(s)", ids.len()) })
+        }
+        other => return Err(harmony::Error::invalid_input(format!("unknown validate task: {other}. available tasks: {}", VALIDATE_TASKS.join(", "))).into()),
+    };
+    Ok(CheckResult { task: task.to_string(), failed, message })
 }
 
 impl Capability for Quality {
@@ -551,6 +574,43 @@ impl Test {
         out.core = TestRun { groups, selected, affected, file_results };
         Ok(out)
     }
+
+    /// The test groups `patterns` select (unit ids, patterns or spec files; default: the new and modified units, every
+    /// one with `unmodified`), only `env`'s with an env (with or without its version).
+    pub fn plan(&self, patterns: &[String], unmodified: bool, env: Option<&str>) -> anyhow::Result<Vec<bit_core::test_runner::Group>> {
+        Ok(env_filter(bit_core::test_runner::plan(self.workspace.core(), patterns, unmodified)?, env))
+    }
+
+    /// Compile what's stale when a group runs Jest (it runs compiled code, and a test can load its workspace
+    /// dependencies' too). No Jest group: nothing compiles and no step is reported.
+    pub fn compile_for(&self, groups: &[bit_core::test_runner::Group], p: &Progress) -> anyhow::Result<()> {
+        if groups.iter().any(|g| matches!(g.runner, bit_core::test_runner::Runner::Jest { .. })) {
+            p.step("compiling")?;
+            bit_core::compile::compile(self.workspace.core(), &[], false)?;
+        }
+        Ok(())
+    }
+
+    /// One group's tests as a terminal runs them: the tester's output to the process's stdout (`captured`: kept out of
+    /// it), and its per spec file results. A failing test is `ok: false`, not an error.
+    pub fn run_group(&self, g: &bit_core::test_runner::Group, captured: bool) -> anyhow::Result<GroupRun> {
+        let ws = self.workspace.core();
+        let results_file = std::env::temp_dir().join(format!("bitx-test-results-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&results_file);
+        // (every run's results: what a failure says - its failed tests, or spec files that couldn't run)
+        let ok = if captured { bit_core::test_runner::run_captured(ws, g, Some(&results_file))?.0 } else { bit_core::test_runner::run(ws, g, Some(&results_file))? };
+        let file_results = std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice::<Vec<bit_core::test_runner::FileResult>>(&b).ok()).unwrap_or_default();
+        let _ = std::fs::remove_file(&results_file);
+        Ok(GroupRun { ok, file_results })
+    }
+}
+
+/// [`Test::run_group`]'s outcome.
+pub struct GroupRun {
+    /// every test passed
+    pub ok: bool,
+    /// per spec file results
+    pub file_results: Vec<bit_core::test_runner::FileResult>,
 }
 
 impl Capability for Test {
@@ -697,6 +757,175 @@ impl Pipeline {
         }
         Ok(out)
     }
+
+    /// What `bitx build` builds, before anything builds: `ids` and patterns matched against the workspace's
+    /// components (a name matching none is bit-core's error, unchanged); without ids, what the last build built with
+    /// `--reuse-capsules`, else the new and modified components with their dependents, else (`unmodified`) every one.
+    pub fn select(&self, ids: &[String], unmodified: bool) -> anyhow::Result<BuildSelection> {
+        let ws = self.workspace.core();
+        bit_core::progress::mark("build: selecting the components");
+        if ids.is_empty() && bit_core::build_pipeline::reusing() {
+            return Ok(BuildSelection::Ids(bit_core::build_pipeline::last_build_ids(ws)?.iter().map(|id| id.to_string()).collect()));
+        }
+        if ids.is_empty() && !unmodified {
+            let selection: Vec<String> = bit_core::compile::build_selection(ws)?.iter().map(|id| id.to_string()).collect();
+            return Ok(if selection.is_empty() { BuildSelection::NothingChanged } else { BuildSelection::Ids(selection) });
+        }
+        if ids.is_empty() {
+            return Ok(BuildSelection::Ids(Vec::new()));
+        }
+        let bitmap = ws.bitmap()?;
+        // (the workspace's components: a soft-removed one has nothing to build - legacy's getAllIdsAvailableOnLane)
+        let available: Vec<bit_core::workspace::BitMapEntry> = bitmap.available_on_lane().cloned().collect();
+        let mut matched: Vec<String> = Vec::new();
+        for i in ids {
+            let found = bit_core::deprecation::matching_any(ws, &available, i)?;
+            if found.is_empty() {
+                if bit_core::pattern::is_pattern(i) {
+                    return Ok(BuildSelection::NoMatch(i.clone()));
+                }
+                anyhow::bail!("component \"{i}\" was not found in the workspace");
+            }
+            matched.extend(found.into_iter().map(|id| id.to_string()));
+        }
+        matched.dedup();
+        Ok(BuildSelection::Ids(matched))
+    }
+
+    /// How `bitx build` builds the selected components (`ids` empty: every one): each by its core env, its own build
+    /// script or the env pipeline; or nothing to build.
+    pub fn plan(&self, ids: &[String]) -> anyhow::Result<BuildPlan> {
+        let ws = self.workspace.core();
+        let bitmap = ws.bitmap()?;
+        // the workspace's components (legacy's getAllIdsAvailableOnLane): a soft-removed one (`bitx delete`, its files
+        // gone) isn't built - its capsule would have no dist for the others' previews to load
+        let selected: Vec<bit_core::workspace::BitMapEntry> = bitmap
+            .available_on_lane()
+            .filter(|e| ids.is_empty() || ids.iter().any(|i| e.id().to_string() == *i || e.name() == i.as_str() || e.id().to_string().ends_with(&format!("/{i}"))))
+            .cloned()
+            .collect();
+        // crates, Python projects, Java modules: each built on its own by its core env (wheel, jar, cargo build)
+        let core_env = |e: &bit_core::workspace::BitMapEntry| bit_core::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir()));
+        let (core, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = selected.iter().partition(|e| core_env(e).is_some());
+        let core: Vec<CoreBuild> = bit_core::core_envs::all()
+            .into_iter()
+            .map(|env| CoreBuild {
+                env,
+                env_id: bit_core::core_envs::env_id(env.toolchain()),
+                dirs: core.iter().filter(|e| core_env(e).is_some_and(|c| c.toolchain() == env.toolchain())).map(|e| (e.root_dir().to_string(), e.name().to_string())).collect(),
+            })
+            .filter(|b| !b.dirs.is_empty())
+            .collect();
+        // manifest mode: a package with its own build script builds with it, as its repo does; the rest through their
+        // envs (and a .bitmap component imported from a manifest-mode repository with its own package.json)
+        let (scripted, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = js.into_iter().partition(|e| bit_core::package_script::builds_itself(&ws.root, e.root_dir()));
+        // a package that isn't published and has no build script - the repo's own tooling (a build helper, test utils) -
+        // has nothing to build, as `pnpm -r build` skips it; a published one without a script builds through its env
+        // (and a Java build's workspace-root component - the root pom or Gradle settings, the build logic its modules
+        // share - has nothing of its own to build: its modules' builds build with it, and no env pipeline (Bit's
+        // runtime) loads for it)
+        let java_root = |e: &bit_core::workspace::BitMapEntry| bit_core::workspace::manifest::is_java_root(&ws.root, e.root_dir(), e.main_file());
+        let (js, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
+            js.into_iter().partition(|e| {
+                !java_root(e)
+                    && std::fs::read(ws.root.join(e.root_dir()).join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_none_or(|pj| bit_core::workspace::manifest::publishes(&pj))
+            })
+        } else {
+            js.into_iter().partition(|e| !java_root(e))
+        };
+        let (java_roots, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = unbuilt.into_iter().partition(|e| java_root(e));
+        let owned = |v: Vec<&bit_core::workspace::BitMapEntry>| v.into_iter().cloned().collect::<Vec<_>>();
+        Ok(BuildPlan { core, scripted: owned(scripted), js: owned(js), java_roots: owned(java_roots), unbuilt: owned(unbuilt), selected })
+    }
+
+    /// Where `bitx build` puts its output without `--dir`: outside the workspace's own files, as legacy builds in its
+    /// capsules (manifest mode: with the other tools' caches - a repo's own build/ folder is often its output or
+    /// source).
+    pub fn default_out(&self) -> std::path::PathBuf {
+        let ws = self.workspace.core();
+        if ws.is_manifest_mode() {
+            ws.root.join("node_modules").join(".cache").join("bitx").join("build")
+        } else {
+            bit_core::build_pipeline::capsules_root(ws).join("build")
+        }
+    }
+
+    /// One core env's build of its components, laid out together in one isolated workspace (what CI and Ripple
+    /// build, reusing what the repository compiled), into `out`; each component's outcome to `done` as it finishes.
+    pub fn build_core(&self, b: &CoreBuild, out: &Path, done: &mut dyn FnMut(bit_core::core_envs::Built)) -> anyhow::Result<()> {
+        b.env.build(self.workspace.core(), &b.dirs, out, done)
+    }
+
+    /// How many packages' own scripts [`Pipeline::run_scripts`] runs at once.
+    pub fn script_jobs(&self) -> usize {
+        bit_core::package_script::jobs()
+    }
+
+    /// Packages with their own build script (`dirs`, absolute), each built with it as npm runs it, then its own test
+    /// script when it has one (unless `skip_tests`; a failed build skips its test); up to `jobs` at once, a package
+    /// after the workspace packages it depends on. Each package's steps go to `done` as it finishes.
+    pub fn run_scripts(&self, dirs: &[std::path::PathBuf], jobs: usize, skip_tests: bool, done: impl FnMut(&Path, Vec<ScriptStep>)) {
+        let root = self.workspace.core().root.clone();
+        let run_package = |dir: &Path| -> Vec<ScriptStep> {
+            let mut out = Vec::new();
+            let mut steps = vec!["build"];
+            if !skip_tests && bit_core::package_script::script(dir, "test").is_some() {
+                steps.push("test");
+            }
+            for step in steps {
+                let line = bit_core::package_script::script(dir, step).unwrap_or_default();
+                let r = bit_core::package_script::run(&root, dir, step);
+                let ok = r.as_ref().is_ok_and(|r| r.ok);
+                out.push((step, line, r));
+                if !ok {
+                    break;
+                }
+            }
+            out
+        };
+        bit_core::progress::phase("package scripts", dirs.len());
+        let mut done = done;
+        bit_core::package_script::run_parallel(dirs, jobs, run_package, |dir, results| {
+            bit_core::progress::tick();
+            done(dir, results)
+        });
+    }
+}
+
+/// A package script's step: `build` or `test`, its script line, and how it ran.
+pub type ScriptStep = (&'static str, String, anyhow::Result<bit_core::package_script::ScriptRun>);
+
+/// [`Pipeline::select`]'s answer.
+pub enum BuildSelection {
+    /// no ids, and no new or modified components
+    NothingChanged,
+    /// a pattern that matches no component
+    NoMatch(String),
+    /// the components to build (empty: every one)
+    Ids(Vec<String>),
+}
+
+/// [`Pipeline::plan`]'s answer: the selected components, by how each builds.
+pub struct BuildPlan {
+    /// every selected component
+    pub selected: Vec<bit_core::workspace::BitMapEntry>,
+    /// per core env (in [`bit_core::core_envs::all`]'s order), its components
+    pub core: Vec<CoreBuild>,
+    /// packages with their own build script
+    pub scripted: Vec<bit_core::workspace::BitMapEntry>,
+    /// built by the env pipeline
+    pub js: Vec<bit_core::workspace::BitMapEntry>,
+    /// a Java build's workspace-root component: built with its modules
+    pub java_roots: Vec<bit_core::workspace::BitMapEntry>,
+    /// not published, no build script: nothing to build
+    pub unbuilt: Vec<bit_core::workspace::BitMapEntry>,
+}
+
+/// A core env and the components it builds (`(root dir, name)`).
+pub struct CoreBuild {
+    pub env: &'static dyn bit_core::core_envs::CoreEnv,
+    pub env_id: String,
+    pub dirs: Vec<(String, String)>,
 }
 
 impl Capability for Pipeline {
