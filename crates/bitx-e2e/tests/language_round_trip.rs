@@ -1006,3 +1006,60 @@ fn an_imported_crates_git_patch_is_added_to_a_commented_root_as_text() {
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{again}");
 }
+
+/// A crate whose version has no dependency graph - no Cargo.lock, and cargo can't resolve one (a git dependency that
+/// can't be reached) - says so at the tag; imported elsewhere, it brings the crates its Version records as component
+/// dependencies along (placed where its path dependency has them), status is clean, and importing again changes
+/// nothing.
+#[test]
+fn an_imported_crate_without_a_graph_brings_its_recorded_dependencies() {
+    let h = app_and_util("util = { version = \"0.1\", path = \"../crates/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }", "");
+    let r = h.run("tag -m first --skip-build");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("no Cargo.lock, and cargo couldn't resolve one") && r.out.contains("record no dependency graph"), "said at the tag:\n{}", r.out);
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+    assert!(v.get("dependenciesGraphRef").is_none_or(|g| g.is_null()), "no graph: {v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let parsed: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let util_dir = parsed["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("util brought along:\n{parsed}\n{out}")).to_string();
+    let app_dir = parsed["app"]["rootDir"].as_str().unwrap().to_string();
+    // (where app's `../crates/util` has it)
+    assert!(b.ws.join(&app_dir).join("../crates/util/Cargo.toml").is_file(), "util at app's path dependency ({util_dir}):\n{out}");
+    let clean = |b: &Helper, why: &str| {
+        let status = b.bit("status");
+        assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{why}:\n{status}");
+    };
+    clean(&b, &out);
+    let (root, bitmap) = (b.read("Cargo.toml"), b.read(".bitmap"));
+    let again = b.run(&format!("import {R}/app -x"));
+    assert!(again.ok, "{}", again.out);
+    assert_eq!((b.read("Cargo.toml"), b.read(".bitmap")), (root, bitmap), "importing again changes nothing:\n{}", again.out);
+    clean(&b, &again.out);
+}
+
+/// A crate imported with its repository's `[patch.crates-io]` into a workspace whose root Cargo.toml has CRLF line
+/// endings and, before its own `[patch.crates-io]`, a multi-line string with that header in it: the patch goes into the
+/// real table, the file stays CRLF throughout, and status is clean.
+#[test]
+fn an_imported_crates_patch_keeps_a_crlf_root_and_skips_strings() {
+    let h = app_and_util("util = \"0.1\"", "\n[patch.crates-io]\nutil = { path = \"crates/util\" }\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\ndependencies = [\n \"util\",\n]\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n");
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's workspace\r\n[workspace]\r\nmembers = []\r\nresolver = \"2\"\r\n\r\n[workspace.metadata.notes]\r\ntext = \"\"\"\r\n[patch.crates-io]\r\nnot a table\r\n\"\"\"\r\n\r\n[patch.crates-io] # ours\r\n";
+    b.write("Cargo.toml", root);
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let util_dir = serde_json::from_str::<serde_json::Value>(&map[map.find('{').unwrap()..]).unwrap()["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("{map}\n{out}")).to_string();
+    let after = b.read("Cargo.toml");
+    assert!(after.contains(&format!("[patch.crates-io] # ours\r\nutil = {{ path = \"{util_dir}\" }}\r\n")), "into the real table:\n{after:?}\n{out}");
+    assert!(after.contains("text = \"\"\"\r\n[patch.crates-io]\r\nnot a table\r\n\"\"\"\r\n"), "{after:?}");
+    assert!(!after.replace("\r\n", "").contains('\n'), "CRLF throughout:\n{after:?}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
