@@ -751,13 +751,15 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
 
 fn integrity_of(entry: &Value) -> Option<String> {
     let dist = &entry["dist"];
-    dist["integrity"].as_str().map(String::from).or_else(|| {
-        dist["shasum"].as_str().map(|s| {
-            use base64::Engine;
-            let bytes: Vec<u8> = (0..s.len()).step_by(2).filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect();
-            format!("sha1-{}", base64::engine::general_purpose::STANDARD.encode(bytes))
-        })
-    })
+    dist["integrity"].as_str().map(String::from).or_else(|| shasum_integrity(dist))
+}
+
+/// The `sha1-…` integrity of a version's `dist.shasum`.
+pub(super) fn shasum_integrity(dist: &Value) -> Option<String> {
+    use base64::Engine;
+    let s = dist["shasum"].as_str()?;
+    let bytes: Vec<u8> = (0..s.len()).step_by(2).filter_map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect();
+    Some(format!("sha1-{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 impl Downloader {

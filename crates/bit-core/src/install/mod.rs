@@ -2150,8 +2150,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // machine as on a warm one, and made once - not corrected by a second planning once the install fetched them. The
     // install fetches them anyway; one that can't be fetched here is the fetch step's to report. --lockfile-only installs
     // none of them: a bit.lock written on a fresh machine is the one an install, or a machine that has them, writes, but
-    // what it takes to judge them is in the registry's metadata (`manifests_from_metadata`)
-    let fetch_planned = |edges: &BTreeMap<String, BTreeSet<String>>, integrity: &BTreeMap<String, String>, foreign: &HashSet<String>, peer_ranges: &HashMap<String, Vec<(String, String)>>| -> Result<()> {
+    // what it takes to judge them is in the registry's metadata (`manifests_from_metadata`) - not asked for the ones
+    // bit.lock describes (`locked`), whose entry says what their manifest does (`described_by_lock`)
+    let fetch_planned = |edges: &BTreeMap<String, BTreeSet<String>>, integrity: &BTreeMap<String, String>, foreign: &HashSet<String>, peer_ranges: &HashMap<String, Vec<(String, String)>>, locked: &BTreeMap<String, Value>| -> Result<()> {
         let Some(store) = detector_store.as_ref().filter(|_| !plan_only) else { return Ok(()) };
         // (each package once, looked up in the store in parallel)
         let bases: BTreeSet<&str> = edges.iter().flat_map(|(n, deps)| std::iter::once(n).chain(deps.iter())).map(|n| peers::split_node_id(n).0).filter(|base| !foreign.contains(*base)).collect();
@@ -2166,7 +2167,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         if lockfile_only {
             // (a package recorded with neither dependencies nor peers has nothing to judge)
             let judged: HashSet<&str> = edges.iter().filter(|(_, deps)| !deps.is_empty()).map(|(n, _)| peers::split_node_id(n).0).chain(peer_ranges.iter().filter(|(_, ps)| !ps.is_empty()).map(|(id, _)| id.as_str())).collect();
-            wanted.retain(|(name, version, i)| judged.contains(format!("{name}@{version}").as_str()) && !manifests.has(i));
+            wanted.retain(|(name, version, i)| {
+                let base = format!("{name}@{version}");
+                judged.contains(base.as_str()) && !manifests.has(i) && !described_by_lock(locked.get(&base), peer_ranges.get(&base))
+            });
             wanted = manifests_from_metadata(&regs, &detector_downloader, wanted, &manifests)?;
         }
         if !wanted.is_empty() {
@@ -2181,7 +2185,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         Ok(())
     };
-    fetch_planned(&edges, &integrity, &foreign, &peer_ranges)?;
+    fetch_planned(&edges, &integrity, &foreign, &peer_ranges, &cache_pkgs)?;
     // what the stored graphs recorded of the overrides of the workspace that snapped them isn't the packages' own
     // (foreign_overrides.rs): their published manifests' peer ranges, and the dependencies those ask for
     {
@@ -2412,7 +2416,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             let settled = foreign_overrides::settle_peers(&mut edges, starts.into_iter().collect(), &pinned_peers, &peer_ranges, &at_root, &provided, &given);
             crate::progress::log(&format!("install: {} peer ranges a graph recorded pinned, read from the packages' manifests; {settled} peers settled", pinned_peers.len()));
         }
-        fetch_planned(&edges, &integrity, &foreign, &peer_ranges)?;
+        fetch_planned(&edges, &integrity, &foreign, &peer_ranges, &cache_pkgs)?;
     }
     // aspects again, with what resolution and the overrides added (a new dependency on another version of one)
     aspect_rule = aspect_rule_for(ws, &aspect_detector, &comps, &status_report, &edges, &root_votes, &integrity, &foreign, &root_deps, &aspect_exempt);
@@ -5717,6 +5721,15 @@ impl PlanManifests {
     }
 }
 
+/// Whether a package's bit.lock entry (or what this install resolved for it) says all there is to judge it by, so its
+/// manifest isn't needed: its dependencies were resolved from the manifest's ranges, and its peers are the manifest's -
+/// the same as `planned`, the peer ranges the plan has for it, unless a stored graph recorded other ones.
+fn described_by_lock(entry: Option<&Value>, planned: Option<&Vec<(String, String)>>) -> bool {
+    let Some(entry) = entry.filter(|e| e["peers"].is_object()) else { return false };
+    let own: BTreeSet<(String, String)> = required_peers(&json!({ "peerDependencies": entry["peers"], "peerDependenciesMeta": optional_meta(entry) })).into_iter().collect();
+    planned.into_iter().flatten().cloned().collect::<BTreeSet<_>>() == own
+}
+
 /// The manifests of `wanted` (name, version, integrity) from the registry's abbreviated metadata, one request per package
 /// name, added to `manifests`: dependencies and peers are all a plan that installs nothing reads. Returns the ones the
 /// metadata doesn't answer for - no such version, or another integrity than the one recorded - to read from their
@@ -5764,7 +5777,8 @@ fn manifests_from_metadata(regs: &Registries, downloader: &Downloader, wanted: B
 /// What the metadata `meta` says of `version`'s manifest, when it's the tarball recorded (`integrity`).
 fn manifest_in_metadata(meta: &Value, version: &str, integrity: &str) -> Option<Value> {
     let m = &meta["versions"][package_version(version).as_ref()];
-    if m["dist"]["integrity"].as_str() != Some(integrity) {
+    // (an old graph's or lock's sha1 is the metadata's `shasum`, also when the registry has a sha512 for it now)
+    if m["dist"]["integrity"].as_str() != Some(integrity) && resolve::shasum_integrity(&m["dist"]).as_deref() != Some(integrity) {
         return None;
     }
     let mut out = serde_json::Map::new();
@@ -9470,5 +9484,26 @@ mod metadata_manifest_tests {
         for (version, integrity) in [("1.0.0", "sha512-b"), ("2.0.0", "sha512-a"), ("3.0.0", "sha512-a")] {
             assert_eq!(manifest_in_metadata(&meta, version, integrity), None, "{version} {integrity}");
         }
+    }
+
+    #[test]
+    fn a_recorded_sha1_is_the_metadatas_shasum() {
+        let dist = |integrity: Value| json!({ "versions": { "1.0.0": { "dist": { "integrity": integrity, "shasum": "0a0b" }, "dependencies": { "b": "1" } } } });
+        for meta in [dist(json!("sha512-a")), dist(Value::Null)] {
+            assert_eq!(manifest_in_metadata(&meta, "1.0.0", "sha1-Cgs="), Some(json!({ "dependencies": { "b": "1" } })));
+            assert_eq!(manifest_in_metadata(&meta, "1.0.0", "sha1-Cgw="), None);
+        }
+    }
+
+    #[test]
+    fn a_lock_entry_describes_a_package_with_the_peers_the_plan_has() {
+        let entry = json!({ "deps": [], "peers": { "react": ">=16", "vue": "3" }, "optionalPeers": ["vue"] });
+        let planned = |r: &str| vec![("react".to_string(), r.to_string())];
+        assert!(described_by_lock(Some(&entry), Some(&planned(&range::peer_range(">=16")))));
+        assert!(described_by_lock(Some(&json!({ "deps": [], "peers": {} })), None));
+        // a range a graph recorded, an entry from before peers were recorded, no entry
+        assert!(!described_by_lock(Some(&entry), Some(&planned("18.3.1"))));
+        assert!(!described_by_lock(Some(&json!({ "deps": [] })), None));
+        assert!(!described_by_lock(None, None));
     }
 }

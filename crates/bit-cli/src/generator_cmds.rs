@@ -24,7 +24,7 @@ fn friendly(aspect_id: &str) -> String {
 
 /// The configured generator envs not installed yet, installed first (legacy loads them for templates and create,
 /// importing what the workspace lacks); best effort - an env that still can't load is left out with a warning.
-fn ensure_generator_envs(ws: &Workspace) {
+fn ensure_generator_envs(ws: &Workspace, as_json: bool) {
     let missing = bit_core::generator::missing_envs(ws);
     if missing.is_empty() {
         return;
@@ -33,6 +33,8 @@ fn ensure_generator_envs(ws: &Workspace) {
     let r = bit_core::install::install(ws, &bit_core::remote::Remote::new(), false, false, false, false);
     prog.finish();
     match r {
+        // (bitx.log only: stderr is a failure to what parses a command's output - Bit Cloud's `templates --json`)
+        Ok(report) if as_json => report.config_warnings.iter().for_each(|w| bit_core::progress::log(&format!("templates: installing the generator envs: {w}"))),
         Ok(report) => crate::remote_cmds::install_warnings_to_stderr(&report),
         Err(e) => eprintln!(" · installing the generator envs failed: {e:#}"),
     }
@@ -42,7 +44,7 @@ pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<
     let ws = Workspace::find(&std::env::current_dir()?).ok();
     let st = Style::detect();
     if let Some(ws) = ws.as_ref() {
-        ensure_generator_envs(ws);
+        ensure_generator_envs(ws, as_json);
     }
     let prog = crate::progress_view::Progress::start("templates");
     let r = bit_core::generator::templates(ws.as_ref(), aspect);
@@ -98,7 +100,7 @@ pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<
 pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
-    ensure_generator_envs(&ws);
+    ensure_generator_envs(&ws, false);
     let prog = crate::progress_view::Progress::start("create");
     let r = bit_core::generator::create(&ws, template, names, &opts);
     prog.finish();

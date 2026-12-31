@@ -329,6 +329,50 @@ fn lockfile_only_writes_the_same_lock_with_an_empty_store() {
     assert_eq!(locks[0], locks[1]);
 }
 
+/// The paths asked of a registry that has nothing (its URL, and them).
+fn counting_registry() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut lines = BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok);
+            log.lock().unwrap().extend(lines.next());
+            lines.take_while(|l| !l.is_empty()).for_each(drop);
+            let _ = s.write_all(b"HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (url, asked)
+}
+
+/// `--lockfile-only` on a fresh machine asks the registry nothing about the packages bit.lock describes.
+#[test]
+fn lockfile_only_asks_nothing_about_what_the_lock_has() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&[]);
+    for p in packages() {
+        reg.publish(&h, &p);
+    }
+    reg.route_all(&h);
+    h.keep(reg);
+    h.write("comp1/index.js", "module.exports = [require('kit'), require('topbar'), require('illustrations')];\n");
+    h.bit("add comp1");
+    h.bit("install reactish@18.2.0 styled@11.0.0 kit@9.0.0 topbar@3.0.0 illustrations@1.0.0");
+    let lock = h.read("bit.lock");
+    assert!(lock.contains("\"topbar@3.0.0\"") && lock.contains("\"testing@12.0.0\""), "{lock}");
+    h.remove("node_modules");
+    // (moved, never removed: it's a link to the real ~/.bitx/store)
+    let bitx = h.root.join("home").join(".bitx");
+    fs::rename(bitx.join("store"), bitx.join("store-before")).unwrap();
+    let (url, asked) = counting_registry();
+    fs::write(h.root.join("home").join(".npmrc"), format!("registry={url}\n")).unwrap();
+    let out = h.bit("install --lockfile-only");
+    assert_eq!(*asked.lock().unwrap(), Vec::<String>::new(), "{out}");
+    assert_eq!(h.read("bit.lock"), lock, "{out}");
+}
+
 /// A package a component imports itself, nothing declaring it, is one the workspace uses: a peer on it stays there.
 #[test]
 fn a_peer_a_component_imports_itself_stays_at_its_version() {

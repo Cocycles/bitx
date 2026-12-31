@@ -193,7 +193,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
   no registry to ask for a version (offline), and in `install --frozen` with a bit.lock that hasn't it, the recorded
   one is installed, with a warning - said by `lane merge`, `switch --json`, `export --eject --json` and `create` too.
   `install --lockfile-only` writes the same bit.lock on a fresh machine: it reads what the packages declare from the
-  registry's metadata, without downloading them. (#242)
+  registry's metadata, without downloading them, and asks nothing about the ones bit.lock has. (#242)
 - A Maven parent pom imported with its modules builds: the modules go under the parent component's folder, where
   they were under it in their repository, so their `../pom.xml` is the parent component's own pom. They were placed
   beside it with a copy of the parent from their graphs, which a build at the components' versions didn't rewrite:
