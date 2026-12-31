@@ -965,7 +965,7 @@ fn an_imported_crate_keeps_its_repositorys_patch_onto_the_crates_it_depends_on()
     assert!(meta.status.success(), "{}", String::from_utf8_lossy(&meta.stderr));
     let meta: serde_json::Value = serde_json::from_slice(&meta.stdout).unwrap();
     let util = meta["packages"].as_array().unwrap().iter().find(|p| p["name"] == "util").unwrap_or_else(|| panic!("{meta}"));
-    assert!(util["source"].is_null() && util["manifest_path"].as_str().unwrap().contains(&util_dir), "util from its folder here: {util}");
+    assert!(util["source"].is_null() && util["manifest_path"].as_str().unwrap().replace('\\', "/").contains(&util_dir), "util from its folder here: {util}");
     run_ok(&b.ws, "cargo", &["build", "-q", "--offline", "-j", "2"]);
 }
 
