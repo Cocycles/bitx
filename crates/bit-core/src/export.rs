@@ -749,7 +749,11 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         // versions the remote already has (a lane shares history with main / earlier exports) aren't resent
         let remote_has: BTreeSet<String> = match (&lane, &target) {
             // --all-versions: everything is sent, whatever the remote says it has
-            _ if opts.all_versions => BTreeSet::new(),
+            // (a lane's versions the remote built since are still taken from it first: what goes is never older)
+            _ if opts.all_versions => {
+                adopt_remote_builds(remote, &target, scope, &repo, comps, dry_run)?;
+                BTreeSet::new()
+            }
             (Some(_), Target::File(dir)) => {
                 let r = Repository::open(dir).ok();
                 comps.iter().flat_map(|p| p.versions.iter()).filter(|v| r.as_ref().is_some_and(|r| r.has(v))).cloned().collect()
@@ -763,14 +767,16 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             // already put there, a squashed head's old parents) - those the remote has aren't needed from here
             _ => {
                 let absent: Vec<String> = comps.iter().flat_map(|p| p.versions.iter()).filter(|v| !repo.has(v)).cloned().collect();
-                match (&target, absent.is_empty()) {
+                let mut has: BTreeSet<String> = match (&target, absent.is_empty()) {
                     (_, true) => BTreeSet::new(),
                     (Target::File(dir), _) => {
                         let r = Repository::open(dir).ok();
                         absent.into_iter().filter(|v| r.as_ref().is_some_and(|r| r.has(v))).collect()
                     }
                     _ => remote.fetch_direct(scope, &absent, json!({ "type": "object", "withoutDependencies": true })).map(|f| f.into_iter().map(|o| o.hash).collect()).unwrap_or_default(),
-                }
+                };
+                has.extend(adopt_remote_builds(remote, &target, scope, &repo, comps, dry_run)?);
+                has
             }
         };
         for p in comps {
@@ -1712,7 +1718,11 @@ fn persist_to_scope(dir: &Path, local: &Repository, comps: &[&Plan], objects: &[
             let theirs = remote.load_required(&o.hash)?.json_value()?;
             let ours = RawObject::decompress(&o.compressed)?.json_value()?;
             if ours.get("squashed").is_some_and(|s| !s.is_null()) && (ours["parents"] != theirs["parents"] || ours["squashed"] != theirs["squashed"]) {
-                remote.write_compressed(&o.hash, &o.compressed)?;
+                // the scope's copy built later (signed since the lane's export, or again since ours was): its build stays
+                match with_remote_build(&theirs, &ours) {
+                    Some(merged) => remote.write_compressed(&o.hash, &RawObject::json(ObjectType::Version, o.hash.clone(), &merged)?.compress()?)?,
+                    None => remote.write_compressed(&o.hash, &o.compressed)?,
+                }
             }
         }
     }
@@ -1935,6 +1945,135 @@ fn replace_resent(dir: &Path, objects: &[Outgoing], resent: &BTreeSet<String>) -
     Ok(())
 }
 
+/// Main's export of versions a lane brought (a merged lane's snaps, a squashed head): the remote may have them
+/// already, signed since the lane's export (Ripple's build recorded on its Version), while the local copy is still
+/// the unbuilt one the lane's snap wrote, or one with an older build (signed again since). The remote's newer build is
+/// never replaced by it: a local copy that differs only in build data isn't sent (its hash returned - the remote has
+/// it) and is replaced by the remote's; one a squash rewrote gets the remote's build data ([`with_remote_build`])
+/// before it goes. Legacy gets the same by re-fetching Versions not built successfully on import
+/// (`reFetchUnBuiltVersion`), so its squash and export start from the signed Version. When the remote can't answer,
+/// the versions go as they are; an object it answers with that isn't what it claims stops the export.
+fn adopt_remote_builds(remote: &crate::remote::Remote, target: &Target, scope: &str, repo: &Repository, comps: &[&Plan], dry_run: bool) -> Result<BTreeSet<String>> {
+    let mut skip = BTreeSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut candidates: Vec<String> = Vec::new();
+    for v in comps.iter().flat_map(|p| p.versions.iter()) {
+        if !seen.insert(v.as_str()) {
+            continue;
+        }
+        let Some(ver) = crate::models::Version::load(repo, v)? else { continue };
+        if ver.value["origin"]["lane"].is_object() || ver.value.get("squashed").is_some_and(|s| !s.is_null()) {
+            candidates.push(v.clone());
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(skip);
+    }
+    let wanted: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+    // (hash, the remote's copy compressed)
+    let theirs: Vec<(String, Vec<u8>)> = match target {
+        Target::File(dir) => match Repository::open(dir) {
+            Ok(r) => candidates.iter().filter_map(|h| r.read_compressed(h).ok().flatten().map(|c| (h.clone(), c))).collect(),
+            Err(_) => Vec::new(),
+        },
+        // (in batches of 50, as fetch_objects_into asks: --all-versions may bring a lane's whole history)
+        _ => {
+            let mut out = Vec::new();
+            for batch in candidates.chunks(50) {
+                match remote.fetch_direct(scope, batch, json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false })) {
+                    Ok(got) => {
+                        crate::remote::check_integrity(&got).with_context(|| format!("{scope}'s copies of the versions a lane brought: nothing was exported"))?;
+                        out.extend(got.into_iter().filter(|f| f.object.kind == ObjectType::Version).map(|f| (f.hash, f.compressed)));
+                    }
+                    Err(e) => crate::progress::log(&format!("export: {scope} couldn't send its copies of {} versions a lane brought ({e:#}); they're sent as they are", batch.len())),
+                }
+            }
+            out
+        }
+    };
+    for (hash, compressed) in theirs {
+        if !wanted.contains(hash.as_str()) {
+            continue;
+        }
+        let Ok(their_value) = RawObject::decompress(&compressed).and_then(|o| o.json_value()) else { continue };
+        let ours = repo.load_required(&hash)?.json_value()?;
+        if !remote_build_is_newer(&their_value, &ours) {
+            continue;
+        }
+        if only_build_data_differs(&their_value, &ours) {
+            skip.insert(hash.clone());
+            if !dry_run {
+                repo.write_compressed(&hash, &compressed)?;
+            }
+        } else if let Some(merged) = with_remote_build(&their_value, &ours) {
+            if !dry_run {
+                repo.write_compressed(&hash, &RawObject::json(ObjectType::Version, hash.clone(), &merged)?.compress()?)?;
+            }
+        }
+    }
+    if !skip.is_empty() {
+        crate::progress::log(&format!("export: {} versions {scope} already has with a newer build aren't sent again", skip.len()));
+    }
+    Ok(skip)
+}
+
+/// `theirs` has a build `ours` should take: ours has none (no `buildStatus`, or pending), or theirs was signed later.
+/// Only the sign entries of their `modified` logs count (`sign. buildStatus: <status>`: legacy's SignMain.getModifiedLog,
+/// teambit/bit scopes/scope/sign/sign.main.runtime.ts:202 before the sign aspect left the repository, which Ripple's
+/// builds record to this day; bitx's sign writes the same) - a squash, a hidden flag or any other local change says nothing about whose build is newer: theirs is
+/// newer when its last sign is later than ours, or (as late) when it has signs ours doesn't.
+fn remote_build_is_newer(theirs: &Value, ours: &Value) -> bool {
+    if crate::import::version_unbuilt(theirs) {
+        return false;
+    }
+    if crate::import::version_unbuilt(ours) {
+        return true;
+    }
+    let signs = |v: &Value| -> Vec<Value> { v["modified"].as_array().into_iter().flatten().filter(|m| m["message"].as_str().is_some_and(|x| x.starts_with("sign."))).cloned().collect() };
+    let date = |m: &Value| m["date"].as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| m["date"].as_i64()).unwrap_or(0);
+    let (theirs_signs, ours_signs) = (signs(theirs), signs(ours));
+    let last = |l: &[Value]| l.iter().map(date).max();
+    match last(&theirs_signs).cmp(&last(&ours_signs)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => theirs_signs.iter().any(|m| !ours_signs.contains(m)),
+    }
+}
+
+/// A Version `ours` over a copy `theirs` with a newer build ([`remote_build_is_newer`]): `theirs` (its build status,
+/// builder data, dependency graph, the `modified` entries of its signs) with what was changed locally - a squash's
+/// parents and `squashed`, its log (a squash may replace the message) and the `modified` entries `theirs` doesn't
+/// have, in date order. None when `theirs` has no newer build to keep.
+pub(crate) fn with_remote_build(theirs: &Value, ours: &Value) -> Option<Value> {
+    if !remote_build_is_newer(theirs, ours) {
+        return None;
+    }
+    let mut v = theirs.clone();
+    let o = v.as_object_mut()?;
+    for k in ["parents", "squashed", "log"] {
+        match ours.get(k) {
+            Some(x) => {
+                o.insert(k.to_string(), x.clone());
+            }
+            None => {
+                o.shift_remove(k);
+            }
+        }
+    }
+    let mut modified: Vec<Value> = theirs["modified"].as_array().cloned().unwrap_or_default();
+    for m in ours["modified"].as_array().into_iter().flatten() {
+        if !modified.contains(m) {
+            modified.push(m.clone());
+        }
+    }
+    let date = |m: &Value| m["date"].as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| m["date"].as_i64()).unwrap_or(0);
+    modified.sort_by_key(date);
+    if !modified.is_empty() {
+        o.insert("modified".into(), Value::Array(modified));
+    }
+    Some(crate::snap::reorder_version(v))
+}
+
 fn only_build_data_differs(theirs: &Value, ours: &Value) -> bool {
     let strip = |v: &Value| -> Value {
         let mut v = v.clone();
@@ -2065,5 +2204,63 @@ mod sign_tests {
         let mut reconfigured = signed;
         reconfigured["extensions"][0]["config"] = json!({ "env": "y" });
         assert!(!only_build_data_differs(&pending, &reconfigured));
+    }
+
+    #[test]
+    fn a_squash_over_a_signed_copy_keeps_its_build() {
+        let signed = json!({ "log": { "message": "lane", "date": "1" }, "buildStatus": "succeed", "parents": ["p1"],
+            "extensions": [{ "name": "teambit.pipelines/builder", "config": {}, "data": { "pipeline": [1] } }],
+            "modified": [{ "date": "5", "message": "sign. buildStatus: succeed" }] });
+        let squashed = json!({ "log": { "message": "lane", "date": "1" }, "buildStatus": "pending", "parents": ["main"],
+            "squashed": { "previousParents": ["p1"] }, "extensions": [{ "name": "teambit.pipelines/builder", "config": {}, "data": {} }],
+            "modified": [{ "date": "3", "message": "squashed during merge from s/dev" }] });
+        let v = with_remote_build(&signed, &squashed).unwrap();
+        assert_eq!(v["buildStatus"], "succeed");
+        assert_eq!(v["extensions"][0]["data"]["pipeline"], json!([1]));
+        assert_eq!(v["parents"], json!(["main"]));
+        assert_eq!(v["squashed"]["previousParents"], json!(["p1"]));
+        let messages: Vec<&str> = v["modified"].as_array().unwrap().iter().map(|m| m["message"].as_str().unwrap()).collect();
+        assert_eq!(messages, ["squashed during merge from s/dev", "sign. buildStatus: succeed"]);
+        // nothing to keep: the remote's copy unbuilt, or ours built
+        assert!(with_remote_build(&squashed, &squashed).is_none());
+        assert!(with_remote_build(&signed, &signed).is_none());
+        // ours built too (a failed sign, then squashed): a newer sign on theirs wins, an older one doesn't
+        let mut ours_failed = squashed.clone();
+        ours_failed["buildStatus"] = json!("failed");
+        ours_failed["modified"] = json!([{ "date": "2", "message": "sign. buildStatus: failed" }, { "date": "3", "message": "squashed during merge from s/dev" }]);
+        let v = with_remote_build(&signed, &ours_failed).unwrap();
+        assert_eq!(v["buildStatus"], "succeed");
+        assert_eq!(v["parents"], json!(["main"]));
+        assert_eq!(v["modified"].as_array().unwrap().len(), 3);
+        let mut older = signed.clone();
+        older["modified"] = json!([{ "date": "2", "message": "sign. buildStatus: failed" }]);
+        assert!(with_remote_build(&older, &ours_failed).is_none());
+    }
+
+    #[test]
+    fn only_signs_decide_whose_build_is_newer() {
+        let sign = |d: &str| json!({ "date": d, "message": "sign. buildStatus: succeed" });
+        let squash = |d: &str| json!({ "date": d, "message": "squashed during merge from s/dev" });
+        let v = |m: Value| json!({ "buildStatus": "succeed", "modified": m });
+        // re-signed on the remote, then the stale local copy squashed: the squash (later) doesn't make ours newer
+        assert!(remote_build_is_newer(&v(json!([sign("1"), sign("5")])), &v(json!([sign("1"), squash("9")]))));
+        // ours squashed after the only sign there is: theirs isn't newer
+        assert!(!remote_build_is_newer(&v(json!([sign("1")])), &v(json!([sign("1"), squash("9")]))));
+        // ours signed later (locally): ours stays
+        assert!(!remote_build_is_newer(&v(json!([sign("3")])), &v(json!([sign("7")]))));
+        // the same time, a sign ours doesn't have: theirs
+        let other = json!({ "date": "3", "message": "sign. buildStatus: failed" });
+        assert!(remote_build_is_newer(&v(json!([sign("3")])), &v(json!([other]))));
+        // ours failed (a sign, then the merge's squash), theirs signed again by Ripple's legacy sign and succeeded:
+        // the log entries as legacy writes them (getBasicLog's username, email, date)
+        let legacy = |d: &str, status: &str| json!({ "username": "ripple", "email": "ripple@bit.cloud", "date": d, "message": format!("sign. buildStatus: {status}") });
+        let ours_failed = json!({ "buildStatus": "failed", "modified": [legacy("100", "failed"), squash("200")] });
+        let theirs_succeed = json!({ "buildStatus": "succeed", "modified": [legacy("100", "failed"), legacy("300", "succeed")] });
+        assert!(remote_build_is_newer(&theirs_succeed, &ours_failed));
+        assert_eq!(with_remote_build(&theirs_succeed, &ours_failed).unwrap()["buildStatus"], "succeed");
+        assert!(!remote_build_is_newer(&ours_failed, &theirs_succeed));
+        // ours never built: any build of theirs; theirs never built: never
+        assert!(remote_build_is_newer(&v(json!([])), &json!({ "buildStatus": "pending" })));
+        assert!(!remote_build_is_newer(&json!({ "buildStatus": "pending", "modified": [sign("9")] }), &v(json!([]))));
     }
 }

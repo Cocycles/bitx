@@ -92,6 +92,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the importing workspace's root Cargo.toml, pointed at the dependency's folder there - added as text, the file's
   comments and order kept, or left to you with a note when it can't be: Cargo builds it with the imported crate, as
   its repository did, rather than crates.io's, and status reads it as recorded.
+- `import` adds Python and Rust components to a uv workspace's or Cargo workspace's `members` where the root's author
+  wrote them. A multi-line `members` array keeps its layout, with each new member on its own line, and the comments
+  and line endings (CRLF too) stay. Before, the array was joined onto one line: a comment after its last item then
+  swallowed the added members, the file no longer parsed, and `install` failed. A `#` or `]` inside a string, or a
+  key's name inside another value, is no longer taken for syntax. A root `import` can't edit as text (an inline
+  table) is left as it was, and the import says what to add.
+- Exporting main after a `lane merge` no longer replaces a signed lane snap on the remote with the workspace's
+  unbuilt copy. When a lane snap was built after its export (`sign --push`, as Ripple does) and then merged into main,
+  main's export sent the workspace's old Version, and the remote lost the build status and test results, on main
+  and on the lane. As in Bit, `lane merge` now takes the remote's copy of a lane head that isn't built successfully
+  locally (pending, failed or never built), so a fast-forward or a squash starts from the signed Version. main's
+  export, `--all-versions` too, also checks the remote's copies of the versions a lane brought: when the remote's
+  build is newer (the workspace's copy has none, or the remote's last sign is later - a squash doesn't count), a
+  copy that differs only in its build isn't sent again, and a squashed one goes with the remote's build. A scope
+  directory or `bitx scope serve` that gets a squashed Version over a copy with a newer build keeps that build too.
 - `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
   from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
   added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't
@@ -113,6 +128,25 @@ version this file doesn't describe, and the section becomes the GitHub release's
   served behind a proxy, and sets both the names it answers to and where it takes changes from: it answers to any Host
   name (the proxy's) and takes changes from its own page through the proxy. Use it only where the port is reachable
   through an authenticating proxy alone. The previews' dev servers listen on localhost too: `bitx start` serves them.
+- uv workspace members (`[tool.uv.sources] x = { workspace = true }`) now build outside their repository. `sign` of
+  members from a bare scope installs them without uv reading their sources (the recorded graph is installed as it
+  is), so each member installs, its tests import the others, and the results are recorded. Before, uv refused to
+  build them ("references a workspace in `tool.uv.sources` … but is not a workspace member") and every test failed
+  with `ModuleNotFoundError`. `import` of such members into a workspace without a uv workspace writes one at its
+  root (`pyproject.toml` with `[tool.uv.workspace] members`), as it writes a Cargo workspace or a root pom; an
+  imported repository root that is a uv workspace itself isn't made a member (uv can't nest workspaces). A member's
+  tag records the workspace root's default dependency groups (`dev`, or `[tool.uv] default-groups`, plus `test` /
+  `tests`), what `uv sync` installs for it, as its own dev dependencies, so a member signed on its own (as Ripple
+  and `ci` sign only what changed) installs its test tooling. Import adds the members' test tooling to the
+  workspace's uv root, new or existing: an imported root's dependency groups (without the workspace members they
+  name), else what the members' versions recorded (per package, the pins of the most recently tagged member). A
+  package any of the root's groups already names isn't added, and the root's text is appended to, never rewritten:
+  its comments and order stay.
+- `build` and `sign` skip the wheel of a uv workspace's virtual root (`[tool.uv] package = false` beside
+  `[tool.uv.workspace]`): it has nothing to package. A project on its own with `package = false` is installed and
+  built as before. Before, setuptools built it from the workspace folder and failed on the members' and `node_modules`
+  folders ("Multiple top-level packages discovered in a flat-layout"). Its API schema is no longer read from its
+  `pyproject.toml` as if it were Python ("cannot assign to expression here").
 - A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
   snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
   head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it

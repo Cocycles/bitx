@@ -608,6 +608,11 @@ impl CoreEnv for Python {
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
+            // (a virtual project - a uv workspace's root, `package = false` - has nothing to package, as a Java build's
+            // root has no jar: building one would package whatever its folder holds, the members and node_modules)
+            if crate::python::is_virtual(&ws.root.join(dir)) {
+                continue;
+            }
             // (the component's version: a backend computing it from git gets it from bitx)
             let entry = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.root_dir() == dir.as_str()).cloned());
             let version = entry.as_ref().map(|e| e.version().to_string()).filter(|v| crate::semver::Semver::parse(v).is_some());
@@ -640,6 +645,11 @@ impl CoreEnv for Python {
         false
     }
     fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
+        // (a project without Python code of its own - a uv workspace's virtual root, its entry its pyproject.toml - has
+        // no API: its manifest isn't Python source)
+        if !main_file.ends_with(".py") {
+            return Vec::new();
+        }
         crate::api_python::project_api(dir, main_file, problems)
     }
 }
