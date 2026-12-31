@@ -25,6 +25,7 @@ pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_instal
     if !c.checked.is_empty() && !skip_install && c.checked.iter().all(|x| x.conflicts.is_empty()) {
         // the install's own output goes to stderr's progress only; the JSON stays the whole stdout
         let report = bit_core::install::install(&ws, &Remote::new(), false, false, false, false)?;
+        crate::remote_cmds::install_warnings_to_stderr(&report);
         if !report.failures.is_empty() {
             eprintln!("install: {}", report.failures.join("; "));
         }

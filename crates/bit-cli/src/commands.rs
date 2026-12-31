@@ -3577,6 +3577,7 @@ impl Cli {
                     if lockfile_only {
                         let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
                         let r = bit_core::install::install_lockfile_only(&ws, &bit_core::remote::Remote::new())?;
+                        crate::remote_cmds::install_warnings_to_stderr(&r);
                         println!(" ✓ resolved {} packages · bit.lock {}", r.packages, if r.lock_written { "written" } else { "up to date" });
                         return Ok(());
                     }

@@ -2148,13 +2148,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // every planned package in the store before the plan reads their manifests (which peer a package also depends on,
     // whether a declared range allows the workspace's version, whether it's an aspect): the plan is the same on a cold
     // machine as on a warm one, and made once - not corrected by a second planning once the install fetched them. The
-    // install fetches them anyway; one that can't be fetched here is the fetch step's to report. (--lockfile-only too: a
-    // bit.lock written on a fresh machine is the one an install, or a machine that has them, writes)
-    let fetch_planned = |edges: &BTreeMap<String, BTreeSet<String>>, integrity: &BTreeMap<String, String>, foreign: &HashSet<String>| -> Result<()> {
+    // install fetches them anyway; one that can't be fetched here is the fetch step's to report. --lockfile-only installs
+    // none of them: a bit.lock written on a fresh machine is the one an install, or a machine that has them, writes, but
+    // what it takes to judge them is in the registry's metadata (`manifests_from_metadata`)
+    let fetch_planned = |edges: &BTreeMap<String, BTreeSet<String>>, integrity: &BTreeMap<String, String>, foreign: &HashSet<String>, peer_ranges: &HashMap<String, Vec<(String, String)>>| -> Result<()> {
         let Some(store) = detector_store.as_ref().filter(|_| !plan_only) else { return Ok(()) };
         // (each package once, looked up in the store in parallel)
         let bases: BTreeSet<&str> = edges.iter().flat_map(|(n, deps)| std::iter::once(n).chain(deps.iter())).map(|n| peers::split_node_id(n).0).filter(|base| !foreign.contains(*base)).collect();
-        let wanted: BTreeSet<(String, String, String)> = bases
+        let mut wanted: BTreeSet<(String, String, String)> = bases
             .into_par_iter()
             .filter_map(|base| {
                 let (name, version) = parse_node_id(base)?;
@@ -2162,6 +2163,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 (!ws_packages.contains_key(&name) && !store.has(i)).then(|| (name, version, i.clone()))
             })
             .collect();
+        if lockfile_only {
+            // (a package recorded with neither dependencies nor peers has nothing to judge)
+            let judged: HashSet<&str> = edges.iter().filter(|(_, deps)| !deps.is_empty()).map(|(n, _)| peers::split_node_id(n).0).chain(peer_ranges.iter().filter(|(_, ps)| !ps.is_empty()).map(|(id, _)| id.as_str())).collect();
+            wanted.retain(|(name, version, i)| judged.contains(format!("{name}@{version}").as_str()) && !manifests.has(i));
+            wanted = manifests_from_metadata(&regs, &detector_downloader, wanted, &manifests)?;
+        }
         if !wanted.is_empty() {
             crate::progress::phase("downloading packages", wanted.len());
             let pool = rayon::ThreadPoolBuilder::new().num_threads(regs.network().tarball_concurrency()).build()?;
@@ -2174,7 +2181,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         Ok(())
     };
-    fetch_planned(&edges, &integrity, &foreign)?;
+    fetch_planned(&edges, &integrity, &foreign, &peer_ranges)?;
     // what the stored graphs recorded of the overrides of the workspace that snapped them isn't the packages' own
     // (foreign_overrides.rs): their published manifests' peer ranges, and the dependencies those ask for
     {
@@ -2322,8 +2329,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             report.resolved += r.packages.len();
             lock_changed |= !r.packages.is_empty();
         }
-        // (lockfile only: nothing is fetched, so on a fresh machine some manifests aren't there to judge by - what bit.lock
-        // has for those packages' dependencies stays in it)
+        // (lockfile only: a manifest neither the store nor the registry gave can't be judged by - what bit.lock has for that
+        // package's dependencies stays in it)
         if lockfile_only && lock_usable {
             let unjudged: HashSet<String> = edges
                 .iter()
@@ -2405,7 +2412,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             let settled = foreign_overrides::settle_peers(&mut edges, starts.into_iter().collect(), &pinned_peers, &peer_ranges, &at_root, &provided, &given);
             crate::progress::log(&format!("install: {} peer ranges a graph recorded pinned, read from the packages' manifests; {settled} peers settled", pinned_peers.len()));
         }
-        fetch_planned(&edges, &integrity, &foreign)?;
+        fetch_planned(&edges, &integrity, &foreign, &peer_ranges)?;
     }
     // aspects again, with what resolution and the overrides added (a new dependency on another version of one)
     aspect_rule = aspect_rule_for(ws, &aspect_detector, &comps, &status_report, &edges, &root_votes, &integrity, &foreign, &root_deps, &aspect_exempt);
@@ -2640,24 +2647,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             .collect();
         // ...and a regular dependency whose declared range allows the workspace's version (`"webpack": "^5.88.2"`
         // with 5.109.2 chosen): an older graph recorded another version, the range never asked for it
-        let manifest_store = Store::open().ok();
-        let manifests: std::sync::Mutex<HashMap<String, Option<Value>>> = std::sync::Mutex::new(HashMap::new());
         // (a graph that recorded no peer context lists a declared peer as a plain dependency: the manifest says
         // `"peerDependencies": {"webpack": "^5.20.0"}`, so it's the workspace's webpack all the same)
         let range_allows_chosen = |dependent: &str, name: &str| -> bool {
             let Some(chosen) = peer_plan.chosen.get(name).and_then(|v| crate::semver::Semver::parse(v)) else { return false };
-            let base = peers::split_node_id(dependent).0.to_string();
-            let manifest = manifests
-                .lock()
-                .unwrap()
-                .entry(base.clone())
-                .or_insert_with(|| {
-                    let st = manifest_store.as_ref()?;
-                    let i = integrity.get(&base)?;
-                    st.has(i).then(|| st.path_for(i).ok()).flatten().and_then(|d| fs::read(d.join("package.json")).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                })
-                .clone();
-            let Some(m) = manifest else { return false };
+            let Some(m) = integrity.get(peers::split_node_id(dependent).0).and_then(|i| manifests.get(i)) else { return false };
             if m["peerDependencies"].get(name).is_some() {
                 return true;
             }
@@ -5699,6 +5693,15 @@ impl PlanManifests {
         self.read.lock().unwrap().extend(found.into_iter().map(|(i, m)| (i, Some(m))));
     }
 
+    /// A manifest read elsewhere (the registry's metadata).
+    fn add(&self, integrity: String, manifest: Value) {
+        self.read.lock().unwrap().insert(integrity, Some(std::sync::Arc::new(manifest)));
+    }
+
+    fn has(&self, integrity: &str) -> bool {
+        self.known(integrity).is_some()
+    }
+
     /// The manifest as read so far (by [`PlanManifests::preload`] or [`PlanManifests::get`]), without reading it.
     fn known(&self, integrity: &str) -> Option<std::sync::Arc<Value>> {
         self.read.lock().unwrap().get(integrity).cloned().flatten()
@@ -5712,6 +5715,65 @@ impl PlanManifests {
         self.read.lock().unwrap().insert(integrity.to_string(), m.clone());
         m
     }
+}
+
+/// The manifests of `wanted` (name, version, integrity) from the registry's abbreviated metadata, one request per package
+/// name, added to `manifests`: dependencies and peers are all a plan that installs nothing reads. Returns the ones the
+/// metadata doesn't answer for - no such version, or another integrity than the one recorded - to read from their
+/// tarball. One whose registry gave no answer isn't asked for again: it's left unjudged.
+fn manifests_from_metadata(regs: &Registries, downloader: &Downloader, wanted: BTreeSet<(String, String, String)>, manifests: &PlanManifests) -> Result<BTreeSet<(String, String, String)>> {
+    let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (name, version, i) in wanted {
+        by_name.entry(name).or_default().push((version, i));
+    }
+    if by_name.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    crate::progress::phase("reading packages' metadata", by_name.len());
+    let t0 = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(regs.network().metadata_concurrency()).build()?;
+    let names = by_name.len();
+    let unanswered: BTreeSet<(String, String, String)> = pool.install(|| {
+        by_name
+            .into_par_iter()
+            .flat_map_iter(|(name, versions)| {
+                let meta = downloader.metadata_tries(regs, &name, false, 3, std::time::Duration::from_secs(60));
+                crate::progress::tick();
+                let left: Vec<(String, String, String)> = match meta {
+                    Err(e) if !registry::definitive(&format!("{e:#}")) => Vec::new(),
+                    Err(_) => versions.into_iter().map(|(v, i)| (name.clone(), v, i)).collect(),
+                    Ok(meta) => versions
+                        .into_iter()
+                        .filter_map(|(v, i)| match manifest_in_metadata(&meta, &v, &i) {
+                            Some(m) => {
+                                manifests.add(i, m);
+                                None
+                            }
+                            None => Some((name.clone(), v, i)),
+                        })
+                        .collect(),
+                };
+                left
+            })
+            .collect()
+    });
+    crate::progress::log(&format!("install: {names} packages' metadata read, {} versions left to their tarballs, in {} ms", unanswered.len(), t0.elapsed().as_millis()));
+    Ok(unanswered)
+}
+
+/// What the metadata `meta` says of `version`'s manifest, when it's the tarball recorded (`integrity`).
+fn manifest_in_metadata(meta: &Value, version: &str, integrity: &str) -> Option<Value> {
+    let m = &meta["versions"][package_version(version).as_ref()];
+    if m["dist"]["integrity"].as_str() != Some(integrity) {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for k in ["name", "version", "dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta", "bundleDependencies", "bundledDependencies"] {
+        if !m[k].is_null() {
+            out.insert(k.to_string(), m[k].clone());
+        }
+    }
+    Some(Value::Object(out))
 }
 
 /// What the stored graphs record each package version (`name@version`) depending on: the neighbours of its node with
@@ -9393,5 +9455,20 @@ mod tests {
         assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+compiler@1.0.1200/node_modules/@teambit/compiler")), None);
         assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+envs@1.0.1/node_modules/@teambit/envs")), None);
         let _ = fs::remove_dir_all(rt.parent().unwrap().parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod metadata_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_recorded_tarballs_manifest_is_read_from_metadata() {
+        let meta = json!({ "versions": { "1.0.0": { "dist": { "integrity": "sha512-a" }, "dependencies": { "b": "^1.0.0" }, "peerDependencies": { "c": ">=2" }, "bin": { "a": "a.js" } }, "2.0.0": { "dist": { "shasum": "00" } } } });
+        assert_eq!(manifest_in_metadata(&meta, "1.0.0", "sha512-a"), Some(json!({ "dependencies": { "b": "^1.0.0" }, "peerDependencies": { "c": ">=2" } })));
+        // another tarball than the one recorded, no integrity to tell, no such version
+        for (version, integrity) in [("1.0.0", "sha512-b"), ("2.0.0", "sha512-a"), ("3.0.0", "sha512-a")] {
+            assert_eq!(manifest_in_metadata(&meta, version, integrity), None, "{version} {integrity}");
+        }
     }
 }

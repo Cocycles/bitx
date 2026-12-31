@@ -115,7 +115,11 @@ fn tagged_with_overrides() -> Helper {
 
 /// ...the envs as they were there, with these `styled` versions, and `extra` packages the components depend on.
 fn tagged(extra: &str, styled: [&str; 2]) -> Helper {
-    let h = Helper::new();
+    tagged_in(Helper::new(), extra, styled, false)
+}
+
+/// ...in `h`, exported to its remote when asked (before the graphs are rewritten: an export checks its objects).
+fn tagged_in(h: Helper, extra: &str, styled: [&str; 2], export: bool) -> Helper {
     let reg = h.npm_registry(&[]);
     for p in packages() {
         reg.publish(&h, &p);
@@ -142,6 +146,9 @@ fn tagged(extra: &str, styled: [&str; 2]) -> Helper {
     }
     h.bit("install");
     h.bit("tag --skip-build -m first");
+    if export {
+        h.bit("export");
+    }
     for (from, to) in [("\"reactish\":\">=16.8.0\"", "\"reactish\":\"18.3.1\""), ("\"reactish\":\"^17.0.0 || ^18.0.0\"", "\"reactish\":\"18.3.1\""), ("\"domish\":\">=7.0.0\"", "\"domish\":\"10.0.0\""), ("\"domish\":\"^10.0.0\"", "\"domish\":\"10.0.0\"")] {
         assert!(replace_in_objects(&h, from, to) >= 1, "no stored graph records {from}");
     }
@@ -280,7 +287,21 @@ fn an_envs_override_peer_decides_over_what_a_package_pins() {
     }
 }
 
-/// `--lockfile-only` writes the same bit.lock on a machine with none of the packages as on one with all of them.
+/// The packages (their package.json) under `dir`.
+fn packages_in(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().is_dir() {
+            out.extend(packages_in(&e.path()));
+        } else if e.file_name() == "package.json" {
+            out.push(e.path().display().to_string());
+        }
+    }
+    out
+}
+
+/// `--lockfile-only` writes the same bit.lock on a machine with none of the packages as on one with all of them, and
+/// downloads none: the registry's metadata says what the packages declare.
 #[test]
 fn lockfile_only_writes_the_same_lock_with_an_empty_store() {
     let h = tagged_with_overrides();
@@ -300,6 +321,9 @@ fn lockfile_only_writes_the_same_lock_with_an_empty_store() {
         h.bit("install --lockfile-only");
         locks.push(h.read("bit.lock"));
         assert!(!h.path("node_modules/reactish").exists(), "node_modules is left as it is");
+        if empty {
+            assert_eq!(packages_in(&h.root.join("home/.bitx/store")), Vec::<String>::new(), "no package is downloaded");
+        }
     }
     assert!(locks[0].contains("\"testing@12.0.0\"") && installed.contains("\"testing@12.0.0\""), "{}", locks[0]);
     assert_eq!(locks[0], locks[1]);
@@ -317,4 +341,38 @@ fn a_peer_a_component_imports_itself_stays_at_its_version() {
         assert_eq!(node(&h, c, "require('domish')"), "10.0.0", "{c}:\n{out}");
         assert_eq!(node(&h, c, "require('user-events').dom"), "10.0.0", "{c}: one domish with the component's:\n{out}");
     }
+}
+
+/// The commands that install without the install's report say its warnings too: a merge's one line, `switch --json` (on
+/// stderr, its stdout the JSON) and `--lockfile-only`.
+#[test]
+fn a_kept_version_is_said_by_the_commands_that_install() {
+    let h = tagged_in(Helper::with_remote("remote-scope"), "", COMPS.map(|(_, _, styled)| styled), true);
+    h.bit("install");
+    // (the lane changes a component without the packages in question: a snap of comp1 would record what it has now,
+    // testing 12 included)
+    h.write("comp3/index.js", "module.exports = 1;\n");
+    h.bit("add comp3");
+    h.bit("tag comp3 --skip-build -m first");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp3/index.js", "module.exports = 2;\n");
+    h.bit("snap comp3 -m second");
+    // (each lane has its own bit.lock)
+    without_testing_12(&h);
+    h.bit("switch main --skip-dependency-installation");
+    if h.read("bit.lock").contains("\"testing@12.0.0\"") {
+        without_testing_12(&h);
+    }
+    fs::write(h.root.join("home").join(".npmrc"), "registry=http://127.0.0.1:9/\n").unwrap();
+    let warning = "testing@12.0.0 kept at the version a component's dependency graph recorded";
+    let out = h.command("switch dev --json").output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string());
+    assert!(out.status.success() && stderr.contains(warning), "{stdout}\n{stderr}");
+    assert!(serde_json::from_str::<Value>(&stdout).is_ok(), "{stdout}");
+    h.bit("switch main --skip-dependency-installation");
+    let out = h.bit("lane merge dev");
+    assert!(out.contains(warning), "{out}");
+    let out = h.bit("install --lockfile-only");
+    assert!(out.contains(warning), "{out}");
 }

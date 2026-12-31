@@ -49,6 +49,7 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
             let e = bit_core::eject::eject(&ws, &ids.join(","), false, false, false)?;
             if !e.ejected.is_empty() {
                 let report = bit_core::install::install(&ws, &remote, false, false, false, false)?;
+                crate::remote_cmds::install_warnings_to_stderr(&report);
                 if !report.failures.is_empty() {
                     eprintln!("install: {}", report.failures.join("; "));
                 }

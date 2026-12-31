@@ -32,8 +32,9 @@ fn ensure_generator_envs(ws: &Workspace) {
     let prog = crate::progress_view::Progress::start(&format!("installing the generator env{} {}", if missing.len() == 1 { "" } else { "s" }, missing.join(", ")));
     let r = bit_core::install::install(ws, &bit_core::remote::Remote::new(), false, false, false, false);
     prog.finish();
-    if let Err(e) = r {
-        eprintln!(" · installing the generator envs failed: {e:#}");
+    match r {
+        Ok(report) => crate::remote_cmds::install_warnings_to_stderr(&report),
+        Err(e) => eprintln!(" · installing the generator envs failed: {e:#}"),
     }
 }
 

@@ -191,8 +191,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `@testing-library/react`'s (its events never reached the rendered tree). The packages' published manifests decide
   now, as in Bit; this workspace's own overrides still apply, and so does an env peer marked `"override": true`. With
   no registry to ask for a version (offline), and in `install --frozen` with a bit.lock that hasn't it, the recorded
-  one is installed, with a warning. `install --lockfile-only` downloads the packages it plans, so it writes the same
-  bit.lock on a fresh machine. (#242)
+  one is installed, with a warning - said by `lane merge`, `switch --json`, `export --eject --json` and `create` too.
+  `install --lockfile-only` writes the same bit.lock on a fresh machine: it reads what the packages declare from the
+  registry's metadata, without downloading them. (#242)
 - A Maven parent pom imported with its modules builds: the modules go under the parent component's folder, where
   they were under it in their repository, so their `../pom.xml` is the parent component's own pom. They were placed
   beside it with a copy of the parent from their graphs, which a build at the components' versions didn't rewrite:
