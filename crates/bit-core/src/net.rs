@@ -304,8 +304,35 @@ impl Shared {
     }
 }
 
+std::thread_local! {
+    static QUIET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, a setting that can't be used is only logged, not printed, on this thread (a request the user didn't
+/// ask for: [`crate::cloud_workspace`]). A warning said once per settings load (an unusable proxy or CA file, read by
+/// [`current`]; a client certificate that can't be used, read once per TLS config) isn't printed later either, until
+/// the settings change: when the quiet thread is the first to load them, it is in the log only.
+pub struct QuietWarnings(());
+
+impl QuietWarnings {
+    pub fn enter() -> QuietWarnings {
+        QUIET.with(|q| q.set(q.get() + 1));
+        QuietWarnings(())
+    }
+}
+
+impl Drop for QuietWarnings {
+    fn drop(&mut self) {
+        QUIET.with(|q| q.set(q.get().saturating_sub(1)));
+    }
+}
+
 /// A setting that can't be used, said once per process (on stderr: stdout may be JSON).
 fn warn_once(msg: &str) {
+    if QUIET.with(|q| q.get() > 0) {
+        crate::progress::log_file(&format!("network: {}", crate::diag::redact::text(msg)));
+        return;
+    }
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.iter().any(|m| m == msg) {
@@ -417,6 +444,16 @@ impl HttpAgent {
             Some(a) if self.net.settings.proxy_for(url).is_some() => a,
             _ => &self.direct,
         }
+    }
+
+    /// Whether a request to `url` goes through a proxy ([`Self::agent_for`]).
+    pub fn proxied(&self, url: &str) -> bool {
+        !std::ptr::eq(self.agent_for(url), &self.direct)
+    }
+
+    /// The agent without a proxy, whatever the settings say (a loopback target, never handed to a proxy).
+    pub fn direct(&self) -> &ureq::Agent {
+        &self.direct
     }
 
     pub fn purpose(&self) -> &'static str {
