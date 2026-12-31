@@ -968,3 +968,41 @@ fn an_imported_crate_keeps_its_repositorys_patch_onto_the_crates_it_depends_on()
     assert!(util["source"].is_null() && util["manifest_path"].as_str().unwrap().contains(&util_dir), "util from its folder here: {util}");
     run_ok(&b.ws, "cargo", &["build", "-q", "--offline", "-j", "2"]);
 }
+
+/// A crate depending on another from a git repository, the root patching that repository onto the workspace's crate
+/// (`[patch."<url>"]`, the URL written another way than the dependency's: Cargo compares them canonically): the
+/// dependency is a component dependency, and importing the crate into a workspace whose root Cargo.toml has comments
+/// adds the patch as text under its quoted URL - every comment kept, byte for byte - status is clean, and importing
+/// again changes nothing.
+#[test]
+fn an_imported_crates_git_patch_is_added_to_a_commented_root_as_text() {
+    let url = "file:///srv/git/Util.git";
+    let h = app_and_util("util = { git = \"file:///srv/git/Util\" }", &format!("\n[patch.\"{url}\"]\nutil = {{ path = \"crates/util\" }}\n"));
+    // (the lock as Cargo writes it: util patched to its path - no git source; the repository needn't be reachable)
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\ndependencies = [\n \"util\",\n]\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n");
+    h.bit("tag -m first --skip-build");
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's workspace\n[workspace]\n# its crates\nmembers = []\nresolver = \"2\" # the 2021 resolver\n\n[profile.release] # small binaries\nopt-level = \"z\"\n";
+    b.write("Cargo.toml", root);
+    let out = b.bit(&format!("import {R}/app -x"));
+    let util_dir = {
+        let map = b.read(".bitmap");
+        let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+        map["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("util brought along:\n{map}\n{out}")).to_string()
+    };
+    let after = b.read("Cargo.toml");
+    for line in root.lines().filter(|l| l.contains('#')) {
+        assert!(after.lines().any(|l| l == line), "comment line kept: {line:?}\n{after}");
+    }
+    assert!(after.contains("[profile.release] # small binaries\nopt-level = \"z\"\n"), "{after}");
+    assert!(after.contains(&format!("[patch.\"{url}\"]\nutil = {{ path = \"{util_dir}\" }}\n")), "the patch as text:\n{after}\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+    let again = b.bit(&format!("import {R}/app -x"));
+    assert_eq!(b.read("Cargo.toml"), after, "importing again changes nothing:\n{again}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{again}");
+}

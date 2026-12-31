@@ -524,13 +524,19 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
     if !patches.is_empty() {
         let src = fs::read_to_string(&root_file).unwrap_or_else(|_| root_src.clone());
         let existing: toml::Table = toml::from_str(&src).unwrap_or_default();
+        // (a source this root patches already, however its URL is written there: its key here)
+        let key_here = |source: &str| -> String {
+            let canonical = crate::core_envs::cargo_source_key(source);
+            existing.get("patch").and_then(|p| p.as_table()).and_then(|p| p.keys().find(|k| crate::core_envs::cargo_source_key(k) == canonical).cloned()).unwrap_or_else(|| source.to_string())
+        };
         let set = |source: &str, key: &str| existing.get("patch").and_then(|p| p.get(source)).and_then(|t| t.get(key)).cloned();
         let mut out = src.clone();
         let mut added: Vec<String> = Vec::new();
         let sources: BTreeSet<&String> = patches.iter().map(|(s, _, _)| s).collect();
-        for source in sources {
+        for recorded in sources {
+            let source = &key_here(recorded);
             let mut entries: Vec<(String, toml::Value)> = Vec::new();
-            for (_, key, v) in patches.iter().filter(|(s, _, _)| s == source) {
+            for (_, key, v) in patches.iter().filter(|(s, _, _)| s == recorded) {
                 match set(source, key) {
                     None => entries.push((key.clone(), v.clone())),
                     Some(e) if e != *v => notes.push(format!("Cargo.toml: kept its [patch.{source}] {key} (the imported crates' repository patched it to the crate tracked here, {})", v.get("path").and_then(|p| p.as_str()).unwrap_or_default())),
@@ -540,8 +546,16 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
             if entries.is_empty() {
                 continue;
             }
-            added.extend(entries.iter().map(|(k, _)| format!("{source}.{k}")));
-            out = with_patch_entries(&out, source, &entries);
+            match with_patch_entries(&out, source, &entries) {
+                Some(text) => {
+                    added.extend(entries.iter().map(|(k, _)| format!("{source}.{k}")));
+                    out = text;
+                }
+                None => {
+                    let wanted: Vec<String> = entries.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+                    notes.push(format!("Cargo.toml: left as it is - add to its [patch.\"{source}\"] what the imported crates' repository patched: {}", wanted.join("; ")));
+                }
+            }
         }
         if !added.is_empty() {
             fs::write(&root_file, out)?;
@@ -551,21 +565,61 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
     Ok(members)
 }
 
-/// `[patch.<source>]` entries added to a root Cargo.toml: a registry's (`crates-io`) as a table of its own, a git
-/// repository's (`[patch."https://…"]`, a key [`with_table_entries`] can't name) with the document edited as data.
-fn with_patch_entries(src: &str, source: &str, entries: &[(String, toml::Value)]) -> String {
-    if !source.is_empty() && source.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return with_table_entries(src, &format!("patch.{source}"), entries);
+/// `[patch.<source>]` entries added to a root Cargo.toml as text, the rest of the file byte for byte (its comments, its
+/// order): under the source's table header where there is one (`[patch.crates-io]`, `[patch."https://…"]`, however
+/// spaced or commented), else in a new table at the end. None when that can't be done as text - the source's table
+/// defined another way (dotted keys, an inline table) - or the result doesn't read back as the file with exactly these
+/// entries added.
+fn with_patch_entries(src: &str, source: &str, entries: &[(String, toml::Value)]) -> Option<String> {
+    let bare = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let quote = |k: &str| if bare(k) { k.to_string() } else { toml::Value::String(k.to_string()).to_string() };
+    let lines: String = entries.iter().map(|(k, v)| format!("{} = {v}\n", quote(k))).collect();
+    let header = format!("[patch.{}]", quote(source));
+    // a line that is the source's table header, as TOML reads it
+    let is_header = |line: &str| {
+        let t = line.trim_start();
+        t.starts_with('[')
+            && !t.starts_with("[[")
+            && toml::from_str::<toml::Table>(line).ok().is_some_and(|d| d.len() == 1 && d.get("patch").and_then(|p| p.as_table()).is_some_and(|p| p.len() == 1 && p.get(source).is_some_and(|t| t.as_table().is_some_and(|t| t.is_empty()))))
+    };
+    let mut at = None;
+    let mut pos = 0;
+    for line in src.split_inclusive('\n') {
+        pos += line.len();
+        if is_header(line) {
+            at = Some(pos);
+            break;
+        }
     }
-    let Ok(mut doc) = toml::from_str::<toml::Table>(src) else { return src.to_string() };
-    let patch = doc.entry("patch").or_insert_with(|| toml::Value::Table(Default::default()));
-    let Some(patch) = patch.as_table_mut() else { return src.to_string() };
-    let t = patch.entry(source.to_string()).or_insert_with(|| toml::Value::Table(Default::default()));
-    let Some(t) = t.as_table_mut() else { return src.to_string() };
+    let before: toml::Table = toml::from_str(src).ok()?;
+    let text = match at {
+        Some(i) => {
+            let sep = if src[..i].ends_with('\n') { "" } else { "\n" };
+            format!("{}{sep}{lines}{}", &src[..i], &src[i..])
+        }
+        // (the table there another way: a header would define it twice)
+        None if before.get("patch").and_then(|p| p.get(source)).is_some() => return None,
+        None => {
+            let sep = if src.is_empty() || src.ends_with('\n') { "" } else { "\n" };
+            format!("{src}{sep}\n{header}\n{lines}")
+        }
+    };
+    // read back: the file as it was, with exactly these entries added
+    let mut after: toml::Table = toml::from_str(&text).ok()?;
+    let patch = after.get_mut("patch")?.as_table_mut()?;
+    let table = patch.get_mut(source)?.as_table_mut()?;
     for (k, v) in entries {
-        t.insert(k.clone(), v.clone());
+        if table.remove(k).as_ref() != Some(v) {
+            return None;
+        }
     }
-    toml::to_string(&doc).unwrap_or_else(|_| src.to_string())
+    if at.is_none() && table.is_empty() {
+        patch.remove(source);
+        if patch.is_empty() {
+            after.remove("patch");
+        }
+    }
+    (after == before).then_some(text)
 }
 
 /// A manifest's dependency tables: (section - `dependencies`, `target.<cfg>.dev-dependencies` - key, spec).
@@ -866,8 +920,8 @@ mod tests {
         assert!(out.contains("path = \"../../t/core\""), "{out}");
     }
 
-    /// the imported crates' `[patch]` redirects written to the root: a registry's as its own table (comments kept), a
-    /// git repository's under its quoted URL
+    /// the imported crates' `[patch]` redirects written to the root as text: the rest of the file byte for byte, a git
+    /// repository's under its quoted URL, into its table when there's one; never when the table is defined otherwise
     #[test]
     fn patch_entries_go_under_their_source() {
         let path = |p: &str| -> Vec<(String, toml::Value)> {
@@ -875,13 +929,18 @@ mod tests {
             t.insert("path".into(), toml::Value::String(p.into()));
             vec![("util".into(), toml::Value::Table(t))]
         };
-        let src = "# root\n[workspace]\nmembers = [\"remote/util\"]\n";
-        let out = with_patch_entries(src, "crates-io", &path("remote/util"));
-        assert!(out.starts_with("# root\n") && out.contains("[patch.crates-io]\nutil = { path = \"remote/util\" }"), "{out}");
-        let url = "https://github.com/acme/util.git";
-        let out = with_patch_entries(src, url, &path("remote/util"));
-        let t: toml::Table = toml::from_str(&out).unwrap();
-        assert_eq!(t["patch"][url]["util"]["path"].as_str(), Some("remote/util"), "{out}");
-        assert_eq!(t["workspace"]["members"][0].as_str(), Some("remote/util"), "{out}");
+        let src = "# root\n[workspace]\nmembers = [\"remote/util\"] # here\n\n[profile.dev] # fast\nopt-level = 1\n";
+        let out = with_patch_entries(src, "crates-io", &path("remote/util")).unwrap();
+        assert_eq!(out, format!("{src}\n[patch.crates-io]\nutil = {{ path = \"remote/util\" }}\n"));
+        let url = "file:///srv/git/Util.git";
+        let out = with_patch_entries(src, url, &path("remote/util")).unwrap();
+        assert_eq!(out, format!("{src}\n[patch.\"{url}\"]\nutil = {{ path = \"remote/util\" }}\n"));
+        // into the table there, however written
+        let with = format!("{src}\n[ patch . \"{url}\" ]  # ours\nother = {{ path = \"x\" }}\n");
+        let out = with_patch_entries(&with, url, &path("remote/util")).unwrap();
+        assert!(out.starts_with(&format!("{src}\n[ patch . \"{url}\" ]  # ours\nutil = {{ path = \"remote/util\" }}\nother")), "{out}");
+        // defined another way: not as text
+        let dotted = format!("{src}\n[patch]\n\"{url}\".other = {{ path = \"x\" }}\n");
+        assert_eq!(with_patch_entries(&dotted, url, &path("remote/util")), None);
     }
 }

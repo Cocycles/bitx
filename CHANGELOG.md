@@ -85,10 +85,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   doesn't say so isn't marked modified by the new recording alone while its files are the ones it recorded; its next
   tag records them, also an auto-tag its dependency's tag takes it along in. A `[patch]` path redirect counts only
   for the dependencies from the source it patches, as in Cargo: `[patch.crates-io]` for crates.io dependencies (not
-  git, path or other registries' ones), `[patch."<git url>"]` for dependencies from that repository. Importing a
-  crate whose repository patched its dependency onto a crate of the workspace (Tokio's `[patch.crates-io]`) writes
-  that patch to the importing workspace's root Cargo.toml, pointed at the dependency's folder there: Cargo builds it
-  with the imported crate, as its repository did, rather than crates.io's, and status reads it as recorded.
+  git, path or other registries' ones), `[patch."<git url>"]` for dependencies from that repository (URLs compared as
+  Cargo does: without a trailing `/` or `.git`, and case-insensitively only on github.com), a renamed entry (`util-fork
+  = { package = "util", path = … }`) for the crate its `package` names. Importing a crate whose repository patched its
+  dependency onto a crate of the workspace (Tokio's `[patch.crates-io]`, or a git repository's) writes that patch to
+  the importing workspace's root Cargo.toml, pointed at the dependency's folder there - added as text, the file's
+  comments and order kept, or left to you with a note when it can't be: Cargo builds it with the imported crate, as
+  its repository did, rather than crates.io's, and status reads it as recorded.
 - `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
   from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
   added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't

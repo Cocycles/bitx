@@ -1185,7 +1185,10 @@ fn run_repo_command(root: &Path, cmd: &str) -> Result<bool> {
 fn cargo_refs(member: &toml::Value, workspace: Option<&toml::Value>, dir: &str) -> Vec<Dep> {
     let patched = |name: &str, source: &str| -> Option<String> {
         let patches = workspace?.get("patch")?.as_table()?;
-        patches.iter().filter(|(k, _)| cargo_source_key(k) == source).find_map(|(_, reg)| reg.get(name)?.get("path")?.as_str().map(normalize))
+        // (an entry is the crate its `package` names, else its key: `util-fork = { package = "util", path = … }`)
+        patches.iter().filter(|(k, _)| cargo_source_key(k) == source).find_map(|(_, reg)| {
+            reg.as_table()?.iter().find(|(key, spec)| spec.get("package").and_then(|p| p.as_str()).unwrap_or(key) == name).and_then(|(_, spec)| spec.get("path")?.as_str().map(normalize))
+        })
     };
     let mut tables: Vec<(&toml::Value, bool)> = Vec::new();
     for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -1232,16 +1235,22 @@ fn cargo_dependency_source(spec: &toml::Value) -> String {
     spec.get("registry").and_then(|r| r.as_str()).map(cargo_source_key).unwrap_or_else(|| "crates-io".into())
 }
 
-/// A `[patch]` key or a dependency's source, comparable: a registry's name as it is; a URL as Cargo canonicalizes it -
-/// without a trailing `/` or `.git`, lowercased (`https://GitHub.com/a/b.git/` and `https://github.com/a/b` are one).
-fn cargo_source_key(key: &str) -> String {
+/// A `[patch]` key or a dependency's source, comparable as Cargo's `CanonicalUrl` compares them: a registry's name as it
+/// is; a URL without a trailing `/` or `.git`, its scheme and host lowercased (case-insensitive in any URL) - and a
+/// github.com one lowercased whole and on https, as Cargo does for GitHub alone (another host's paths can differ by
+/// case).
+pub(crate) fn cargo_source_key(key: &str) -> String {
     let k = key.trim();
-    if !k.contains("://") && !k.starts_with("git@") {
-        return k.to_string();
+    let Some((scheme, rest)) = k.split_once("://") else { return k.to_string() };
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest).trim_end_matches('/');
+    let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, String::new()));
+    let (user, host) = authority.rsplit_once('@').map(|(u, h)| (format!("{u}@"), h)).unwrap_or((String::new(), authority));
+    let host = host.to_ascii_lowercase();
+    if host == "github.com" {
+        return format!("https://{user}{host}{}", path.to_ascii_lowercase());
     }
-    let k = k.trim_end_matches('/');
-    let k = k.strip_suffix(".git").unwrap_or(k);
-    k.trim_end_matches('/').to_ascii_lowercase()
+    format!("{}://{user}{host}{path}", scheme.to_ascii_lowercase())
 }
 
 /// `a/./b/../c/` → `a/c` (`.` for the root)
@@ -1346,9 +1355,26 @@ mod tests {
 
     #[test]
     fn patch_keys_compare_as_cargo_canonicalizes_them() {
-        assert_eq!(cargo_source_key("https://GitHub.com/acme/forked.git/"), cargo_source_key("https://github.com/acme/forked"));
-        assert_eq!(cargo_source_key("crates-io"), "crates-io");
-        assert_ne!(cargo_source_key("https://github.com/acme/a"), cargo_source_key("https://github.com/acme/b"));
+        let k = cargo_source_key;
+        assert_eq!(k("crates-io"), "crates-io");
+        // a trailing `/` and `.git` on any host
+        assert_eq!(k("https://git.acme.dev/Team/Util.git/"), k("https://git.acme.dev/Team/Util"));
+        assert_eq!(k("file:///srv/git/Util.git"), "file:///srv/git/Util");
+        // another host's paths are case-sensitive; its scheme and host aren't
+        assert_ne!(k("https://git.acme.dev/Team/Util"), k("https://git.acme.dev/team/util"));
+        assert_eq!(k("HTTPS://Git.Acme.dev/Team/Util"), "https://git.acme.dev/Team/Util");
+        // github.com: lowercased, on https
+        assert_eq!(k("https://GitHub.com/Acme/Forked.git/"), k("https://github.com/acme/forked"));
+        assert_eq!(k("http://github.com/acme/forked"), "https://github.com/acme/forked");
+        assert_ne!(k("https://github.com/acme/a"), k("https://github.com/acme/b"));
+    }
+
+    /// a renamed `[patch]` entry is the crate its `package` names, as Cargo reads it
+    #[test]
+    fn a_renamed_patch_entry_patches_its_package() {
+        let root = "[workspace]\nmembers = [\"app\", \"util\"]\n\n[patch.crates-io]\nutil-fork = { package = \"util\", path = \"util\" }\n";
+        assert_eq!(crate_refs("[dependencies]\nutil = \"0.1\"\n", root, "app"), vec![("util".into(), false)]);
+        assert!(crate_refs("[dependencies]\nutil-fork = \"0.1\"\n", root, "app").is_empty(), "the key isn't a crate name");
     }
 
     #[test]
