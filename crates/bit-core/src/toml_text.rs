@@ -1,6 +1,6 @@
-//! Editing a TOML file as text, where bitx adds to a file its author wrote (a workspace root's `members`, a
-//! `pyproject.toml`'s dependency groups): what's added goes in place, the rest of the file - its comments, order,
-//! layout and line endings - stays as written. Strings (basic, literal, multi-line) and comments are read as TOML reads
+//! Editing a TOML file as text, where bitx adds to a file its author wrote (today a workspace root's `members`, by
+//! `import_native::register_members`): what's added goes in place, the rest of the file - its comments, order, layout
+//! and line endings - stays as written. Strings (basic, literal, multi-line) and comments are read as TOML reads
 //! them, so a `#` or a `]` inside a string, or a key's name inside another value, is never taken for syntax.
 
 /// The file's line ending: `\r\n` when its lines end so, else `\n`.
@@ -139,48 +139,95 @@ pub fn array_span(src: &str, line_at: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// `src` with `items` (TOML values, written as given) appended to the array at `open..=close` ([`array_span`]): on its
-/// line when it's on one (`["a", "b"]`), else each on its own line before the closing bracket's, indented as the
-/// last item, the last item given its comma before any comment on its line, in the file's line ending. None when the
-/// closing bracket shares its line with an item (`  "a"]`): no place to add lines as its author lays them out.
-pub fn append_to_array(src: &str, open: usize, close: usize, items: &[String]) -> Option<String> {
-    let nl = line_ending(src);
-    let inner = &src[open + 1..close];
-    let has_items = inner.lines().any(|l| !l[..code_end(l)].trim().is_empty());
-    if !inner.contains('\n') {
-        let code = inner.trim_end();
-        let sep = if !has_items { "" } else if code.ends_with(',') { " " } else { ", " };
-        let at = open + 1 + code.len();
-        return Some(format!("{}{sep}{}{}", &src[..at], items.join(", "), &src[at..]));
+/// The array body `src[from..to]` (between its brackets) as TOML reads it - strings of every kind, multi-line too, and
+/// comments: (where its last item's code ends, the indentation of the last line an item starts on).
+fn array_body(src: &str, from: usize, to: usize) -> (Option<usize>, Option<String>) {
+    let b = src.as_bytes();
+    let (mut i, mut depth, mut last, mut indent) = (from, 0usize, None, None);
+    let mut line_start = from;
+    // (an item on the opening bracket's line starts no line of items)
+    let mut first_on_line = false;
+    while i < to {
+        match b[i] {
+            b'\n' => {
+                i += 1;
+                line_start = i;
+                first_on_line = true;
+                continue;
+            }
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+                continue;
+            }
+            b'#' => {
+                while i < to && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if first_on_line && depth == 0 {
+            indent = Some(src[line_start..i].to_string());
+        }
+        first_on_line = false;
+        match b[i] {
+            b'"' | b'\'' => {
+                // (a multi-line string's lines are the string's: no item starts on them)
+                i = string_end(b, i).min(to);
+                last = Some(i);
+                continue;
+            }
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+        last = Some(i);
     }
-    let line_start = src[..close].rfind('\n').map(|i| i + 1).unwrap_or(close);
+    (last, indent)
+}
+
+/// `src` with `items` (TOML values, written as given) appended to the array at `open..=close` ([`array_span`]): on its
+/// line when it's on one (`["a", "b"]`; `[ ]` becomes `["a"]`), or when its closing bracket follows its last item
+/// (`  "a"]`); else each on its own line before the closing bracket's, indented as the items are, the last item given
+/// its comma before any comment on its line, in that line's ending. None where there's no such place (a comment
+/// between the last item and a closing bracket on its line).
+pub fn append_to_array(src: &str, open: usize, close: usize, items: &[String]) -> Option<String> {
+    let (last, indent) = array_body(src, open + 1, close);
+    let joined = items.join(", ");
+    let Some(last) = last else {
+        // empty: one line - its brackets around the items; several - the items on lines of their own
+        if !src[open + 1..close].contains('\n') {
+            return Some(format!("{}{joined}{}", &src[..open + 1], &src[close..]));
+        }
+        let line_start = src[..close].rfind('\n').map(|i| i + 1)?;
+        let nl = if src[..line_start].ends_with("\r\n") { "\r\n" } else { "\n" };
+        let key_indent: String = src[src[..open].rfind('\n').map(|i| i + 1).unwrap_or(0)..].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let added: String = items.iter().map(|x| format!("{key_indent}    {x},{nl}")).collect();
+        return Some(format!("{}{added}{}", &src[..line_start], &src[line_start..]));
+    };
+    let comma = src[..last].ends_with(',');
+    let line_start = src[..close].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    // the closing bracket on the last item's line, or the array on one line: the items before it, after the last one
+    if line_start <= last {
+        if src[last..close].contains('#') {
+            return None;
+        }
+        let sep = if comma { " " } else { ", " };
+        return Some(format!("{}{sep}{joined}{}", &src[..last], &src[last..]));
+    }
     if !src[line_start..close].trim().is_empty() {
         return None;
     }
-    // the last line holding an item: its indentation, and its code given a trailing comma
-    let body = &src[open + 1..line_start];
-    let mut head = src[..open + 1].to_string();
-    let mut indent = "    ".to_string();
-    let lines: Vec<&str> = body.split_inclusive('\n').collect();
-    let last = lines.iter().rposition(|l| !l[..code_end(l)].trim().is_empty());
-    for (n, l) in lines.iter().enumerate() {
-        if Some(n) == last {
-            indent = l.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-            let c = code_end(l);
-            let code = l[..c].trim_end_matches([' ', '\t', '\r', '\n']);
-            if code.ends_with(',') || code.trim_start() == "[" {
-                head.push_str(l);
-            } else {
-                head.push_str(code);
-                head.push(',');
-                head.push_str(&l[code.len()..]);
-            }
-        } else {
-            head.push_str(l);
-        }
-    }
+    let nl = if src[..line_start].ends_with("\r\n") { "\r\n" } else { "\n" };
+    let indent = indent.unwrap_or_else(|| {
+        let key_indent: String = src[src[..open].rfind('\n').map(|i| i + 1).unwrap_or(0)..].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        format!("{key_indent}    ")
+    });
     let added: String = items.iter().map(|x| format!("{indent}{x},{nl}")).collect();
-    Some(format!("{head}{added}{}", &src[line_start..]))
+    let head = if comma { src[..last].to_string() } else { format!("{},", &src[..last]) };
+    Some(format!("{head}{}{added}{}", &src[last..line_start], &src[line_start..]))
 }
 
 #[cfg(test)]
@@ -240,6 +287,38 @@ mod tests {
         assert_eq!(add("m = [\"a\",]  # x\n", "m", &["\"b\""]).unwrap(), "m = [\"a\", \"b\"]  # x\n");
         assert_eq!(add("m = [ \"a\" ]\n", "m", &["\"b\""]).unwrap(), "m = [ \"a\", \"b\" ]\n");
         assert!(add("m = \"a\"\n", "m", &["\"b\""]).is_none());
-        assert!(add("m = [\n  \"a\"]\n", "m", &["\"b\""]).is_none());
+        assert_eq!(add("m = [ ]\n", "m", &["\"a\""]).unwrap(), "m = [\"a\"]\n");
+    }
+
+    /// the closing bracket on the last item's line: the items go before it
+    #[test]
+    fn a_closing_bracket_on_the_last_items_line() {
+        assert_eq!(add("m = [\n  \"a\"]\n", "m", &["\"b\""]).unwrap(), "m = [\n  \"a\", \"b\"]\n");
+        assert_eq!(add("m = [\n  \"a\",]  # x\n", "m", &["\"b\""]).unwrap(), "m = [\n  \"a\", \"b\"]  # x\n");
+    }
+
+    /// added items are indented as the items are, the `[` on the key line with the first item, or none yet
+    #[test]
+    fn added_items_are_indented_as_the_items_are() {
+        let src = "m = [\"a\",\n     \"b\",\n]\n";
+        assert_eq!(add(src, "m", &["\"c\""]).unwrap(), "m = [\"a\",\n     \"b\",\n     \"c\",\n]\n");
+        let src = "  m = [\n  ]\n";
+        assert_eq!(add(src, "m", &["\"c\""]).unwrap(), "  m = [\n      \"c\",\n  ]\n");
+    }
+
+    /// a multi-line string among the items: its lines are the string's - no comment, item or indentation in them
+    #[test]
+    fn a_multi_line_string_is_one_item() {
+        let src = "m = [\n    \"a\",\n    { x = \"\"\"\nfoo # bar\"\"\" }\n]\n";
+        assert_eq!(add(src, "m", &["\"b\""]).unwrap(), "m = [\n    \"a\",\n    { x = \"\"\"\nfoo # bar\"\"\" },\n    \"b\",\n]\n");
+        let src = "m = [\n  '''\nx'''\n]\n";
+        assert_eq!(add(src, "m", &["\"b\""]).unwrap(), "m = [\n  '''\nx''',\n  \"b\",\n]\n");
+    }
+
+    /// a file of mixed line endings: added lines take the ending of the line they follow
+    #[test]
+    fn mixed_line_endings_follow_the_line_before() {
+        let src = "a = 1\r\nm = [\n    \"x\",\n]\r\n";
+        assert_eq!(add(src, "m", &["\"b\""]).unwrap(), "a = 1\r\nm = [\n    \"x\",\n    \"b\",\n]\r\n");
     }
 }

@@ -726,10 +726,14 @@ pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fres
     let quoted: Vec<String> = new.iter().map(|d| toml::Value::String(d.to_string()).to_string()).collect();
     let name = file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
     let not_edited = || Ok(Some(format!("{} has no {section} bitx can add to as text: add {} to its members", file.display(), quoted.join(", "))));
-    // the section's header line (`[ workspace ]  # the build` too) and where its body ends: the next header
+    // the section's header line (`[ workspace ]  # the build` too) and where its body ends: the next header, an array
+    // of tables' (`[[tool.uv.index]]`) too
     let header_of = |line: &str| -> Option<String> {
         let t = line[..crate::toml_text::code_end(line)].trim();
-        (t.starts_with('[') && !t.starts_with("[[") && t.ends_with(']')).then(|| format!("[{}]", t[1..t.len() - 1].split('.').map(str::trim).collect::<Vec<_>>().join(".")))
+        if t.starts_with("[[") {
+            return Some(t.to_string());
+        }
+        (t.starts_with('[') && t.ends_with(']')).then(|| format!("[{}]", t[1..t.len() - 1].split('.').map(str::trim).collect::<Vec<_>>().join(".")))
     };
     let (mut pos, mut body, mut end) = (0, None, src.len());
     for line in src.split_inclusive('\n') {
@@ -752,21 +756,36 @@ pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fres
             None => return not_edited(),
         },
         None => {
-            let nl = crate::toml_text::line_ending(&src);
-            let header_end = if src[..body].ends_with('\n') { body } else { return not_edited() };
-            format!("{}members = [{}]{nl}{}", &src[..header_end], quoted.join(", "), &src[header_end..])
+            // (in the header line's ending; a header ending the file gets one)
+            let nl = if src[..body].ends_with("\r\n") {
+                "\r\n"
+            } else if src[..body].ends_with('\n') {
+                "\n"
+            } else {
+                crate::toml_text::line_ending(&src)
+            };
+            let eof = if src[..body].ends_with('\n') { "" } else { nl };
+            format!("{}{eof}members = [{}]{nl}{}", &src[..body], quoted.join(", "), &src[body..])
         }
     };
     // (what it reads as: the members added, nothing else - else the file left as it was, and said)
-    let reads = |text: &str| -> Option<Vec<String>> {
-        let mut v: toml::Value = toml::Value::Table(toml::from_str::<toml::Table>(text).ok()?);
+    // (its whole members array - tables, multi-line strings and all - and the rest of the document, members taken out)
+    let reads = |text: &str| -> Option<(Vec<toml::Value>, toml::Value)> {
+        let mut doc = toml::Value::Table(toml::from_str::<toml::Table>(text).ok()?);
+        let mut v = &mut doc;
         for k in section.trim_matches(['[', ']']).split('.') {
-            v = v.get(k)?.clone();
+            v = v.get_mut(k)?;
         }
-        Some(v.get("members")?.as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        let members = match v.as_table_mut()?.remove("members") {
+            Some(toml::Value::Array(a)) => a,
+            Some(_) => return None,
+            None => Vec::new(),
+        };
+        Some((members, doc))
     };
-    let expected: Vec<String> = listed.iter().cloned().chain(new.iter().map(|d| d.to_string())).collect();
-    if reads(&out) != Some(expected) {
+    let Some((mut expected, rest)) = reads(&src) else { return not_edited() };
+    expected.extend(new.iter().map(|d| toml::Value::String(d.to_string())));
+    if reads(&out) != Some((expected, rest)) {
         return not_edited();
     }
     fs::write(file, out)?;
@@ -807,6 +826,28 @@ mod tests {
         assert_eq!(out, "[tool.uv.workspace]\nmembers = [\"libs/*\", \"remote/b\"]\n");
         // a section it can't edit as text (an inline table): said, the file left as it was
         let src = "[tool.uv]\nworkspace = { members = [\"a\"] }\n";
+        let (out, note) = add(src, &["remote/b"]);
+        assert_eq!(out, src);
+        assert!(note.unwrap().contains("add \"remote/b\" to its members"));
+        // a multi-line string among the members (a table's): its text kept, the members after it
+        let src = "[tool.uv.workspace]\nmembers = [\n    \"a\",\n    { x = \"\"\"\nfoo # bar\"\"\" },\n]\n";
+        let (out, _) = add(src, &["remote/b"]);
+        assert_eq!(out, src.replace("},\n]", "},\n    \"remote/b\",\n]"));
+        // the closing bracket on the last member's line, as before
+        let (out, _) = add("[tool.uv.workspace]\nmembers = [\n    \"a\"]\n", &["remote/b"]);
+        assert_eq!(out, "[tool.uv.workspace]\nmembers = [\n    \"a\", \"remote/b\"]\n");
+        // the header ending the file, no line ending after it
+        let (out, _) = add("[project]\nname = \"r\"\n[tool.uv.workspace]", &["remote/b"]);
+        assert_eq!(out, "[project]\nname = \"r\"\n[tool.uv.workspace]\nmembers = [\"remote/b\"]\n");
+        // a later array of tables with its own `members`: not the section's
+        let src = "[tool.uv.workspace]\n\n[[tool.uv.index]]\nname = \"x\"\nmembers = 1\n";
+        let (out, _) = add(src, &["remote/b"]);
+        assert_eq!(out, "[tool.uv.workspace]\nmembers = [\"remote/b\"]\n\n[[tool.uv.index]]\nname = \"x\"\nmembers = 1\n");
+        // the first member on the key line: the added ones indented as the others
+        let (out, _) = add("[tool.uv.workspace]\nmembers = [\"a\",\n           \"b\",\n]\n", &["remote/c"]);
+        assert_eq!(out, "[tool.uv.workspace]\nmembers = [\"a\",\n           \"b\",\n           \"remote/c\",\n]\n");
+        // an edit reading as anything but the members added (a dotted key under the section): not made, said
+        let src = "[tool.uv.workspace]\nmembers.x = [\"a\"]\n";
         let (out, note) = add(src, &["remote/b"]);
         assert_eq!(out, src);
         assert!(note.unwrap().contains("add \"remote/b\" to its members"));
