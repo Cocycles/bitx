@@ -1130,6 +1130,8 @@ fn a_recorded_dependency_that_cant_be_fetched_is_a_note() {
     let map = b.read(".bitmap");
     let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
     assert!(map["app"]["rootDir"].is_string() && map["util"]["rootDir"].is_string() && map.get("ghost").is_none(), "{map}\n{}", r.out);
+}
+
 /// A uv workspace as uv's docs lay one out: a virtual root (`[tool.uv] package = false`, no build system) whose dev
 /// group has pytest (and a member, as a root's group may name one), a `lint` group uv doesn't install by default, and
 /// three members under `packages/`, each depending on the ones before through
