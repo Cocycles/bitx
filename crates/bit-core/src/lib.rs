@@ -69,6 +69,7 @@ pub mod globals;
 pub mod importer_check;
 pub mod cargo;
 pub mod python;
+pub mod toml_text;
 pub mod java;
 pub mod tools;
 pub mod lint_native;

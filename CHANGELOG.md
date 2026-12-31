@@ -75,6 +75,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `import` adds Python and Rust components to a uv workspace's or Cargo workspace's `members` where the root's author
+  wrote them. A multi-line `members` array keeps its layout, with each new member on its own line, and the comments
+  and line endings (CRLF too) stay. Before, the array was joined onto one line: a comment after its last item then
+  swallowed the added members, the file no longer parsed, and `install` failed. A `#` or `]` inside a string, or a
+  key's name inside another value, is no longer taken for syntax. A root `import` can't edit as text (an inline
+  table) is left as it was, and the import says what to add.
 - Exporting main after a `lane merge` no longer replaces a signed lane snap on the remote with the workspace's
   unbuilt copy. When a lane snap was built after its export (`sign --push`, as Ripple does) and then merged into main,
   main's export sent the workspace's old Version, and the remote lost the build status and test results, on main
