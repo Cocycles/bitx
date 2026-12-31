@@ -47,9 +47,45 @@ pub struct RenameReport {
     pub refactored: Vec<ComponentId>,
     pub env_users: Vec<ComponentId>,
     pub workspace_config: bool,
+    /// files in the old directory that aren't the component's (untracked, ignored), removed with it by a move
+    pub untracked_removed: Vec<String>,
+    /// every file of the component where it goes (workspace-relative)
+    pub planned_files: Vec<String>,
+    /// what didn't go as planned, though the rename did (the old directory kept)
+    pub warnings: Vec<String>,
 }
 
 pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions) -> Result<RenameReport> {
+    rename_in(ws, source, new_name, opts, &Plan::default())
+}
+
+/// What a rename that's part of several (`scope rename`, `scope rename-owner`) knows of the others.
+#[derive(Default)]
+struct Plan<'a> {
+    /// the workspace's status before any of them (computed once for all)
+    status: Option<&'a crate::status::StatusReport>,
+    /// where the others go: a destination inside one of them is fine (namespaces under a `{scope}/{name}` layout)
+    nest_ok: Vec<String>,
+    /// the ones renamed already (source, target)
+    renamed: Vec<(ComponentId, ComponentId)>,
+}
+
+/// Where a component goes. A new component: rewritten in place at the new component's path, like legacy's
+/// renameMultiple - --path, else defaultDirectory (`components/{name}` when the workspace sets none); --preserve keeps
+/// the directory unless --path moves it. An exported one: a new component at --path, else defaultDirectory.
+fn destination_for(ws: &Workspace, entry: &crate::workspace::BitMapEntry, is_new: bool, target: &ComponentId, opts: &RenameOptions) -> Result<String> {
+    let default_dir = |fallback: &str| -> Result<String> {
+        Ok(ws.config()?.and_then(|c| c["teambit.workspace/workspace"]["defaultDirectory"].as_str().map(String::from)).unwrap_or_else(|| fallback.into()))
+    };
+    Ok(match (&opts.path, is_new) {
+        (Some(p), _) => normalize_dir(p),
+        (None, true) if opts.preserve => entry.root_dir().to_string(),
+        (None, true) => crate::import::component_dir(&default_dir("components/{name}")?, target),
+        (None, false) => crate::import::component_dir(&default_dir("{scope}/{name}")?, target),
+    })
+}
+
+fn rename_in(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions, plan: &Plan) -> Result<RenameReport> {
     if new_name.contains('.') {
         bail!("\"{new_name}\" includes a dot: give the name only (no scope) - --scope sets the scope");
     }
@@ -81,26 +117,7 @@ pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions
         .and_then(|v| v.value["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).and_then(|e| e["data"]["packageName"].as_str().map(String::from))));
     let source_id_for_pkg = ComponentId::new(&source_scope_for_pkg(&source_id, &entry, &ws_default), &source_id.name);
     let source_pkg = recorded_pkg.unwrap_or_else(|| package_name_for(&ws_config, &source_id_for_pkg, entry.root_dir()));
-    let default_dir = |fallback: &str| -> Result<String> {
-        Ok(ws.config()?.and_then(|c| c["teambit.workspace/workspace"]["defaultDirectory"].as_str().map(String::from)).unwrap_or_else(|| fallback.into()))
-    };
-    // where it goes. A new component: rewritten in place at the new component's path, like legacy's renameMultiple -
-    // --path, else defaultDirectory (`components/{name}` when the workspace sets none); --preserve keeps the
-    // directory unless --path moves it. An exported one: a new component at --path, else defaultDirectory.
-    let dest = if is_new {
-        if let Some(p) = &opts.path {
-            normalize_dir(p)
-        } else if opts.preserve {
-            entry.root_dir().to_string()
-        } else {
-            crate::import::component_dir(&default_dir("components/{name}")?, &target)
-        }
-    } else {
-        match &opts.path {
-            Some(p) => normalize_dir(p),
-            None => crate::import::component_dir(&default_dir("{scope}/{name}")?, &target),
-        }
-    };
+    let dest = destination_for(ws, &entry, is_new, &target, opts)?;
     let target_dir_guess = opts.path.clone().unwrap_or_else(|| entry.root_dir().to_string());
     let target_pkg = package_name_for(&ws_config, &target, &target_dir_guess);
 
@@ -135,12 +152,20 @@ pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions
     let main_file = files_renamed.iter().find(|(a, _)| a == entry.main_file()).map(|(_, b)| b.clone()).unwrap_or_else(|| entry.main_file().to_string());
 
     // components using it as their env follow it to the new id
-    let status = crate::status::status(ws)?;
+    // (part of several renames: the status from before all of them, its ids followed to the ones renamed since)
+    let owned_status;
+    let status = match plan.status {
+        Some(s) => s,
+        None => {
+            owned_status = crate::status::status(ws)?;
+            &owned_status
+        }
+    };
     let env_users: Vec<ComponentId> = status
         .components
         .iter()
         .filter(|c| c.id != source_id && c.issues.env.as_deref().is_some_and(|e| e.split('@').next() == Some(source_id.to_string().as_str())))
-        .map(|c| c.id.clone())
+        .map(|c| plan.renamed.iter().find(|(s, _)| *s == c.id).map(|(_, t)| t.clone()).unwrap_or_else(|| c.id.clone()))
         .collect();
 
     let mut report = RenameReport {
@@ -157,13 +182,20 @@ pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions
         refactored: vec![],
         env_users: env_users.clone(),
         workspace_config: false,
+        untracked_removed: vec![],
+        planned_files: vec![],
+        warnings: vec![],
     };
 
-    // nothing is ever overwritten: a destination that isn't free, or a file renamed onto another, refuses the whole
-    // rename before anything changes (legacy has no such check: its refactorFilenames silently overwrites)
-    let others: Vec<String> = bitmap.entries.iter().filter(|e| e.id() != source_id).map(|e| e.root_dir().to_string()).collect();
+    // no file is overwritten: a destination that isn't free, or a file renamed onto another, refuses the whole rename
+    // before anything changes (legacy has no such check: its refactorFilenames silently overwrites). (A move still
+    // removes the old directory with what's left in it, untracked files included, as legacy does - listed in the
+    // report.)
+    // (the other components' directories: not a deleted one's, nor one that's gone from disk)
+    let others: Vec<String> =
+        bitmap.entries.iter().filter(|e| e.id() != source_id && !e.is_soft_removed() && ws.root.join(e.root_dir()).exists()).map(|e| e.root_dir().to_string()).collect();
     let moves: Vec<(String, String)> = out_files.iter().map(|(a, b, _)| (a.clone(), b.clone())).collect();
-    let (problems, file_collision) = destination_problems(&ws.root, entry.root_dir(), &dest, is_new, &others, &moves);
+    let (problems, file_collision) = destination_problems(&ws.root, entry.root_dir(), &dest, is_new, &others, &plan.nest_ok, &moves);
     if !problems.is_empty() {
         // (--preserve renames no file: a file collision is never one of its)
         let hint = if file_collision {
@@ -171,11 +203,23 @@ pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions
         } else {
             "choose another directory with --path"
         };
+        let changed = if plan.renamed.is_empty() {
+            "nothing was changed".to_string()
+        } else {
+            format!("this one was not changed; renamed already: {}", plan.renamed.iter().map(|(s, _)| s.to_string()).collect::<Vec<_>>().join(", "))
+        };
         bail!(
-            "refusing to rename {source_id} to {target}, it would overwrite or nest into existing files (nothing was changed):\n{}\n{hint}",
+            "refusing to rename {source_id} to {target}, it would overwrite or nest into existing files ({changed}):\n{}\n{hint}",
             problems.iter().map(|p| format!("  {p}")).collect::<Vec<_>>().join("\n")
         );
     }
+    // what a move's removal of the old directory takes along: the files left in it that aren't the component's
+    let removes_old_dir = dest != entry.root_dir() && nested.is_empty() && (is_new || !opts.deprecate);
+    if removes_old_dir {
+        let tracked: std::collections::HashSet<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+        report.untracked_removed = files_under(&ws.root.join(entry.root_dir())).into_iter().filter(|f| !tracked.contains(f.as_str())).collect();
+    }
+    report.planned_files = out_files.iter().map(|(_, b, _)| format!("{dest}/{b}")).collect();
     if opts.dry_run {
         return Ok(report);
     }
@@ -198,7 +242,7 @@ pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions
             // what's left of the old directory (empty dirs, ignored files) goes with it - unless another
             // component lives inside it
             if nested.is_empty() {
-                let _ = std::fs::remove_dir_all(ws.root.join(entry.root_dir()));
+                remove_old_dir(&ws.root, entry.root_dir(), &new_root, &mut report.warnings);
             }
             report.target_dir = new_root.clone();
         }
@@ -276,7 +320,14 @@ pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions
         }
         if !opts.deprecate {
             crate::platform::remove_link(&ws.root.join("node_modules").join(&source_pkg));
-            std::fs::remove_dir_all(ws.root.join(entry.root_dir())).ok();
+            if nested.is_empty() {
+                remove_old_dir(&ws.root, entry.root_dir(), &dir, &mut report.warnings);
+            } else {
+                // another component lives inside it: only the original's own files go
+                for f in &files {
+                    let _ = std::fs::remove_file(&f.abs);
+                }
+            }
         }
         report.target_dir = dir;
     }
@@ -365,18 +416,66 @@ fn rename_many(ws: &Workspace, moves: &[(ComponentId, String)], opts: &RenameOpt
             tagged.join(", ")
         );
     }
-    let each = |dry_run: bool| -> Result<Vec<RenameReport>> {
-        moves
-            .iter()
-            .map(|(id, scope)| rename(ws, &id.to_string(), &id.name, &RenameOptions { scope: Some(scope.clone()), refactor: opts.refactor, preserve: opts.preserve, deprecate: opts.deprecate, path: None, dry_run }))
-            .collect()
-    };
-    // each one checked first (a destination that isn't free refuses the rename), so a refusal changes none of them
-    let planned = each(true)?;
+    let one = |scope: &str, dry_run: bool| RenameOptions { scope: Some(scope.to_string()), refactor: opts.refactor, preserve: opts.preserve, deprecate: opts.deprecate, path: None, dry_run };
+    // where each goes: one may go inside where another goes (`{scope}/{name}`: ui/button under ui)
+    let mut dests: Vec<String> = Vec::new();
+    for (id, scope) in moves {
+        let entry = bitmap.entries.iter().find(|e| e.id() == *id).ok_or_else(|| anyhow::anyhow!("{id} isn't in .bitmap"))?;
+        let is_new = entry.is_new() || entry.version().is_empty();
+        dests.push(destination_for(ws, entry, is_new, &ComponentId::new(scope, &id.name), &one(scope, false))?);
+    }
+    let nest_ok = |i: usize| dests.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, d)| d.clone()).collect::<Vec<_>>();
+    // the status once, for all of them
+    let status = crate::status::status(ws)?;
+    // each checked first against the workspace as it is, then all of them together, so a refusal changes none of them
+    let mut planned = Vec::new();
+    for (i, (id, scope)) in moves.iter().enumerate() {
+        let plan = Plan { status: Some(&status), nest_ok: nest_ok(i), renamed: vec![] };
+        planned.push(rename_in(ws, &id.to_string(), &id.name, &one(scope, true), &plan)?);
+    }
+    let problems = plan_problems(&planned);
+    if !problems.is_empty() {
+        bail!("refusing to rename, the components would overwrite one another (nothing was changed):\n{}", problems.iter().map(|p| format!("  {p}")).collect::<Vec<_>>().join("\n"));
+    }
     if opts.dry_run {
         return Ok(planned);
     }
-    each(false)
+    // the outer ones first: a component going inside where another goes finds that one in place
+    let mut order: Vec<usize> = (0..moves.len()).collect();
+    order.sort_by_key(|&i| dests[i].matches('/').count());
+    let mut renamed: Vec<(ComponentId, ComponentId)> = Vec::new();
+    let mut reports: Vec<Option<RenameReport>> = (0..moves.len()).map(|_| None).collect();
+    for i in order {
+        let (id, scope) = &moves[i];
+        let plan = Plan { status: Some(&status), nest_ok: nest_ok(i), renamed: renamed.clone() };
+        let r = rename_in(ws, &id.to_string(), &id.name, &one(scope, false), &plan)?;
+        renamed.push((r.source.clone(), r.target.clone()));
+        reports[i] = Some(r);
+    }
+    Ok(reports.into_iter().flatten().collect())
+}
+
+/// What the renames of a `scope rename` would overwrite of one another, each a line for the error (empty: nothing): two
+/// going to the same directory, or one going inside where another goes while that one puts a file there.
+fn plan_problems(planned: &[RenameReport]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, a) in planned.iter().enumerate() {
+        for b in planned.iter().skip(i + 1) {
+            if a.target_dir.eq_ignore_ascii_case(&b.target_dir) {
+                out.push(format!("{} and {} would both go to {}", a.source, b.source, a.target_dir));
+                continue;
+            }
+            for (outer, inner) in [(a, b), (b, a)] {
+                if !is_within(&inner.target_dir.to_lowercase(), &outer.target_dir.to_lowercase()) {
+                    continue;
+                }
+                if let Some(f) = outer.planned_files.iter().find(|f| is_within(&f.to_lowercase(), &inner.target_dir.to_lowercase())) {
+                    out.push(format!("{} would go to {}, where {} puts {f}", inner.source, inner.target_dir, outer.source));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Every workspace component's source files with imports of `old_pkg` pointed at `new_pkg` (`skip`: one left
@@ -532,6 +631,36 @@ pub(crate) fn package_name_for(ws_config: &Value, id: &ComponentId, root_dir: &s
     }
 }
 
+/// A moved component's old directory removed - unless, however reached (case, symlink), the new one is inside it:
+/// then it's kept, with a warning (the checks before the rename refuse that; this is the last guard).
+fn remove_old_dir(root: &std::path::Path, old: &str, new: &str, warnings: &mut Vec<String>) {
+    if is_within_fs(root, new, old) {
+        warnings.push(format!("{old} was kept: {new} is inside it"));
+        return;
+    }
+    let _ = std::fs::remove_dir_all(root.join(old));
+}
+
+/// Every file under `dir`, relative to it (`/` separators), symlinks not followed.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((abs, rel)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&abs) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let r = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push((e.path(), r)),
+                Ok(_) => out.push(r),
+                Err(_) => {}
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// A workspace-relative directory as .bitmap keeps it: `/` separators, no `./`, no trailing `/` (an absolute path
 /// keeps its leading `/`, for [`destination_problems`] to refuse).
 fn normalize_dir(p: &str) -> String {
@@ -540,22 +669,75 @@ fn normalize_dir(p: &str) -> String {
     if p.starts_with('/') { format!("/{rel}") } else { rel }
 }
 
-/// `inner` is `outer` or inside it (workspace-relative directories).
+/// `inner` is `outer` or inside it, by their names (workspace-relative directories).
 fn is_within(inner: &str, outer: &str) -> bool {
     inner == outer || inner.starts_with(&format!("{outer}/"))
 }
 
+/// Whether two existing paths are the same directory: the same device and inode (Windows: the same canonical path,
+/// ignoring case) - whatever names reach them (another case on a case-insensitive file system, a symlink).
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+            _ => false,
+        }
+    }
+}
+
+/// `inner` is `outer` or inside it (workspace-relative directories) - by name, or on the file system: `inner`'s nearest
+/// existing ancestor, symlinks resolved, is `outer` or has it among its ancestors. So `Comp1/sub` on a case-insensitive
+/// file system, or `alias/sub` with `alias` a symlink to `comp1`, is inside `comp1`.
+fn is_within_fs(root: &std::path::Path, inner: &str, outer: &str) -> bool {
+    if is_within(inner, outer) {
+        return true;
+    }
+    let outer_abs = root.join(outer);
+    if !outer_abs.exists() {
+        return false;
+    }
+    let mut existing = root.join(inner);
+    while !existing.exists() {
+        if !existing.pop() {
+            return false;
+        }
+    }
+    let Ok(mut dir) = std::fs::canonicalize(&existing) else { return false };
+    loop {
+        if same_dir(&dir, &outer_abs) {
+            return true;
+        }
+        if !dir.pop() {
+            return false;
+        }
+    }
+}
+
 /// What a rename would overwrite, each a line for the error (empty: nothing), and whether any is a file renamed onto
 /// another. `source`: the component's directory; `dest`: where it goes (`source` itself renames in place, which
-/// only a new component does); `others`: the other components' directories; `moves`: each file (relative to the
+/// only a new component does); `others`: the other components' directories (existing ones); `nest_ok`: directories
+/// it may go inside (where other components of the same `scope rename` go); `moves`: each file (relative to the
 /// component) and the name it gets.
 ///
 /// The destination is refused when it's a non-empty directory or a file (legacy's throwForExistingPath), inside
-/// another component or inside the component's own directory (the old directory's removal would take it along). A file
-/// is refused when its new name is another file's - a file of the component that keeps that name, or is renamed onto
-/// it too, or (in place) one renamed away itself or one on disk the component doesn't track - compared ignoring case
-/// too, since a case-insensitive file system would overwrite those as well.
-fn destination_problems(root: &std::path::Path, source: &str, dest: &str, is_new: bool, others: &[String], moves: &[(String, String)]) -> (Vec<String>, bool) {
+/// another component or inside the component's own directory (the old directory's removal would take it along) -
+/// compared on the file system, not only by name. A file is refused when its new name is another file's - a file of
+/// the component that keeps that name, or is renamed onto it too, or (in place) one renamed away itself or one on disk
+/// the component doesn't track - compared ignoring case too, since a case-insensitive file system would overwrite
+/// those as well.
+fn destination_problems(root: &std::path::Path, source: &str, dest: &str, is_new: bool, others: &[String], nest_ok: &[String], moves: &[(String, String)]) -> (Vec<String>, bool) {
+    // (a component it already lives inside doesn't count: staying nested in it is no new nesting)
+    let others: Vec<&String> =
+        others.iter().filter(|o| o.as_str() != crate::workspace::files::WORKSPACE_ROOT_DIR && !nest_ok.contains(o) && !is_within_fs(root, source, o)).collect();
     let mut out = Vec::new();
     let in_place = dest == source;
     if dest.is_empty() || dest.starts_with('/') || dest.contains(':') || dest.split('/').any(|s| s == "..") {
@@ -573,10 +755,10 @@ fn destination_problems(root: &std::path::Path, source: &str, dest: &str, is_new
         } else if abs.is_dir() && std::fs::read_dir(&abs).map(|mut d| d.next().is_some()).unwrap_or(true) {
             out.push(format!("{dest} already exists and isn't empty"));
         }
-        if is_within(dest, source) {
-            out.push(format!("{dest} is inside the component's own directory ({source})"));
+        if is_within_fs(root, dest, source) {
+            out.push(format!("{dest} is the component's own directory or inside it ({source})"));
         }
-        if let Some(o) = others.iter().filter(|o| o.as_str() != crate::workspace::files::WORKSPACE_ROOT_DIR).find(|o| is_within(dest, o)) {
+        if let Some(o) = others.iter().find(|o| is_within_fs(root, dest, o)) {
             out.push(format!("{dest} is inside another component's directory ({o})"));
         }
         if !out.is_empty() {
@@ -594,7 +776,7 @@ fn destination_problems(root: &std::path::Path, source: &str, dest: &str, is_new
             format!("{b} is a file of the component")
         } else if in_place && lower(a) != lower(b) && root.join(dest).join(b).exists() {
             format!("{b} already exists")
-        } else if let Some(o) = others.iter().filter(|o| o.as_str() != crate::workspace::files::WORKSPACE_ROOT_DIR).find(|o| is_within(&format!("{dest}/{b}"), o)) {
+        } else if let Some(o) = others.iter().find(|o| is_within_fs(root, &format!("{dest}/{b}"), o)) {
             format!("it would be inside another component's directory ({o})")
         } else {
             continue;
@@ -698,18 +880,18 @@ mod tests {
         let m = moves(&[("index.ts", "index.ts"), ("card.tsx", "tile.tsx"), ("tile.tsx", "tile.tsx")]);
         // in place and moved alike
         for dest in ["card", "my-scope/tile"] {
-            let (problems, files) = super::destination_problems(&root, "card", dest, true, &[], &m);
+            let (problems, files) = super::destination_problems(&root, "card", dest, true, &[], &[], &m);
             assert!(files, "{dest}");
             assert_eq!(problems, vec!["card.tsx → tile.tsx (tile.tsx already exists)".to_string()], "{dest}");
         }
         // two files renamed onto one name
-        let (problems, _) = super::destination_problems(&root, "card", "out", true, &[], &moves(&[("a/card.ts", "a/x.ts"), ("a/x.ts", "a/x.ts")]));
+        let (problems, _) = super::destination_problems(&root, "card", "out", true, &[], &[], &moves(&[("a/card.ts", "a/x.ts"), ("a/x.ts", "a/x.ts")]));
         assert_eq!(problems.len(), 1, "{problems:?}");
-        let (problems, _) = super::destination_problems(&root, "card", "out", true, &[], &moves(&[("one.ts", "x.ts"), ("two.ts", "x.ts")]));
+        let (problems, _) = super::destination_problems(&root, "card", "out", true, &[], &[], &moves(&[("one.ts", "x.ts"), ("two.ts", "x.ts")]));
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("two.ts is renamed to it as well"), "{problems:?}");
         // a name differing only in case: a case-insensitive file system would overwrite it
-        let (problems, _) = super::destination_problems(&root, "card", "out", true, &[], &moves(&[("card.ts", "tile.ts"), ("Tile.ts", "Tile.ts")]));
+        let (problems, _) = super::destination_problems(&root, "card", "out", true, &[], &[], &moves(&[("card.ts", "tile.ts"), ("Tile.ts", "Tile.ts")]));
         assert_eq!(problems.len(), 1, "{problems:?}");
         std::fs::remove_dir_all(root).ok();
     }
@@ -718,16 +900,16 @@ mod tests {
     fn in_place_a_file_on_disk_or_one_renamed_away_is_a_collision() {
         // an untracked (ignored) file on disk
         let root = tree(&["comp/comp.ts", "comp/new.ts"]);
-        let (problems, files) = super::destination_problems(&root, "comp", "comp", true, &[], &moves(&[("comp.ts", "new.ts")]));
+        let (problems, files) = super::destination_problems(&root, "comp", "comp", true, &[], &[], &moves(&[("comp.ts", "new.ts")]));
         assert!(files && problems.len() == 1, "{problems:?}");
         // moved elsewhere, that file stays behind: no collision
-        let (problems, _) = super::destination_problems(&root, "comp", "elsewhere", true, &[], &moves(&[("comp.ts", "new.ts")]));
+        let (problems, _) = super::destination_problems(&root, "comp", "elsewhere", true, &[], &[], &moves(&[("comp.ts", "new.ts")]));
         assert!(problems.is_empty(), "{problems:?}");
         // a chain (x → x-x, x-x → x-x-x): writing one would remove the other
-        let (problems, _) = super::destination_problems(&root, "comp", "comp", true, &[], &moves(&[("x.ts", "x-x.ts"), ("x-x.ts", "x-x-x.ts")]));
+        let (problems, _) = super::destination_problems(&root, "comp", "comp", true, &[], &[], &moves(&[("x.ts", "x-x.ts"), ("x-x.ts", "x-x-x.ts")]));
         assert_eq!(problems, vec!["x.ts → x-x.ts (x-x.ts is a file of the component)".to_string()]);
         // nothing in the way
-        let (problems, files) = super::destination_problems(&root, "comp", "comp", true, &[], &moves(&[("comp.ts", "tile.ts")]));
+        let (problems, files) = super::destination_problems(&root, "comp", "comp", true, &[], &[], &moves(&[("comp.ts", "tile.ts")]));
         assert!(problems.is_empty() && !files, "{problems:?}");
         std::fs::remove_dir_all(root).ok();
     }
@@ -738,7 +920,7 @@ mod tests {
         std::fs::create_dir_all(root.join("empty")).unwrap();
         let others = vec!["comp2".to_string(), ".".to_string()];
         let m = moves(&[("index.ts", "index.ts")]);
-        let refused = |dest: &str, is_new: bool| super::destination_problems(&root, "comp1", dest, is_new, &others, &m).0;
+        let refused = |dest: &str, is_new: bool| super::destination_problems(&root, "comp1", dest, is_new, &others, &[], &m).0;
         assert!(refused("taken", true)[0].contains("isn't empty"));
         assert!(refused("a-file", true)[0].contains("a file"));
         assert!(refused("comp2/sub", true)[0].contains("another component's directory (comp2)"));
@@ -754,7 +936,62 @@ mod tests {
         assert!(refused("fresh/dir", true).is_empty());
         assert!(refused("empty", true).is_empty());
         assert!(refused("comp1", true).is_empty());
+        // inside a planned destination (another component of the same scope rename) is fine
+        assert!(super::destination_problems(&root, "comp1", "comp2/sub", true, &others, &["comp2".to_string()], &m).0.is_empty());
+        // a component it already lives inside doesn't count
+        assert!(super::destination_problems(&root, "comp2/inner", "comp2/renamed", true, &others, &[], &m).0.is_empty());
         std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Inside, by the file system: through a symlink, and (on a case-insensitive file system) by another case.
+    #[test]
+    fn within_by_the_file_system() {
+        let root = tree(&["comp1/index.ts", "comp2/index.ts"]);
+        assert!(super::is_within_fs(&root, "comp1/sub", "comp1"));
+        assert!(!super::is_within_fs(&root, "comp2/sub", "comp1"));
+        assert!(!super::is_within_fs(&root, "comp10", "comp1"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("comp1"), root.join("alias")).unwrap();
+            assert!(super::is_within_fs(&root, "alias/sub/deep", "comp1"));
+            assert!(super::is_within_fs(&root, "alias", "comp1"));
+            let m = moves(&[("index.ts", "index.ts")]);
+            assert!(super::destination_problems(&root, "comp1", "alias/sub", true, &[], &[], &m).0[0].contains("own directory"));
+            assert!(super::destination_problems(&root, "comp2", "alias/sub", true, &["comp1".to_string()], &[], &m).0[0].contains("another component's directory (comp1)"));
+        }
+        let case_insensitive = root.join("COMP1").exists();
+        assert_eq!(super::is_within_fs(&root, "Comp1/sub", "comp1"), case_insensitive);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_plan_where_one_puts_files_where_another_goes_is_refused() {
+        let report = |source: &str, dir: &str, files: &[&str]| super::RenameReport {
+            source: crate::models::ComponentId::new("s", source),
+            target: crate::models::ComponentId::new("t", source),
+            exported: false,
+            dry_run: true,
+            source_dir: source.into(),
+            target_dir: dir.into(),
+            source_pkg: String::new(),
+            target_pkg: String::new(),
+            files_renamed: vec![],
+            files_changed: 0,
+            refactored: vec![],
+            env_users: vec![],
+            workspace_config: false,
+            untracked_removed: vec![],
+            planned_files: files.iter().map(|f| f.to_string()).collect(),
+            warnings: vec![],
+        };
+        // ui under other/ui, ui/button under other/ui/button: fine
+        let ok = [report("ui", "other/ui", &["other/ui/index.ts"]), report("ui/button", "other/ui/button", &["other/ui/button/index.ts"])];
+        assert!(super::plan_problems(&ok).is_empty());
+        // ui has a button/ folder of its own: the two would mix
+        let clash = [report("ui", "other/ui", &["other/ui/button/x.ts"]), report("ui/button", "other/ui/button", &["other/ui/button/index.ts"])];
+        assert_eq!(super::plan_problems(&clash).len(), 1);
+        let same = [report("a", "other/x", &[]), report("b", "other/x", &[])];
+        assert!(super::plan_problems(&same)[0].contains("both go to other/x"));
     }
 
     #[test]

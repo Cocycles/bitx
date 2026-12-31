@@ -625,6 +625,9 @@ pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOption
         if opts.refactor && r.source_pkg != r.target_pkg {
             println!("   {} {}", label("imports"), st.dim(&format!("{} → {} in the workspace's components", r.source_pkg, r.target_pkg)));
         }
+        for (i, f) in r.untracked_removed.iter().enumerate() {
+            println!("   {} {f} {}", label(if i == 0 { "untracked" } else { "" }), st.yellow("(removed with the old directory)"));
+        }
         println!("\n {} {}", st.dim("next ›"), st.dim("run it again without --dry-run to rename"));
         return Ok(());
     }
@@ -653,6 +656,13 @@ pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOption
     }
     if !r.refactored.is_empty() {
         println!("   {} {}", label("imports"), st.dim(&format!("updated in {}", which(&r.refactored))));
+    }
+    if !r.untracked_removed.is_empty() && r.warnings.is_empty() {
+        let n = r.untracked_removed.len();
+        println!("   {} {}", label("untracked"), st.dim(&format!("{n} {} removed with the old directory", if n == 1 { "file" } else { "files" })));
+    }
+    for w in &r.warnings {
+        println!("   {} {}", st.yellow(&format!("{:<11}", "⚠ warning")), w);
     }
     let hint = if r.refactored.is_empty() { bit_core::cmds!("{BIT} install · {BIT} rename --refactor also updates the workspace's imports") } else { bit_core::cmds!("{BIT} install, then {BIT} snap (or {BIT} tag)") };
     println!("\n {} {}", st.dim("next ›"), st.dim(hint));
