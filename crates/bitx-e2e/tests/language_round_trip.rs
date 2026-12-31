@@ -359,7 +359,7 @@ fn zip_dir(dir: &std::path::Path, zip: &std::path::Path) {
         #[cfg(unix)]
         let mode = { use std::os::unix::fs::PermissionsExt; std::fs::metadata(path).unwrap().permissions().mode() };
         #[cfg(not(unix))]
-        let mode = if *is_dir { 0o40755 } else if name.contains("/bin/") { 0o100755 } else { 0o100644 };
+        let mode: u32 = if *is_dir { 0o40755 } else if name.contains("/bin/") { 0o100755 } else { 0o100644 };
         let fields = |h: &mut Vec<u8>| {
             for v in [20u16, 0, 0, time, date] {
                 h.extend_from_slice(&v.to_le_bytes());
