@@ -78,7 +78,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `lane merge-abort` now puts back the Versions the merge squashed. A merge into main rewrites the lane head's
   Version in place (its parents, `squashed`, and a `modified` entry), and the abort left that rewrite behind: a
   second merge then recorded the first squash's parents as the lane's history, and the lane's export could send the
-  squashed copy. The merge now keeps a copy of each Version and history it rewrites, and the abort restores them.
+  squashed copy. The merge now keeps a copy of every object it rewrites, and the abort restores them: the squashed
+  Version and its VersionHistory, and the lane's history, which loses the merge's "merge from" entry. A history the
+  merge created (one the scope didn't have before) is deleted.
 - `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
   from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
   added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't
