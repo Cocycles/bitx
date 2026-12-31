@@ -202,7 +202,7 @@ module.exports = {{
 
 /// Previews run on Node: without it on PATH there's nothing to preview.
 fn node_missing() -> bool {
-    Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true)
+    !common::require("node", common::has("node"))
 }
 
 /// `comp` (a directory with an index.js), added on `env`

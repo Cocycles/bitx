@@ -107,14 +107,14 @@ fn forward(host: &str, head: &str, body: &[u8]) -> Vec<u8> {
 }
 
 /// An HTTPS front for a scope server, its certificate (for 127.0.0.1) signed by a CA of its own: `ca` is the CA's
-/// certificate. None without openssl to make them.
+/// certificate. Err: openssl couldn't make them (what it said).
 struct TlsFront {
     url: String,
     ca: std::path::PathBuf,
 }
 
 impl TlsFront {
-    fn start(dir: &Path, upstream: &str) -> Option<Self> {
+    fn start(dir: &Path, upstream: &str) -> Result<Self, String> {
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         std::fs::create_dir_all(dir).unwrap();
@@ -125,19 +125,21 @@ impl TlsFront {
             &["x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "srv.pem", "-days", "2", "-extfile", "ext"],
         ];
         for args in steps {
-            let ok = std::process::Command::new("openssl").current_dir(dir).args(args).output().is_ok_and(|o| o.status.success());
-            if !ok {
-                return None;
+            // (no openssl, or one that fails: what it said, for the skip)
+            match std::process::Command::new("openssl").current_dir(dir).args(args).output() {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => return Err(format!("openssl {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr))),
+                Err(e) => return Err(format!("openssl: {e}")),
             }
         }
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(dir.join("srv.pem")).ok()?.flatten().collect();
-        let key = PrivateKeyDer::from_pem_file(dir.join("srv.key")).ok()?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(dir.join("srv.pem")).unwrap().flatten().collect();
+        let key = PrivateKeyDer::from_pem_file(dir.join("srv.key")).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
-            .ok()?
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .ok()?;
+            .unwrap();
         let config = Arc::new(config);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -158,7 +160,7 @@ impl TlsFront {
                 });
             }
         });
-        Some(TlsFront { url: format!("https://127.0.0.1:{port}"), ca: dir.join("ca.pem") })
+        Ok(TlsFront { url: format!("https://127.0.0.1:{port}"), ca: dir.join("ca.pem") })
     }
 }
 
@@ -229,9 +231,12 @@ fn an_https_scope_with_a_private_ca_is_trusted_from_network_cafile() {
     let h = Helper::new_with_scope(R);
     let server = exported(&h);
     h.bit("export");
-    let Some(tls) = TlsFront::start(&h.root.join("tls"), &server.url) else {
-        common::require("openssl", false);
-        return;
+    let tls = match TlsFront::start(&h.root.join("tls"), &server.url) {
+        Ok(tls) => tls,
+        Err(said) => {
+            common::require_with("openssl", false, &said);
+            return;
+        }
     };
 
     // the CA isn't trusted: refused

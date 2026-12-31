@@ -147,12 +147,17 @@ jobs:
           df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # a case skips a missing tool only through common::require: a hand-rolled skip would pass unrun in CI
+      # a case skips a missing tool only through common::require / common::has: a hand-rolled skip or tool check
+      # would pass unrun in CI
       - name: no hand-rolled skips in the suite
         if: runner.os == 'Linux'
         run: |
-          if grep -rnE 'print(ln)?!\(\s*"[Ss]kip' crates/bitx-e2e/tests --include='*.rs' --exclude-dir=common; then
-            echo "::error::skip through common::require (it fails the case in CI), not eprintln!"; exit 1
+          T=crates/bitx-e2e/tests
+          if grep -rniE 'print(ln)?!\([^)]*skip' "$T" --include='*.rs' --exclude-dir=common; then
+            echo "::error::skip through common::require (it fails the case in CI), not a print"; exit 1
+          fi
+          if grep -rnE 'Command::new\("[^"]+"\)\.arg\("--version"\)\.output\(\)' "$T" --include='*.rs' --exclude-dir=common; then
+            echo "::error::check a tool with common::require(tool, common::has(tool)), not its --version"; exit 1
           fi
       - name: build bitx and the suite's test binaries
         shell: bash
@@ -191,8 +196,8 @@ jobs:
       # (the binary carries the workspace UI: `start --next`'s case checks it, not skips)
       BITX_REQUIRE_UI: 1
       # a case missing a tool fails in CI (common::require), unless its runner lacks it on purpose: no legacy Bit
-      # anywhere; no uv on macOS (see the toolchains step), nor a second Python; no C++ toolchain node-gyp knows on Windows
-      BITX_E2E_SKIP_TOOLS: ${{ matrix.os == 'macos-latest' && 'uv,second-python,legacy-bit' || (matrix.os == 'windows-latest' && 'legacy-bit,node-gyp-toolchain' || 'legacy-bit') }}
+      # anywhere; no uv on macOS (see the toolchains step); no C++ toolchain node-gyp knows on Windows
+      BITX_E2E_SKIP_TOOLS: ${{ matrix.os == 'macos-latest' && 'uv,legacy-bit' || (matrix.os == 'windows-latest' && 'legacy-bit,node-gyp-toolchain' || 'legacy-bit') }}
     steps:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)
@@ -212,8 +217,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # the language cases' tools, pinned, from PyPI (uv's own Python, Gradle's distribution): every case runs. No uv on
-      # macOS: with uv on PATH bitx takes uv for Python - macOS keeps the pip path
+      # a second Python for the `requires-python` cases, older than any runner's default, left off PATH here: the suite
+      # step appends it, so the default Python stays the default
+      - uses: actions/setup-python@v5
+        id: other-python
+        with:
+          python-version: "3.11"
+          update-environment: false
+      # the language cases' tools, pinned, from PyPI (and Gradle's distribution): every case runs. No uv on macOS: with
+      # uv on PATH bitx takes uv for Python - macOS keeps the pip path
       - name: language toolchains
         shell: bash
         run: |
@@ -224,12 +236,7 @@ jobs:
           # (into the system Python, not the user's site: the cases run with a HOME of their own)
           SUDO=""; if [ "$RUNNER_OS" = Linux ]; then SUDO=sudo; fi
           $SUDO $PY -m pip install --break-system-packages --disable-pip-version-check pytest==9.2.0
-          if [ "$RUNNER_OS" != macOS ]; then
-            pipx install uv==0.14.0
-            # a second Python on PATH (python3.N in ~/.local/bin), older than the default: `py -3` still takes the newest
-            uv python install "$($PY -c 'import sys; print("3.%d" % (sys.version_info[1] - 1))')"
-            ls "$HOME/.local/bin"
-          fi
+          if [ "$RUNNER_OS" != macOS ]; then pipx install uv==0.14.0; fi
           # the Gradle wrapper case's pinned distribution, unpacked in ~/.gradle
           if command -v gradle; then
             mkdir -p "$RUNNER_TEMP/gradle-9.5.1" && cd "$RUNNER_TEMP/gradle-9.5.1" && touch settings.gradle.kts
@@ -296,6 +303,10 @@ jobs:
         run: |
           export BITX_E2E_BIN="$GITHUB_WORKSPACE/dist/e2e/bit$( [ "$RUNNER_OS" = Windows ] && echo .exe )"
           export E2E_BINS="$GITHUB_WORKSPACE/dist/e2e/bins.txt"
+          # the second Python at PATH's end (see setup-python above)
+          OTHER_PY="${{ steps.other-python.outputs.python-path }}"
+          if [ "$RUNNER_OS" = Windows ]; then OTHER_PY=$(cygpath -u "$OTHER_PY"); fi
+          export PATH="$PATH:$(dirname "$OTHER_PY")"
           # one test file at a time, `threads` tests at once; Node capped a process (Bit's runtime builds ask for
           # 8 GB): 1.5 GB on Linux's 8 GB runners - 4 tests' Node processes at 3 GB each ran one out of memory and
           # GitHub shut it down - 3 GB on macOS

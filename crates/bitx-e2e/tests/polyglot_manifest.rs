@@ -904,12 +904,9 @@ fn install_makes_the_venv_with_the_python_the_project_requires() {
     let cfg = h.read(".venv/pyvenv.cfg");
     let version = cfg.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| matches!(k.trim(), "version" | "version_info")).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     assert!(version.starts_with(&format!("{other}.")), "the venv is {version}, not {other} (default {default})\n{cfg}");
-    // nothing on PATH has it (and no uv to fetch one): failed, and why
-    if common::has("uv") {
-        return;
-    }
+    // nothing on PATH has it (and no uv to fetch one: its directory left out of PATH): failed, and why
     h.write("backend/pyproject.toml", "[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \">=9.0\"\n");
-    let out = h.run("install");
+    let out = h.run_with("install", &[("PATH", &common::path_without(&["uv"]))]);
     assert!(!out.ok && out.out.contains("Python install failed for 1 project") && out.out.contains(">=9.0 (requires-python of backend)"), "{}", out.out);
     assert!(!out.out.contains("installed into .venv"), "{}", out.out);
 }

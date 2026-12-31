@@ -186,24 +186,26 @@ pub fn python() -> Command {
     }
 }
 
-/// An interpreter on PATH of another minor version than the default `python3`'s: (its `3.14`, the default's
-/// `3.13`); None when the machine has only one.
+/// An interpreter on PATH of another minor version than the default Python's (as bitx takes it): its `3.11`, the default's
+/// `3.13`; None when the machine has only one. As bitx finds them: `python3.N`, `python3`, `python` (`.exe` on
+/// Windows) - CI's second Python is a whole install (its `python.exe` on Windows) at PATH's end.
 pub fn other_python() -> Option<(String, String)> {
     let minor = |cmd: &mut Command| -> Option<String> {
         let out = cmd.arg("--version").output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         let v = text.split_whitespace().nth(1)?;
         let mut parts = v.split('.');
-        Some(format!("{}.{}", parts.next()?, parts.next()?))
+        Some(format!("{}.{}", parts.next()?, parts.next()?)).filter(|m| m.starts_with("3."))
     };
-    let default = minor(&mut python())?;
+    // (the default as bitx takes it: `python` first on Windows, `python3` elsewhere)
+    let default = minor(&mut Command::new(if cfg!(windows) { "python" } else { "python3" })).or_else(|| minor(&mut python()))?;
     let mut others: Vec<String> = Vec::new();
     for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            // (`python3.13.exe` on Windows)
-            let name = name.strip_suffix(".exe").unwrap_or(&name);
-            if name.strip_prefix("python3.").is_some_and(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit())) {
+            let stem = if cfg!(windows) { name.strip_suffix(".exe").unwrap_or("") } else { name.as_str() };
+            let versioned = stem.strip_prefix("python3.").is_some_and(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
+            if versioned || stem == "python3" || stem == "python" {
                 if let Some(m) = minor(&mut Command::new(e.path())).filter(|m| *m != default && !others.contains(m)) {
                     others.push(m);
                 }
@@ -236,7 +238,7 @@ pub fn require_with(tool: &str, present: bool, detail: &str) -> bool {
     let listed = std::env::var("BITX_E2E_SKIP_TOOLS").unwrap_or_default().split(',').any(|t| t.trim() == tool);
     let detail = if detail.trim().is_empty() { String::new() } else { format!("\n{}", detail.trim_end()) };
     if tools_required() && !listed {
-        panic!("no {tool} on this machine, and CI / BITX_E2E_REQUIRE_TOOLS is set: the case would pass without running (BITX_E2E_SKIP_TOOLS lists what a runner may lack){detail}");
+        panic!("no {tool} on this machine, and CI / BITX_E2E_REQUIRE_TOOLS is set: the case would pass without running. Install {tool}, or add `{tool}` to BITX_E2E_SKIP_TOOLS (comma-separated) where it's missing on purpose{detail}");
     }
     eprintln!("\n*** SKIPPED: no {tool} on this machine - this case (or part of it) did NOT run ***{detail}\n");
     false
@@ -260,6 +262,15 @@ pub fn tool(name: &str) -> Command {
         }
     }
     Command::new(name)
+}
+
+/// PATH without the directories holding any of `names` (a Windows `.exe` / `.cmd` / `.bat` too): a command run as
+/// on a machine without them. (What else such a directory holds goes too: a case's tools stay elsewhere.)
+pub fn path_without(names: &[&str]) -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let holds = |d: &Path| names.iter().any(|n| ["", ".exe", ".cmd", ".bat"].iter().any(|e| d.join(format!("{n}{e}")).is_file()));
+    let kept: Vec<PathBuf> = std::env::split_paths(&path).filter(|d| !holds(d)).collect();
+    std::env::join_paths(kept).unwrap().to_string_lossy().into_owned()
 }
 
 /// Whether `cmd` runs and succeeds.

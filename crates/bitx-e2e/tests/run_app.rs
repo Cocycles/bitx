@@ -35,7 +35,7 @@ fn kill(sig: &str, pid: u32) -> bool {
 #[cfg(unix)]
 #[test]
 fn a_killed_bitx_run_stops_its_app_and_what_the_app_forked() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -83,7 +83,7 @@ fn a_killed_bitx_run_stops_its_app_and_what_the_app_forked() {
 /// runtime asks its cache for each entry the way Bit's component loader does.
 #[test]
 fn run_recomputes_dependency_cache_entries_another_bit_wrote_with_core_aspects_as_components() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -187,7 +187,7 @@ fn left_running(pids: &[u32]) -> Vec<u32> {
 #[cfg(unix)]
 #[test]
 fn an_app_whose_bitx_run_was_sigkilled_stops_with_what_it_forked() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -204,7 +204,7 @@ fn an_app_whose_bitx_run_was_sigkilled_stops_with_what_it_forked() {
 #[cfg(unix)]
 #[test]
 fn an_interrupted_or_terminated_bitx_run_stops_what_the_app_forked() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     for sig in ["-INT", "-TERM", "-HUP"] {
@@ -224,7 +224,7 @@ fn an_interrupted_or_terminated_bitx_run_stops_what_the_app_forked() {
 #[cfg(unix)]
 #[test]
 fn a_terminated_bitx_run_stops_an_app_whose_startup_blocks() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -365,7 +365,7 @@ exports.loadBit = async (ws) => {
 #[test]
 fn bitx_run_on_a_terminal_gives_the_app_its_keyboard() {
     use std::io::Write;
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -440,7 +440,7 @@ exports.loadBit = async (ws) => {
 /// "isn't registered".
 #[test]
 fn run_shows_why_the_app_did_not_register() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -492,7 +492,7 @@ fn an_app_named_by_app_name_is_known_by_it() {
 #[cfg(unix)]
 #[test]
 fn a_stopped_run_leaves_no_script_behind() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -570,7 +570,7 @@ fn an_app_type_registered_by_an_installed_aspect_is_known() {
 /// type and register the app.
 #[test]
 fn run_loads_the_installed_aspect_registering_the_apps_type_first() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -621,7 +621,7 @@ exports.loadBit = async (ws) => {
 /// with a hint to log in again. The stand-in runtime records the token it got, then fails as a refused fetch does.
 #[test]
 fn the_runtime_gets_the_saved_login_and_a_refusal_hints_at_it() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
@@ -660,7 +660,7 @@ fn the_runtime_gets_the_saved_login_and_a_refusal_hints_at_it() {
 /// server probes ports as Vite does (servers it closes right away), and the stand-in exits once started.
 #[test]
 fn run_says_the_port_the_dev_server_moved_to() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
