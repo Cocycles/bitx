@@ -1435,7 +1435,9 @@ pub fn verify() -> Result<()> {
     let tested = planned.and_then(|(ws, rest)| {
         Ok(rest.is_empty() || {
             section(&st, "🧪 Tests");
-            crate::remote_cmds::run_test_groups(&ws, &rest, None, &Default::default())?
+            // (run by the test capability, as `bitx test` runs them: a read, no write lock)
+            let test = crate::cap_cmd::app()?.get::<bitx_capabilities::build::Test>()?;
+            crate::remote_cmds::run_test_groups(&ws, &test, &rest, None, &Default::default())?
         })
     });
     // what failed, for the pull request's comment and the job summary (they don't show the tests' output)

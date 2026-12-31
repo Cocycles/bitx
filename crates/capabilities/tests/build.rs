@@ -102,3 +102,58 @@ fn sign_outside_a_workspace_doesnt_need_one() {
     assert!(app.get::<bitx_capabilities::build::Sign>().is_ok());
     assert_eq!(app.call("compile.run", json!({}), &Progress::silent()).unwrap_err().code, Code::NotFound);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// the typed methods the CLI's terminal views call (`bitx validate`, `bitx test`, `bitx build`)
+
+#[test]
+fn validate_checks_one_at_a_time() {
+    let (_dir, app) = workspace();
+    let quality = app.get::<bitx_capabilities::build::Quality>().unwrap();
+    let p = Progress::silent();
+    assert!(quality.validate_select(None, true).unwrap().is_empty());
+    // no units: the test check runs nothing, passes and has nothing to note
+    let mut notes = Vec::new();
+    let r = quality.validate_check("test", &[], &mut |n| notes.push(n), &p).unwrap();
+    assert!(!r.failed);
+    assert_eq!(r.message, "all tests passed for 0 component(s)");
+    assert!(notes.is_empty());
+    // a task validate doesn't know is a typed error
+    let err = quality.validate_check("deploy", &[], &mut |_| {}, &p).err().unwrap();
+    assert_eq!(harmony::Error::from(err).code, Code::InvalidInput);
+}
+
+#[test]
+fn test_plans_and_compiles_nothing_without_units() {
+    let (_dir, app) = workspace();
+    let test = app.get::<bitx_capabilities::build::Test>().unwrap();
+    let groups = test.plan(&[], true, None).unwrap();
+    assert!(groups.is_empty());
+    let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = steps.clone();
+    let p = Progress::with_sink(move |s, _| seen.lock().unwrap().push(s.to_string()));
+    // no Jest group: nothing compiles, no step
+    test.compile_for(&groups, &p).unwrap();
+    assert!(steps.lock().unwrap().is_empty());
+}
+
+#[test]
+fn build_selects_and_plans() {
+    use bitx_capabilities::build::BuildSelection;
+    let (_dir, app) = workspace();
+    let pipeline = app.get::<bitx_capabilities::build::Pipeline>().unwrap();
+    assert!(matches!(pipeline.select(&[], false).unwrap(), BuildSelection::NothingChanged));
+    assert!(matches!(pipeline.select(&[], true).unwrap(), BuildSelection::Ids(ids) if ids.is_empty()));
+    assert!(matches!(pipeline.select(&["ui/**".into()], false).unwrap(), BuildSelection::NoMatch(p) if p == "ui/**"));
+    // a name matching nothing: bit-core's error as the CLI always printed it, not a typed one
+    let err = pipeline.select(&["nope".into()], false).err().unwrap();
+    assert_eq!(format!("{err:#}"), "component \"nope\" was not found in the workspace");
+    assert!(err.downcast_ref::<harmony::Error>().is_none());
+    let plan = pipeline.plan(&[]).unwrap();
+    assert!(plan.selected.is_empty() && plan.core.is_empty() && plan.scripted.is_empty() && plan.js.is_empty() && plan.java_roots.is_empty() && plan.unbuilt.is_empty());
+    assert!(pipeline.default_out().ends_with("build"));
+    // no packages: no script runs
+    let mut ran = 0;
+    pipeline.run_scripts(&[], pipeline.script_jobs(), false, |_, _| ran += 1);
+    assert_eq!(ran, 0);
+}
