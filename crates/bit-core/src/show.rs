@@ -5,10 +5,11 @@
 //! build it (files, dev files, aspects, detected dependencies). A component only in the local scope (or a
 //! version other than the workspace's) is shown from its stored Version.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use crate::program::BIT;
 use serde_json::{json, Value};
 
+use crate::error::{invalid_input, not_found};
 use crate::fs_version::WorkspaceContext;
 use crate::models::{ext_id, ComponentId, ModelComponent, Version};
 use crate::repo::Repository;
@@ -93,13 +94,13 @@ pub fn show(ws: &Workspace, id_str: &str) -> Result<ShowReport> {
                 _ => id,
             };
             if id.scope.is_empty() {
-                bail!("no component \"{id_str}\" in the workspace or the local scope (one on bit.cloud: {BIT} show <scope/name> --remote)");
+                return Err(not_found(format!("no component \"{id_str}\" in the workspace or the local scope (one on bit.cloud: {BIT} show <scope/name> --remote)")));
             }
             let repo = repo.ok_or_else(|| anyhow!("no local scope here"))?;
-            let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("component \"{id}\" isn't in the workspace or the local scope ({BIT} import it, or {BIT} show --remote)"))?;
+            let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| not_found(format!("component \"{id}\" isn't in the workspace or the local scope ({BIT} import it, or {BIT} show --remote)")))?;
             let lane_head = bitmap.lane_id().and_then(|l| crate::heads::LaneId::parse(&l)).and_then(|l| crate::heads::Lane::load(&repo, &l).ok().flatten()).and_then(|l| l.head_of(&id).cloned());
             let hash = match wanted_version.as_deref() {
-                Some(v) => m.resolve(v).ok_or_else(|| anyhow!("{id} has no version {v} in the local scope"))?,
+                Some(v) => m.resolve(v).ok_or_else(|| not_found(format!("{id} has no version {v} in the local scope")))?,
                 None => lane_head.or_else(|| m.head()).ok_or_else(|| anyhow!("{id} has no versions in the local scope"))?,
             };
             // a Version the local scope lost (or never fetched): from the component's remote (legacy loads it from there)
@@ -139,7 +140,7 @@ pub fn show(ws: &Workspace, id_str: &str) -> Result<ShowReport> {
 /// to the detected dependencies (manuallyRemovedDependencies / manuallyAddedDependencies).
 pub fn show_legacy(ws: &Workspace, id_str: &str) -> Result<Value> {
     let bitmap = ws.bitmap()?;
-    let entry = find_entry(ws, &bitmap.entries, id_str).ok_or_else(|| anyhow!("component \"{id_str}\" was not found in the workspace"))?;
+    let entry = find_entry(ws, &bitmap.entries, id_str).ok_or_else(|| not_found(format!("component \"{id_str}\" was not found in the workspace")))?;
     let repo = Repository::open(&ws.scope_path).ok();
     let ctx = WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
@@ -445,13 +446,13 @@ pub fn show_remote(ws: &Workspace, remote: &crate::remote::Remote, id_str: &str)
     // a remote id always names its scope, dotted or not (legacy's default remote names have no dot)
     let (id, version) = ComponentId::parse_scoped(id_str);
     if id.scope.is_empty() {
-        bail!("--remote needs the full id (scope/name)");
+        return Err(invalid_input("--remote needs the full id (scope/name)"));
     }
     let repo = Repository::open(&ws.scope_path)?;
     crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(&id))?;
-    let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("{id} wasn't found on {}", id.scope))?;
+    let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| not_found(format!("{id} wasn't found on {}", id.scope)))?;
     let hash = match version.as_deref() {
-        Some(v) => m.resolve(v).ok_or_else(|| anyhow!("{id} has no version {v} on {}", id.scope))?,
+        Some(v) => m.resolve(v).ok_or_else(|| not_found(format!("{id} has no version {v} on {}", id.scope)))?,
         None => m.head().ok_or_else(|| anyhow!("{id} has no versions on main"))?,
     };
     if Version::load(&repo, &hash)?.is_none() {

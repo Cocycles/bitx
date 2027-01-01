@@ -95,7 +95,8 @@ fn bit_cores_errors_come_through_their_text_unchanged() {
     assert_eq!(app.call("units.delete", json!({ "patterns": [] }), &p).unwrap_err().code, Code::InvalidInput);
     // in-process-only fields aren't input
     assert_eq!(app.call("units.remove", json!({ "patterns": ["comp1"], "plan": {} }), &p).unwrap_err().code, Code::InvalidInput);
-    assert_eq!(app.call("units.checkout", json!({ "to": "head~x" }), &p).unwrap_err().code, Code::Internal);
+    // bit-core's coded errors keep their code
+    assert_eq!(app.call("units.checkout", json!({ "to": "head~x" }), &p).unwrap_err().code, Code::InvalidInput);
 }
 
 #[test]

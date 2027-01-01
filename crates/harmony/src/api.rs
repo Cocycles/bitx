@@ -62,14 +62,15 @@ impl<T: Capability> Api<T> {
         Api { methods: Vec::new(), _t: PhantomData }
     }
 
-    // Methods may return `harmony::Result` or `anyhow::Result` (anything `Into<Error>`): capability methods the CLI
-    // also calls return anyhow's, so the CLI sees bit-core's errors unchanged.
+    // Methods may return `harmony::Result` or `anyhow::Result` (anything `Into<anyhow::Error>`): capability methods
+    // the CLI also calls return anyhow's, so the CLI sees bit-core's errors unchanged. Here they become a typed
+    // `Error` (`App::error`): a `harmony::Error` in the chain keeps its code, the app's own coded errors get theirs.
 
     pub fn read<I, O, E>(&mut self, name: &str, f: fn(&T, I, &Progress) -> std::result::Result<O, E>)
     where
         I: DeserializeOwned + JsonSchema + 'static,
         O: Serialize + JsonSchema + 'static,
-        E: Into<crate::Error> + 'static,
+        E: Into<anyhow::Error> + 'static,
     {
         self.add(name, Kind::Read, f)
     }
@@ -78,7 +79,7 @@ impl<T: Capability> Api<T> {
     where
         I: DeserializeOwned + JsonSchema + 'static,
         O: Serialize + JsonSchema + 'static,
-        E: Into<crate::Error> + 'static,
+        E: Into<anyhow::Error> + 'static,
     {
         self.add(name, Kind::Write, f)
     }
@@ -87,7 +88,7 @@ impl<T: Capability> Api<T> {
     where
         I: DeserializeOwned + JsonSchema + 'static,
         O: Serialize + JsonSchema + 'static,
-        E: Into<crate::Error> + 'static,
+        E: Into<anyhow::Error> + 'static,
     {
         self.add(name, Kind::SensitiveWrite, f)
     }
@@ -96,12 +97,12 @@ impl<T: Capability> Api<T> {
     where
         I: DeserializeOwned + JsonSchema + 'static,
         O: Serialize + JsonSchema + 'static,
-        E: Into<crate::Error> + 'static,
+        E: Into<anyhow::Error> + 'static,
     {
         let handler: Handler = Arc::new(move |app: &App, input: Value, progress: &Progress| {
             let input: I = serde_json::from_value(input)?;
             let cap = app.get::<T>()?;
-            let out = f(&cap, input, progress).map_err(Into::into)?;
+            let out = f(&cap, input, progress).map_err(|e| app.error(e.into()))?;
             Ok(serde_json::to_value(out)?)
         });
         self.methods.push(Method {

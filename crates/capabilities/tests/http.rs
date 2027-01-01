@@ -58,6 +58,17 @@ fn errors_map_to_statuses() {
     assert_eq!(h(post("/api/v1/lanes/nothing", "{}")).status, 404);
     assert_eq!(h(post("/api/v1/lanes/create", "{oops")).status, 400);
     assert_eq!(h(req("GET", "/api/v1/lanes/list", &[], "")).status, 400);
+
+    // bit-core's own failures: a lane that exists, one that doesn't, the checked-out one
+    assert_eq!(h(post("/api/v1/lanes/create", r#"{"name":"feat"}"#)).status, 200);
+    let taken = h(post("/api/v1/lanes/create", r#"{"name":"feat"}"#));
+    assert_eq!(taken.status, 409);
+    assert_eq!(body(&taken)["error"]["code"], "conflict");
+    assert_eq!(body(&taken)["error"]["message"], "lane acme.web/feat already exists");
+    let gone = h(post("/api/v1/lanes/remove", r#"{"names":["nope"]}"#));
+    assert_eq!((gone.status, body(&gone)["error"]["code"].as_str()), (404, Some("not_found")));
+    let current = h(post("/api/v1/lanes/remove", r#"{"names":["feat"]}"#));
+    assert_eq!((current.status, body(&current)["error"]["code"].as_str()), (412, Some("precondition_failed")));
 }
 
 #[test]

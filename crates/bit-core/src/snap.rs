@@ -15,6 +15,8 @@ use crate::program::BIT;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
+use crate::error::{conflict, invalid_input, not_found};
+
 use crate::hash::{random_hash, sha1_hex};
 use crate::heads::{Lane, LaneId};
 use crate::lane::{now_ms, Identity};
@@ -228,7 +230,7 @@ pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, r
     let exists = |v: &str| model.is_some_and(|m| m.tags().iter().any(|(t, _)| t == v));
     if let Some(v) = exact {
         if exists(v) {
-            bail!("version {v} already exists for {id}");
+            return Err(conflict(format!("version {v} already exists for {id}")));
         }
         return Ok(v.to_string());
     }
@@ -244,7 +246,7 @@ pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, r
     }
     let v = v.to_string();
     if exists(&v) {
-        bail!("version {v} already exists for {id}");
+        return Err(conflict(format!("version {v} already exists for {id}")));
     }
     Ok(v)
 }
@@ -253,7 +255,7 @@ pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, r
 pub fn validate_tag_opts(o: &TagOpts) -> Result<()> {
     for r in std::iter::once(&o.release).chain(o.auto_release.as_ref()).chain(o.releases.iter().flat_map(|m| m.values())).chain(o.exact_releases.iter().flat_map(|m| m.values())) {
         if !RELEASE_TYPES.contains(&r.as_str()) {
-            bail!("invalid increment-level \"{r}\".\nsemver allows the following options only: {}", RELEASE_TYPES.join(", "));
+            return Err(invalid_input(format!("invalid increment-level \"{r}\".\nsemver allows the following options only: {}", RELEASE_TYPES.join(", "))));
         }
     }
     if o.pre_id.is_some() && !o.release.starts_with("pre") && !o.auto_release.as_ref().is_some_and(|r| r.starts_with("pre")) {
@@ -274,7 +276,7 @@ pub fn validate_tag_opts(o: &TagOpts) -> Result<()> {
 fn validate_version(v: &str) -> Result<()> {
     let ok = Semver::parse(v).is_some_and(|s| s.to_string() == v);
     if !ok {
-        bail!("version {v} is not a valid semantic version. learn more: https://semver.org");
+        return Err(invalid_input(format!("version {v} is not a valid semantic version. learn more: https://semver.org")));
     }
     Ok(())
 }
@@ -777,7 +779,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // a tag pattern that matches no workspace component is a mistake, not "nothing to tag" (legacy); internal snaps
     // (merges) keep "nothing to snap"
     if tagging.is_some() && !only.is_empty() && !report.components.iter().any(&wanted) {
-        bail!("no workspace component matches {}", only.join(", "));
+        return Err(not_found(format!("no workspace component matches {}", only.join(", "))));
     }
     // what legacy tags: new and modified components and, on main, those whose head is a snap
     // (--unmodified: every component; --snapped: only the snapped ones)

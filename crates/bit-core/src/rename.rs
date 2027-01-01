@@ -7,6 +7,8 @@ use anyhow::{bail, Result};
 use crate::program::BIT;
 use serde_json::{json, Map, Value};
 
+use crate::error::{conflict, invalid_input, not_found, precondition_failed};
+
 use crate::fs_version::WorkspaceContext;
 use crate::models::{ext_id, ComponentId, ModelComponent};
 use crate::repo::Repository;
@@ -40,26 +42,26 @@ pub struct RenameReport {
 
 pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions) -> Result<RenameReport> {
     if new_name.contains('.') {
-        bail!("\"{new_name}\" includes a dot: give the name only (no scope) - --scope sets the scope");
+        return Err(invalid_input(format!("\"{new_name}\" includes a dot: give the name only (no scope) - --scope sets the scope")));
     }
     if new_name.is_empty() || new_name.starts_with('/') || new_name.ends_with('/') || !new_name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '/')) {
-        bail!("\"{new_name}\" isn't a valid component name (lowercase letters, digits, - _ and / for namespaces)");
+        return Err(invalid_input(format!("\"{new_name}\" isn't a valid component name (lowercase letters, digits, - _ and / for namespaces)")));
     }
     let mut bitmap = ws.bitmap()?;
     let repo = Repository::open(&ws.scope_path)?;
-    let entry = crate::show::find_entry(ws, &bitmap.entries, source).ok_or_else(|| anyhow::anyhow!("no workspace component matches \"{source}\""))?.clone();
+    let entry = crate::show::find_entry(ws, &bitmap.entries, source).ok_or_else(|| not_found(format!("no workspace component matches \"{source}\"")))?.clone();
     let source_id = entry.id();
     let is_new = entry.is_new() || entry.version().is_empty();
     // snapped/tagged but not exported: legacy refuses (the local versions would be lost)
     if !is_new && crate::export::staged(&repo, &bitmap, None)?.iter().any(|s| s.id == source_id) {
-        bail!("{source_id} has snaps or tags that aren't exported: export them first, or {BIT} reset {source_id}");
+        return Err(precondition_failed(format!("{source_id} has snaps or tags that aren't exported: export them first, or {BIT} reset {source_id}")));
     }
     let ws_default = ws.default_scope()?.unwrap_or_default();
     let source_scope = if source_id.scope.is_empty() { entry.value["defaultScope"].as_str().map(String::from).unwrap_or(ws_default.clone()) } else { source_id.scope.clone() };
     let target_scope = opts.scope.clone().unwrap_or(source_scope);
     let target = ComponentId::new(&target_scope, new_name);
     if bitmap.entries.iter().any(|e| e.id().name == new_name && (e.id().scope == target_scope || e.id().scope.is_empty())) {
-        bail!("there's already a workspace component named {new_name}");
+        return Err(conflict(format!("there's already a workspace component named {new_name}")));
     }
     // package names as legacy names them: a variant's pkg packageJson.name template, else the default; the
     // source's recorded one first

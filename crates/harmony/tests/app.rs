@@ -392,3 +392,52 @@ fn writes_take_write_guards_reads_dont() {
     app.call("lanes.create", json!({ "name": "g" }), &p).unwrap();
     assert_eq!(*app.get::<Guarded>().unwrap().taken.lock().unwrap(), ["lanes.create"]);
 }
+
+// ---- the capabilities' own coded errors ----
+
+/// A library's "not found", a type harmony doesn't know.
+#[derive(Debug)]
+struct Missing(String);
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Missing {}
+
+struct Lib;
+impl Capability for Lib {
+    const ID: &'static str = "test/lib";
+    type Deps = ();
+    type Config = ();
+    fn new(_: (), _: ()) -> Result<Self> {
+        Ok(Lib)
+    }
+    fn api(api: &mut Api<Self>) {
+        api.read("lib.missing", |_, _: (), _| -> anyhow::Result<()> { Err(anyhow::Error::new(Missing("unit x isn't here".into())).context("showing x")) });
+        api.read("lib.plain", |_, _: (), _| -> anyhow::Result<()> { Err(anyhow::anyhow!("boom")) });
+        api.read("lib.typed", |_, _: (), _| -> anyhow::Result<()> { Err(Error::conflict("taken").hint("pick another").into()) });
+    }
+}
+
+fn missing_code(e: &(dyn std::error::Error + 'static)) -> Option<Code> {
+    e.downcast_ref::<Missing>().map(|_| Code::NotFound)
+}
+
+#[test]
+fn error_codes_find_the_apps_own_coded_errors() {
+    let p = Progress::silent();
+    let app = App::builder().with::<Lib>().error_codes(missing_code).build().unwrap();
+    let e = app.call("lib.missing", json!(null), &p).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), (Code::NotFound, "showing x: unit x isn't here"));
+    let e = app.call("lib.plain", json!(null), &p).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), (Code::Internal, "boom"));
+    // a harmony::Error in the chain keeps its code and hint
+    let e = app.call("lib.typed", json!(null), &p).unwrap_err();
+    assert_eq!((e.code, e.hint.as_deref()), (Code::Conflict, Some("pick another")));
+
+    // without error_codes: internal, same message
+    let app = App::builder().with::<Lib>().build().unwrap();
+    let e = app.call("lib.missing", json!(null), &p).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), (Code::Internal, "showing x: unit x isn't here"));
+}

@@ -14,7 +14,9 @@
 //! (Legacy splits on every comma, so `{a,b}` braces break there; and it unions `$`/`AND` terms after the
 //! exclusions, so `$modified, !x` still lists x. Here every term takes its turn in order.)
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
+
+use crate::error::{invalid_input, not_found};
 
 use crate::models::ComponentId;
 
@@ -95,7 +97,7 @@ impl<'a> Pattern<'a> {
     /// filter is refused, as legacy refuses it outside a workspace. An empty result isn't an error here.
     pub fn filter(&self, pool: &[ComponentId]) -> Result<Vec<ComponentId>> {
         if let Some(state) = self.state_filter() {
-            bail!("filter by a state ({state}) is currently supported on the workspace only");
+            return Err(invalid_input(format!("filter by a state ({state}) is currently supported on the workspace only")));
         }
         let term_matches = |t: &Term, id: &ComponentId| t.conditions.iter().all(|c| matches_condition(id, c));
         let mut out: Vec<ComponentId> = if self.only_excludes() { pool.to_vec() } else { Vec::new() };
@@ -119,7 +121,7 @@ impl<'a> Pattern<'a> {
             return Ok(());
         }
         let example = self.terms.iter().map(|t| format!("!{}", t.conditions.join(" AND "))).collect::<Vec<_>>().join(", ");
-        bail!("a pattern of only exclusions would match every component; add what to include, e.g. '**, {example}'")
+        Err(invalid_input(format!("a pattern of only exclusions would match every component; add what to include, e.g. '**, {example}'")))
     }
 }
 
@@ -153,7 +155,7 @@ pub fn is_pattern(s: &str) -> bool {
 
 /// Legacy's NoIdMatchPattern.
 pub fn no_match(pattern: &str) -> anyhow::Error {
-    anyhow!("unable to find any component matching the \"{pattern}\" pattern")
+    not_found(format!("unable to find any component matching the \"{pattern}\" pattern"))
 }
 
 /// The comma-separated terms, trimmed (empty ones included); commas inside `{a,b}` - and escaped ones - belong to

@@ -349,10 +349,10 @@ pub fn delete_lane(dir: &Path, lane: &crate::heads::LaneId, force: bool) -> Resu
     let mut v: Value = serde_json::from_str(&src)?;
     let has = |l: &Value| l["id"]["name"].as_str() == Some(lane.name.as_str());
     if !v["lanes"].as_array().is_some_and(|ls| ls.iter().any(has)) {
-        anyhow::bail!("lane \"{lane}\" was not found in scope \"{}\"", lane.scope);
+        return Err(crate::error::not_found(format!("lane \"{lane}\" was not found in scope \"{}\"", lane.scope)));
     }
     if !force && !is_fully_merged(&Repository::open(dir)?, lane)? {
-        anyhow::bail!("unable to remove {} lane, it is not fully merged. to disregard this error, please use --force flag", lane.name);
+        return Err(crate::error::precondition_failed(format!("unable to remove {} lane, it is not fully merged. to disregard this error, please use --force flag", lane.name)));
     }
     let hashes: Vec<String> = v["lanes"].as_array().into_iter().flatten().filter(|l| has(l)).filter_map(|l| l["hash"].as_str().map(String::from)).collect();
     if let Some(lanes) = v["lanes"].as_array_mut() {
