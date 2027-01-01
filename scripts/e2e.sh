@@ -151,7 +151,7 @@ for name, exe in ordered:
     print(name, exe)
 PY
 
-# the registries' answers, shared by every case of this run (tests/common/registry_proxy.rs): each URL of bit.cloud's
+# the registries' answers, shared by every case of this run (crates/e2e/support/src/registry_proxy.rs): each URL of bit.cloud's
 # and npm's registries is fetched once per run - a CI shard's, once per shard - not once per case. A fresh directory
 # each run (absolute: the test binaries read it; Git Bash's `pwd -W` gives Windows' form), removed at the end
 if [ -z "${BITX_E2E_REGISTRY_CACHE:-}" ]; then

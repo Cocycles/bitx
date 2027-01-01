@@ -113,7 +113,9 @@ and Windows for every pull request. Windows results are reported, but don't fail
 | `crates/bit-core/schema-extractor` | Legacy Bit's TypeScript schema extractor, vendored and bundled into bitx (see its README) |
 | `crates/bit-core/templates` | Files bitx writes into workspaces: `workspace.jsonc` and the AI agent instructions |
 | `crates/bit-pnpm` | Optional: pnpm's Rust install engine, called in process (`--features pnpm`) |
-| `crates/bitx-e2e` | The end-to-end suite: `tests/<area>.rs`, with the harness in `tests/common/` |
+| `crates/caps/*`, `crates/libs/*` | Capabilities split out of bit-core, one crate each, and the pure libraries under them (`crates/caps/README.md`, `docs/split-plan.md`) |
+| `crates/bitx-e2e` | The end-to-end suite: `tests/<area>.rs` |
+| `crates/e2e/*` | The e2e harness every e2e crate shares (`support`) and the areas split out of the suite, one crate each (`ripple`) |
 | `vendor/` | A patched third-party crate, `layout-rs` (see the `[patch.crates-io]` section of `Cargo.toml`) |
 | `npm/` | The npm packages: the `@cocycles/bitx` launcher and one package per platform |
 | `scripts/` | Release, e2e and parity scripts |
