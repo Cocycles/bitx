@@ -742,10 +742,12 @@ impl Previews {
         let mut out = child.stdout.take().unwrap();
         let mut pid = child.id();
         server.state.lock().unwrap().child = Some(child);
-        let (server, name, t0, root, main_env) = (server.clone(), display, std::time::Instant::now(), self.root.clone(), g.main.clone());
+        let (server, name, mut t0, root, main_env) = (server.clone(), display, std::time::Instant::now(), self.root.clone(), g.main.clone());
         std::thread::spawn(move || {
             let mut first = true;
             let mut retried = false;
+            // crashes after a first build, the last one's time (a minute without one starts the count again)
+            let (mut crashes, mut last_crash) = (0u32, None::<std::time::Instant>);
             let mut stale: Option<String> = None;
             loop {
                 for line in BufReader::new(&mut out).lines().map_while(Result::ok) {
@@ -819,6 +821,36 @@ impl Previews {
                         pid = c.id();
                         server.state.lock().unwrap().child = Some(c);
                         continue;
+                    }
+                }
+                // gone after it served, without an error of its own: the bundler crashing mid-rebuild (rspack panics on
+                // a burst of changes - an agent writing a component's files), so started again: the build cache cleared
+                // from the second crash on, and three within a minute of each other leave it failed
+                if !first && server.state.lock().unwrap().failed.is_none() && !interrupted(&server) {
+                    let now = std::time::Instant::now();
+                    if last_crash.is_some_and(|t| now.duration_since(t) > Duration::from_secs(60)) {
+                        crashes = 0;
+                    }
+                    crashes += 1;
+                    last_crash = Some(now);
+                    if crashes <= 3 {
+                        let cleared = crashes > 1 && clear_build_cache(&root, &main_env);
+                        let console = super::console::get();
+                        console.detail(&format!("[preview] {name} exited after it served: started again{}", if cleared { " without its build cache" } else { "" }));
+                        crate::progress::log_file(&format!("preview {name}: exited after it served, restart {crashes}{}", if cleared { " (build cache cleared)" } else { "" }));
+                        // (the one that exited reaped: no zombie left for each restart)
+                        let old = server.state.lock().unwrap().child.take();
+                        if let Some(mut old) = old {
+                            let _ = old.wait();
+                        }
+                        if let Ok(mut c) = fresh() {
+                            console.server(&name, super::console::State::Compiling(now));
+                            (first, t0) = (true, now);
+                            out = c.stdout.take().unwrap();
+                            pid = c.id();
+                            server.state.lock().unwrap().child = Some(c);
+                            continue;
+                        }
                     }
                 }
                 break;
