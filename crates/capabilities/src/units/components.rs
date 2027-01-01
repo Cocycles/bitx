@@ -8,7 +8,6 @@
 
 use super::Workspace;
 use bit_core::models::ComponentId;
-use bit_core::remote::Remote;
 use harmony::{Api, Capability, Error, Progress, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -774,7 +773,7 @@ impl Units {
             busy_wait: None,
             check: input.check,
         };
-        let r = bit_core::export::export_with(self.ws(), &Remote::new(), &opts)?;
+        let r = bit_core::export::export_with(self.ws(), &self.workspace.remote(), &opts)?;
         let check = r.version_check.as_ref();
         Ok(Exported {
             nothing_to_export: r.nothing_to_export,
@@ -803,7 +802,7 @@ impl Units {
             missing: input.allow_missing.then(Default::default),
             ..Default::default()
         };
-        let r = bit_core::import::import(self.ws(), &Remote::new(), &input.ids, &opts)?;
+        let r = bit_core::import::import(self.ws(), &self.workspace.remote(), &input.ids, &opts)?;
         Ok(ImportedUnits {
             imported: r
                 .iter()
@@ -823,7 +822,7 @@ impl Units {
             strategy: CheckoutStrategy::core(input.strategy),
             workspace_only: input.workspace_only,
         };
-        Ok(bit_core::checkout::checkout_merging_local_config(self.ws(), &Remote::new(), &opts)?.into())
+        Ok(bit_core::checkout::checkout_merging_local_config(self.ws(), &self.workspace.remote(), &opts)?.into())
     }
 
     pub fn reset(&self, input: ResetInput, p: &Progress) -> anyhow::Result<ResetDone> {
@@ -890,7 +889,7 @@ impl Units {
     pub fn fork(&self, input: ForkInput, p: &Progress) -> anyhow::Result<Forked> {
         p.step("forking")?;
         let opts = bit_core::fork::ForkOptions { scope: input.scope, path: input.path, refactor: input.refactor, preserve: input.preserve, no_link: input.no_link, env: input.env, skip_config: input.skip_config };
-        let reports = bit_core::fork::fork_many(self.ws(), &Remote::new(), &input.source, input.target_name.as_deref(), &opts)?;
+        let reports = bit_core::fork::fork_many(self.ws(), &self.workspace.remote(), &input.source, input.target_name.as_deref(), &opts)?;
         Ok(Forked {
             forks: reports.iter().map(|r| ForkedUnit { source: r.source.clone(), target: r.target.to_string(), dir: r.dir.clone(), remote: r.remote, files: r.files }).collect(),
             reports,
@@ -907,7 +906,7 @@ impl Units {
     pub fn merge(&self, input: MergeInput, p: &Progress) -> anyhow::Result<Merged> {
         p.step("merging")?;
         let opts = bit_core::merge::MergeOptions { pattern: input.pattern, strategy: input.strategy.map(MergeStrategy::core), no_snap: input.no_snap, message: input.message };
-        let r = bit_core::merge::merge(self.ws(), &Remote::new(), &opts)?;
+        let r = bit_core::merge::merge(self.ws(), &self.workspace.remote(), &opts)?;
         Ok(Merged { components: merged_units(&r.components), snapped: snaps(&r.snapped), snap_skipped: r.snap_skipped.clone(), report: r })
     }
 }

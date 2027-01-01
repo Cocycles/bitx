@@ -73,9 +73,10 @@ pub fn plan(ws: &Workspace, args: &[String], unmodified: bool) -> Result<Vec<Gro
 }
 
 /// [`plan`], and every component the arguments select - those without spec files too (legacy's components to test,
-/// what `test --json --summary` counts).
+/// what `test --json --summary` counts). Spec file paths are relative to the caller's directory
+/// ([`Workspace::caller_dir`]).
 pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Result<(Vec<Group>, Vec<ComponentId>)> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| ws.root.clone());
+    let cwd = ws.caller_dir().unwrap_or_else(|| ws.root.clone());
     let (file_args, pattern_args): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| cwd.join(a).is_file());
     if !file_args.is_empty() && !pattern_args.is_empty() {
         let non_files: Vec<&str> = pattern_args.iter().map(|a| a.as_str()).collect();

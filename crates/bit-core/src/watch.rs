@@ -255,7 +255,7 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     on_event(Event::Ready(dirs.iter().map(|(_, id)| id.clone()).collect()));
     let mut last_rediscover = Instant::now();
     // one env host for the watch's compiles (Node and the env's compiler loaded once, not per edit)
-    let host = crate::env_host::EnvHost::new();
+    let host = crate::env_host::EnvHost::for_workspace(ws);
     // (loaded beside the loop: the first edit doesn't wait for Node and the env's compilers, and edits that don't
     // need them aren't held up - a compile that does waits on the host's lock)
     std::thread::scope(|s| -> Result<()> {

@@ -37,6 +37,9 @@ pub struct EnvHost {
     proc: Mutex<Option<Proc>>,
     /// how long the host may stay silent during a request (None: [`idle_limit`])
     idle: Option<Duration>,
+    /// the directory whose workspace's runtime links are healed before the host starts (None: the process's current
+    /// directory, the CLI's)
+    caller_dir: Option<PathBuf>,
 }
 
 /// How long the host may go without a word during a request (`BITX_ENV_HOST_TIMEOUT`, seconds; 10 minutes)
@@ -54,12 +57,18 @@ impl EnvHost {
         Self::default()
     }
 
+    /// A host for work in `ws`: the links healed before it starts are `ws`'s caller's workspace's
+    /// ([`crate::workspace::Workspace::caller_dir`]), not the process's current directory's.
+    pub fn for_workspace(ws: &crate::workspace::Workspace) -> Self {
+        Self { proc: Mutex::new(None), idle: None, caller_dir: ws.caller_dir.clone() }
+    }
+
     /// Run one job; `Err` when the host couldn't start or the env's code threw.
     pub fn call(&self, mut job: Value) -> Result<Value> {
         let idle = self.idle.unwrap_or_else(idle_limit);
         let mut guard = self.proc.lock().unwrap();
         if guard.is_none() {
-            *guard = Some(spawn(heartbeat_every(idle))?);
+            *guard = Some(spawn(heartbeat_every(idle), self.caller_dir.as_deref())?);
         }
         let started = std::time::Instant::now();
         let what = format!("{} {} {}", job["type"].as_str().unwrap_or_default(), job["writerId"].as_str().unwrap_or_default(), job["envId"].as_str().unwrap_or_default());
@@ -162,7 +171,7 @@ fn finish(mut p: Proc) {
     crate::children::unregister_temp_file(&p.script);
 }
 
-fn spawn(heartbeat: Duration) -> Result<Proc> {
+fn spawn(heartbeat: Duration, caller_dir: Option<&Path>) -> Result<Proc> {
     let node = node_binary().ok_or_else(|| anyhow!("Node.js is needed to run this env's own compiler (none found on PATH)"))?;
     let script = std::env::temp_dir().join(format!("bitx-env-host-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::write(&script, SCRIPT).context("writing the env host script")?;
@@ -177,7 +186,9 @@ fn spawn(heartbeat: Duration) -> Result<Proc> {
     }
     // (the workspace's links the runtime's layout left dangling: re-pointed before env code requires them; found
     // read-only - starting an env host never creates or repairs a local scope, whatever directory bitx runs in)
-    if let Some(ws) = std::env::current_dir().ok().and_then(|d| crate::workspace::Workspace::peek(&d)) {
+    // (the caller's workspace: the process's current directory's in the CLI)
+    let dir = caller_dir.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+    if let Some(ws) = dir.and_then(|d| crate::workspace::Workspace::peek(&d)) {
         crate::install::heal_runtime_links(&ws.root);
     }
     // Bit's core aspects (`@teambit/compiler`...), always there for env code in legacy: the installed runtime's
@@ -303,7 +314,7 @@ mod tests {
         cmd.args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let child = cmd.spawn().unwrap();
         let tracked = crate::diag::proc::track(&cmd, child.id());
-        EnvHost { proc: Mutex::new(Some(start(child, path, tracked))), idle: Some(idle) }
+        EnvHost { proc: Mutex::new(Some(start(child, path, tracked))), idle: Some(idle), caller_dir: None }
     }
 
     /// the stand-in's script file

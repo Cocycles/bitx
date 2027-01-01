@@ -134,7 +134,7 @@ fn unit_diff(d: &bit_core::diff::ComponentDiff) -> UnitDiff {
 impl Units {
     pub fn show(&self, input: ShowUnitInput, _: &harmony::Progress) -> Result<Shown> {
         let ws = self.ws();
-        let r = if input.remote { bit_core::show::show_remote(ws, &bit_core::remote::Remote::new(), &input.id)? } else { bit_core::show::show(ws, &input.id)? };
+        let r = if input.remote { bit_core::show::show_remote(ws, &self.workspace.remote(), &input.id)? } else { bit_core::show::show(ws, &input.id)? };
         Ok(Shown { json: r.to_json(), core: r })
     }
 
@@ -158,7 +158,7 @@ impl Units {
 
     pub fn diff(&self, input: DiffInput, _: &harmony::Progress) -> Result<Diffs> {
         let opts = bit_core::diff::DiffOptions { patterns: input.patterns, version: input.version, to_version: input.to_version, parent: input.parent, files: input.files };
-        let core = bit_core::diff::diff(self.ws(), &bit_core::remote::Remote::new(), &opts)?;
+        let core = bit_core::diff::diff(self.ws(), &self.workspace.remote(), &opts)?;
         Ok(Diffs { components: core.iter().map(unit_diff).collect(), core })
     }
 }
@@ -215,7 +215,7 @@ pub fn log_data(ws: &Workspace, id: &str) -> Result<Option<LogData>> {
     // first, like legacy's log (not for a component that was never exported)
     if !cid.scope.is_empty() && model.value["remotes"].as_array().is_some_and(|r| !r.is_empty()) || lane_id_of(&bitmap).is_some() {
         let lane = lane_id_of(&bitmap);
-        let _ = bit_core::import::fetch_missing_history(&repo, &bit_core::remote::Remote::new(), &cid, &head, lane.as_ref());
+        let _ = bit_core::import::fetch_missing_history(&repo, &ws.remote(), &cid, &head, lane.as_ref());
     }
     // walk the parents DAG newest-first by date
     let mut out = Vec::new();

@@ -420,7 +420,7 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
             // the remote has that version: the objects are outdated, not .bitmap - left as it is, and the component
             // status says it's pending import (legacy ComponentsPendingImport: listed, not an error)
             if !e.scope().is_empty() {
-                match remote_has_tag(&e.id(), e.version()) {
+                match remote_has_tag(ws, &e.id(), e.version()) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     // the remote couldn't say (offline, auth): .bitmap is left as it is - a version pulled from git
@@ -451,8 +451,8 @@ fn dir_has_any_file(dir: &std::path::Path) -> bool {
 
 /// A .bitmap version the local scope lacks that the component's remote has: the objects are outdated (legacy
 /// ComponentsPendingImport, which asks the remote too). Unreachable, or the remote lacks it too: fine.
-pub(crate) fn ensure_not_pending_import(id: &ComponentId, version: &str) -> Result<()> {
-    if remote_has_tag(id, version).unwrap_or(false) {
+pub(crate) fn ensure_not_pending_import(ws: &Workspace, id: &ComponentId, version: &str) -> Result<()> {
+    if remote_has_tag(ws, id, version).unwrap_or(false) {
         anyhow::bail!("your workspace has outdated objects. please use \"{BIT} import\" to pull the latest objects from the remote scope\n(specifically: {id}@{version})");
     }
     Ok(())
@@ -460,9 +460,9 @@ pub(crate) fn ensure_not_pending_import(id: &ComponentId, version: &str) -> Resu
 
 /// Whether the component's remote scope has the tag `version`: a remote answering that it doesn't have the component
 /// (or the scope) is `false`; one that couldn't be asked (unreachable, refused) is the error.
-fn remote_has_tag(id: &ComponentId, version: &str) -> Result<bool> {
+fn remote_has_tag(ws: &Workspace, id: &ComponentId, version: &str) -> Result<bool> {
     let opts = serde_json::json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true });
-    let fetched = match crate::remote::Remote::new().fetch(&id.scope, &[id.object_hash()], opts) {
+    let fetched = match ws.remote().fetch(&id.scope, &[id.object_hash()], opts) {
         Ok(f) => f,
         Err(e) if !crate::remote::is_unreachable(&e) && format!("{e:#}").to_lowercase().contains("not found") => return Ok(false),
         Err(e) => return Err(e),

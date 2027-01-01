@@ -414,7 +414,19 @@ pub struct Remote {
 }
 
 impl Remote {
+    /// The remotes of the workspace (or bare scope) around the process's current directory: CLI entry points. Code
+    /// serving a given workspace (the capabilities, servers) calls [`Remote::new_at`] with its directory.
     pub fn new() -> Self {
+        Self::with_remotes(crate::file_remote::remotes(), crate::file_remote::http_remotes())
+    }
+
+    /// The remotes of the workspace at (or above) `dir` - or of the bare scope at `dir` - over the global ones,
+    /// whatever directory the process runs in.
+    pub fn new_at(dir: &std::path::Path) -> Self {
+        Self::with_remotes(crate::file_remote::remotes_at(dir), crate::file_remote::http_remotes_at(dir))
+    }
+
+    fn with_remotes(file_remotes: HashMap<String, std::path::PathBuf>, http_remotes: HashMap<String, String>) -> Self {
         let cfg = GlobalConfig::load();
         let agent: crate::platform::HttpAgent = crate::platform::http_agent("scope", |c| c
             .timeout_global(Some(Duration::from_secs(300)))
@@ -433,7 +445,7 @@ impl Remote {
             (std::env::var("BITX_IMPORTER_URL").unwrap_or_else(|_| format!("{symphony}/importer/api/fetch")), agent)
         });
         let hedge_after = std::env::var("BITX_IMPORTER_HEDGE_MS").ok().or_else(|| cfg.get("bitx.importerHedgeMs")).and_then(|v| v.trim().parse::<u64>().ok()).map_or(Duration::from_secs(5), Duration::from_millis);
-        Self { agent, token: cfg.token(), symphony, scope_urls: Mutex::new(HashMap::new()), importer, importer_shadow, importer_down: std::sync::atomic::AtomicBool::new(false), importer_gaps: Mutex::new(Default::default()), absent_objects: Mutex::new(Default::default()), file_remotes: crate::file_remote::remotes(), http_remotes: crate::file_remote::http_remotes(), hedge_after, quick: false }
+        Self { agent, token: cfg.token(), symphony, scope_urls: Mutex::new(HashMap::new()), importer, importer_shadow, importer_down: std::sync::atomic::AtomicBool::new(false), importer_gaps: Mutex::new(Default::default()), absent_objects: Mutex::new(Default::default()), file_remotes, http_remotes, hedge_after, quick: false }
     }
 
     /// A remote for a refresh that must never stall the command (install's head refresh): resolving and connecting

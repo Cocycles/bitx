@@ -199,7 +199,7 @@ impl Remote {
 
     /// The workspace around the host's directory, if any: its workspace.jsonc and local scope hold the local configs.
     fn config_workspace(&self) -> Option<bit_core::workspace::Workspace> {
-        bit_core::workspace::Workspace::find(&self.host.cwd).ok()
+        bit_core::workspace::Workspace::find(&self.host.cwd).ok().map(|ws| ws.for_caller_in(&self.host.cwd))
     }
 
     /// Every config, the local ones over the global (`origin`: that origin's only, as stored), sorted by key, secret

@@ -98,6 +98,11 @@ impl Workspace {
         &self.ws
     }
 
+    /// The remotes (import, export, fetch) as they apply in this workspace, whatever directory the process runs in.
+    pub fn remote(&self) -> bit_core::remote::Remote {
+        self.ws.remote()
+    }
+
     /// The workspace's local scope.
     pub fn local_store(&self) -> anyhow::Result<Arc<bit_core::repo::Repository>> {
         self.store.open(&self.ws.scope_path)
@@ -213,6 +218,9 @@ impl Capability for Workspace {
         let ws = bit_core::workspace::Workspace::find(&host.cwd).map_err(|e| {
             Error::not_found(format!("{e:#}")).hint("run `bitx init` to make this directory a workspace")
         })?;
+        // (served for the host's directory: bit-core resolves remotes and relative paths there, not in the process's
+        // current directory)
+        let ws = ws.for_caller_in(&host.cwd);
         Ok(Workspace { ws, store })
     }
     fn api(api: &mut Api<Self>) {
@@ -397,7 +405,7 @@ impl Lanes {
             alias: input.alias,
             scopes: input.scopes,
         };
-        let r = bit_core::switch::switch(self.workspace.core(), &bit_core::remote::Remote::new(), &opts)?;
+        let r = bit_core::switch::switch(self.workspace.core(), &self.workspace.remote(), &opts)?;
         Ok(Switched {
             lane: r.lane.as_ref().map(|l| l.to_string()),
             fetched: r.fetched,
@@ -426,7 +434,7 @@ impl Lanes {
             include_deps: input.include_deps,
             exclude_non_lane_comps: input.exclude_non_lane_comps,
         };
-        let r = bit_core::lane_merge::merge_lane(self.workspace.core(), &bit_core::remote::Remote::new(), &opts)?;
+        let r = bit_core::lane_merge::merge_lane(self.workspace.core(), &self.workspace.remote(), &opts)?;
         Ok(LaneMerged {
             from: r.other.clone(),
             into: r.current.clone(),
