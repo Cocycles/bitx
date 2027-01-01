@@ -597,12 +597,47 @@ pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOption
     let st = Style::detect();
     let deprecate = opts.deprecate;
     let r = bit_core::rename::rename(&workspace()?, source, new_name, &opts)?;
-    println!(" {} {} {} {}", st.green("✓"), st.bold(&r.source.to_string()), st.dim("→"), st.bold(&r.target.to_string()));
     let label = |l: &str| st.dim(&format!("{l:<11}"));
+    if r.dry_run {
+        // the preview: every file renamed, one a line, and where the component goes
+        println!(" {} {} {} {}  {}", st.cyan("○"), st.bold(&r.source.to_string()), st.dim("→"), st.bold(&r.target.to_string()), st.dim("(dry run: nothing changed)"));
+        if r.exported {
+            let what = if deprecate { "deprecated, pointing at the new one" } else { "deleted (on main too, after export)" };
+            println!("   {} {}", label("new"), r.target_dir);
+            println!("   {} {}", label("original"), st.dim(what));
+        } else if r.target_dir != r.source_dir {
+            println!("   {} {} {} {}", label("directory"), r.source_dir, st.dim("→"), r.target_dir);
+        } else {
+            println!("   {} {}", label("in place"), r.target_dir);
+        }
+        if r.files_renamed.is_empty() {
+            println!("   {} {}", label("files"), st.dim("none renamed"));
+        }
+        for (i, (a, b)) in r.files_renamed.iter().enumerate() {
+            println!("   {} {a} {} {b}", label(if i == 0 { "files" } else { "" }), st.dim("→"));
+        }
+        if r.files_changed > 0 {
+            println!("   {} {}", label("code"), st.dim(&format!("names would be replaced in {} {}", r.files_changed, if r.files_changed == 1 { "file" } else { "files" })));
+        }
+        if !r.env_users.is_empty() {
+            println!("   {} {}", label("env of"), st.dim(&format!("{} would use the new id", which(&r.env_users))));
+        }
+        if opts.refactor && r.source_pkg != r.target_pkg {
+            println!("   {} {}", label("imports"), st.dim(&format!("{} → {} in the workspace's components", r.source_pkg, r.target_pkg)));
+        }
+        for (i, f) in r.untracked_removed.iter().enumerate() {
+            println!("   {} {f} {}", label(if i == 0 { "untracked" } else { "" }), st.yellow("(removed with the old directory)"));
+        }
+        println!("\n {} {}", st.dim("next ›"), st.dim("run it again without --dry-run to rename"));
+        return Ok(());
+    }
+    println!(" {} {} {} {}", st.green("✓"), st.bold(&r.source.to_string()), st.dim("→"), st.bold(&r.target.to_string()));
     if r.exported {
         let what = if deprecate { "deprecated, pointing at the new one" } else { "deleted (on main too, after export)" };
         println!("   {} {} {}", label("new"), r.target_dir, st.dim("· renamedFrom recorded"));
         println!("   {} {}", label("original"), st.dim(what));
+    } else if r.target_dir != r.source_dir {
+        println!("   {} {} {} {}", label("moved"), st.dim(&r.source_dir), st.dim("→"), r.target_dir);
     } else {
         println!("   {} {}", label("in place"), st.dim(&r.target_dir));
     }
@@ -621,6 +656,13 @@ pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOption
     }
     if !r.refactored.is_empty() {
         println!("   {} {}", label("imports"), st.dim(&format!("updated in {}", which(&r.refactored))));
+    }
+    if !r.untracked_removed.is_empty() && r.warnings.is_empty() {
+        let n = r.untracked_removed.len();
+        println!("   {} {}", label("untracked"), st.dim(&format!("{n} {} removed with the old directory", if n == 1 { "file" } else { "files" })));
+    }
+    for w in &r.warnings {
+        println!("   {} {}", st.yellow(&format!("{:<11}", "⚠ warning")), w);
     }
     let hint = if r.refactored.is_empty() { bit_core::cmds!("{BIT} install · {BIT} rename --refactor also updates the workspace's imports") } else { bit_core::cmds!("{BIT} install, then {BIT} snap (or {BIT} tag)") };
     println!("\n {} {}", st.dim("next ›"), st.dim(hint));
