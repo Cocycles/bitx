@@ -16,6 +16,16 @@ fn colliding() -> Helper {
     h
 }
 
+/// `key`'s directory moved from `from` to `to` (inside another component: `add` refuses nesting, a workspace can still
+/// end up so), as .bitmap records it.
+fn nest(h: &Helper, key: &str, from: &str, to: &str) {
+    std::fs::rename(h.path(from), h.path(to)).unwrap();
+    let mut map = h.bitmap();
+    map[key]["rootDir"] = json!(to);
+    let raw = h.read(".bitmap");
+    h.write(".bitmap", &format!("{}{}", &raw[..raw.find('{').unwrap()], serde_json::to_string_pretty(&map).unwrap()));
+}
+
 fn unchanged(h: &Helper) {
     assert_eq!(h.read("card/tile.tsx"), "export const tiles = ['keep me'];\n");
     assert_eq!(h.read("card/card.tsx"), "export const Card = () => null;\n");
@@ -173,6 +183,58 @@ fn scope_rename_with_nested_destinations() {
     assert_eq!(h.read("other/ui/index.js"), "module.exports = 'ui';\n");
     assert_eq!(h.read("other/ui/button/index.js"), "module.exports = 'button';\n");
     assert!(h.read("workspace.jsonc").contains("\"defaultScope\": \"other\""), "{}", h.read("workspace.jsonc"));
+
+    // nested on disk too (ui/button inside ui): the emptied ui/ doesn't stay behind
+    let h = Helper::new();
+    h.write("ui/index.js", "module.exports = 'ui';\n");
+    h.write("btn/index.js", "module.exports = 'button';\n");
+    h.bit("add ui -i ui");
+    h.bit("add btn -i ui/button");
+    nest(&h, "ui/button", "btn", "ui/button");
+    h.bit("scope rename my-scope other -x");
+    let map = h.bitmap();
+    assert_eq!(map["ui"]["rootDir"], "other/ui", "{map}");
+    assert_eq!(map["ui/button"]["rootDir"], "other/ui/button", "{map}");
+    assert_eq!(h.read("other/ui/button/index.js"), "module.exports = 'button';\n");
+    assert!(!h.path("ui").exists(), "ui/ left behind");
+}
+
+/// A tracked component whose directory is missing from disk still owns it: a rename into it is refused (a checkout
+/// would write the component back over the renamed one).
+#[test]
+fn rename_refuses_a_missing_but_tracked_components_directory() {
+    let h = Helper::with_remote("remote-scope");
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/index.js"), "module.exports = 1;\n");
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("tag");
+    h.bit("export");
+    std::fs::remove_dir_all(h.path("comp1")).unwrap();
+    let before = h.read(".bitmap");
+    let out = h.fails("rename comp2 comp3 --path comp1");
+    assert!(out.contains("another component's directory (comp1)") && out.contains("nothing was changed"), "{out}");
+    assert_eq!(h.read(".bitmap"), before);
+    assert!(!h.path("comp1").exists() && h.path("comp2/index.js").is_file());
+}
+
+/// An exported component with another one nested in its directory: the rename removes only its own files, and the
+/// directories they leave empty - never the nested component.
+#[test]
+fn rename_an_exported_component_with_a_nested_one_keeps_it_and_prunes_emptied_dirs() {
+    let h = Helper::with_remote("remote-scope");
+    h.write("p/index.js", "module.exports = require('./lib/x');\n");
+    h.write("p/lib/x.js", "module.exports = 1;\n");
+    h.write("pn/index.js", "module.exports = 2;\n");
+    h.bit("add pn -i nested");
+    h.bit("add p -i p");
+    h.bit("tag");
+    h.bit("export");
+    nest(&h, "nested", "pn", "p/nested");
+    h.bit("rename p q");
+    assert_eq!(h.read("p/nested/index.js"), "module.exports = 2;\n");
+    assert!(!h.path("p/index.js").exists() && !h.path("p/lib").exists(), "p/lib left behind");
+    assert!(h.path(&format!("{}/lib/x.js", h.bitmap()["q"]["rootDir"].as_str().unwrap())).is_file(), "{}", h.bitmap());
 }
 
 /// `scope rename` where one destination isn't free: refused before any component is renamed.

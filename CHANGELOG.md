@@ -87,12 +87,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   component, onto an untracked file, or onto a name another file gets too (also differing only in case), and a
   destination that is a file, a non-empty directory, inside another component or inside the component itself -
   compared on the file system, so another case on a case-insensitive file system or a path through a symlink is
-  caught too. An empty destination directory is accepted, as in Bit, and so is a deleted component's directory that
-  is gone. `scope rename` checks every component, and the components against one another, before renaming any (one
+  caught too. An empty destination directory is accepted, as in Bit, and so is a deleted component's directory (a
+  tracked component's missing directory is still its own). `scope rename` checks every component, and the components against one another, before renaming any (one
   going inside where another goes, as `{scope}/{name}` lays out namespaces, still works). A move still removes the
   old directory with what's left in it, as in Bit: `--dry-run` lists the untracked files that would go with it, and
   the rename says how many did. An exported component's rename no longer deletes a component nested in the
-  original's directory.
+  original's directory, and the directories its files leave empty are removed (never one still holding anything).
 - `status` names every issue: a warning whose type had no short name (a relative import of a directory,
   `ImportFromDirectory`) showed as just `issue`. It now reads `relative import from a directory: bar.ts -> .`, and
   every warning in `status --warnings` (and `--classic`, and `ci`'s strict verification) shows its detail - the

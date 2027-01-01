@@ -191,9 +191,9 @@ fn rename_in(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions,
     // before anything changes (legacy has no such check: its refactorFilenames silently overwrites). (A move still
     // removes the old directory with what's left in it, untracked files included, as legacy does - listed in the
     // report.)
-    // (the other components' directories: not a deleted one's, nor one that's gone from disk)
-    let others: Vec<String> =
-        bitmap.entries.iter().filter(|e| e.id() != source_id && !e.is_soft_removed() && ws.root.join(e.root_dir()).exists()).map(|e| e.root_dir().to_string()).collect();
+    // (the other components' directories, not a deleted one's. A tracked component whose directory is missing from
+    // disk still owns it: a checkout would write it back there)
+    let others: Vec<String> = bitmap.entries.iter().filter(|e| e.id() != source_id && !e.is_soft_removed()).map(|e| e.root_dir().to_string()).collect();
     let moves: Vec<(String, String)> = out_files.iter().map(|(a, b, _)| (a.clone(), b.clone())).collect();
     let (problems, file_collision) = destination_problems(&ws.root, entry.root_dir(), &dest, is_new, &others, &plan.nest_ok, &moves);
     if !problems.is_empty() {
@@ -236,6 +236,14 @@ fn rename_in(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions,
             std::fs::write(&new_abs, content)?;
             if old_abs != new_abs {
                 std::fs::remove_file(&old_abs)?;
+            }
+        }
+        // the directories the files left, if nothing else is in them
+        for (old_rel, new_rel, _) in &out_files {
+            if entry.root_dir() != new_root || old_rel != new_rel {
+                if let Some(parent) = ws.root.join(entry.root_dir()).join(old_rel).parent() {
+                    prune_empty_dirs(&ws.root, parent);
+                }
             }
         }
         if new_root != entry.root_dir() {
@@ -326,6 +334,11 @@ fn rename_in(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions,
                 // another component lives inside it: only the original's own files go
                 for f in &files {
                     let _ = std::fs::remove_file(&f.abs);
+                }
+                for f in &files {
+                    if let Some(parent) = f.abs.parent() {
+                        prune_empty_dirs(&ws.root, parent);
+                    }
                 }
             }
         }
@@ -638,7 +651,26 @@ fn remove_old_dir(root: &std::path::Path, old: &str, new: &str, warnings: &mut V
         warnings.push(format!("{old} was kept: {new} is inside it"));
         return;
     }
-    let _ = std::fs::remove_dir_all(root.join(old));
+    let abs = root.join(old);
+    let _ = std::fs::remove_dir_all(&abs);
+    // (its parents too, when it was all they held: the directory of a component nested in a moved one)
+    if let Some(parent) = abs.parent() {
+        prune_empty_dirs(root, parent);
+    }
+}
+
+/// `dir` and its parents removed while they're empty, bottom-up, never the workspace root or anything outside it.
+/// (`remove_dir` removes only an empty directory: one that holds anything stops it.)
+fn prune_empty_dirs(root: &std::path::Path, dir: &std::path::Path) {
+    let mut dir = dir.to_path_buf();
+    while dir != root && dir.starts_with(root) {
+        if std::fs::remove_dir(&dir).is_err() {
+            return;
+        }
+        if !dir.pop() {
+            return;
+        }
+    }
 }
 
 /// Every file under `dir`, relative to it (`/` separators), symlinks not followed.
@@ -992,6 +1024,22 @@ mod tests {
         assert_eq!(super::plan_problems(&clash).len(), 1);
         let same = [report("a", "other/x", &[]), report("b", "other/x", &[])];
         assert!(super::plan_problems(&same)[0].contains("both go to other/x"));
+    }
+
+    #[test]
+    fn empty_dirs_pruned_up_to_the_first_one_holding_anything() {
+        let root = tree(&["a/keep.txt", "a/b/c/d/.placeholder"]);
+        std::fs::remove_file(root.join("a/b/c/d/.placeholder")).unwrap();
+        super::prune_empty_dirs(&root, &root.join("a/b/c/d"));
+        assert!(!root.join("a/b").exists() && root.join("a/keep.txt").is_file());
+        // never the workspace root, nor outside it
+        std::fs::create_dir_all(root.join("e")).unwrap();
+        std::fs::remove_file(root.join("a/keep.txt")).unwrap();
+        super::prune_empty_dirs(&root, &root.join("a"));
+        assert!(!root.join("a").exists() && root.is_dir());
+        super::prune_empty_dirs(&root, &root);
+        assert!(root.is_dir());
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
