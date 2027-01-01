@@ -608,6 +608,11 @@ impl CoreEnv for Python {
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
+            // (a virtual project - a uv workspace's root, `package = false` - has nothing to package, as a Java build's
+            // root has no jar: building one would package whatever its folder holds, the members and node_modules)
+            if crate::python::is_virtual(&ws.root.join(dir)) {
+                continue;
+            }
             // (the component's version: a backend computing it from git gets it from bitx)
             let entry = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.root_dir() == dir.as_str()).cloned());
             let version = entry.as_ref().map(|e| e.version().to_string()).filter(|v| crate::semver::Semver::parse(v).is_some());
@@ -640,6 +645,11 @@ impl CoreEnv for Python {
         false
     }
     fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
+        // (a project without Python code of its own - a uv workspace's virtual root, its entry its pyproject.toml - has
+        // no API: its manifest isn't Python source)
+        if !main_file.ends_with(".py") {
+            return Vec::new();
+        }
         crate::api_python::project_api(dir, main_file, problems)
     }
 }
@@ -933,41 +943,9 @@ impl CoreEnv for Cargo {
         crate::workspace::manifest_version::cargo_write(w)
     }
     fn refs(&self, root: &Path, dir: &str) -> Vec<Dep> {
-        // path dependencies, in every dependency table, through the workspace's own table (`workspace = true`) and
-        // the root's `[patch.<registry>]` path redirects (Tokio's: crates depending on each other by version)
         let Some(v) = std::fs::read_to_string(root.join(dir).join("Cargo.toml")).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else { return Vec::new() };
         let workspace: Option<toml::Value> = std::fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|s| toml::from_str(&s).ok());
-        let patched = |name: &str| -> Option<String> {
-            workspace.as_ref()?.get("patch")?.as_table()?.values().find_map(|reg| reg.get(name)?.get("path")?.as_str().map(normalize))
-        };
-        let mut tables: Vec<(&toml::Value, bool)> = Vec::new();
-        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            let dev = k == "dev-dependencies";
-            tables.extend(v.get(k).map(|t| (t, dev)));
-            for target in v.get("target").and_then(|t| t.as_table()).into_iter().flat_map(|t| t.values()) {
-                tables.extend(target.get(k).map(|t| (t, dev)));
-            }
-        }
-        let mut out: Vec<Dep> = Vec::new();
-        for (table, dev) in tables {
-            for (name, spec) in table.as_table().into_iter().flatten() {
-                // (`foo = { package = "real-name" }` renames)
-                let package = spec.get("package").and_then(|p| p.as_str()).unwrap_or(name);
-                let dir = match spec.get("path").and_then(|p| p.as_str()) {
-                    Some(p) => Some(join(dir, p)),
-                    None if spec.get("workspace").and_then(|w| w.as_bool()) == Some(true) => {
-                        workspace.as_ref().and_then(|w| w.get("workspace")?.get("dependencies")?.get(name)?.get("path")?.as_str()).map(normalize).or_else(|| patched(package))
-                    }
-                    None => patched(package),
-                };
-                let Some(d) = dir else { continue };
-                match out.iter_mut().find(|x| matches!(&x.to, Ref::Dir(o) if *o == d)) {
-                    Some(x) => x.dev &= dev,
-                    None => out.push(Dep { to: Ref::Dir(d), dev }),
-                }
-            }
-        }
-        out
+        cargo_refs(&v, workspace.as_ref(), dir)
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::cargo::crate_name(dir)
@@ -1208,6 +1186,83 @@ fn run_repo_command(root: &Path, cmd: &str) -> Result<bool> {
     Ok(crate::test_runner::exec(c.current_dir(root))?.success())
 }
 
+/// The workspace crates a crate's manifest (`member`, at `dir`, workspace-relative) depends on: its path dependencies,
+/// in every dependency table, through the workspace's own table (`workspace = true`) and the root's (`workspace`)
+/// `[patch.<source>]` path redirects (Tokio's: crates depending on each other by version). A patch applies only to a
+/// dependency from the source it patches, as Cargo applies it: `[patch.crates-io]` to a crates.io dependency (no
+/// `git`, `path` or `registry`), `[patch.<registry>]` to one with that `registry`, `[patch."<git url>"]` to one from
+/// that repository (URLs compared as Cargo canonicalizes them).
+fn cargo_refs(member: &toml::Value, workspace: Option<&toml::Value>, dir: &str) -> Vec<Dep> {
+    let patched = |name: &str, source: &str| -> Option<String> {
+        let patches = workspace?.get("patch")?.as_table()?;
+        // (an entry is the crate its `package` names, else its key: `util-fork = { package = "util", path = … }`)
+        patches.iter().filter(|(k, _)| cargo_source_key(k) == source).find_map(|(_, reg)| {
+            reg.as_table()?.iter().find(|(key, spec)| spec.get("package").and_then(|p| p.as_str()).unwrap_or(key) == name).and_then(|(_, spec)| spec.get("path")?.as_str().map(normalize))
+        })
+    };
+    let mut tables: Vec<(&toml::Value, bool)> = Vec::new();
+    for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        let dev = k == "dev-dependencies";
+        tables.extend(member.get(k).map(|t| (t, dev)));
+        for target in member.get("target").and_then(|t| t.as_table()).into_iter().flat_map(|t| t.values()) {
+            tables.extend(target.get(k).map(|t| (t, dev)));
+        }
+    }
+    let mut out: Vec<Dep> = Vec::new();
+    for (table, dev) in tables {
+        for (name, spec) in table.as_table().into_iter().flatten() {
+            // (`workspace = true`: the workspace's entry is the dependency's source, its paths the root's)
+            let inherited = spec.get("workspace").and_then(|w| w.as_bool()) == Some(true);
+            let (spec, base) = match inherited {
+                true => match workspace.and_then(|w| w.get("workspace")?.get("dependencies")?.get(name)) {
+                    Some(s) => (s, "."),
+                    None => continue,
+                },
+                false => (spec, dir),
+            };
+            // (`foo = { package = "real-name" }` renames)
+            let package = spec.get("package").and_then(|p| p.as_str()).unwrap_or(name);
+            let dir = match spec.get("path").and_then(|p| p.as_str()) {
+                Some(p) => Some(join(base, p)),
+                None => patched(package, &cargo_dependency_source(spec)),
+            };
+            let Some(d) = dir else { continue };
+            match out.iter_mut().find(|x| matches!(&x.to, Ref::Dir(o) if *o == d)) {
+                Some(x) => x.dev &= dev,
+                None => out.push(Dep { to: Ref::Dir(d), dev }),
+            }
+        }
+    }
+    out
+}
+
+/// The source a (non-path) Cargo dependency comes from, as its `[patch]` key reads after [`cargo_source_key`]: its git
+/// repository, its `registry`, else crates.io.
+fn cargo_dependency_source(spec: &toml::Value) -> String {
+    if let Some(git) = spec.get("git").and_then(|g| g.as_str()) {
+        return cargo_source_key(git);
+    }
+    spec.get("registry").and_then(|r| r.as_str()).map(cargo_source_key).unwrap_or_else(|| "crates-io".into())
+}
+
+/// A `[patch]` key or a dependency's source, comparable as Cargo's `CanonicalUrl` compares them: a registry's name as it
+/// is; a URL without a trailing `/` or `.git`, its scheme and host lowercased (case-insensitive in any URL) - and a
+/// github.com one lowercased whole and on https, as Cargo does for GitHub alone (another host's paths can differ by
+/// case).
+pub(crate) fn cargo_source_key(key: &str) -> String {
+    let k = key.trim();
+    let Some((scheme, rest)) = k.split_once("://") else { return k.to_string() };
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest).trim_end_matches('/');
+    let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, String::new()));
+    let (user, host) = authority.rsplit_once('@').map(|(u, h)| (format!("{u}@"), h)).unwrap_or((String::new(), authority));
+    let host = host.to_ascii_lowercase();
+    if host == "github.com" {
+        return format!("https://{user}{host}{}", path.to_ascii_lowercase());
+    }
+    format!("{}://{user}{host}{path}", scheme.to_ascii_lowercase())
+}
+
 /// `a/./b/../c/` → `a/c` (`.` for the root)
 pub(crate) fn normalize(p: &str) -> String {
     let p = p.replace('\\', "/");
@@ -1259,6 +1314,78 @@ fn source_files(dir: &Path, exts: &[&str], env: &'static dyn CoreEnv) -> Vec<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn crate_refs(member: &str, root: &str, dir: &str) -> Vec<(String, bool)> {
+        let member: toml::Value = toml::from_str(member).unwrap();
+        let root: toml::Value = toml::from_str(root).unwrap();
+        cargo_refs(&member, Some(&root), dir)
+            .into_iter()
+            .map(|d| match d.to {
+                Ref::Dir(p) => (p, d.dev),
+                Ref::Name(n) => panic!("a crate refers by directory, not {n}"),
+            })
+            .collect()
+    }
+
+    /// a crate's path dependencies, direct and through the workspace's table, relative to where each is written; a
+    /// dev-dependency is dev, a build-dependency isn't; a registry dependency with no patch is none
+    #[test]
+    fn a_crates_path_dependencies_are_its_refs() {
+        let root = "[workspace]\nmembers = [\"app\", \"crates/*\"]\n\n[workspace.dependencies]\nlog-util = { path = \"crates/log\", package = \"logger\" }\nserde = \"1\"\n";
+        let member = "[dependencies]\nutil = { path = \"../crates/util\", version = \"0.1\" }\nlog-util = { workspace = true }\nserde = { workspace = true }\nrand = \"0.8\"\n\n[dev-dependencies]\ntestkit = { path = \"../crates/testkit\" }\n\n[build-dependencies]\ngen = { path = \"../crates/gen\" }\n";
+        assert_eq!(
+            crate_refs(member, root, "app"),
+            vec![("crates/log".into(), false), ("crates/util".into(), false), ("crates/testkit".into(), true), ("crates/gen".into(), false)]
+        );
+    }
+
+    /// `[patch.crates-io]` redirects crates.io dependencies only - never a git or path dependency, nor one from
+    /// another registry; `[patch.<registry>]` that registry's; `[patch."<url>"]` dependencies from that repository,
+    /// however its URL is written
+    #[test]
+    fn a_patch_applies_to_dependencies_from_its_source_only() {
+        let root = "[workspace]\nmembers = [\"app\", \"util\", \"other\", \"forked\", \"inner\"]\n\n[patch.crates-io]\nutil = { path = \"util\" }\nother = { path = \"other\" }\n\n[patch.\"https://github.com/Acme/forked.git\"]\nforked = { path = \"forked\" }\n\n[patch.acme]\ninner = { path = \"inner\" }\n";
+        let refs = |deps: &str| crate_refs(&format!("[dependencies]\n{deps}"), root, "app");
+        assert_eq!(refs("util = \"0.1\""), vec![("util".into(), false)], "a crates.io dependency");
+        assert_eq!(refs("util = { version = \"0.1\", features = [\"x\"] }"), vec![("util".into(), false)]);
+        assert!(refs("util = { git = \"https://github.com/acme/util\" }").is_empty(), "a git dependency isn't crates.io's");
+        assert!(refs("util = { version = \"0.1\", registry = \"acme\" }").is_empty(), "another registry's");
+        assert_eq!(refs("other = { path = \"../vendor/other\" }"), vec![("vendor/other".into(), false)], "a path dependency stays its path");
+        assert_eq!(refs("forked = { git = \"https://github.com/acme/forked\" }"), vec![("forked".into(), false)], "the patched repository, URL as Cargo canonicalizes it");
+        assert_eq!(refs("forked = { git = \"https://github.com/acme/forked/\", branch = \"main\" }"), vec![("forked".into(), false)]);
+        assert!(refs("forked = \"1\"").is_empty(), "crates.io's forked isn't the repository's");
+        assert!(refs("forked = { git = \"https://github.com/someone/forked\" }").is_empty(), "another repository");
+        assert_eq!(refs("inner = { version = \"1\", registry = \"acme\" }"), vec![("inner".into(), false)], "the patched registry's");
+        assert!(refs("inner = \"1\"").is_empty(), "crates.io's inner isn't acme's");
+        // through the workspace's table: its entry's source decides
+        let ws = format!("{root}\n[workspace.dependencies]\nutil = \"0.1\"\nforked = {{ git = \"https://github.com/acme/forked.git\" }}\nother = {{ git = \"https://github.com/acme/other\" }}\n");
+        let inherited = crate_refs("[dependencies]\nutil = { workspace = true }\nforked = { workspace = true }\nother = { workspace = true }\n", &ws, "app");
+        assert_eq!(inherited, vec![("forked".into(), false), ("util".into(), false)]);
+    }
+
+    #[test]
+    fn patch_keys_compare_as_cargo_canonicalizes_them() {
+        let k = cargo_source_key;
+        assert_eq!(k("crates-io"), "crates-io");
+        // a trailing `/` and `.git` on any host
+        assert_eq!(k("https://git.acme.dev/Team/Util.git/"), k("https://git.acme.dev/Team/Util"));
+        assert_eq!(k("file:///srv/git/Util.git"), "file:///srv/git/Util");
+        // another host's paths are case-sensitive; its scheme and host aren't
+        assert_ne!(k("https://git.acme.dev/Team/Util"), k("https://git.acme.dev/team/util"));
+        assert_eq!(k("HTTPS://Git.Acme.dev/Team/Util"), "https://git.acme.dev/Team/Util");
+        // github.com: lowercased, on https
+        assert_eq!(k("https://GitHub.com/Acme/Forked.git/"), k("https://github.com/acme/forked"));
+        assert_eq!(k("http://github.com/acme/forked"), "https://github.com/acme/forked");
+        assert_ne!(k("https://github.com/acme/a"), k("https://github.com/acme/b"));
+    }
+
+    /// a renamed `[patch]` entry is the crate its `package` names, as Cargo reads it
+    #[test]
+    fn a_renamed_patch_entry_patches_its_package() {
+        let root = "[workspace]\nmembers = [\"app\", \"util\"]\n\n[patch.crates-io]\nutil-fork = { package = \"util\", path = \"util\" }\n";
+        assert_eq!(crate_refs("[dependencies]\nutil = \"0.1\"\n", root, "app"), vec![("util".into(), false)]);
+        assert!(crate_refs("[dependencies]\nutil-fork = \"0.1\"\n", root, "app").is_empty(), "the key isn't a crate name");
+    }
 
     #[test]
     fn a_project_collecting_no_test_passes_beside_ones_that_ran() {

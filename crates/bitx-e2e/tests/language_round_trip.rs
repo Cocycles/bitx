@@ -773,3 +773,459 @@ fn a_java_root_tagged_on_its_own_line_rejoins_its_modules() {
     assert!(!out.contains("aren't its build's"), "said once:\n{out}");
     assert!(h.read("pom.xml").contains("<version>2.19.3</version>") && h.read("parameter-names/pom.xml").contains("<version>2.19.3</version></parent>"), "{out}");
 }
+
+/// A version's component dependencies (`id@version`) of one field, `dependencies` or `devDependencies`.
+fn version_deps(h: &Helper, id: &str, field: &str) -> (Vec<String>, serde_json::Value) {
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let comp = parse(h.bit(&format!("cat-component {id}")));
+    let v = parse(h.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+    let deps = v[field].as_array().unwrap().iter().map(|d| format!("{}/{}@{}", d["id"]["scope"].as_str().unwrap_or_default(), d["id"]["name"].as_str().unwrap(), d["id"]["version"].as_str().unwrap_or_default())).collect();
+    (deps, v)
+}
+
+/// The version `id` has in this workspace's .bitmap.
+fn bitmap_version(h: &Helper, name: &str) -> String {
+    let map = h.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    map[name]["version"].as_str().unwrap_or_else(|| panic!("{name}: {map}")).to_string()
+}
+
+/// Crates depending on other crates of their workspace by path record them as component dependencies, as Python
+/// projects and Java modules do: at the version the same tag gives them, a dev-dependency as a dev dependency, a
+/// registry crate as no component. Status stays clean after the tag, a crate's tag moves its dependents to it, and a
+/// fresh import of the dependent alone resolves its dependencies to their exported versions.
+#[test]
+fn a_crates_version_records_the_workspace_crates_it_depends_on() {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"app\", \"crates/util\", \"crates/testkit\"]\nresolver = \"2\"\n");
+    h.write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { version = \"0.1\", path = \"../crates/util\" }\nserde = \"1\"\n\n[dev-dependencies]\ntestkit = { path = \"../crates/testkit\" }\n");
+    h.write("app/src/lib.rs", "pub fn two() -> i32 { util::one() * 2 }\n");
+    h.write("crates/util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("crates/util/src/lib.rs", "pub fn one() -> i32 { 1 }\n");
+    h.write("crates/testkit/Cargo.toml", "[package]\nname = \"testkit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("crates/testkit/src/lib.rs", "pub fn check() {}\n");
+    for d in ["app", "crates/util", "crates/testkit"] {
+        h.bit(&format!("add {d} --main src/lib.rs"));
+    }
+    h.bit("tag -m first --skip-build");
+    let (util, testkit) = (bitmap_version(&h, "util"), bitmap_version(&h, "testkit"));
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{util}")], "{v}");
+    let (dev, _) = version_deps(&h, &format!("{R}/app"), "devDependencies");
+    assert_eq!(dev, vec![format!("{R}/testkit@{testkit}")], "{v}");
+    assert!(v["packageDependencies"].as_object().is_none_or(|p| !p.contains_key("util")), "{v}");
+    let dr = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").unwrap_or_else(|| panic!("{v}"));
+    let listed = dr["data"]["dependencies"].as_array().unwrap();
+    let util_dep = listed.iter().find(|d| d["componentId"]["name"] == "util").unwrap_or_else(|| panic!("{}", dr["data"]));
+    assert_eq!((util_dep["version"].as_str(), util_dep["lifecycle"].as_str()), (Some(util.as_str()), Some("runtime")), "{}", dr["data"]);
+    let testkit_dep = listed.iter().find(|d| d["componentId"]["name"] == "testkit").unwrap_or_else(|| panic!("{}", dr["data"]));
+    assert_eq!(testkit_dep["lifecycle"], "dev", "{}", dr["data"]);
+    let status = h.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES"), "clean after the tag:\n{status}");
+    // util changed: its tag moves app, which depends on it, to its new version
+    h.write("crates/util/src/lib.rs", "pub fn one() -> i32 { 2 - 1 }\n");
+    h.bit("tag -m util --skip-build");
+    let util2 = bitmap_version(&h, "util");
+    assert_ne!(util2, util);
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{util2}")], "{v}");
+    let status = h.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES"), "clean after the second tag:\n{status}");
+    export(&h);
+    // app alone imported elsewhere: its dependencies come with it, at the versions exported
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let (deps, v) = version_deps(&b, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{util2}")], "{v}\n{out}");
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let dep = parse(b.bit(&format!("cat-component {R}/util")));
+    assert!(dep["versions"].get(util2.as_str()).is_some(), "util@{util2} in the consumer's scope:\n{dep}\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
+fn edit_local_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+    use std::io::{Read, Write};
+    let path = h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..]);
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
+    let nul = raw.iter().position(|b| *b == 0).unwrap();
+    let kind = String::from_utf8(raw[..nul].to_vec()).unwrap().split(' ').next().unwrap().to_string();
+    let mut value: serde_json::Value = serde_json::from_slice(&raw[nul + 1..]).unwrap();
+    edit(&mut value);
+    let body = serde_json::to_string(&value).unwrap();
+    let mut out = format!("{kind} {hash} {}\0", body.encode_utf16().count()).into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&out).unwrap();
+    std::fs::write(&path, enc.finish().unwrap()).unwrap();
+}
+
+/// Two crates, `app` depending on `util` by its version only: `deps` is app's dependency on util, `root_extra` added to
+/// the root Cargo.toml.
+fn app_and_util(deps: &str, root_extra: &str) -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", &format!("[workspace]\nmembers = [\"app\", \"crates/util\"]\nresolver = \"2\"\n{root_extra}"));
+    h.write("app/Cargo.toml", &format!("[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}\n"));
+    h.write("app/src/lib.rs", "pub fn two() -> i32 { util::one() * 2 }\n");
+    h.write("crates/util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("crates/util/src/lib.rs", "pub fn one() -> i32 { 1 }\n");
+    h.bit("add app --main src/lib.rs");
+    h.bit("add crates/util --main src/lib.rs");
+    h
+}
+
+fn assert_unmodified(h: &Helper, why: &str) {
+    let status = h.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES"), "{why}:\n{status}");
+}
+
+/// A crate's version recorded as bitx recorded crates before it recorded their component dependencies (none, and no
+/// `manifestDependencies` mark) isn't modified only because they're recorded now, while its files are the ones it
+/// recorded. Its dependency's tag still takes it along (auto-tag), and that version records the dependency.
+#[test]
+fn a_crate_recorded_before_component_dependencies_stays_unmodified_and_its_auto_tag_records_them() {
+    let h = app_and_util("util = { version = \"0.1\", path = \"../crates/util\" }", "");
+    h.bit("tag -m first --skip-build");
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps.len(), 1, "{v}");
+    assert_eq!(v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").unwrap()["data"]["manifestDependencies"], true, "{v}");
+    // app's version as beta.7 recorded it
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let head = parse(h.bit(&format!("cat-component {R}/app")))["head"].as_str().unwrap().to_string();
+    edit_local_object(&h, &head, |v| {
+        v["dependencies"] = serde_json::json!([]);
+        v["flattenedDependencies"].as_array_mut().unwrap().retain(|d| d["name"] != "util");
+        let dr = v["extensions"].as_array_mut().unwrap().iter_mut().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+        dr["data"].as_object_mut().unwrap().remove("manifestDependencies");
+        dr["data"]["dependencies"].as_array_mut().unwrap().retain(|d| d["componentId"]["name"] != "util");
+    });
+    assert!(version_deps(&h, &format!("{R}/app"), "dependencies").0.is_empty());
+    assert_unmodified(&h, "app as recorded");
+    // util changed: its tag takes app along, and app's new version records util at its new version
+    h.write("crates/util/src/lib.rs", "pub fn one() -> i32 { 2 - 1 }\n");
+    h.bit("tag -m util --skip-build");
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "the auto-tag records util:\n{v}");
+    assert_unmodified(&h, "clean after the tag");
+}
+
+/// A crate whose version recorded no component dependency, then made to depend on a workspace crate by the root
+/// Cargo.toml alone - `[workspace.dependencies]` moved from the registry to the crate's path, or a `[patch.crates-io]`
+/// path - is modified, and its tag records the dependency.
+#[test]
+fn a_root_manifest_making_a_crate_depend_on_a_workspace_crate_is_a_change() {
+    for (deps, root, edit) in [
+        ("util = { workspace = true }", "\n[workspace.dependencies]\nutil = { version = \"0.1.0\" }\n", ("{ version = \"0.1.0\" }", "{ version = \"0.1.0\", path = \"crates/util\" }")),
+        ("util = \"0.1\"", "", ("resolver = \"2\"\n", "resolver = \"2\"\n\n[patch.crates-io]\nutil = { path = \"crates/util\" }\n")),
+    ] {
+        let h = app_and_util(deps, root);
+        h.bit("tag -m first --skip-build");
+        let (none, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+        assert!(none.is_empty(), "util from the registry: {v}");
+        assert_unmodified(&h, "clean after the tag");
+        h.write("Cargo.toml", &h.read("Cargo.toml").replace(edit.0, edit.1));
+        let status = h.bit("status");
+        assert!(status.contains("DEPENDENCY UPDATES") && status.contains(&format!("+{R}/util@")), "{deps} → {}:\n{status}", edit.1);
+        h.bit("tag -m path --skip-build");
+        let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+        assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+        assert_unmodified(&h, "clean after the second tag");
+    }
+}
+
+/// Tokio's layout: crates depending on one another by version, the root's `[patch.crates-io]` pointing them at the
+/// workspace's crates. A crate imported elsewhere with its dependency gets the patch in the importing workspace's root,
+/// pointed at the dependency's folder there: status is clean (its component dependency reads as recorded) and Cargo
+/// builds it with the imported crate, not crates.io's.
+#[test]
+fn an_imported_crate_keeps_its_repositorys_patch_onto_the_crates_it_depends_on() {
+    let h = app_and_util("util = \"0.1\"", "\n[patch.crates-io]\nutil = { path = \"crates/util\" }\n");
+    h.bit("tag -m first --skip-build");
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let util_dir = {
+        let map = b.read(".bitmap");
+        let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+        map["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("util brought along:\n{map}\n{out}")).to_string()
+    };
+    let root = b.read("Cargo.toml");
+    assert!(root.contains(&format!("[patch.crates-io]\nutil = {{ path = \"{util_dir}\" }}")), "{root}\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+    if !has("cargo") {
+        eprintln!("skipped the build: no cargo on this machine");
+        return;
+    }
+    let meta = Command::new("cargo").args(["metadata", "--format-version", "1", "--offline"]).current_dir(&b.ws).envs(toolchain_env()).output().unwrap();
+    assert!(meta.status.success(), "{}", String::from_utf8_lossy(&meta.stderr));
+    let meta: serde_json::Value = serde_json::from_slice(&meta.stdout).unwrap();
+    let util = meta["packages"].as_array().unwrap().iter().find(|p| p["name"] == "util").unwrap_or_else(|| panic!("{meta}"));
+    assert!(util["source"].is_null() && util["manifest_path"].as_str().unwrap().replace('\\', "/").contains(&util_dir), "util from its folder here: {util}");
+    run_ok(&b.ws, "cargo", &["build", "-q", "--offline", "-j", "2"]);
+}
+
+/// A crate depending on another from a git repository, the root patching that repository onto the workspace's crate
+/// (`[patch."<url>"]`, the URL written another way than the dependency's: Cargo compares them canonically): the
+/// dependency is a component dependency, and importing the crate into a workspace whose root Cargo.toml has comments
+/// adds the patch as text under its quoted URL - every comment kept, byte for byte - status is clean, and importing
+/// again changes nothing.
+#[test]
+fn an_imported_crates_git_patch_is_added_to_a_commented_root_as_text() {
+    let url = "file:///srv/git/Util.git";
+    let h = app_and_util("util = { git = \"file:///srv/git/Util\" }", &format!("\n[patch.\"{url}\"]\nutil = {{ path = \"crates/util\" }}\n"));
+    // (the lock as Cargo writes it: util patched to its path - no git source; the repository needn't be reachable)
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\ndependencies = [\n \"util\",\n]\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n");
+    h.bit("tag -m first --skip-build");
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's workspace\n[workspace]\n# its crates\nmembers = []\nresolver = \"2\" # the 2021 resolver\n\n[profile.release] # small binaries\nopt-level = \"z\"\n";
+    b.write("Cargo.toml", root);
+    let out = b.bit(&format!("import {R}/app -x"));
+    let util_dir = {
+        let map = b.read(".bitmap");
+        let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+        map["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("util brought along:\n{map}\n{out}")).to_string()
+    };
+    let after = b.read("Cargo.toml");
+    for line in root.lines().filter(|l| l.contains('#')) {
+        assert!(after.lines().any(|l| l == line), "comment line kept: {line:?}\n{after}");
+    }
+    assert!(after.contains("[profile.release] # small binaries\nopt-level = \"z\"\n"), "{after}");
+    assert!(after.contains(&format!("[patch.\"{url}\"]\nutil = {{ path = \"{util_dir}\" }}\n")), "the patch as text:\n{after}\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+    let again = b.bit(&format!("import {R}/app -x"));
+    assert_eq!(b.read("Cargo.toml"), after, "importing again changes nothing:\n{again}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{again}");
+}
+
+/// A uv workspace as uv's docs lay one out: a virtual root (`[tool.uv] package = false`, no build system) whose dev
+/// group has pytest (and a member, as a root's group may name one), a `lint` group uv doesn't install by default, and
+/// three members under `packages/`, each depending on the ones before through
+/// `[tool.uv.sources] … = { workspace = true }`, each with its tests. Locked by `uv lock` (None without uv, or when it
+/// can't lock - offline), tagged and exported.
+pub(crate) fn uv_workspace() -> Option<Helper> {
+    if !has("uv") {
+        eprintln!("skipped: no uv on this machine");
+        return None;
+    }
+    let member = |name: &str, deps: &[&str]| {
+        let list: Vec<String> = deps.iter().map(|d| format!("\"{d}\"")).collect();
+        let sources: String = deps.iter().map(|d| format!("{d} = {{ workspace = true }}\n")).collect();
+        let module = name.replace('-', "_");
+        format!("[project]\nname = \"{name}\"\nversion = \"1.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [{}]\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/{module}\"]\n{}", list.join(", "), if sources.is_empty() { String::new() } else { format!("\n[tool.uv.sources]\n{sources}") })
+    };
+    let money = member("acme-money", &[]);
+    let tax = member("acme-tax", &["acme-money"]);
+    let invoice = member("acme-invoice", &["acme-money", "acme-tax"]);
+    let h = repository(&[
+        ("pyproject.toml", "[project]\nname = \"acme-workspace\"\nversion = \"0.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"acme-money\", \"acme-tax\", \"acme-invoice\"]\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n\n[tool.uv.sources]\nacme-money = { workspace = true }\nacme-tax = { workspace = true }\nacme-invoice = { workspace = true }\n\n[dependency-groups]\ndev = [\"pytest>=7\", \"acme-money\"]\nlint = [\"iniconfig\"]\n"),
+        ("packages/acme-money/pyproject.toml", &money),
+        ("packages/acme-money/src/acme_money/__init__.py", "def cents(amount: str) -> int:\n    units, _, frac = amount.partition('.')\n    return int(units) * 100 + int((frac + '00')[:2])\n"),
+        ("packages/acme-money/tests/test_money.py", "from acme_money import cents\n\n\ndef test_cents():\n    assert cents('1.5') == 150\n"),
+        ("packages/acme-tax/pyproject.toml", &tax),
+        ("packages/acme-tax/src/acme_tax/__init__.py", "from acme_money import cents\n\n\ndef vat(amount: str) -> int:\n    return cents(amount) // 5\n"),
+        ("packages/acme-tax/tests/test_vat.py", "from acme_tax import vat\n\n\ndef test_vat():\n    assert vat('10') == 200\n"),
+        ("packages/acme-invoice/pyproject.toml", &invoice),
+        ("packages/acme-invoice/src/acme_invoice/__init__.py", "from acme_money import cents\nfrom acme_tax import vat\n\n\ndef gross(amount: str) -> int:\n    return cents(amount) + vat(amount)\n"),
+        ("packages/acme-invoice/tests/test_invoice.py", "from acme_invoice import gross\n\n\ndef test_gross():\n    assert gross('10') == 1200\n"),
+        (".gitignore", ".venv/\n__pycache__/\ndist/\n"),
+    ]);
+    // (the root a Python project: no package.json there makes it the JS repository's tooling)
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    let locked = Command::new("uv").args(["lock", "--quiet"]).current_dir(&h.ws).output().unwrap();
+    if !locked.status.success() {
+        eprintln!("skipped: uv can't lock the workspace (offline?): {}", String::from_utf8_lossy(&locked.stderr));
+        return None;
+    }
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "lock"]);
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    Some(h)
+}
+
+/// The uv workspace's members, imported into a fresh workspace (the virtual root with them): they're members of the
+/// uv workspace the import writes around them (none there yet) - the virtual root, a workspace root itself, isn't -
+/// and resolve each other as in their repository: install, build and test pass.
+#[test]
+fn imported_uv_workspace_members_install_build_and_test() {
+    let Some(h) = uv_workspace() else { return };
+    let (b, out) = import_fresh(&h, &["acme-money", "acme-tax", "acme-invoice", "acme-workspace"]);
+    let root = b.read("pyproject.toml");
+    for m in ["acme-money", "acme-tax", "acme-invoice"] {
+        assert!(root.contains(&format!("\"{R}/{m}\"")), "{root}\n{out}");
+    }
+    assert!(!root.contains(&format!("\"{R}/acme-workspace\"")), "{root}\n{out}");
+    // the imported root's groups, without the member its dev group names (no source here resolves it)
+    let groups = dependency_groups(&b);
+    assert_eq!((groups["dev"].as_array().map(|a| a.len()), groups["dev"][0].as_str(), groups["lint"][0].as_str()), (Some(1), Some("pytest>=7"), Some("iniconfig")), "{root}\n{out}");
+    // each member's pyproject.toml as exported
+    assert_eq!(b.read(&format!("{R}/acme-tax/pyproject.toml")), h.read("packages/acme-tax/pyproject.toml"), "{out}");
+    assert_clean(&b, &out);
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+    let r = b.run("build --unmodified");
+    assert!(r.ok && !r.out.contains("not a workspace member"), "bitx build failed:\n{}\n{out}", r.out);
+    let r = b.run("test --unmodified");
+    assert!(r.ok && r.out.contains("3 spec files") && !r.out.contains("ModuleNotFoundError"), "bitx test failed:\n{}\n{out}", r.out);
+}
+
+/// `bitx build` in the uv workspace: its virtual root (`package = false`) has nothing to package - no wheel built for
+/// it (setuptools would find the members' and bitx's folders at its root) - the members' wheels are.
+#[test]
+fn build_skips_the_wheel_of_a_uv_workspaces_virtual_root() {
+    let Some(h) = uv_workspace() else { return };
+    let r = h.run("install");
+    assert!(r.ok, "bitx install failed:\n{}", r.out);
+    let r = h.run("build --unmodified");
+    assert!(r.ok && !r.out.contains("Multiple top-level packages"), "bitx build failed:\n{}", r.out);
+    assert!(!r.out.contains("cannot assign to expression"), "the root's pyproject.toml read as Python:\n{}", r.out);
+}
+
+/// The workspace root pyproject.toml's `[dependency-groups]`.
+fn dependency_groups(b: &Helper) -> toml::Value {
+    let t: toml::Table = toml::from_str(&b.read("pyproject.toml")).unwrap();
+    t.get("dependency-groups").cloned().unwrap_or(toml::Value::Table(Default::default()))
+}
+
+/// Some of the uv workspace's members imported (acme-tax, acme-money along with it), not their root: their versions
+/// recorded the root's test tooling (pytest), which the uv workspace made for them takes - install, then `bitx test`
+/// runs their tests. The root imported later: its groups merged into that root, nothing twice.
+#[test]
+fn imported_uv_workspace_members_get_their_roots_test_tooling() {
+    let Some(h) = uv_workspace() else { return };
+    let (b, out) = import_fresh(&h, &["acme-tax"]);
+    let groups = dependency_groups(&b);
+    let dev: Vec<&str> = groups["dev"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
+    // (each version the lock has - one per Python fork - with its markers)
+    assert!(!dev.is_empty() && dev.iter().all(|r| r.starts_with("pytest==")), "{}\n{out}", b.read("pyproject.toml"));
+    let dev_before = groups["dev"].clone();
+    assert!(groups.get("lint").is_none(), "{}\n{out}", b.read("pyproject.toml"));
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+    let r = b.run("test --unmodified");
+    assert!(r.ok && r.out.contains("2 spec files") && !r.out.contains("pytest isn't installed"), "bitx test failed:\n{}\n{out}", r.out);
+    // the root, imported later: its lint group added; pytest there already
+    let out = b.bit(&format!("import {R}/acme-workspace -x"));
+    let groups = dependency_groups(&b);
+    assert_eq!(groups["dev"], dev_before, "{}\n{out}", b.read("pyproject.toml"));
+    assert_eq!(groups["lint"].as_array().unwrap(), &vec![toml::Value::String("iniconfig".into())], "{}\n{out}", b.read("pyproject.toml"));
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+}
+
+/// A project (no uv workspace) whose editable path dependency uv.lock has too: the dependency's graph records none of
+/// the project's dev group - those are no workspace root's.
+#[test]
+fn an_editable_path_dependency_takes_none_of_the_projects_dev_group() {
+    if !has("uv") {
+        eprintln!("skipped: no uv on this machine");
+        return;
+    }
+    let h = repository(&[
+        ("pyproject.toml", "[project]\nname = \"app\"\nversion = \"1.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"lib\"]\n\n[tool.uv.sources]\nlib = { path = \"libs/lib\", editable = true }\n\n[dependency-groups]\ndev = [\"pytest>=7\"]\n"),
+        ("src/app/__init__.py", "from lib import one\n"),
+        ("libs/lib/pyproject.toml", "[project]\nname = \"lib\"\nversion = \"1.0.0\"\nrequires-python = \">=3.9\"\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/lib\"]\n"),
+        ("libs/lib/src/lib/__init__.py", "def one() -> int:\n    return 1\n"),
+    ]);
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    let locked = Command::new("uv").args(["lock", "--quiet"]).current_dir(&h.ws).output().unwrap();
+    if !locked.status.success() {
+        eprintln!("skipped: uv can't lock (offline?): {}", String::from_utf8_lossy(&locked.stderr));
+        return;
+    }
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "lock"]);
+    let out = h.bit("tag -m first --skip-build");
+    let json = |line: &str| -> serde_json::Value {
+        let r = h.run(line);
+        serde_json::from_str(&r.out[r.out.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("{line}: {e}\n{}\n{out}", r.out))
+    };
+    let head = json(&format!("cat-component {R}/app"))["head"].as_str().map(String::from).unwrap_or_else(|| panic!("{out}"));
+    let v = json(&format!("cat-component {R}/app@{head}"));
+    let graph = json(&format!("cat-object {}", v["dependenciesGraphRef"].as_str().unwrap_or_else(|| panic!("no graph: {v}"))));
+    // the project's own dev edge to pytest; its path dependency's node as uv.lock has it, no dev edge of the project's
+    let root = graph["root"].as_str().unwrap();
+    assert!(graph["packages"][root]["dependencies"].as_array().unwrap().iter().any(|e| e["kind"] == "dev"), "{graph}");
+    let lib = graph["packages"].as_object().unwrap().iter().find(|(k, _)| k.starts_with("pkg:pypi/lib@")).map(|(_, n)| n.clone()).unwrap_or_else(|| panic!("{graph}"));
+    assert!(lib.get("dependencies").is_none(), "{graph}");
+}
+
+/// A project on its own with `[tool.uv] package = false` (no uv workspace): installed with its dependencies and built
+/// to a wheel like any other - only a uv workspace's root is virtual.
+#[test]
+fn a_standalone_package_false_project_installs_and_builds() {
+    if !has("uv") {
+        eprintln!("skipped: no uv on this machine");
+        return;
+    }
+    let h = repository(&[
+        ("pyproject.toml", "[project]\nname = \"app\"\nversion = \"1.0.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"iniconfig\"]\n\n[tool.uv]\npackage = false\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/app\"]\n"),
+        ("src/app/__init__.py", "import iniconfig\n"),
+    ]);
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    let r = h.run("install");
+    assert!(r.ok && !r.out.contains("Python install failed"), "bitx install failed:\n{}", r.out);
+    let python = if cfg!(windows) { h.ws.join(".venv/Scripts/python.exe") } else { h.ws.join(".venv/bin/python") };
+    run_ok(&h.ws, python.to_str().unwrap(), &["-c", "import iniconfig, app"]);
+    let r = h.run("build --unmodified");
+    assert!(r.ok && r.out.contains("wheel"), "bitx build failed:\n{}", r.out);
+}
+
+/// A uv workspace root the importing workspace's author wrote - comments, their own `test` group naming pytest: the
+/// imported members join its members and nothing else changes (pytest is named there already: no pin of it added to
+/// another group), its comments and order kept; install and `bitx test` run with the author's pytest.
+#[test]
+fn an_authors_uv_root_keeps_its_text_and_its_pytest() {
+    let Some(h) = uv_workspace() else { return };
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's Python projects\n[tool.uv.workspace]\nmembers = []  # filled by bitx import\n\n[dependency-groups]\n# what our tests run with\ntest = [\n    \"pytest<9\",  # pinned for now\n]\n\n[tool.ruff]\nline-length = 100\n";
+    b.write("pyproject.toml", root);
+    let out = b.bit(&format!("import {R}/acme-tax -x"));
+    let after = b.read("pyproject.toml");
+    let listed = |a: &str, b: &str| root.replace("members = []", &format!("members = [\"{R}/{a}\", \"{R}/{b}\"]"));
+    assert!(after == listed("acme-tax", "acme-money") || after == listed("acme-money", "acme-tax"), "{after}\n{out}");
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+    let r = b.run("test --unmodified");
+    assert!(r.ok && r.out.contains("2 spec files"), "bitx test failed:\n{}\n{out}", r.out);
+}
+
+/// Members tagged at different times record different pins of the root's pytest (CI tags only what changed): acme-money
+/// and acme-tax with the first lock's (one per Python fork), acme-invoice, tagged after the root pinned pytest, with
+/// that pin. Importing all three takes one member's pins - the latest tagged - never a mix that can't install.
+#[test]
+fn members_tagged_at_different_times_give_one_set_of_pins() {
+    let Some(h) = uv_workspace() else { return };
+    let root = h.read("pyproject.toml");
+    h.write("pyproject.toml", &root.replace("dev = [\"pytest>=7\", \"acme-money\"]", "dev = [\"pytest==8.4.2\", \"acme-money\"]"));
+    let locked = Command::new("uv").args(["lock", "--quiet"]).current_dir(&h.ws).output().unwrap();
+    assert!(locked.status.success(), "{}", String::from_utf8_lossy(&locked.stderr));
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "pin pytest"]);
+    let tagged = h.bit(&format!("tag {R}/acme-invoice --unmodified -m pin --skip-build"));
+    assert!(tagged.contains("acme-invoice  1.0.1 → 1.0.2") && !tagged.contains("acme-tax  1.0.1"), "{tagged}");
+    export(&h);
+    let (b, out) = import_fresh(&h, &["acme-invoice"]);
+    let groups = dependency_groups(&b);
+    assert_eq!(groups["dev"], toml::Value::Array(vec![toml::Value::String("pytest==8.4.2".into())]), "{}\n{out}", b.read("pyproject.toml"));
+    let r = b.run("install");
+    assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
+    let r = b.run("test --unmodified");
+    assert!(r.ok && r.out.contains("3 spec files"), "bitx test failed:\n{}\n{out}", r.out);
+}
