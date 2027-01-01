@@ -58,16 +58,5 @@ pub fn app(cwd: PathBuf) -> harmony::Result<App> {
         .build()
 }
 
-/// bit-core's coded errors ([`bit_core::error::Coded`]: not found, conflict...) as the exposed API's codes. bit-core
-/// knows nothing of Harmony; its messages stay exactly what the CLI prints.
-pub(crate) fn code_of(e: &(dyn std::error::Error + 'static)) -> Option<harmony::Code> {
-    use bit_core::error::Code as C;
-    use harmony::Code;
-    Some(match e.downcast_ref::<bit_core::error::Coded>()?.code {
-        C::InvalidInput => Code::InvalidInput,
-        C::NotFound => Code::NotFound,
-        C::Conflict => Code::Conflict,
-        C::PreconditionFailed => Code::PreconditionFailed,
-        C::PermissionDenied => Code::PermissionDenied,
-    })
-}
+/// bit-core's coded errors as the exposed API's codes (in the kernel crate, shared with the capability crates).
+pub(crate) use bitx_cap_kernel::code_of;
