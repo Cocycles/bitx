@@ -15,7 +15,8 @@ use crate::object::RawObject;
 use crate::remote::RawFetched;
 use crate::repo::Repository;
 
-/// The current workspace's file remotes: scope → directory.
+/// The current workspace's file remotes: scope → directory. (The process's current directory: CLI entry points.
+/// Code serving a given workspace calls [`remotes_at`].)
 pub fn remotes() -> HashMap<String, PathBuf> {
     match std::env::current_dir() {
         Ok(d) => remotes_at(&d),
@@ -63,11 +64,20 @@ pub fn global_remotes() -> Value {
 }
 
 /// The current workspace's scope servers (`http://` / `https://` remotes, a self-hosted scope or `bitx scope
-/// serve`): scope → URL. Over the global ones, like `remotes`.
+/// serve`): scope → URL. Over the global ones, like `remotes`. (The process's current directory: CLI entry points.
+/// Code serving a given workspace calls [`http_remotes_at`].)
 pub fn http_remotes() -> HashMap<String, String> {
+    match std::env::current_dir() {
+        Ok(d) => http_remotes_at(&d),
+        Err(_) => http_urls(&global_remotes()),
+    }
+}
+
+/// The scope servers of the workspace at (or above) `dir` - or of the bare scope at `dir` - over the global ones:
+/// scope → URL.
+pub fn http_remotes_at(dir: &Path) -> HashMap<String, String> {
     let mut out = http_urls(&global_remotes());
-    let Ok(cwd) = std::env::current_dir() else { return out };
-    if let Some(v) = local_scope_json(&cwd) {
+    if let Some(v) = local_scope_json(dir) {
         out.extend(http_urls(&v["remotes"]));
     }
     out

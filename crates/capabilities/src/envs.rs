@@ -2,7 +2,6 @@
 //! in docs/env-api.md and `crates/envs/*`; this capability wraps bit-core's env commands.
 
 use crate::units::Workspace;
-use bit_core::remote::Remote;
 use harmony::{Api, Capability, Progress, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -127,7 +126,7 @@ impl Env {
 
     pub fn set(&self, input: SetInput, p: &Progress) -> anyhow::Result<EnvChange> {
         p.step("setting env")?;
-        Ok(bit_core::env_cmd::set(self.ws(), &Remote::new(), &input.pattern, &input.env)?.into())
+        Ok(bit_core::env_cmd::set(self.ws(), &self.workspace.remote(), &input.pattern, &input.env)?.into())
     }
 
     /// The env set in .bitmap removed: the workspace's variants decide it again.
@@ -139,13 +138,13 @@ impl Env {
     /// Every component on `current` moved to `new`.
     pub fn replace(&self, input: ReplaceInput, p: &Progress) -> anyhow::Result<EnvChange> {
         p.step("replacing env")?;
-        Ok(bit_core::env_cmd::replace(self.ws(), &Remote::new(), &input.current, &input.new)?.into())
+        Ok(bit_core::env_cmd::replace(self.ws(), &self.workspace.remote(), &input.current, &input.new)?.into())
     }
 
     /// The components on an env moved to its given or latest version.
     pub fn update(&self, input: UpdateInput, p: &Progress) -> anyhow::Result<EnvUpdate> {
         p.step("updating envs")?;
-        let r = bit_core::env_cmd::update(self.ws(), &Remote::new(), input.env.as_deref(), input.pattern.as_deref())?;
+        let r = bit_core::env_cmd::update(self.ws(), &self.workspace.remote(), input.env.as_deref(), input.pattern.as_deref())?;
         Ok(EnvUpdate {
             updated: r.updated.into_iter().map(|(env, components)| EnvUse { env, components }).collect(),
             already_up_to_date: r.already_up_to_date,

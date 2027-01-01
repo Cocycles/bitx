@@ -602,7 +602,7 @@ pub fn tag(ws: &Workspace, message: &str, only: &[String], opts: &TagOpts) -> Re
     // a soft tag a release PR's CI already released (the lock isn't committed back): settled first, so it isn't
     // tagged a second time
     // (manifest mode: a release pull request's soft tags. A .bitmap workspace's soft tags are legacy's: never settled)
-    if let Ok(settled) = if ws.is_manifest_mode() { settle_soft_tags(ws, Some(&crate::remote::Remote::new())) } else { Ok(Vec::new()) } {
+    if let Ok(settled) = if ws.is_manifest_mode() { settle_soft_tags(ws, Some(&ws.remote())) } else { Ok(Vec::new()) } {
         for (id, v) in settled {
             crate::progress::log(&format!("tag: {id}@{v} is already released: its soft tag is settled"));
         }
@@ -738,7 +738,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // legacy loads every workspace component for a snap/tag: any whose .bitmap version the local scope lacks
     // (model or Version object) while its remote has it stops it (ComponentsPendingImport), not only the targets
     for s in report.components.iter().filter(|s| s.import_pending && !s.id.scope.is_empty() && !s.version.is_empty()) {
-        crate::status::ensure_not_pending_import(&s.id, &s.version)?;
+        crate::status::ensure_not_pending_import(ws, &s.id, &s.version)?;
     }
     // status may have synced .bitmap with the scope: snap from what it wrote
     let mut bitmap = ws.bitmap()?;

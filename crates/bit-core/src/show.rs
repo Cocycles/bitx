@@ -57,7 +57,7 @@ pub fn show(ws: &Workspace, id_str: &str) -> Result<ShowReport> {
             let m = model(&id);
             // a .bitmap version the local scope lacks but the remote has: outdated objects (legacy ComponentsPendingImport)
             if !entry.version().is_empty() && !entry.scope().is_empty() && m.as_ref().is_some_and(|m| m.resolve(entry.version()).is_none()) {
-                crate::status::ensure_not_pending_import(&id, entry.version())?;
+                crate::status::ensure_not_pending_import(ws, &id, entry.version())?;
             }
             let b = build_from_workspace(&ctx, &ignore, &root_dirs, entry, repo.as_ref(), m.as_ref())?;
             let (built, modified) = (b.value, b.modified);
@@ -104,7 +104,7 @@ pub fn show(ws: &Workspace, id_str: &str) -> Result<ShowReport> {
             };
             // a Version the local scope lost (or never fetched): from the component's remote (legacy loads it from there)
             if !repo.has(&hash) {
-                let _ = crate::checkout::fetch_version(&repo, &crate::remote::Remote::new(), &id, &hash);
+                let _ = crate::checkout::fetch_version(&repo, &ws.remote(), &id, &hash);
             }
             let v = Version::load(&repo, &hash)?.ok_or_else(|| anyhow!("Version {hash} of {id} isn't in the local scope"))?;
             let version = m.tag_of(&hash).unwrap_or(hash.clone());
@@ -432,7 +432,8 @@ pub fn find_entry<'a>(ws: &Workspace, entries: &'a [crate::workspace::BitMapEntr
         id == wanted || id.to_string() == bare || id.name == bare
     });
     by_id.or_else(|| {
-        let cwd = std::env::current_dir().ok()?;
+        // (relative to the caller's directory: the process's current directory in the CLI)
+        let cwd = ws.caller_dir()?;
         let abs = cwd.join(bare);
         let rel = abs.strip_prefix(&ws.root).ok().map(|p| p.to_string_lossy().replace('\\', "/"));
         entries.iter().find(|e| e.root_dir() == bare || rel.as_deref() == Some(e.root_dir()))

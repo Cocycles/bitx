@@ -1007,7 +1007,7 @@ impl Sign {
             partial: input.partial,
             no_modified_log: false,
         };
-        let r = bit_core::sign::sign(&self.host.cwd, &bit_core::remote::Remote::new(), &input.ids, &opts)?;
+        let r = bit_core::sign::sign(&self.host.cwd, &bit_core::remote::Remote::new_at(&self.host.cwd), &input.ids, &opts)?;
         Ok(match r {
             None => Signed { signed: Vec::new(), skipped: Vec::new(), build_status: None, error: None, published: Vec::new(), core: None },
             Some(r) => Signed {

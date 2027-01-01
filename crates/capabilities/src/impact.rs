@@ -92,7 +92,7 @@ pub struct GraphEdge {
 /// the edges `(source, target, kind)`, sorted by `source->target`; only the workspace's units unless
 /// `include_dependencies`.
 pub fn units_graph(ws: &bit_core::workspace::Workspace, include_dependencies: bool) -> anyhow::Result<(Vec<String>, Vec<(String, String, String)>)> {
-    let remote = bit_core::remote::Remote::new();
+    let remote = ws.remote();
     // the workspace components only: what's outside it isn't walked (its recorded graphs fetched and read), as
     // none of it is shown
     let g = if include_dependencies { bit_core::comp_graph::DepsGraph::build_workspace(ws, &remote)? } else { bit_core::comp_graph::DepsGraph::build_workspace_local(ws, &remote)? };

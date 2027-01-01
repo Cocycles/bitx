@@ -234,7 +234,7 @@ pub fn heal(ws: &Workspace) {
     let mut left = Vec::new();
     if !ask.is_empty() {
         let lane = BitMap::load(&ws.root.join(crate::workspace::BITMAP)).ok().and_then(|b| b.lane_id());
-        let remote = crate::remote::Remote::new();
+        let remote = ws.remote();
         left = fetch(&repo, &remote, &ask, lane.as_deref());
         for l in &left {
             eprintln!("bitx: {}@{}: {} of its files are missing from the local scope and {} didn't return them ({BIT} import {}@{} --objects)", l.id, l.version, l.missing.len(), l.id.scope, l.id, l.version, BIT = crate::program::BIT);
@@ -522,7 +522,7 @@ mod tests {
         bitmap.insert("$schema-version".into(), json!("17.0.0"));
         std::fs::write(root.join(".bitmap"), Value::Object(bitmap).to_string()).unwrap();
         std::fs::write(root.join("workspace.jsonc"), json!({ "teambit.workspace/workspace": { "defaultScope": "acme.app" }, "teambit.workspace/variants": { "comps": { "teambit.envs/envs": { "env": format!("acme.envs/env@0.0.{env_tags}") } } } }).to_string()).unwrap();
-        (dir, Workspace { root, scope_path }, repo, files)
+        (dir, Workspace { root, scope_path, caller_dir: None }, repo, files)
     }
 
     mod tempdir {
@@ -636,7 +636,7 @@ mod tests {
         let scope_path = crate::workspace::scope_path_for(&root);
         // (Repository::open writes only to finish an interrupted commit: none here)
         assert!(scope_path.join("objects").is_dir() && !scope_path.join("journal.json").exists(), "{}", scope_path.display());
-        let ws = Workspace { root, scope_path: scope_path.clone() };
+        let ws = Workspace { root, scope_path: scope_path.clone(), caller_dir: None };
         let repo = Repository::open(&scope_path).unwrap();
         bench(&ws, &repo);
     }

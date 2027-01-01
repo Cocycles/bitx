@@ -19,9 +19,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The workspace around `cwd` (bit-core's error when there's none).
+/// The workspace around `cwd` (bit-core's error when there's none), served for a caller in `cwd`.
 fn workspace_at(cwd: &Path) -> anyhow::Result<bit_core::workspace::Workspace> {
-    bit_core::workspace::Workspace::find(cwd)
+    Ok(bit_core::workspace::Workspace::find(cwd)?.for_caller_in(cwd))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -291,7 +291,7 @@ impl RemoteScopes {
     pub fn fork(&self, input: ScopeForkInput, p: &Progress) -> anyhow::Result<Vec<Forked>> {
         let ws = workspace_at(&self.host.cwd)?;
         p.step("forking the scope")?;
-        let reports = bit_core::fork::fork_scope(&ws, &bit_core::remote::Remote::new(), &input.original, input.new_scope.as_deref(), input.pattern.as_deref())?;
+        let reports = bit_core::fork::fork_scope(&ws, &bit_core::remote::Remote::new_at(&self.host.cwd), &input.original, input.new_scope.as_deref(), input.pattern.as_deref())?;
         Ok(reports.into_iter().map(|r| Forked { source: r.source, target: r.target.to_string(), target_scope: r.target.scope.clone() }).collect())
     }
 
@@ -363,7 +363,7 @@ impl RemoteScopes {
     pub fn create(&self, input: ScopeCreateInput, p: &Progress) -> anyhow::Result<ScopeCreated> {
         use bit_core::scope_create::{create_one, NewScope, Outcome};
         let ScopeCreateInput { scope, description, display_name, public } = input;
-        let remote = bit_core::remote::Remote::new();
+        let remote = bit_core::remote::Remote::new_at(&self.host.cwd);
         if !remote.cloud_api_allowed() {
             anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not creating scope {scope}");
         }
@@ -381,7 +381,7 @@ impl RemoteScopes {
     pub fn update(&self, input: ScopeUpdateInput, p: &Progress) -> anyhow::Result<ScopeUpdated> {
         use bit_core::scope_update::{update_one, Changes};
         let ScopeUpdateInput { scope, display_name, description, public } = input;
-        let remote = bit_core::remote::Remote::new();
+        let remote = bit_core::remote::Remote::new_at(&self.host.cwd);
         if !remote.cloud_api_allowed() {
             anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not updating scope {scope}");
         }
@@ -401,7 +401,7 @@ impl RemoteScopes {
             .map(|n| bit_core::heads::LaneId::parse(n).filter(|l| !l.scope.is_empty()).ok_or_else(|| anyhow::anyhow!("\"{n}\": a remote lane is named by its full id, scope/name")))
             .collect::<anyhow::Result<Vec<_>>>()?;
         p.step("deleting remote lanes")?;
-        Ok(RemoteLanesRemoved { removed: bit_core::remote::Remote::new().delete_lanes(&ids, input.force)? })
+        Ok(RemoteLanesRemoved { removed: bit_core::remote::Remote::new_at(&self.host.cwd).delete_lanes(&ids, input.force)? })
     }
 
     fn remove_lanes_api(&self, input: RemoteLanesRemoveInput, p: &Progress) -> Result<RemoteLanesRemoved> {
