@@ -1020,8 +1020,7 @@ fn an_imported_crate_keeps_its_repositorys_patch_onto_the_crates_it_depends_on()
     assert!(root.contains(&format!("[patch.crates-io]\nutil = {{ path = \"{util_dir}\" }}")), "{root}\n{out}");
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
-    if !has("cargo") {
-        eprintln!("skipped the build: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let meta = Command::new("cargo").args(["metadata", "--format-version", "1", "--offline"]).current_dir(&b.ws).envs(toolchain_env()).output().unwrap();
@@ -1142,8 +1141,7 @@ fn recorded_and_graph_dependencies_are_brought_together() {
     h.bit("tag -m first --skip-build");
     let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
     let head = |id: &str| parse(h.bit(&format!("cat-object {}", parse(h.bit(&format!("cat-component {R}/{id}")))["head"].as_str().unwrap())));
-    if !has("cargo") {
-        eprintln!("skipped: no cargo on this machine (the graphs come from a lock cargo resolves)");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     for id in ["a", "b", "c"] {
