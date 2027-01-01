@@ -113,7 +113,7 @@ pub fn file_history(ws: &Workspace, base: &Path, file: &str) -> Result<Vec<FileL
     missing.sort();
     missing.dedup();
     if let (false, Some((scope, _))) = (missing.is_empty(), id.split_once('/')) {
-        if let Err(e) = bit_core::import::fetch_objects_into(&d.repo, &bit_core::remote::Remote::new(), scope, None, &missing) {
+        if let Err(e) = bit_core::import::fetch_objects_into(&d.repo, &ws.remote(), scope, None, &missing) {
             eprintln!("unable to fetch the file history's objects from {scope}: {e:#}");
         }
     }

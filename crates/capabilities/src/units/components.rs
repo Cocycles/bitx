@@ -50,6 +50,20 @@ pub struct SnapInput {
     pub detach_head: bool,
     /// don't snap the dependents of the snapped components
     pub skip_auto_snap: bool,
+    /// a pull request's snap (`ci pr`, the release pull request's mode): these components aren't snapped for a
+    /// change of their dependencies or config alone, only as dependents of what is (bit-core's `snap_leaving_out`);
+    /// `left_out` in the output lists them. Alone: no ids, issues to ignore, unmodified, detach or skip-auto-snap.
+    /// In-process only (component ids as the workspace has them).
+    #[serde(skip)]
+    pub leave_out: Option<LeaveOut>,
+}
+
+/// [`SnapInput::leave_out`]: the components to leave out.
+#[derive(Default, Clone)]
+pub struct LeaveOut {
+    pub ids: std::collections::HashSet<ComponentId>,
+    /// the change touched the workspace's dependencies (a root manifest or lockfile): nothing is left out
+    pub keep_dependency_updates: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -173,9 +187,14 @@ pub struct NewVersions {
     /// manifest mode: the manifests a tag wrote its versions into
     pub manifests: Vec<String>,
     pub notes: Vec<String>,
+    /// `leave_out`: the components it left out
+    pub left_out: Vec<String>,
     /// bit-core's report, for the CLI's view
     #[serde(skip)]
     pub report: bit_core::snap::SnapReport,
+    /// `left_out`, as bit-core returned them
+    #[serde(skip)]
+    pub left_out_ids: Vec<ComponentId>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -210,7 +229,9 @@ impl From<bit_core::snap::SnapReport> for NewVersions {
             skipped: r.skipped.iter().map(|(id, why)| Skipped { id: id.to_string(), reason: why.clone() }).collect(),
             manifests: r.manifests.clone(),
             notes: r.notes.clone(),
+            left_out: Vec::new(),
             report: r,
+            left_out_ids: Vec::new(),
         }
     }
 }
@@ -241,6 +262,12 @@ pub struct ExportInput {
     /// an interactive yes/no question for a missing scope (in-process callers only)
     #[serde(skip)]
     pub ask_create_scope: Option<fn(&str) -> bool>,
+    /// a CI export: bit.cloud queueing it behind another export of the scope is waited out for this many seconds
+    /// (absent: the queue is reported at once)
+    pub busy_wait_secs: Option<u64>,
+    /// a CI export's git context, sent to bit.cloud's exporter (`ci pr` / `ci merge`; in-process callers only)
+    #[serde(skip)]
+    pub git: Option<bit_core::git_context::GitContext>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -390,6 +417,10 @@ pub struct CheckoutInput {
     /// `head` on a lane: don't bring in lane components that aren't in the workspace
     #[serde(default)]
     pub workspace_only: bool,
+    /// each component's local config (`.bitmap`'s `config`) stays as it is, not three-way merged with the
+    /// checked-out version's (`ci merge`'s checkout to main head)
+    #[serde(default)]
+    pub keep_local_config: bool,
 }
 
 impl From<&bit_core::checkout::Options> for CheckoutInput {
@@ -402,7 +433,7 @@ impl From<&bit_core::checkout::Options> for CheckoutInput {
             To::Reset => "reset".to_string(),
             To::Version(v) => v.clone(),
         };
-        CheckoutInput { to, patterns: o.patterns.clone(), all: o.all, strategy: CheckoutStrategy::of(o.strategy), workspace_only: o.workspace_only }
+        CheckoutInput { to, patterns: o.patterns.clone(), all: o.all, strategy: CheckoutStrategy::of(o.strategy), workspace_only: o.workspace_only, keep_local_config: false }
     }
 }
 
@@ -739,6 +770,17 @@ impl Units {
     }
 
     pub fn snap(&self, input: SnapInput, p: &Progress) -> anyhow::Result<NewVersions> {
+        if let Some(l) = &input.leave_out {
+            if !input.ids.is_empty() || input.ignore_issues.is_some() || input.unmodified || input.detach_head || input.skip_auto_snap {
+                return Err(invalid("leave_out snaps every modified or new component, without other options"));
+            }
+            p.step("snapping")?;
+            let (r, left) = bit_core::snap::snap_leaving_out(self.ws(), &input.message, &l.ids, l.keep_dependency_updates)?;
+            let mut out = NewVersions::from(r);
+            out.left_out = ids(&left);
+            out.left_out_ids = left;
+            return Ok(out);
+        }
         p.step("snapping")?;
         let ws = self.ws();
         let ignore = input.ignore_issues.as_deref();
@@ -767,13 +809,13 @@ impl Units {
             fork_lane_new_scope: input.fork_lane_new_scope,
             origin_directly: input.origin_directly,
             resume: input.resume,
-            git: None,
+            git: input.git,
             create_scopes: input.create_scopes,
             ask_create_scope: input.ask_create_scope,
             resend: Vec::new(),
             origin: None,
             only: None,
-            busy_wait: None,
+            busy_wait: input.busy_wait_secs.map(std::time::Duration::from_secs),
             check: input.check,
         };
         let r = bit_core::export::export_with(self.ws(), &self.workspace.remote(), &opts)?;
@@ -825,7 +867,12 @@ impl Units {
             strategy: CheckoutStrategy::core(input.strategy),
             workspace_only: input.workspace_only,
         };
-        Ok(bit_core::checkout::checkout_merging_local_config(self.ws(), &self.workspace.remote(), &opts)?.into())
+        let r = if input.keep_local_config {
+            bit_core::checkout::checkout(self.ws(), &self.workspace.remote(), &opts)
+        } else {
+            bit_core::checkout::checkout_merging_local_config(self.ws(), &self.workspace.remote(), &opts)
+        };
+        Ok(r?.into())
     }
 
     pub fn reset(&self, input: ResetInput, p: &Progress) -> anyhow::Result<ResetDone> {

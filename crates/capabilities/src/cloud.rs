@@ -321,7 +321,7 @@ impl RemoteScopes {
         if cid.scope.is_empty() {
             return Err(harmony::Error::invalid_input(format!("{id}: log --remote needs the component's scope (scope/name)")).into());
         }
-        let mut logs = remote_logs(&bit_core::remote::Remote::new(), &cid)?;
+        let mut logs = remote_logs(&bit_core::remote::Remote::new_at(&self.host.cwd), &cid)?;
         if logs.is_empty() {
             return Err(harmony::Error::not_found(format!("no history on {} for {cid}", cid.scope)).into());
         }
@@ -669,7 +669,26 @@ pub struct SimulateInput {
     pub owners: Option<String>,
     /// comma-separated scopes to leave out
     pub exclude_scopes: Option<String>,
+    /// bit.cloud isn't asked again past this instant (the caller's `--wait-timeout`; in-process callers only)
+    #[serde(skip)]
+    pub deadline: Option<std::time::Instant>,
+    /// the caller has just exported the lane: it isn't checked for never having been (in-process callers only)
+    #[serde(skip)]
+    pub exported: bool,
 }
+
+/// Ripple answered a simulation request without a job (bit-core's answer `None`), its message as before: a caller
+/// that reports this apart from a failure can tell it by downcast.
+#[derive(Debug)]
+pub struct NoSimulationStarted(pub String);
+
+impl std::fmt::Display for NoSimulationStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to start a simulation for lane \"{}\"", self.0)
+    }
+}
+
+impl std::error::Error for NoSimulationStarted {}
 
 #[derive(Serialize, JsonSchema)]
 pub struct Simulation {
@@ -711,11 +730,19 @@ impl Ripple {
     /// Starts a simulation of a lane: Ripple builds the lane components' dependents against the lane, publishing
     /// nothing.
     pub fn simulate(&self, input: SimulateInput, _: &Progress) -> anyhow::Result<Simulation> {
-        let SimulateInput { lane, scopes, owners, exclude_scopes } = input;
-        let plan = bit_core::ripple::plan_simulation(&self.context(), &bit_core::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes })?;
+        let SimulateInput { lane, scopes, owners, exclude_scopes, deadline, exported } = input;
+        let mut ctx = self.context();
+        if exported {
+            ctx.lane_never_exported = false;
+        }
+        let plan = bit_core::ripple::plan_simulation(&ctx, &bit_core::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes })?;
         let client = Client::new()?;
+        let client = match deadline {
+            Some(at) => client.with_deadline(at),
+            None => client,
+        };
         let Some(job) = client.simulate_lane(&plan.lane_id, &plan.network)? else {
-            anyhow::bail!("failed to start a simulation for lane \"{}\"", plan.lane_id);
+            return Err(NoSimulationStarted(plan.lane_id).into());
         };
         Ok(Simulation { url: client.job_url(&job), job, lane_id: plan.lane_id, network: plan.network, defaulted_to_lane_scope: plan.defaulted_to_lane_scope })
     }

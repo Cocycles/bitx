@@ -208,3 +208,40 @@ fn blame_gives_each_line_its_version() {
     assert_eq!(app.call("units.blame", json!({ "file": "workspace.jsonc" }), &p).unwrap(), json!([]));
     assert_eq!(app.call("units.blame", json!({}), &p).unwrap_err().code, Code::InvalidInput);
 }
+
+#[test]
+fn snap_leaving_out_is_in_process_and_alone() {
+    use bitx_capabilities::units::{LeaveOut, SnapInput, Units};
+    let dir = workspace_with_component();
+    let app = app(&dir);
+    let p = Progress::silent();
+    // not an input field
+    assert_eq!(app.call("units.snap", json!({ "message": "m", "leave_out": [] }), &p).unwrap_err().code, Code::InvalidInput);
+
+    let units = app.get::<Units>().unwrap();
+    let leave_out = || Some(LeaveOut { ids: [bit_core::models::ComponentId::new("acme.web", "comp1")].into(), keep_dependency_updates: false });
+    // with other options: refused
+    let err = units.snap(SnapInput { message: "m".into(), ignore_issues: Some("*".into()), leave_out: leave_out(), ..Default::default() }, &p).err().unwrap();
+    assert_eq!(err.downcast_ref::<harmony::Error>().map(|e| e.code), Some(Code::InvalidInput), "{err:#}");
+
+    // after a snap nothing changed: nothing snapped, nothing to leave out
+    app.call("units.snap", json!({ "message": "first", "ignore_issues": "*" }), &p).unwrap();
+    let none = units.snap(SnapInput { message: "again".into(), leave_out: leave_out(), ..Default::default() }, &p).unwrap();
+    assert!(none.versions.is_empty() && none.left_out.is_empty() && none.left_out_ids.is_empty());
+}
+
+#[test]
+fn export_and_checkout_take_ci_options() {
+    let dir = workspace_with_component();
+    let app = app(&dir);
+    let p = Progress::silent();
+    app.call("units.snap", json!({ "message": "first", "ignore_issues": "*" }), &p).unwrap();
+    // a CI export's busy-wait is input; its git context is in-process only (`check`: nothing sent or written)
+    let checked = app.call("units.export", json!({ "check": true, "busy_wait_secs": 5 }), &p).unwrap();
+    assert_eq!(checked["checked"], 1, "{checked}");
+    assert_eq!(app.call("units.export", json!({ "check": true, "git": {} }), &p).unwrap_err().code, Code::InvalidInput);
+
+    // ci merge's checkout to head keeps the local config as it is
+    let out = app.call("units.checkout", json!({ "to": "head", "all": true, "keep_local_config": true }), &p).unwrap();
+    assert_eq!(out["up_to_date"], 1, "{out}");
+}

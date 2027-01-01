@@ -430,7 +430,7 @@ pub fn stop(job_id: Option<&str>, lane: Option<&str>, json_out: bool) -> Result<
 
 pub fn simulate(flags: SimulateFlags, json_out: bool) -> Result<()> {
     let SimulateFlags { lane, scopes, owners, exclude_scopes } = flags;
-    let input = bitx_capabilities::cloud::SimulateInput { lane, scopes, owners, exclude_scopes };
+    let input = bitx_capabilities::cloud::SimulateInput { lane, scopes, owners, exclude_scopes, ..Default::default() };
     let plan = ripple()?.simulate(input, &harmony::Progress::silent())?;
     let (job, url) = (&plan.job, &plan.url);
     if json_out {
