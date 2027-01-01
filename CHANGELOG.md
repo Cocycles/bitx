@@ -75,6 +75,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- When an install bitx runs for itself (Bit's runtime, the core templates, the default preview) stops on packages
+  it couldn't fetch, the error counts the ones the registry rate-limited (HTTP 429) apart from the ones it didn't
+  answer: `(2 rate-limited (HTTP 429), 1 not answered, or answered with an error)`, and when every one was
+  rate-limited it says the registry is rate-limiting this machine. Before, a 429 was counted as not answered.
 - `import` adds the imported Python projects' test tooling to a uv workspace root's `[dependency-groups]` as TOML
   reads the file. Before, a `#` inside a string in a group's last item (a URL's `#egg=` fragment) was taken for a
   comment, an item in another group that starts like the group's name (`"dev==1.0"`) was taken for the group's key,

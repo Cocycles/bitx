@@ -234,19 +234,25 @@ jobs:
           EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=.exe; fi
           BITX="$GITHUB_WORKSPACE/dist/e2e/bit$EXE"
           W="$RUNNER_TEMP/warm"
-          # a fresh workspace each try: a registry that didn't answer once (one shard of six) isn't the suite's failure
-          warm() {
-            rm -rf "$W" && mkdir -p "$W" && cd "$W" &&
-            "$BITX" init --bitmap --default-scope warm.up &&
-            "$BITX" create react ui/button --env teambit.react/react &&
-            "$BITX" create module lib/util &&
-            "$BITX" install
-          }
-          for try in 1 2 3; do
-            if warm; then break; fi
-            if [ "$try" = 3 ]; then exit 1; fi
-            echo "::warning::warming Bit's runtime failed (try $try of 3) - trying again"; sleep $((try * 20))
-          done
+          # one try: bitx itself tries a runtime install 3 times (INSTALL_ATTEMPTS) and each request 4 (with a 429's
+          # waits on top), so a registry that didn't answer once is tried again inside. A runner bit.cloud doesn't
+          # answer at all (twice a Windows VM, its siblings warm in seconds) failed the old 3 tries here in ~21 min
+          # instead of ~7. On failure: bitx's log (each request's error) into the uploaded logs, and one request to
+          # bit.cloud's registry by hand - its status, Retry-After and Cloudflare ray say whether this runner is blocked
+          mkdir -p "$W" && cd "$W"
+          if ! { "$BITX" init --bitmap --default-scope warm.up &&
+                 "$BITX" create react ui/button --env teambit.react/react &&
+                 "$BITX" create module lib/util &&
+                 "$BITX" install; }; then
+            set +e
+            mkdir -p "$GITHUB_WORKSPACE/target/e2e-logs"
+            # (bitx.log and the rotated ones: it rotates at 10 MB)
+            for f in "$HOME"/.bitx/logs/bitx.log*; do cp "$f" "$GITHUB_WORKSPACE/target/e2e-logs/warm-$(basename "$f")"; done
+            curl -sS -o /dev/null -D - -A bitx/probe -H 'accept: application/vnd.npm.install-v1+json' https://node-registry.bit.cloud/camelcase \
+              | grep -iE '^(HTTP/|retry-after|cf-ray)'
+            echo "::error::warming Bit's runtime failed - bitx's log is in the test logs artifact (warm-bitx.log)"
+            exit 1
+          fi
           "$BITX" build --skip-tests || true   # (warms the preview's runtime; a build failure here isn't the suite's)
           ls "$HOME/.bitx/runtime"
       # (saved here, not at the job's end: the cases write into ~/.bitx too)
