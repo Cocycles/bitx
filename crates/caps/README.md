@@ -48,7 +48,10 @@ Split them leaves first, so each move only ever points down at what is still in 
 3. The foundation: store, remote, workspace, units, lanes.
 4. Delete bit-core.
 
-Areas in the same step that don't share files can be split in parallel; `docs/split-plan.md` says which do.
+Areas in the same step that don't share files can be split in parallel; `docs/split-plan.md` says which do. Its data
+refines this order: most cross-area edges are a helper in the wrong module (one shared "item moves" PR first), apps
+needs its app discovery moved into units before it can leave, and units and lanes call env, deps and install, so in
+the code they sit in the middle, under install and compile, not at the bottom.
 
 ## How to split an area
 
