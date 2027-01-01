@@ -1363,6 +1363,31 @@ fn an_authors_uv_root_keeps_its_text_and_its_pytest() {
     assert!(r.ok && r.out.contains("2 spec files"), "bitx test failed:\n{}\n{out}", r.out);
 }
 
+/// A commented CRLF root whose groups don't name pytest: one import adds the members to its multi-line `members` and
+/// the members' pytest to a `dev` group, each edit on the other's result - a `#` in a URL string and an item starting
+/// like `dev` (`"dev==1.0"`) read as TOML reads them, every added line in CRLF, the rest of the file as written.
+#[test]
+fn a_commented_crlf_root_takes_members_and_groups() {
+    let Some(h) = uv_workspace() else { return };
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's Python projects\r\n[tool.uv.workspace]\r\nmembers = [\r\n    \"libs/*\",  # globbed\r\n]\r\n\r\n[dependency-groups]  # ours\r\nlint = [\r\n    \"dev==1.0\",\r\n    \"ruff @ https://h/x#egg=ruff\"  # pinned\r\n]\r\n\r\n[tool.ruff]\r\nline-length = 100\r\n";
+    b.write("pyproject.toml", root);
+    let out = b.bit(&format!("import {R}/acme-tax -x"));
+    let after = b.read("pyproject.toml");
+    assert!(!after.replace("\r\n", "").contains('\n'), "an LF-only line:\n{after:?}\n{out}");
+    // the added lines: each member on its own, after the glob; one `dev` group under the header
+    let added: Vec<&str> = after.split_inclusive("\r\n").filter(|l| !root.split_inclusive("\r\n").any(|r| r == *l)).collect();
+    let mut members: Vec<&str> = added.iter().copied().filter(|l| !l.starts_with("dev = [")).collect();
+    members.sort();
+    assert_eq!(members, vec![format!("    \"{R}/acme-money\",\r\n"), format!("    \"{R}/acme-tax\",\r\n")], "{after}\n{out}");
+    assert!(after.contains("  # globbed\r\n    \"") && after.contains("[dependency-groups]  # ours\r\ndev = ["), "{after}\n{out}");
+    let kept: String = after.split_inclusive("\r\n").filter(|l| !added.contains(l)).collect();
+    assert_eq!(kept, root, "{after}\n{out}");
+    let groups = dependency_groups(&b);
+    assert!(groups["dev"].as_array().unwrap().iter().all(|r| r.as_str().unwrap().starts_with("pytest")), "{after}\n{out}");
+    assert_eq!(groups["lint"].as_array().unwrap().len(), 2, "{after}\n{out}");
+}
+
 /// Members tagged at different times record different pins of the root's pytest (CI tags only what changed): acme-money
 /// and acme-tax with the first lock's (one per Python fork), acme-invoice, tagged after the root pinned pytest, with
 /// that pin. Importing all three takes one member's pins - the latest tagged - never a mix that can't install.
