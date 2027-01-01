@@ -75,6 +75,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `import` adds the imported Python projects' test tooling to a uv workspace root's `[dependency-groups]` as TOML
+  reads the file. Before, a `#` inside a string in a group's last item (a URL's `#egg=` fragment) was taken for a
+  comment, an item in another group that starts like the group's name (`"dev==1.0"`) was taken for the group's key,
+  and a CRLF file got LF-only lines. Each edit is now checked against the whole document; one that would read as
+  anything but the groups added isn't made, and `import` says what to add instead.
+
 - `lane merge-abort` now puts back the Versions the merge squashed. A merge into main rewrites the lane head's
   Version in place (its parents, `squashed`, and a `modified` entry), and the abort left that rewrite behind: a
   second merge then recorded the first squash's parents as the lane's history, and the lane's export could send the
