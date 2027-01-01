@@ -319,7 +319,7 @@ pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: 
     Ok(())
 }
 
-/// The install a merge runs, in one line (failures, new vulnerable packages and compile errors in full); `bitx
+/// The install a merge runs, in one line (failures, warnings, new vulnerable packages and compile errors in full); `bitx
 /// install` shows the whole report.
 fn install_brief(ws: &Workspace, remote: &bit_core::remote::Remote, st: &Style) -> Result<()> {
     let started = Instant::now();
@@ -341,6 +341,9 @@ fn install_brief(ws: &Workspace, remote: &bit_core::remote::Remote, st: &Style) 
     println!(" {mark} {} {}", st.bold("installed"), st.dim(&format!("· {} · {:.1}s", parts.join(" · "), started.elapsed().as_secs_f32())));
     for f in &r.failures {
         println!("   {}", st.red(f));
+    }
+    for w in &r.config_warnings {
+        println!("   {} {w}", st.yellow("⚠"));
     }
     if !r.vulnerable.is_empty() {
         println!("   {}", st.yellow(&format!("{} new {} with known vulnerabilities · {BIT} audit", r.vulnerable.len(), if r.vulnerable.len() == 1 { "package" } else { "packages" })));

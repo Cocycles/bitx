@@ -1265,6 +1265,13 @@ fn prune_after_install(st: &Style, ws: &Workspace) {
     }
 }
 
+/// An install's warnings, for a command that prints no install report (its stdout is JSON, or its own).
+pub(crate) fn install_warnings_to_stderr(report: &bit_core::install::InstallReport) {
+    for w in &report.config_warnings {
+        eprintln!("warning: {w}");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, accept_registry_integrity: bool, skip_compile: bool, tolerated: &[String], prefetch: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
