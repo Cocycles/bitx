@@ -140,11 +140,29 @@ impl Workspace {
             report: r,
         })
     }
+
+    /// The new units and those whose files changed, from their files alone: no dependency, config or API check
+    /// (`bitx status --quick`, legacy's mini-status). Much faster than `status`.
+    pub fn quick_status(&self, _: StatusInput, _: &Progress) -> anyhow::Result<QuickStatus> {
+        let (modified, new) = bit_core::status::quick_status(&self.ws)?;
+        let ids = |l: &[bit_core::models::ComponentId]| l.iter().map(|i| i.to_string()).collect();
+        Ok(QuickStatus { modified: ids(&modified), new_components: ids(&new) })
+    }
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct StatusInput {}
+
+/// `bitx status --quick --json`: legacy's `{ modified, newComponents }`.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickStatus {
+    /// units whose files changed (files only)
+    pub modified: Vec<String>,
+    /// units never snapped
+    pub new_components: Vec<String>,
+}
 
 #[derive(Serialize, JsonSchema)]
 pub struct Status {
@@ -218,6 +236,7 @@ impl Capability for Workspace {
     fn api(api: &mut Api<Self>) {
         api.read("workspace.info", Self::info);
         api.read("workspace.status", Self::status);
+        api.read("workspace.status-quick", Self::quick_status);
     }
     fn contribute(c: &mut Contributions) {
         c.add::<WriteGuards>(|app| Ok(Arc::new(WorkspaceWriteLock(app.get::<Workspace>().ok()))));

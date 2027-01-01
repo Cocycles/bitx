@@ -257,7 +257,85 @@ pub struct QueryResult {
     pub error: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteLogInput {
+    /// a unit id with its scope (`scope/name`); in a workspace, also a unit's name alone
+    pub id: String,
+    /// at most this many versions, the newest
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// A unit's versions as its scope has them, oldest first (legacy's `bit log --remote --json`): message, username,
+/// email, date (epoch ms, a string), hash and tag.
+#[derive(Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct RemoteLog(#[schemars(with = "Vec<Value>")] pub Vec<Value>);
+
+/// A component's log as its scope has it, oldest first: { message, username, email, date (epoch ms), hash, tag }.
+/// A scope directory is read directly; else its `scope { getLogs(id) }`.
+fn remote_logs(remote: &bit_core::remote::Remote, cid: &bit_core::models::ComponentId) -> anyhow::Result<Vec<Value>> {
+    use bit_core::models::{ModelComponent, Version};
+    if let Some(dir) = remote.file_remote_dir(&cid.scope) {
+        let repo = bit_core::repo::Repository::open(&dir)?;
+        let Some(model) = ModelComponent::load(&repo, cid)? else { return Ok(Vec::new()) };
+        let mut versions = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut frontier: Vec<String> = model.head().into_iter().collect();
+        while let Some(h) = frontier.pop() {
+            if !seen.insert(h.clone()) {
+                continue;
+            }
+            let Some(v) = Version::load(&repo, &h)? else { continue };
+            frontier.extend(v.parents());
+            versions.push(v);
+        }
+        versions.sort_by_key(|v| v.date_ms().unwrap_or(0));
+        return Ok(versions
+            .iter()
+            .map(|v| {
+                let log = &v.value["log"];
+                json!({
+                    "message": v.message(),
+                    "username": log["username"].as_str(),
+                    "email": log["email"].as_str(),
+                    "date": v.date_ms().map(|d| d.to_string()),
+                    "hash": v.hash,
+                    "tag": model.tag_of(&v.hash),
+                })
+            })
+            .collect());
+    }
+    let data = remote.graphql(&cid.scope, "query getLogs($id: String!) { scope { getLogs(id: $id) { message username email date hash tag } } }", json!({ "id": cid.to_string() }), "read")?;
+    Ok(data["scope"]["getLogs"].as_array().cloned().unwrap_or_default())
+}
+
 impl RemoteScopes {
+    /// `units.remote-log` (`bitx log --remote`): a unit's history asked of its scope, not the local one. Works
+    /// outside a workspace; in one, a unit's name alone is its workspace id. Writes nothing.
+    pub fn log(&self, input: RemoteLogInput, _: &Progress) -> anyhow::Result<RemoteLog> {
+        let id = input.id.as_str();
+        let ws = workspace_at(&self.host.cwd).ok();
+        let cid = ws.as_ref().and_then(|w| w.bitmap().ok()).and_then(|b| b.find(id).map(|e| e.id())).filter(|c| !c.scope.is_empty()).unwrap_or_else(|| bit_core::models::ComponentId::parse_scoped(id).0);
+        if cid.scope.is_empty() {
+            return Err(harmony::Error::invalid_input(format!("{id}: log --remote needs the component's scope (scope/name)")).into());
+        }
+        let mut logs = remote_logs(&bit_core::remote::Remote::new(), &cid)?;
+        if logs.is_empty() {
+            return Err(harmony::Error::not_found(format!("no history on {} for {cid}", cid.scope)).into());
+        }
+        if let Some(n) = input.limit {
+            // (the newest n)
+            logs.drain(..logs.len().saturating_sub(n));
+        }
+        Ok(RemoteLog(logs))
+    }
+
+    fn log_api(&self, input: RemoteLogInput, p: &Progress) -> Result<RemoteLog> {
+        self.log(input, p).map_err(classify)
+    }
+
     pub fn set(&self, input: ScopeSetInput, p: &Progress) -> anyhow::Result<ScopeSet> {
         let ws = workspace_at(&self.host.cwd)?;
         p.step("setting the scope")?;
@@ -455,6 +533,7 @@ impl Capability for RemoteScopes {
         api.sensitive_write("scope.update", Self::update_api);
         api.sensitive_write("lanes.remove-remote", Self::remove_lanes_api);
         api.read("units.search", Self::search_api);
+        api.read("units.remote-log", Self::log_api);
     }
 }
 

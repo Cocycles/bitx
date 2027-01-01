@@ -104,6 +104,8 @@ fn units_methods_are_classified() {
     let kinds: std::collections::BTreeMap<_, _> = app.methods().into_iter().map(|m| (m.name, m.kind)).collect();
     let expect = [
         ("workspace.status", Kind::Read),
+        ("workspace.status-quick", Kind::Read),
+        ("units.blame", Kind::Read),
         ("units.snap", Kind::Write),
         ("units.tag", Kind::SensitiveWrite),
         ("units.export", Kind::SensitiveWrite),
@@ -165,4 +167,43 @@ fn show_log_and_diff_read_a_unit() {
     assert!(diff.get("core").is_none());
 
     assert_eq!(app.call("units.log", json!({}), &p).unwrap_err().code, Code::InvalidInput);
+}
+
+#[test]
+fn quick_status_is_files_only() {
+    let dir = workspace_with_component();
+    let app = app(&dir);
+    let p = Progress::silent();
+    // legacy's `{ modified, newComponents }`
+    assert_eq!(app.call("workspace.status-quick", json!({}), &p).unwrap(), json!({ "modified": [], "newComponents": ["acme.web/comp1"] }));
+    app.call("units.snap", json!({ "message": "first", "ignore_issues": "*" }), &p).unwrap();
+    assert_eq!(app.call("workspace.status-quick", json!({}), &p).unwrap(), json!({ "modified": [], "newComponents": [] }));
+    std::fs::write(dir.path().join("comp1/index.js"), "module.exports = () => 2;\n").unwrap();
+    assert_eq!(app.call("workspace.status-quick", json!({}), &p).unwrap(), json!({ "modified": ["acme.web/comp1"], "newComponents": [] }));
+    assert_eq!(app.call("workspace.status-quick", json!({ "x": 1 }), &p).unwrap_err().code, Code::InvalidInput);
+}
+
+#[test]
+fn blame_gives_each_line_its_version() {
+    let dir = workspace_with_component();
+    let app = app(&dir);
+    let p = Progress::silent();
+    // a new unit's file: no version has it
+    assert_eq!(app.call("units.blame", json!({ "file": "comp1/index.js" }), &p).unwrap(), json!([]));
+    app.call("units.snap", json!({ "message": "first", "ignore_issues": "*" }), &p).unwrap();
+    std::fs::write(dir.path().join("comp1/index.js"), "module.exports = () => 1;\nmodule.exports.two = 2;\n").unwrap();
+    app.call("units.snap", json!({ "message": "second", "ignore_issues": "*" }), &p).unwrap();
+
+    // relative to the workspace's root; absolute paths too
+    let blame = app.call("units.blame", json!({ "file": "comp1/index.js" }), &p).unwrap();
+    let lines = blame.as_array().unwrap();
+    assert_eq!(lines.len(), 3, "{blame}");
+    assert_eq!((lines[0]["lineNumber"].clone(), lines[0]["lineContent"].clone(), lines[0]["message"].clone()), (json!(1), json!("module.exports = () => 1;"), json!("first")));
+    assert_eq!((lines[1]["lineContent"].clone(), lines[1]["message"].clone()), (json!("module.exports.two = 2;"), json!("second")));
+    assert!(lines.iter().all(|l| l["hash"].is_string() && l["date"].is_string()), "{blame}");
+    let abs = app.call("units.blame", json!({ "file": dir.path().join("comp1/index.js").to_string_lossy() }), &p).unwrap();
+    assert_eq!(abs, blame);
+    // a file of no unit
+    assert_eq!(app.call("units.blame", json!({ "file": "workspace.jsonc" }), &p).unwrap(), json!([]));
+    assert_eq!(app.call("units.blame", json!({}), &p).unwrap_err().code, Code::InvalidInput);
 }

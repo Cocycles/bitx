@@ -212,10 +212,30 @@ fn scope_set_default() {
 }
 
 #[test]
+fn remote_log_outside_a_workspace() {
+    offline();
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let p = Progress::silent();
+    // no workspace to find a bare name in: the scope is needed, said as `log --remote` says it
+    let err = app.call("units.remote-log", json!({ "id": "button" }), &p).unwrap_err();
+    assert_eq!(err.code, Code::InvalidInput);
+    assert_eq!(err.message, "button: log --remote needs the component's scope (scope/name)");
+    // the typed method (the CLI's): the same text
+    let scopes = app.get::<bitx_capabilities::cloud::RemoteScopes>().unwrap();
+    let typed = scopes.log(bitx_capabilities::cloud::RemoteLogInput { id: "button".into(), limit: None }, &p).err().unwrap();
+    assert_eq!(format!("{typed:#}"), "button: log --remote needs the component's scope (scope/name)");
+    // bit.cloud off: the scope can't be asked - bit-core's error, in its words
+    let err = app.call("units.remote-log", json!({ "id": "acme.web/button" }), &p).unwrap_err();
+    assert!(err.message.contains("acme.web"), "{}", err.message);
+    assert_eq!(app.call("units.remote-log", json!({ "id": "acme.web/button", "x": 1 }), &p).unwrap_err().code, Code::InvalidInput);
+}
+
+#[test]
 fn cloud_methods_are_classified() {
     offline();
     let app = bitx_capabilities::app(std::env::temp_dir()).unwrap();
-    let ours = ["account.", "config.", "cr.", "lanes.remove-remote", "remote.", "ripple.", "scope.", "units.search"];
+    let ours = ["account.", "config.", "cr.", "lanes.remove-remote", "remote.", "ripple.", "scope.", "units.remote-log", "units.search"];
     let kinds: Vec<_> = app.methods().into_iter().filter(|m| ours.iter().any(|p| m.name.starts_with(p))).map(|m| (m.name, m.kind)).collect();
     let expected = [
         ("account.whoami", Kind::Read),
@@ -244,6 +264,7 @@ fn cloud_methods_are_classified() {
         ("scope.rename-owner", Kind::Write),
         ("scope.set", Kind::Write),
         ("scope.update", Kind::SensitiveWrite),
+        ("units.remote-log", Kind::Read),
         ("units.search", Kind::Read),
     ];
     assert_eq!(kinds, expected.map(|(n, k)| (n.to_string(), k)));

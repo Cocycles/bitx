@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use bit_core::program::BIT;
 
 use anyhow::{Context, Result};
@@ -605,19 +604,10 @@ pub fn log(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_li
 /// its `scope { getLogs(id) }`, or a scope directory read directly. As legacy prints it: the entries as the scope
 /// returns them (the date in epoch ms, the hash and message whole), newest first; `--json` oldest first.
 pub fn log_remote(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_line: bool, full_hash: bool, full_message: bool) -> Result<()> {
-    let ws = workspace().ok();
-    let cid = ws.as_ref().and_then(|w| w.bitmap().ok()).and_then(|b| b.find(id).map(|e| e.id())).filter(|c| !c.scope.is_empty()).unwrap_or_else(|| bit_core::models::ComponentId::parse_scoped(id).0);
-    if cid.scope.is_empty() {
-        anyhow::bail!("{id}: log --remote needs the component's scope (scope/name)");
-    }
-    let mut logs = remote_logs(&bit_core::remote::Remote::new(), &cid)?;
-    if logs.is_empty() {
-        anyhow::bail!("no history on {} for {cid}", cid.scope);
-    }
-    if let Some(n) = limit {
-        // (the newest n)
-        logs.drain(..logs.len().saturating_sub(n));
-    }
+    // through the remote scopes capability (docs/harmony-2.md): a read, no workspace needed
+    let app = crate::cap_cmd::app()?;
+    let scopes = app.get::<bitx_capabilities::cloud::RemoteScopes>()?;
+    let logs = scopes.log(bitx_capabilities::cloud::RemoteLogInput { id: id.to_string(), limit }, &harmony::Progress::silent())?.0;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&logs)?);
         return Ok(());
@@ -662,41 +652,6 @@ fn paint_remote_log(st: &crate::pretty::Style, tag: &str, hash: &str, username: 
     format!("{}\n{author}{date}{message}", st.yellow(&title))
 }
 
-/// A component's log as its scope has it, oldest first: { message, username, email, date (epoch ms), hash, tag }.
-fn remote_logs(remote: &bit_core::remote::Remote, cid: &bit_core::models::ComponentId) -> Result<Vec<serde_json::Value>> {
-    if let Some(dir) = remote.file_remote_dir(&cid.scope) {
-        let repo = Repository::open(&dir)?;
-        let Some(model) = ModelComponent::load(&repo, cid)? else { return Ok(Vec::new()) };
-        let mut versions = Vec::new();
-        let mut seen = HashSet::new();
-        let mut frontier: Vec<String> = model.head().into_iter().collect();
-        while let Some(h) = frontier.pop() {
-            if !seen.insert(h.clone()) {
-                continue;
-            }
-            let Some(v) = Version::load(&repo, &h)? else { continue };
-            frontier.extend(v.parents());
-            versions.push(v);
-        }
-        versions.sort_by_key(|v| v.date_ms().unwrap_or(0));
-        return Ok(versions
-            .iter()
-            .map(|v| {
-                let log = &v.value["log"];
-                json!({
-                    "message": v.message(),
-                    "username": log["username"].as_str(),
-                    "email": log["email"].as_str(),
-                    "date": v.date_ms().map(|d| d.to_string()),
-                    "hash": v.hash,
-                    "tag": model.tag_of(&v.hash),
-                })
-            })
-            .collect());
-    }
-    let data = remote.graphql(&cid.scope, "query getLogs($id: String!) { scope { getLogs(id: $id) { message username email date hash tag } } }", json!({ "id": cid.to_string() }), "read")?;
-    Ok(data["scope"]["getLogs"].as_array().cloned().unwrap_or_default())
-}
 
 pub(crate) fn fmt_date(ms: i64) -> String {
     // civil-from-days (UTC), avoids pulling in a date crate
@@ -1009,22 +964,25 @@ pub fn start_native(host: Option<std::net::IpAddr>, port: Option<u16>, no_browse
 /// `status --quick` (legacy's): the new components and those whose files changed, from their files alone - no
 /// dependency, config or API check. `--json` is legacy's `{ modified, newComponents }`.
 fn quick_status(as_json: bool, classic: bool) -> Result<()> {
-    let ws = workspace()?;
+    // through the workspace capability (docs/harmony-2.md): a read, no write lock
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let started = std::time::Instant::now();
-    let (modified, new) = bit_core::status::quick_status(&ws)?;
+    let r = ws_cap.quick_status(Default::default(), &harmony::Progress::silent())?;
     if as_json {
-        let ids = |l: &[ComponentId]| l.iter().map(|i| i.to_string()).collect::<Vec<_>>();
-        println!("{}", serde_json::to_string_pretty(&json!({ "modified": ids(&modified), "newComponents": ids(&new) }))?);
+        println!("{}", serde_json::to_string_pretty(&r)?);
         return Ok(());
     }
+    let (modified, new) = (r.modified, r.new_components);
     let st = crate::pretty::Style::detect();
     if classic {
         // legacy's reportQuick
-        let section = |title: &str, ids: &[ComponentId]| -> Option<String> {
+        let section = |title: &str, ids: &[String]| -> Option<String> {
             (!ids.is_empty()).then(|| {
                 let mut out = st.bold(&format!("{title} ({})", ids.len()));
                 for i in ids {
-                    out.push_str(&format!("\n   {} {}", st.dim("›"), st.cyan(&i.to_string())));
+                    out.push_str(&format!("\n   {} {}", st.dim("›"), st.cyan(i)));
                 }
                 out
             })
