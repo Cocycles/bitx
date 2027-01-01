@@ -166,6 +166,10 @@ jobs:
 
   e2e:
     needs: e2e-build
+    # the shards run once every build has ended, whatever another platform's did: a macOS build no runner picked up
+    # (cancelled after ~40 minutes in the queue) skipped every Linux and Windows shard. A shard whose own build didn't
+    # finish fails at its artifact's download, loudly. (Not when the run itself was cancelled: a newer push)
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
