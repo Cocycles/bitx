@@ -258,7 +258,7 @@ pub(crate) fn ripple_annotations(ws: &bit_core::workspace::Workspace, ripple: &[
     let mut found = Vec::new();
     for j in ripple.iter().filter(|j| j.state != super::report::BuildState::Superseded) {
         for f in j.report.iter().flat_map(|r| &r.failed) {
-            let Some(id) = f.component_ids.first().map(|c| bit_core::ripple::strip_component_version(c).to_string()) else { continue };
+            let Some(id) = f.component_ids.first().map(|c| bitx_cap_ripple::ripple::strip_component_version(c).to_string()) else { continue };
             let Some(root) = bitmap.as_ref().and_then(|b| b.entries.iter().find(|e| e.id().to_string() == id)).map(|e| e.root_dir().to_string()) else { continue };
             let text = f.error_lines(true).join("\n");
             found.extend(ci_format::annotations(&ci_format::parse_any(&text), &paths, &id, Some(&root), "Ripple CI", None));

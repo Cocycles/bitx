@@ -1,12 +1,12 @@
 //! `bitx ripple list | log | errors | retry | stop | simulate`: Ripple CI jobs on bit.cloud, in legacy
-//! `bit ripple`'s output and JSON shapes (`bit_core::ripple` does the work).
+//! `bit ripple`'s output and JSON shapes (`bitx_cap_ripple::ripple` does the work).
 //!
 //! Like legacy, a job that can't be found or acted on is a red message on a successful exit; a transport or
 //! API failure, or bad flags, is an error.
 
 use anyhow::Result;
 use bit_core::program::BIT;
-use bit_core::ripple::{self, CiGraphNode, ComponentBuildSummary, JobSource, LastExport, RippleJob, SimulateFlags};
+use bitx_cap_ripple::ripple::{self, CiGraphNode, ComponentBuildSummary, JobSource, LastExport, RippleJob, SimulateFlags};
 use serde_json::{json, Map, Value};
 
 use crate::pretty::Style;

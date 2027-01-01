@@ -8,7 +8,7 @@
 //! than `bitx ripple` - `bitx ci pr --wait` - can find a job, wait for it and summarize what broke.
 
 use std::io::{BufRead, BufReader};
-use crate::program::BIT;
+use bit_core::program::BIT;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 
-use crate::remote::is_loopback;
+use bit_core::remote::is_loopback;
 use bitx_ansi::strip_ansi;
 
 const LIST_JOBS: &str = r#"
@@ -434,7 +434,7 @@ pub struct WorkspaceContext {
 
 impl WorkspaceContext {
     pub fn detect(cwd: &Path) -> Self {
-        let Ok(ws) = crate::workspace::Workspace::find(cwd) else { return Self::default() };
+        let Ok(ws) = bit_core::workspace::Workspace::find(cwd) else { return Self::default() };
         let bitmap = ws.bitmap().ok();
         let lane = bitmap.as_ref().and_then(|b| b.lane.clone());
         Self {
@@ -619,7 +619,7 @@ impl JobBuildReport {
 
 /// The client: bit.cloud's API URL, the user's token, an HTTP agent
 pub struct Client {
-    agent: crate::platform::HttpAgent,
+    agent: bit_core::platform::HttpAgent,
     api: String,
     token: Option<String>,
     cloud_domain: String,
@@ -630,12 +630,12 @@ pub struct Client {
 impl Client {
     /// From Bit's global config. `BITX_BIT_CLOUD=off` allows only a local API (loopback), for tests.
     pub fn new() -> Result<Self> {
-        let cfg = crate::remote::GlobalConfig::load();
+        let cfg = bit_core::remote::GlobalConfig::load();
         let api = cfg.symphony_url().trim_end_matches('/').to_string();
-        if crate::remote::bit_cloud_off() && !is_loopback(&api) {
+        if bit_core::remote::bit_cloud_off() && !is_loopback(&api) {
             bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not sending Ripple CI requests to {api}");
         }
-        let agent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false));
+        let agent = bit_core::platform::http_agent("ripple", |c| c.timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false));
         Ok(Self { agent, api, token: cfg.token(), cloud_domain: cfg.cloud_domain(), deadline: None })
     }
 
@@ -667,7 +667,7 @@ impl Client {
             let in_time = |wait: Duration| started.elapsed() + wait <= READ_RETRY_BUDGET && self.deadline.is_none_or(|d| Instant::now() + wait < d);
             match self.graphql_within("Ripple CI", query, variables.clone(), Some(read_timeout(self.deadline))) {
                 Err(e) if tried < READ_TRIES && transient_read_error(&e) && in_time(wait) => {
-                    crate::progress::log(&format!("ripple: a read failed (try {tried}/{READ_TRIES}), asking again in {}ms: {e:#}", wait.as_millis()));
+                    bit_core::progress::log(&format!("ripple: a read failed (try {tried}/{READ_TRIES}), asking again in {}ms: {e:#}", wait.as_millis()));
                     std::thread::sleep(wait);
                     wait *= 2;
                     tried += 1;
@@ -703,7 +703,7 @@ impl Client {
         if let Some(t) = timeout {
             req = req.config().timeout_global(Some(t)).build();
         }
-        let mut resp = crate::device::authorize(req, "POST", &url, &token)
+        let mut resp = bit_core::device::authorize(req, "POST", &url, &token)
             .send(serde_json::to_string(&body)?)
             .map_err(|e| anyhow::Error::new(RequestFailed { retry: retryable_transport(&e), msg: format!("{label} API request failed: {e}") }))?;
         let status = resp.status().as_u16();
@@ -775,7 +775,7 @@ impl Client {
         // no summary, not an error)
         let data = match self.gql(GET_COMPONENT_BUILD_SUMMARY, json!({ "jobId": job.id, "componentId": versioned })) {
             Err(e) if missing_summary_error(&format!("{e:#}")) => {
-                crate::progress::log(&format!("ripple: no build summary of {versioned} in job {}: {e:#}", job.id()));
+                bit_core::progress::log(&format!("ripple: no build summary of {versioned} in job {}: {e:#}", job.id()));
                 return Ok(None);
             }
             r => r?,
@@ -796,8 +796,8 @@ impl Client {
         let Ok(token) = self.ensure_authenticated() else { return vec![] };
         let cap = self.deadline.map_or(LOG_HARD_CAP, |d| d.saturating_duration_since(Instant::now()).clamp(LOG_MIN, LOG_HARD_CAP));
         let url = format!("{}/ripple-ci/api/job/log/{job_id}/{container}", self.api);
-        let agent: crate::platform::HttpAgent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(cap)).http_status_as_error(false));
-        let Ok(resp) = crate::device::authorize(agent.get(&url).header("Accept", "text/event-stream"), "GET", &url, &token).call() else { return vec![] };
+        let agent: bit_core::platform::HttpAgent = bit_core::platform::http_agent("ripple", |c| c.timeout_global(Some(cap)).http_status_as_error(false));
+        let Ok(resp) = bit_core::device::authorize(agent.get(&url).header("Accept", "text/event-stream"), "GET", &url, &token).call() else { return vec![] };
         if !resp.status().is_success() {
             return vec![];
         }
@@ -1337,7 +1337,7 @@ mod tests {
     }
 
     fn client(m: &Mock, token: Option<&str>) -> Client {
-        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: m.url.clone(), token: token.map(String::from), cloud_domain: "bit.test".into(), deadline: None }
+        Client { agent: bit_core::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: m.url.clone(), token: token.map(String::from), cloud_domain: "bit.test".into(), deadline: None }
     }
 
     fn reqs(m: &Mock) -> Vec<(String, String, Value)> {
@@ -1726,7 +1726,7 @@ mod tests {
     }
 
     fn raw_client(url: &str) -> Client {
-        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: url.into(), token: Some("t".into()), cloud_domain: "bit.test".into(), deadline: None }
+        Client { agent: bit_core::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: url.into(), token: Some("t".into()), cloud_domain: "bit.test".into(), deadline: None }
     }
 
     /// A read that fails in transit - a dropped connection, a 502, a garbled answer - is asked again until it answers;

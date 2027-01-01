@@ -6,7 +6,7 @@
 //! is said, and the report stays what it was without it: the components, their failed tasks and the job's link.
 
 use bit_core::ci_format::{Annotation, Level};
-use bit_core::ripple::{self, FailedContainer};
+use bitx_cap_ripple::ripple::{self, FailedContainer};
 use serde_json::{json, Value};
 
 use crate::impact_markdown as imd;

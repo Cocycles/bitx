@@ -407,6 +407,7 @@ dependencies = [
  "base64 0.22.1",
  "bit-core",
  "bitx-ansi",
+ "bitx-cap-ripple",
  "bitx-capabilities",
  "bitx-time",
  "clap",
@@ -550,12 +551,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitx-cap-ripple"
+version = "0.1.0-beta.7"
+dependencies = [
+ "anyhow",
+ "bit-core",
+ "bitx-ansi",
+ "bitx-cap-kernel",
+ "harmony",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "bitx-capabilities"
 version = "0.1.0-beta.7"
 dependencies = [
  "anyhow",
  "bit-core",
  "bitx-cap-kernel",
+ "bitx-cap-ripple",
  "bitx-time",
  "harmony",
  "schemars",

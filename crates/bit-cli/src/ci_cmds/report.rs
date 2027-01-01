@@ -28,7 +28,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use bit_core::ripple::{self, JobBuildReport, RippleJob};
+use bitx_cap_ripple::ripple::{self, JobBuildReport, RippleJob};
 use serde_json::{json, Value};
 
 use super::annotate;
