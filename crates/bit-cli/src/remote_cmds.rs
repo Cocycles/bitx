@@ -2753,7 +2753,7 @@ pub fn snap(ids: &[String], message: &str, ignore_issues: Option<&str>, unmodifi
     let st = Style::detect();
     let started = Instant::now();
     let prog = crate::progress_view::Progress::start("snap");
-    let input = bitx_capabilities::units::SnapInput { ids: ids.to_vec(), message: message.to_string(), ignore_issues: ignore_issues.map(String::from), unmodified, detach_head, skip_auto_snap };
+    let input = bitx_capabilities::units::SnapInput { ids: ids.to_vec(), message: message.to_string(), ignore_issues: ignore_issues.map(String::from), unmodified, detach_head, skip_auto_snap, ..Default::default() };
     let r = app.get::<bitx_capabilities::units::Units>()?.snap(input, &progress);
     prog.finish();
     let r = r?.report;

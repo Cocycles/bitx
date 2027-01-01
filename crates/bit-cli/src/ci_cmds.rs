@@ -1769,12 +1769,11 @@ fn snap_all(st: &Style, message: &str, sum: &mut Summary, guard: &mut Rollback) 
     }
     sum.record_api(&ws, false);
     let prog = crate::progress_view::Progress::start("snap");
-    let r = match &scope {
-        Some(sc) => bit_core::snap::snap_leaving_out(&ws, message, &sc.unchanged, sc.dependencies_changed),
-        None => bit_core::snap::snap(&ws, message, &[]).map(|r| (r, Vec::new())),
-    };
+    let leave_out = scope.as_ref().map(|sc| bitx_capabilities::units::LeaveOut { ids: sc.unchanged.clone(), keep_dependency_updates: sc.dependencies_changed });
+    let input = bitx_capabilities::units::SnapInput { message: message.to_string(), leave_out, ..Default::default() };
+    let r = units().and_then(|u| u.snap(input, &harmony::Progress::silent()));
     prog.finish();
-    let (r, left_out) = r?;
+    let (r, left_out) = r.map(|v| (v.report, v.left_out_ids))?;
     // main's recovery snapped on the lane anyway (its files aren't main's version): the report says what the lane has
     if let Some(p) = sum.merge_preview.as_mut() {
         for s in r.snapped.iter().filter(|s| !s.auto) {
@@ -1818,9 +1817,10 @@ fn export_once(st: &Style, git: Option<&GitContext>, sum: &mut Summary, guard: &
     let ws = ws()?;
     let t = Instant::now();
     let prog = crate::progress_view::Progress::start("export");
-    let r = bit_core::export::export_with(&ws, &Remote::new(), &bit_core::export::ExportOptions { git: git.cloned(), busy_wait: Some(busy_wait()), ..Default::default() });
+    let input = bitx_capabilities::units::ExportInput { git: git.cloned(), busy_wait_secs: Some(busy_wait().as_secs()), ..Default::default() };
+    let r = units().and_then(|u| u.export(input, &harmony::Progress::silent()));
     prog.finish();
-    match r {
+    match r.map(|v| v.report) {
         Ok(r) => {
             guard.exported = true;
             sum.record_export(&ws, &r);
@@ -1836,6 +1836,16 @@ fn export_once(st: &Style, git: Option<&GitContext>, sum: &mut Summary, guard: &
             Err(e)
         }
     }
+}
+
+/// The units capability, for ci's snap, export, checkout and tag steps (typed calls: the dispatch holds the write lock).
+fn units() -> Result<std::sync::Arc<bitx_capabilities::units::Units>> {
+    Ok(crate::cap_cmd::app()?.get::<bitx_capabilities::units::Units>()?)
+}
+
+/// The lanes capability, for ci's lane create and rename (typed calls, as [`units`]).
+fn lanes() -> Result<std::sync::Arc<bitx_capabilities::units::Lanes>> {
+    Ok(crate::cap_cmd::app()?.get::<bitx_capabilities::units::Lanes>()?)
 }
 
 /// How long a CI export queued behind another export of its scope is waited out (sent again): 5 minutes, else
@@ -1877,7 +1887,7 @@ fn archive_lane(st: &Style, lane: &LaneId) -> Result<bool> {
 /// A dry run's check of what the export would refuse for certain: components whose env isn't on its scope (the
 /// export's own dry run; whatever else it reports is the real run's to settle - a remote lane replaced first).
 fn dry_run_env_check(st: &Style) -> Result<()> {
-    match bit_core::export::export_with(&ws()?, &Remote::new(), &bit_core::export::ExportOptions { dry_run: true, ..Default::default() }) {
+    match units()?.export(bitx_capabilities::units::ExportInput { dry_run: true, ..Default::default() }, &harmony::Progress::silent()) {
         Err(e) if e.downcast_ref::<bit_core::export::EnvsNotOnScope>().is_some() => Err(e),
         Err(e) => {
             note(st, &format!("dry-run: the export's own dry run didn't finish ({e:#}) - not checked here"));
@@ -1918,7 +1928,7 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     let temp = format!("{}-{}", lane.name, random_suffix());
     let temp_id = LaneId { scope: lane.scope.clone(), name: temp.clone() };
     start_from_an_earlier_runs_lane(st, lane, guard)?;
-    let c = bit_core::lane::create(&ws()?, &temp, Some(&lane.scope))?;
+    let c = lanes()?.create(bitx_capabilities::units::CreateInput { name: temp.clone(), scope: Some(lane.scope.clone()) }, &harmony::Progress::silent())?;
     note(st, &format!("created temporary lane {} (hash: {})", c.id, c.hash));
     sum.phase("snap");
     let Some(snapped) = snap_all(st, message, sum, guard)? else {
@@ -1990,7 +2000,7 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
         bit_core::lanes::remove(&ws()?, &[lane.to_string()], true)?;
     }
     note(st, &format!("renaming lane {temp} to {}", lane.name));
-    bit_core::lane::rename(&ws()?, &lane.name, Some(&temp))?;
+    lanes()?.rename(bitx_capabilities::units::RenameLaneInput { new_name: lane.name.clone(), lane: Some(temp.clone()) }, &harmony::Progress::silent())?;
     // a concurrent CI run pushed the same lane meanwhile: the remote one goes, ours is exported again
     for attempt in 1..=3 {
         match export_once(st, git, sum, guard)? {
@@ -2063,7 +2073,7 @@ fn pr_reusing_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions, o
             sync_config_from_main(st, lane)?;
         }
     } else {
-        let c = bit_core::lane::create(&ws()?, &lane.name, Some(&lane.scope))?;
+        let c = lanes()?.create(bitx_capabilities::units::CreateInput { name: lane.name.clone(), scope: Some(lane.scope.clone()) }, &harmony::Progress::silent())?;
         note(st, &format!("created lane {} (hash: {})", c.id, c.hash));
     }
     let current = current_lane()?;
@@ -3023,9 +3033,11 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     let w = ws()?;
     guard.capture_sources(&w)?;
     let prog = crate::progress_view::Progress::start("checkout");
-    let r = bit_core::checkout::checkout(&w, &Remote::new(), &bit_core::checkout::Options { to: bit_core::checkout::To::Head, patterns: Vec::new(), all: false, strategy, workspace_only: false });
+    let strategy = bitx_capabilities::units::CheckoutStrategy::of(strategy);
+    let input = bitx_capabilities::units::CheckoutInput { to: "head".into(), patterns: Vec::new(), all: false, strategy, workspace_only: false, keep_local_config: true };
+    let r = units().and_then(|u| u.checkout(input, &harmony::Progress::silent()));
     prog.finish();
-    let r = r?;
+    let r = r?.report;
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("checked out {} component{}", r.checked.len(), if r.checked.len() == 1 { "" } else { "s" })), st.dim(&format!("{} up to date", r.up_to_date)));
     if !lane_components.is_empty() && restore_lane_config(&ws()?, &lane_components)? {
         note(&st, "restored config changes from lane");
@@ -3174,9 +3186,10 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     }
     let t = Instant::now();
     let prog = crate::progress_view::Progress::start("tag");
-    let tagged = bit_core::snap::tag(&w, &message, &[], &tag_opts);
+    let input = bitx_capabilities::units::TagInput::from_opts(&[], &message, &tag_opts);
+    let tagged = units().and_then(|u| u.tag(input, &harmony::Progress::silent()));
     prog.finish();
-    let tagged = tagged?;
+    let tagged = tagged?.report;
     guard.snapped.extend(tagged.snapped.iter().map(|s| s.id.clone()));
     sum.record_released(&tagged.snapped);
     if tagged.snapped.is_empty() {

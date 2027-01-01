@@ -31,6 +31,9 @@ fn answer(op: &str, vars: &Value) -> Value {
         "listChangeRequests" => json!({ op: [cr("OPEN", "Cart fix", "")] }),
         "retryJob" => json!({ op: { "id": "job-2", "slug": "job-2", "status": { "phase": "RUNNING" } } }),
         "stopJob" => Value::Null,
+        // a lane named `none`: Ripple starts nothing
+        "simulateLane" if vars["laneId"].as_str().is_some_and(|l| l.ends_with("/none")) => json!({ op: null }),
+        "simulateLane" => json!({ op: { "id": "sim-1", "slug": "sim-1", "status": { "phase": "RUNNING" } } }),
         _ => Value::Null,
     }
 }
@@ -171,4 +174,47 @@ fn ripple_simulate_needs_a_lane() {
     let (_dir, app) = app();
     let err = app.call("ripple.simulate", json!({}), &Progress::silent()).unwrap_err();
     assert_eq!(err.message, "a simulation requires a lane. switch to a lane or pass --lane <scope/lane-name>");
+}
+
+#[test]
+fn ripple_simulate_starts_a_job_in_the_lanes_scope() {
+    let seen = fake_cloud();
+    let (_dir, app) = app();
+    let started = app.call("ripple.simulate", json!({ "lane": "acme.web/fix-cart" }), &Progress::silent()).unwrap();
+    assert_eq!(started["job"]["id"], "sim-1", "{started}");
+    assert_eq!(started["defaulted_to_lane_scope"], true);
+    assert_eq!(last(&seen, "simulateLane")["laneId"], "acme.web/fix-cart");
+    assert_eq!(last(&seen, "simulateLane")["options"]["network"]["scopeIds"], json!(["acme.web"]));
+    // the caller's deadline and its just-exported lane are in-process only
+    for field in ["deadline", "exported"] {
+        let err = app.call("ripple.simulate", json!({ "lane": "acme.web/fix-cart", field: true }), &Progress::silent()).unwrap_err();
+        assert_eq!(err.code, Code::InvalidInput, "{field}: {}", err.message);
+    }
+}
+
+#[test]
+fn ripple_simulate_typed_deadline_exported_and_no_job() {
+    use bitx_capabilities::cloud::{NoSimulationStarted, Ripple, SimulateInput};
+    fake_cloud();
+    let (dir, app) = app();
+    let ripple = app.get::<Ripple>().unwrap();
+    let p = Progress::silent();
+    let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+
+    // within the caller's deadline
+    let s = ripple.simulate(SimulateInput { lane: Some("acme.web/fix-cart".into()), deadline, ..Default::default() }, &p).unwrap();
+    assert_eq!(s.job.id(), "sim-1");
+
+    // Ripple answering without a job: its message as before, told apart by type
+    let err = ripple.simulate(SimulateInput { lane: Some("acme.web/none".into()), deadline, ..Default::default() }, &p).err().unwrap();
+    assert!(err.downcast_ref::<NoSimulationStarted>().is_some(), "{err:#}");
+    assert_eq!(format!("{err:#}"), "failed to start a simulation for lane \"acme.web/none\"");
+
+    // the current lane, never exported: refused, unless the caller has just exported it
+    let ws = bit_core::workspace::Workspace::find(dir.path()).unwrap();
+    bit_core::lane::create(&ws, "feat", None).unwrap();
+    let err = ripple.simulate(SimulateInput::default(), &p).err().unwrap();
+    assert!(format!("{err:#}").contains("was never exported"), "{err:#}");
+    let s = ripple.simulate(SimulateInput { exported: true, ..Default::default() }, &p).unwrap();
+    assert_eq!(s.lane_id, "acme.web/feat");
 }
