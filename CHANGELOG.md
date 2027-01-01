@@ -79,6 +79,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- When an install bitx runs for itself (Bit's runtime, the core templates, the default preview) stops on packages
+  it couldn't fetch, the error counts the ones the registry rate-limited (HTTP 429) apart from the ones it didn't
+  answer: `(2 rate-limited (HTTP 429), 1 not answered, or answered with an error)`, and when every one was
+  rate-limited it says the registry is rate-limiting this machine. Before, a 429 was counted as not answered.
 - `rename` no longer overwrites files. Renaming a component after a name one of its files already has
   (`card` → `tile` with a `tile.tsx` next to `card.tsx`) replaced that file; two files renamed onto one name kept
   one of them; and `--path` inside the component's own directory deleted the component's files with the old
