@@ -957,28 +957,52 @@ fn lock_text(root: &Path) -> Option<String> {
     if !workspace_rooted_here(root) {
         return None;
     }
-    // (cached per workspace and per state of its manifests: a dependency changed since is resolved again)
-    static GENERATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, u64), Option<String>>>> = std::sync::OnceLock::new();
+    generated_lock(root).ok()
+}
+
+/// A Cargo.lock resolved for a workspace rooted at `root` that commits none (`cargo generate-lockfile`, offline first,
+/// else from the registry and git, each run time-limited), not kept; or why cargo couldn't (its error line). Cached
+/// per workspace and per state of its manifests: a dependency changed since is resolved again.
+fn generated_lock(root: &Path) -> Result<String, String> {
+    let file = root.join("Cargo.lock");
+    static GENERATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, u64), Result<String, String>>>> = std::sync::OnceLock::new();
     let key = (root.to_path_buf(), manifests_state(root));
     let mut cache = GENERATED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     cache
         .entry(key)
         .or_insert_with(|| {
+            let limit = lock_refresh_timeout();
+            let mut failure = String::new();
             for args in [&["generate-lockfile", "--offline"][..], &["generate-lockfile"][..]] {
-                let ok = Command::new("cargo").args(args).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                let mut cmd = Command::new("cargo");
+                cmd.args(args).current_dir(root).stdin(std::process::Stdio::null());
+                let ran = crate::package_script::output_within(&mut cmd, Some(limit));
                 let text = std::fs::read_to_string(&file).ok();
                 // (removed only while it's still the one generated: a lock a cargo build wrote meanwhile stays)
                 if text.is_some() && std::fs::read_to_string(&file).ok() == text {
                     let _ = std::fs::remove_file(&file);
                 }
-                if ok && text.is_some() {
-                    crate::progress::log(&format!("cargo: resolved a Cargo.lock for the snap ({}), not kept", args.join(" ")));
-                    return text;
+                match ran {
+                    Ok((Some(st), _, _)) if st.success() && text.is_some() => {
+                        crate::progress::log(&format!("cargo: resolved a Cargo.lock for the snap ({}), not kept", args.join(" ")));
+                        return Ok(text.unwrap_or_default());
+                    }
+                    Ok((Some(_), _, err)) => failure = String::from_utf8_lossy(&err).trim().to_string(),
+                    Ok((None, _, _)) => failure = format!("cargo {} ran past {} s (BITX_CARGO_LOCK_TIMEOUT)", args.join(" "), limit.as_secs()),
+                    Err(e) => {
+                        failure = format!("{e:#}");
+                        break;
+                    }
                 }
             }
-            None
+            Err(cargo_error_line(&failure))
         })
         .clone()
+}
+
+/// Cargo's own error line of its stderr, else its last line.
+fn cargo_error_line(stderr: &str) -> String {
+    stderr.lines().find(|l| l.trim_start().starts_with("error")).or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or("").trim().to_string()
 }
 
 /// The state of a Cargo workspace's manifests - every Cargo.toml under `root` (not in `target`, hidden folders or
@@ -1038,8 +1062,23 @@ fn locked_workspace_crates(lock: &str) -> std::collections::HashSet<String> {
 /// repository that commits none) nothing is written: `lock_text` resolves a temporary one. Nor in a member of an
 /// enclosing Cargo workspace, whose lock is the enclosing one's. Best effort: when cargo can't, a warning and the lock
 /// stays as it was.
-pub fn ensure_lock_covers_workspace(root: &Path) {
-    let Ok(lock) = std::fs::read_to_string(root.join("Cargo.lock")) else { return };
+/// `snapped`: the crates the snap records (named when no lock can be resolved).
+pub fn ensure_lock_covers_workspace(root: &Path, snapped: &[String]) {
+    let lock = match std::fs::read_to_string(root.join("Cargo.lock")) {
+        Ok(lock) => lock,
+        // no lock (a repository that commits none): the versions' graphs come from one resolved for the snap - said
+        // when cargo can't resolve it (offline, an unreachable git dependency, a timeout), as with a lock it can't
+        // bring up to date
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if root.join("Cargo.toml").is_file() && workspace_rooted_here(root) {
+                if let Err(failure) = generated_lock(root) {
+                    eprintln!("{}", no_lock_warning(snapped, &failure));
+                }
+            }
+            return;
+        }
+        Err(_) => return,
+    };
     let names: Vec<String> = crate::workspace::manifest::discover(root, None)
         .unwrap_or_default()
         .into_iter()
@@ -1073,8 +1112,14 @@ pub fn ensure_lock_covers_workspace(root: &Path) {
         }
     }
     // (cargo's own error line, else its last one)
-    let failure = failure.lines().find(|l| l.trim_start().starts_with("error")).or_else(|| failure.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or("").trim();
+    let failure = cargo_error_line(&failure);
     eprintln!("warning: Cargo.lock doesn't list {} and cargo couldn't add {}: their versions record no dependency graph ({failure})", missing.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", "), if missing.len() == 1 { "it" } else { "them" });
+}
+
+/// The warning a snap gives when a workspace without a Cargo.lock can't have one resolved (`failure`: cargo's error).
+fn no_lock_warning(crates: &[String], failure: &str) -> String {
+    let list = if crates.is_empty() { "the crates".to_string() } else { crates.join(", ") };
+    format!("warning: no Cargo.lock, and cargo couldn't resolve one: the versions of {list} record no dependency graph - an import brings the crates they depend on from their recorded dependencies ({failure})")
 }
 
 /// The workspace's resolved crates from its `Cargo.lock`, by package URL: `roots` (each workspace crate's name → its
@@ -1185,7 +1230,32 @@ pub fn rustc_version(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{as_recorded, built_here, cargo_purl, is_built_here, locked_workspace_crates, snap_version};
+    use super::{as_recorded, built_here, cargo_error_line, cargo_purl, generated_lock, is_built_here, locked_workspace_crates, no_lock_warning, snap_version};
+
+    /// a workspace without a Cargo.lock whose dependency cargo can't reach: no lock resolved, cargo's error line said,
+    /// and the workspace left without a Cargo.lock
+    #[test]
+    fn an_unresolvable_workspace_without_a_lock_says_why() {
+        if std::process::Command::new("cargo").arg("--version").output().is_err() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("bitx-no-lock-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("app/src")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n").unwrap();
+        std::fs::write(d.join("app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngone = { git = \"file:///nonexistent/bitx/gone\" }\n").unwrap();
+        std::fs::write(d.join("app/src/lib.rs"), "").unwrap();
+        let failure = generated_lock(&d).expect_err("unresolvable");
+        assert!(!failure.is_empty() && !d.join("Cargo.lock").exists(), "{failure}");
+        let w = no_lock_warning(&["app".into()], &failure);
+        assert!(w.starts_with("warning: no Cargo.lock") && w.contains("app") && w.contains(&failure), "{w}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cargos_error_line_is_the_reason() {
+        assert_eq!(cargo_error_line("    Updating git\nerror: failed to get `gone`\n\nCaused by:\n  x\n"), "error: failed to get `gone`");
+        assert_eq!(cargo_error_line("something\nlast line\n\n"), "last line");
+    }
 
     #[test]
     fn a_patch_crate_cargo_keeps_unused_counts_as_locked() {
