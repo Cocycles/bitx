@@ -161,10 +161,89 @@ pub struct ApiShown {
     pub ids: Vec<bit_core::models::ComponentId>,
 }
 
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiDiffInput {
+    /// a unit id or pattern (default: the new and modified units)
+    pub pattern: Option<String>,
+    /// without a pattern: every unit, not only the new and modified ones
+    pub unmodified: bool,
+    /// a git revision to compare with (default: each unit's current version; in a workspace from manifests whose
+    /// packages were never versioned, where the branch left the default branch)
+    pub base: Option<String>,
+    /// syntax only: don't ask the workspace's TypeScript about the type changes syntax can't judge (faster)
+    pub syntax: bool,
+}
+
+/// Each compared unit's API changes, the verdict they call for and what it rests on.
+#[derive(Serialize, JsonSchema)]
+pub struct ApiDiff {
+    /// the git revision compared with, as named; absent: each unit's current version
+    pub since: Option<String>,
+    /// one per compared unit: its id, `new` (never versioned: nothing to compare), the version `bump` its changes
+    /// call for (`major`, `review`, `minor`, `patch`) and the `changes` (name, kind, change, before, after, verdict,
+    /// reason)
+    #[schemars(with = "Vec<Value>")]
+    pub units: Vec<Value>,
+    /// units whose API couldn't be read, so weren't compared (not "no change"): `[id, why]`
+    pub not_compared: Vec<(String, String)>,
+    /// what the TypeScript pass did (ran, version, refined, skipped…)
+    #[schemars(with = "Value")]
+    pub types: bit_core::api::TypesPass,
+    /// the compared units' changes (`None`: a new unit), for the CLI's view
+    #[serde(skip)]
+    pub changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)>,
+    /// something was compared (false: no unit selected and no git base), for the CLI's view
+    #[serde(skip)]
+    pub compared: bool,
+}
+
 impl PublicApi {
-    /// bit-core's workspace, for the CLI's API views not exposed yet (`--diff`).
+    /// bit-core's workspace, for the CLI's API views.
     pub fn workspace(&self) -> &bit_core::workspace::Workspace {
         self.workspace.core()
+    }
+
+    /// `api.diff` (`bitx api --diff`): each selected unit's API changes since its current version, or since a git
+    /// revision (`base`, or the default base of a never-versioned manifest workspace). Nothing selected: no units,
+    /// no step. One progress step, the comparing.
+    pub fn diff(&self, input: ApiDiffInput, p: &Progress) -> anyhow::Result<ApiDiff> {
+        let ws = self.workspace.core();
+        // against git: an explicit base, or where the branch left main while no component has a version (impact's
+        // default), so a repository never versioned with bitx still gets its API changes
+        let since = match &input.base {
+            Some(b) => Some((b.clone(), b.clone())),
+            None => default_base(ws),
+        };
+        let (since, not_compared, changes, types) = match since {
+            Some((rev, label)) => {
+                p.step("comparing the APIs")?;
+                let r = bit_core::impact::api_changes_since(ws, &rev, input.pattern.as_deref(), !input.syntax)?;
+                // (a component whose API wasn't read - its reader stopped - couldn't be compared: said, not "no change")
+                let unread: Vec<(String, String)> = r.types.partial.iter().filter(|(_, why)| why.starts_with(bit_core::api_python::NOT_READ)).map(|(id, why)| (id.clone(), why.clone())).collect();
+                let changes: Vec<_> = r
+                    .seeds
+                    .iter()
+                    .filter(|id| !unread.iter().any(|(u, _)| *u == id.to_string()))
+                    .map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default())))
+                    .collect();
+                (Some(label), unread, changes, r.types)
+            }
+            None => {
+                let ids = bit_core::api::select(ws, input.pattern.as_deref(), input.unmodified)?;
+                if ids.is_empty() {
+                    return Ok(ApiDiff { since: None, units: Vec::new(), not_compared: Vec::new(), types: Default::default(), changes: Vec::new(), compared: false });
+                }
+                // (the TypeScript pass takes seconds on a large workspace: a step the caller can show)
+                p.step("comparing the APIs")?;
+                let mut changes = bit_core::api::workspace_changes(ws, &ids)?;
+                // the type changes syntax can't judge, judged by the workspace's own TypeScript
+                let types = if input.syntax { bit_core::api::TypesPass { skipped: Some("--syntax".into()), ..Default::default() } } else { bit_core::api::refine_with_typescript(ws, &mut changes) };
+                (None, Vec::new(), changes, types)
+            }
+        };
+        let units = changes.iter().map(|(id, c)| serde_json::json!({ "id": id.to_string(), "new": c.is_none(), "bump": c.as_deref().map(bit_core::api::bump), "changes": c })).collect();
+        Ok(ApiDiff { since, units, not_compared, types, changes, compared: true })
     }
 
     pub fn show(&self, input: ApiShowInput, _: &Progress) -> anyhow::Result<ApiShown> {
@@ -187,6 +266,7 @@ impl Capability for PublicApi {
     }
     fn api(api: &mut Api<Self>) {
         api.read("api.show", Self::show);
+        api.read("api.diff", Self::diff);
     }
 }
 

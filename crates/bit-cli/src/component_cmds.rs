@@ -1346,42 +1346,33 @@ pub fn check_types(pattern: Option<&str>, unmodified: bool, strict: bool, json_o
 /// per export (and per class or interface member) by default; `full`: the complete signatures.
 pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, syntax: bool, base: Option<&str>, json_out: bool) -> Result<()> {
     let st = Style::detect();
-    // through the api capability (docs/harmony-2.md), a read; `--diff` isn't a capability method yet and reads its
-    // workspace
+    // through the api capability (docs/harmony-2.md): `api.show`, or `api.diff` with --diff; reads
     let (api_cap, _) = cap::<bitx_capabilities::impact::PublicApi>(None)?;
-    let ws = api_cap.workspace();
     let started = std::time::Instant::now();
-    // --diff against git: an explicit --base, or where the branch left main while no component has a version
-    // (impact's default), so a repository never versioned with bitx still gets its API changes
+    // --diff: since each component's current version, or against git - an explicit --base, or where the branch left
+    // main while no component has a version (impact's default)
+    let mut compared = None;
     if diff {
-        let since = match base {
-            Some(b) => Some((b.to_string(), b.to_string())),
-            None => default_base(&ws),
-        };
-        if let Some((rev, label)) = since {
-            let prog = (!json_out).then(|| crate::progress_view::Progress::start("api"));
-            let r = bit_core::impact::api_changes_since(&ws, &rev, pattern, !syntax);
-            if let Some(p) = prog {
-                p.finish();
-            }
-            let r = r?;
+        // (the TypeScript pass takes seconds on a large workspace: a spinner from the comparing on, not a silent wait)
+        let line = (!json_out).then(|| crate::cap_cmd::line("api"));
+        let p = line.as_ref().map(|l| l.progress.clone()).unwrap_or_else(harmony::Progress::silent);
+        let input = bitx_capabilities::impact::ApiDiffInput { pattern: pattern.map(String::from), unmodified, base: base.map(String::from), syntax };
+        let r = api_cap.diff(input, &p);
+        if let Some(l) = line {
+            l.finish();
+        }
+        let r = r?;
+        if let Some(label) = &r.since {
             // (a component whose API wasn't read - its reader stopped - couldn't be compared: said, not "no change")
-            let unread: Vec<(String, String)> = r.types.partial.iter().filter(|(_, why)| why.starts_with(bit_core::api_python::NOT_READ)).map(|(id, why)| (id.clone(), why.clone())).collect();
-            let changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)> = r
-                .seeds
-                .iter()
-                .filter(|id| !unread.iter().any(|(u, _)| *u == id.to_string()))
-                .map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default())))
-                .collect();
             if !json_out {
-                for (id, why) in &unread {
+                for (id, why) in &r.not_compared {
                     println!(" {} {}", st.yellow("⚠"), format!("{id}: API not compared - {why}"));
                 }
             }
-            if changes.is_empty() {
+            if r.changes.is_empty() {
                 if json_out {
                     println!("[]");
-                } else if unread.is_empty() {
+                } else if r.not_compared.is_empty() {
                     println!(" {} {}", st.dim("·"), st.dim(&format!("no component changed since {label}")));
                 }
                 return Ok(());
@@ -1389,16 +1380,18 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
             if !json_out {
                 println!(" {}", st.dim(&format!("since {label}")));
             }
-            return print_api_diff(changes, r.types, json_out, started);
+            return print_api_diff(r.changes, r.types, json_out, started);
         }
+        compared = Some(r);
     }
     // (the APIs read only once a component is selected: none selected, nothing read)
     let shown = if diff { None } else { Some(api_cap.show(bitx_capabilities::impact::ApiShowInput { pattern: pattern.map(String::from), unmodified }, &harmony::Progress::silent())?) };
-    let ids = match &shown {
-        Some(s) => s.ids.clone(),
-        None => bit_core::api::select(ws, pattern, unmodified)?,
+    let selected = match (&shown, &compared) {
+        (Some(s), _) => !s.ids.is_empty(),
+        (None, Some(r)) => r.compared,
+        (None, None) => false,
     };
-    if ids.is_empty() {
+    if !selected {
         // --json is for machines: an empty list, never a sentence
         if json_out {
             println!("[]");
@@ -1407,7 +1400,10 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
         }
         return Ok(());
     }
-    let Some(shown) = shown else { return api_diff(ws, &ids, syntax, json_out, started) };
+    let Some(shown) = shown else {
+        let r = compared.expect("--diff compared");
+        return print_api_diff(r.changes, r.types, json_out, started);
+    };
     let apis = shown.units;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&apis)?);
@@ -1990,19 +1986,6 @@ fn impact_report(pattern: Option<&str>, offline: bool, details: bool, json_out: 
     }
     println!();
     Ok(r)
-}
-
-/// `bitx api --diff`: each component's API changes since its current version.
-fn api_diff(ws: &Workspace, ids: &[ComponentId], syntax: bool, json_out: bool, started: std::time::Instant) -> Result<()> {
-    // (the TypeScript pass takes seconds on a large workspace: a spinner and its phase, not a silent wait)
-    let prog = (!json_out).then(|| crate::progress_view::Progress::start("api"));
-    let mut changes = bit_core::api::workspace_changes(ws, ids)?;
-    // the type changes syntax can't judge, judged by the workspace's own TypeScript
-    let types = if syntax { bit_core::api::TypesPass { skipped: Some("--syntax".into()), ..Default::default() } } else { bit_core::api::refine_with_typescript(ws, &mut changes) };
-    if let Some(p) = prog {
-        p.finish();
-    }
-    print_api_diff(changes, types, json_out, started)
 }
 
 /// `api --diff`'s output: each component's changes and verdict, what the verdicts rest on, and the totals

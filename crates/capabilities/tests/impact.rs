@@ -16,7 +16,7 @@ fn methods_are_reads() {
     let app = bitx_capabilities::app(std::env::temp_dir()).unwrap();
     let kinds: Vec<_> = app.methods().into_iter().filter(|m| m.capability.starts_with("cocycles.impact/")).map(|m| (m.name, m.kind)).collect();
     let names = |n: &[&str]| n.iter().map(|n| (n.to_string(), Kind::Read)).collect::<Vec<_>>();
-    assert_eq!(kinds, names(&["api.show", "graph.dependents", "graph.units", "impact.check"]));
+    assert_eq!(kinds, names(&["api.diff", "api.show", "graph.dependents", "graph.units", "impact.check"]));
 }
 
 /// A workspace with two new components, `acme.web/app` using `acme.web/lib`.
@@ -42,6 +42,41 @@ fn units_graph_lists_the_workspace_units() {
     assert!(edges.iter().all(|e| e["source"].is_string() && e["target"].is_string() && e["kind"].is_string()), "{g}");
     // the workspace's own units only, unless include_dependencies
     assert!(edges.iter().all(|e| e["target"].as_str().unwrap().starts_with("acme.web/")), "{g}");
+}
+
+#[test]
+fn api_diff_compares_with_each_units_version() {
+    let (dir, app) = workspace_with_two_components();
+    let p = Progress::silent();
+    // never versioned: nothing to compare, each unit is new (syntax only: no TypeScript in a test)
+    let r = app.call("api.diff", json!({ "syntax": true }), &p).unwrap();
+    assert_eq!(r["since"], json!(null), "{r}");
+    let units = r["units"].as_array().unwrap();
+    assert_eq!(units.len(), 2, "{r}");
+    assert!(units.iter().all(|u| u["new"] == true && u["changes"].is_null()), "{r}");
+    assert_eq!(r["types"]["skipped"], "--syntax");
+    assert!(r.get("changes").is_none() && r.get("compared").is_none(), "the CLI's fields stay in-process");
+
+    // an export added since the snap: a feature, a minor bump
+    app.call("units.snap", json!({ "message": "first", "ignore_issues": "*" }), &p).unwrap();
+    std::fs::write(dir.path().join("lib/index.ts"), "export const one = () => 1;\nexport const three = 3;\n").unwrap();
+    let r = app.call("api.diff", json!({ "syntax": true }), &p).unwrap();
+    let units = r["units"].as_array().unwrap();
+    assert_eq!(units.len(), 1, "{r}");
+    assert_eq!(units[0]["id"], "acme.web/lib");
+    assert_eq!(units[0]["new"], false);
+    assert_eq!(units[0]["bump"], "minor", "{r}");
+    assert!(units[0]["changes"].as_array().unwrap().iter().any(|c| c["name"] == "three" && c["change"] == "added"), "{r}");
+
+    // nothing selected: nothing compared
+    let none = app.call("api.diff", json!({ "pattern": "acme.web/nothing-here", "syntax": true }), &p);
+    if let Ok(none) = none {
+        assert_eq!(none["units"], json!([]), "{none}");
+    }
+    // a base that isn't a commit: bit-core's error, in its words
+    let err = app.call("api.diff", json!({ "base": "no-such-rev" }), &p).unwrap_err();
+    assert!(err.message.contains("no-such-rev"), "{}", err.message);
+    assert_eq!(app.call("api.diff", json!({ "syntax": "yes" }), &p).unwrap_err().code, harmony::Code::InvalidInput);
 }
 
 #[test]
