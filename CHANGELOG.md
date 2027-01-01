@@ -72,9 +72,38 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - The line `bitx install` (or a first build, test or lint) shows while it sets up Bit's runtime says
   `setting up Bit's runtime (first time only)`, without a size: most of it is linked from bitx's package store rather
   than downloaded, and it happens once per machine. The docs still give its size on disk (~1 GB).
+- `rename --preserve --path <dir>` moves a new component's directory while keeping its file names and identifiers;
+  `--path` used to be ignored with `--preserve`, so keeping the files meant a separate `move`. `--preserve` alone
+  still keeps the directory, as in Bit. `rename --dry-run` (new) lists every file it would rename and the directory
+  the component would move to, and changes nothing. A rename that moves the directory says so (`moved a → b`).
 
 ### Fixed
 
+- When an install bitx runs for itself (Bit's runtime, the core templates, the default preview) stops on packages
+  it couldn't fetch, the error counts the ones the registry rate-limited (HTTP 429) apart from the ones it didn't
+  answer: `(2 rate-limited (HTTP 429), 1 not answered, or answered with an error)`, and when every one was
+  rate-limited it says the registry is rate-limiting this machine. Before, a 429 was counted as not answered.
+- `rename` no longer overwrites files. Renaming a component after a name one of its files already has
+  (`card` → `tile` with a `tile.tsx` next to `card.tsx`) replaced that file; two files renamed onto one name kept
+  one of them; and `--path` inside the component's own directory deleted the component's files with the old
+  directory. The rename is now refused before anything changes, listing each collision
+  (`card.tsx → tile.tsx (tile.tsx already exists)`): a file renamed onto another file of the
+  component, onto an untracked file, or onto a name another file gets too (also differing only in case), and a
+  destination that is a file, a non-empty directory, inside another component or inside the component itself -
+  compared on the file system, so another case on a case-insensitive file system or a path through a symlink is
+  caught too. An empty destination directory is accepted, as in Bit, and so is a deleted component's directory (a
+  tracked component's missing directory is still its own). `scope rename` checks every component, and the components against one another, before renaming any (one
+  going inside where another goes, as `{scope}/{name}` lays out namespaces, still works). A move still removes the
+  old directory with what's left in it, as in Bit: `--dry-run` lists the untracked files that would go with it, and
+  the rename says how many did. An exported component's rename no longer deletes a component nested in the
+  original's directory, and the directories its files leave empty are removed (never one still holding anything).
+- `status` names every issue: a warning whose type had no short name (a relative import of a directory,
+  `ImportFromDirectory`) showed as just `issue`. It now reads `relative import from a directory: bar.ts -> .`, and
+  every warning in `status --warnings` (and `--classic`, and `ci`'s strict verification) shows its detail - the
+  files and imports, the pinned or deprecated dependencies - as blocking issues already did. An issue type without a
+  short name falls back to its description, never a bare `issue`. `status --json` gives DeprecatedDependencies' data
+  as the deprecated dependencies and a soft MissingPackagesDependenciesOnFs' as the missing packages per file, as
+  Bit does, instead of `true`.
 - `import` adds the imported Python projects' test tooling to a uv workspace root's `[dependency-groups]` as TOML
   reads the file. Before, a `#` inside a string in a group's last item (a URL's `#egg=` fragment) was taken for a
   comment, an item in another group that starts like the group's name (`"dev==1.0"`) was taken for the group's key,
