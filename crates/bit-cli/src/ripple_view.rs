@@ -47,7 +47,7 @@ fn color_phase(st: &Style, phase: Option<&str>) -> String {
 
 /// legacy's cli-table with no borders: a cyan header row, cells padded by one space and joined by one
 fn table(st: &Style, head: &[&str], rows: &[Vec<String>]) -> String {
-    let width = |s: &str| ripple::strip_ansi(s).chars().count();
+    let width = |s: &str| bitx_ansi::strip_ansi(s).chars().count();
     let mut widths: Vec<usize> = head.iter().map(|h| width(h)).collect();
     for row in rows {
         for (i, c) in row.iter().enumerate() {
@@ -69,7 +69,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// "✓ Your last export (2 minutes ago) to main succeeded." and the like, above a job resolved from it
 fn last_export_header(st: &Style, last: &LastExport, job: &RippleJob) -> String {
-    let age = ripple::format_age(&last.timestamp);
+    let age = bitx_time::format_age(&last.timestamp);
     let target = last.lane.as_ref().map_or("main".to_string(), |l| format!("lane \"{l}\""));
     let phase = job.phase().map(str::to_uppercase);
     if ripple::is_success_phase(phase.as_deref()) {
@@ -135,8 +135,8 @@ pub fn list(f: ListFlags) -> Result<()> {
                 j.lane_id.as_deref().and_then(|l| l.split('/').next()).filter(|s| !s.is_empty()).unwrap_or("-").to_string(),
                 color_phase(&st, j.phase()),
                 j.user.as_ref().and_then(|u| u.username.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| "-".into()),
-                j.started_at().map_or("-".into(), ripple::format_local),
-                ripple::format_duration(j.started_at(), j.finished_at()),
+                j.started_at().map_or("-".into(), bitx_time::format_local),
+                bitx_time::format_duration(j.started_at(), j.finished_at()),
             ]
         })
         .collect();
@@ -186,10 +186,10 @@ pub fn log(job_id: Option<&str>, lane: Option<&str>, component: Option<&str>, js
         lines.push(format!("  {}     {} ({})", st.cyan("User:"), u.display_name.as_deref().unwrap_or_default(), u.username.as_deref().unwrap_or("undefined")));
     }
     if let Some(s) = job.started_at().filter(|s| !s.is_empty()) {
-        lines.push(format!("  {}  {}", st.cyan("Started:"), ripple::format_local(s)));
+        lines.push(format!("  {}  {}", st.cyan("Started:"), bitx_time::format_local(s)));
     }
     if let Some(s) = job.finished_at().filter(|s| !s.is_empty()) {
-        lines.push(format!("  {} {}", st.cyan("Finished:"), ripple::format_local(s)));
+        lines.push(format!("  {} {}", st.cyan("Finished:"), bitx_time::format_local(s)));
     }
     lines.push(format!("  {}      {}", st.cyan("URL:"), found.url.as_deref().unwrap_or_default()));
     match component {
@@ -229,7 +229,7 @@ fn component_detail(st: &Style, summary: Option<ComponentBuildSummary>, lines: &
             vec![
                 t.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "-".into()),
                 color_phase(st, status.status.as_deref()),
-                t.start_time.as_deref().filter(|s| !s.is_empty()).map_or("-".into(), ripple::format_local),
+                t.start_time.as_deref().filter(|s| !s.is_empty()).map_or("-".into(), bitx_time::format_local),
                 match status.warnings.filter(|w| *w > 0) {
                     Some(w) => st.yellow(&w.to_string()),
                     None => "0".into(),

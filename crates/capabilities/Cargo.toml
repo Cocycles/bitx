@@ -12,6 +12,8 @@ harmony = { path = "../harmony" }
 bit-core = { path = "../bit-core" }
 # the capability crates split out so far (crates/caps/*): the shared kernel, and the ones `app()` registers
 bitx-cap-kernel = { path = "../caps/kernel" }
+# a pure lib (crates/libs)
+bitx-time = { path = "../libs/time" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

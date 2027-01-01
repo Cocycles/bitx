@@ -19,7 +19,7 @@ pub fn scope_owner(scope: &str) -> String {
 /// (loopback, for tests).
 pub fn bit_cloud_allowed() -> bool {
     if crate::remote::bit_cloud_off() {
-        return crate::ripple::is_loopback(&crate::remote::GlobalConfig::load().symphony_url());
+        return crate::remote::is_loopback(&crate::remote::GlobalConfig::load().symphony_url());
     }
     true
 }

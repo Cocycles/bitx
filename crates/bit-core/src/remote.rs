@@ -175,7 +175,15 @@ pub fn bit_cloud_off() -> bool {
 /// Whether a request to bit.cloud's `url` (its API, its registry) may be sent: always, but with `BITX_BIT_CLOUD=off`
 /// only to a loopback stand-in.
 pub fn cloud_url_allowed(url: &str) -> bool {
-    !bit_cloud_off() || crate::ripple::is_loopback(url)
+    !bit_cloud_off() || is_loopback(url)
+}
+
+/// Whether `url`'s host is this machine (`localhost`, a loopback address): the stand-ins `BITX_BIT_CLOUD=off` allows.
+pub fn is_loopback(url: &str) -> bool {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if host.starts_with('[') { host.split(']').next().map(|h| &h[1..]).unwrap_or_default() } else { host.split(':').next().unwrap_or_default() };
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// bit.cloud's own registry hosts: `node-registry.bit.cloud` and `node-registry.<cloud_domain>` - read once. Never
@@ -213,7 +221,7 @@ impl ureq::middleware::Middleware for CloudGate {
     fn handle(&self, request: ureq::http::Request<ureq::SendBody>, next: ureq::middleware::MiddlewareNext) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
         if bit_cloud_off() {
             let uri = request.uri().to_string();
-            if is_cloud_registry_url(&uri) && !crate::ripple::is_loopback(&uri) {
+            if is_cloud_registry_url(&uri) && !is_loopback(&uri) {
                 let shown = uri.split(['?', '#']).next().unwrap_or(&uri).to_string();
                 crate::progress::log(&format!("bit.cloud is off (BITX_BIT_CLOUD=off): refused {} {shown}", request.method()));
                 return Err(ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("bit.cloud is off (BITX_BIT_CLOUD=off): {shown} isn't asked"))));
@@ -2143,6 +2151,20 @@ mod push_options_tests {
         assert!(!m.contains("export"));
         let m = super::sign_push_error(&["org.s".into()], &["boom".into()], None);
         assert!(m.starts_with("bit.cloud didn't store the signed objects (failed scopes: org.s)"), "{m}");
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::is_loopback;
+
+    #[test]
+    fn loopback_hosts() {
+        assert!(is_loopback("http://127.0.0.1:4000"));
+        assert!(is_loopback("http://localhost/x"));
+        assert!(is_loopback("http://[::1]:80"));
+        assert!(!is_loopback("https://api.v2.bit.cloud"));
+        assert!(!is_loopback("https://127.0.0.1.evil.com"));
     }
 }
 

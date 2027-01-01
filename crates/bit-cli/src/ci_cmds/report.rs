@@ -180,7 +180,7 @@ impl Job {
         if let Some(j) = &self.job {
             if j.started_at().is_some() {
                 let verb = if j.is_finished() { "took" } else { "running for" };
-                parts.push(format!("{verb} {}", ripple::format_duration(j.started_at(), j.finished_at())));
+                parts.push(format!("{verb} {}", bitx_time::format_duration(j.started_at(), j.finished_at())));
             }
         }
         parts.join(" · ")

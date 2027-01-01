@@ -461,7 +461,7 @@ pub fn save(file: &str, results: &[ExamineResult], meta: &Value, ws: Option<&Wor
     for (name, path) in logs {
         // (a regular file only: reading a FIFO there would hang)
         if let Some(log) = path.is_file().then(|| std::fs::read(&path).ok()).flatten() {
-            add(&mut tar, name, crate::ripple::strip_ansi(&String::from_utf8_lossy(&log)).as_bytes())?;
+            add(&mut tar, name, bitx_ansi::strip_ansi(&String::from_utf8_lossy(&log)).as_bytes())?;
         }
     }
     if let Some(ws) = ws {

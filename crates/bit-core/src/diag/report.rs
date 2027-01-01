@@ -141,7 +141,7 @@ pub fn last_commands(log: &Path, n: usize) -> String {
     while !text.is_char_boundary(from) {
         from += 1;
     }
-    redact_lines(&crate::ripple::strip_ansi(&text[from..]))
+    redact_lines(&bitx_ansi::strip_ansi(&text[from..]))
 }
 
 fn environment(build: &str) -> String {
