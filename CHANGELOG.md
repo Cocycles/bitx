@@ -81,6 +81,29 @@ version this file doesn't describe, and the section becomes the GitHub release's
   and a CRLF file got LF-only lines. Each edit is now checked against the whole document; one that would read as
   anything but the groups added isn't made, and `import` says what to add instead.
 
+- `lane merge-abort` now puts back the Versions the merge squashed. A merge into main rewrites the lane head's
+  Version in place (its parents, `squashed`, and a `modified` entry), and the abort left that rewrite behind: a
+  second merge then recorded the first squash's parents as the lane's history, and the lane's export could send the
+  squashed copy. The merge now keeps a copy of every object it rewrites, and the abort restores them: the squashed
+  Version and its VersionHistory, and the lane's history, which loses the merge's "merge from" entry. A history the
+  merge created (one the scope didn't have before) is deleted.
+- A crate's version records the crates of its workspace it depends on as component dependencies, as Python
+  projects' and Java modules' versions do: a path dependency (directly, through `workspace = true` or a `[patch]`
+  path) on another crate tracked as a component is recorded at the version the same tag gives it, a
+  dev-dependency as a dev dependency; registry crates stay packages in its dependency graph. A crate's tag moves the
+  crates depending on it to its new version, Bit Cloud shows the dependency graph, and importing a crate brings the
+  crates it depends on at their exported versions. Versions recorded none before (`dependencies: []`); a crate's
+  version now says it recorded them (`manifestDependencies` in its dependency-resolver data). A crate whose version
+  doesn't say so isn't marked modified by the new recording alone while its files are the ones it recorded; its next
+  tag records them, also an auto-tag its dependency's tag takes it along in. A `[patch]` path redirect counts only
+  for the dependencies from the source it patches, as in Cargo: `[patch.crates-io]` for crates.io dependencies (not
+  git, path or other registries' ones), `[patch."<git url>"]` for dependencies from that repository (URLs compared as
+  Cargo does: without a trailing `/` or `.git`, and case-insensitively only on github.com), a renamed entry (`util-fork
+  = { package = "util", path = … }`) for the crate its `package` names. Importing a crate whose repository patched its
+  dependency onto a crate of the workspace (Tokio's `[patch.crates-io]`, or a git repository's) writes that patch to
+  the importing workspace's root Cargo.toml, pointed at the dependency's folder there - added as text, the file's
+  comments and order kept, or left to you with a note when it can't be: Cargo builds it with the imported crate, as
+  its repository did, rather than crates.io's, and status reads it as recorded.
 - `import` adds Python and Rust components to a uv workspace's or Cargo workspace's `members` where the root's author
   wrote them. A multi-line `members` array keeps its layout, with each new member on its own line, and the comments
   and line endings (CRLF too) stay. Before, the array was joined onto one line: a comment after its last item then

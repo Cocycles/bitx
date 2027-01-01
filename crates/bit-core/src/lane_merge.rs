@@ -712,6 +712,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     for (path, content) in ws.bitmap_files(&bitmap)? {
         txn.file(path, content);
     }
+    save_replaced_objects(&repo, &txn)?;
     txn.commit(&repo)?;
     unmerged.write(&repo)?;
 
@@ -853,6 +854,42 @@ fn save_last_merged(ws: &Workspace, repo: &Repository, lane: Option<&Lane>) -> R
     Ok(())
 }
 
+/// Into last-merged ([`REPLACED_OBJECTS`]): every object the merge's transaction replaces, as it is now - a squash
+/// rewrites the merged head's Version in place (its parents, `squashed`, `modified`) and adds it to the
+/// VersionHistory; the lane's LaneHistory gets a "merge from" entry; Components and the Lane move - so merge-abort
+/// puts each back, and the lane's snap doesn't keep a squash that never happened (a merge again, or the lane's export,
+/// would start from the squashed copy). An object the transaction creates (a VersionHistory the scope didn't have
+/// yet) is recorded as absent ([`ABSENT_OBJECTS`]): merge-abort deletes it.
+fn save_replaced_objects(repo: &Repository, txn: &Transaction) -> Result<()> {
+    let dir = repo.path.join("last-merged");
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let (saved, absent) = (dir.join(REPLACED_OBJECTS), dir.join(ABSENT_OBJECTS));
+    for o in txn.replacing() {
+        let (copy, marker) = (saved.join(&o.hash), absent.join(&o.hash));
+        // (the first record only: the object before this merge touched it)
+        if copy.exists() || marker.exists() {
+            continue;
+        }
+        match repo.read_compressed(&o.hash)? {
+            Some(bytes) => {
+                std::fs::create_dir_all(&saved)?;
+                std::fs::write(copy, bytes)?;
+            }
+            None => {
+                std::fs::create_dir_all(&absent)?;
+                std::fs::write(marker, b"")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// last-merged's copies of the objects the merge replaced ([`save_replaced_objects`])
+const REPLACED_OBJECTS: &str = "objects";
+/// last-merged's markers of the objects the merge created (empty files named by hash)
+const ABSENT_OBJECTS: &str = "absent-objects";
 /// last-merged's copy of a manifest-mode workspace's local lane state
 const MANIFEST_STATE: &str = "workspace-state.json";
 /// last-merged's record of a manifest-mode merge's writes: each file it writes or deletes (`files/<n>`: the file as
@@ -1068,8 +1105,7 @@ pub fn merge_move(ws: &Workspace, new_name: &str, scope: Option<&str>) -> Result
     let before = std::fs::read(dir.join("lane")).map_err(|_| anyhow!("unable to merge-move: there's no lane-merge to move (or {BIT} export ran since)"))?;
     // the new lane starts from the current state, then the current lane is put back
     let created = crate::lane::create(ws, new_name, scope)?;
-    let path = repo.object_path(&lane.hash);
-    let _ = std::fs::remove_file(&path);
+    // (written over in place: the rename replaces the object, never a moment without one)
     repo.write_compressed(&lane.hash, &before)?;
     Ok(created)
 }
@@ -1100,9 +1136,25 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Mer
     if lane_id.is_none() {
         for e in std::fs::read_dir(dir.join("components")).into_iter().flatten().flatten() {
             let hash = e.file_name().to_string_lossy().to_string();
-            let path = repo.object_path(&hash);
-            let _ = std::fs::remove_file(&path);
+            // (written over in place: the rename replaces the object, never a moment without one)
             repo.write_compressed(&hash, &std::fs::read(e.path())?)?;
+        }
+    }
+    // every object the merge replaced as it was (a squashed Version, its history, the LaneHistory's entry), and the
+    // ones it created gone
+    for e in std::fs::read_dir(dir.join(REPLACED_OBJECTS)).into_iter().flatten().flatten() {
+        let hash = e.file_name().to_string_lossy().to_string();
+        if crate::hash::is_hash(&hash) {
+            repo.write_compressed(&hash, &std::fs::read(e.path())?)?;
+        }
+    }
+    for e in std::fs::read_dir(dir.join(ABSENT_OBJECTS)).into_iter().flatten().flatten() {
+        let hash = e.file_name().to_string_lossy().to_string();
+        if crate::hash::is_hash(&hash) {
+            match std::fs::remove_file(repo.object_path(&hash)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
     }
     restore_or_remove(&dir, "staged-config.json", &staged_config_path(&repo, lane_id.as_ref()))?;
