@@ -2,12 +2,13 @@
 resolver = "2"
 members = ["crates/bit-core", "crates/bit-cli", "crates/bit-pnpm",
     "crates/bitx-e2e", "crates/envs/env", "crates/envs/python", "crates/envs/java", "crates/envs/rust", "crates/harmony", "crates/capabilities",
-    # one crate per capability and the pure libraries below them (crates/caps/README.md)
-    "crates/caps/*", "crates/libs/*"]
+    # one crate per capability, the pure libraries below them and the per-area e2e crates (crates/caps/README.md)
+    "crates/caps/*", "crates/libs/*", "crates/e2e/*"]
 
-# bitx: how this repository runs its tests (bitx test, ci verify, ci run): its e2e crate drives a built binary, run by scripts/e2e.sh
+# bitx: how this repository runs its tests (bitx test, ci verify, ci run): its e2e crates (bitx-e2e, crates/e2e/*) drive a
+# built binary, run by scripts/e2e.sh
 [workspace.metadata.bit]
-test = "cargo test --workspace --exclude bitx-e2e"
+test = "cargo test --workspace --exclude \"bitx-e2e*\""
 
 [workspace.package]
 version = "0.1.0-beta.7"

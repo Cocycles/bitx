@@ -54,8 +54,15 @@ if [ -n "${E2E_BINS:-}" ]; then
   dir=$(cd "$(dirname "$E2E_BINS")" && { pwd -W 2>/dev/null || pwd; })
   while read -r name rel; do [ -n "$name" ] && echo "$name $dir/$rel"; done <"$E2E_BINS" >"$LIST"
 else
+# the e2e crates: bitx-e2e (the suite's one binary) and each area's own, crates/e2e/<area> = bitx-e2e-<area> (not
+# crates/e2e/support, the harness they share: no tests)
+PACKAGES=(-p bitx-e2e)
+for d in crates/e2e/*/; do
+  area=$(basename "$d")
+  [ "$area" != support ] && [ -f "$d/Cargo.toml" ] && PACKAGES+=(-p "bitx-e2e-$area")
+done
 # (cargo's progress and errors to stderr, as they come: a build that fails says why)
-cargo test --release -p bitx-e2e --no-run --message-format=json \
+cargo test --release "${PACKAGES[@]}" --no-run --message-format=json \
   | "$PY" -c '
 import json, sys
 for line in sys.stdin:
@@ -67,7 +74,7 @@ for line in sys.stdin:
 ' | tr -d '\r' >"$LIST"
 fi
 if [ ! -s "$LIST" ]; then
-  echo "no test binaries built (cargo test --release -p bitx-e2e --no-run)" >&2
+  echo "no test binaries built (cargo test --release ${PACKAGES[*]:-} --no-run)" >&2
   exit 1
 fi
 # E2E_PACK: the binaries and their list, for running elsewhere
