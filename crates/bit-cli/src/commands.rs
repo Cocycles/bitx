@@ -1226,15 +1226,18 @@ enum Cmd {
         /// update the imports of it in every workspace component
         #[arg(short, long)]
         refactor: bool,
-        /// keep file names and identifiers
+        /// keep file names, identifiers and (unless --path) the directory
         #[arg(long)]
         preserve: bool,
         /// deprecate the original instead of deleting it
         #[arg(long)]
         deprecate: bool,
-        /// where the new component goes
+        /// the directory (workspace-relative) the component moves to - also with --preserve
         #[arg(short, long)]
         path: Option<String>,
+        /// show the files it would rename and where the component would go, without changing anything
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, hide = true)]
         ast: bool,
         #[arg(long, hide = true)]
@@ -2990,7 +2993,7 @@ impl Cli {
                 Ok(())
             }
             Cmd::Scope(ScopeCmd::Rename { current_scope_name, new_scope_name, preserve, refactor, deprecate, skip_dependency_installation }) => {
-                let opts = bit_core::rename::RenameOptions { scope: None, refactor, preserve, deprecate, path: None };
+                let opts = bit_core::rename::RenameOptions { scope: None, refactor, preserve, deprecate, path: None, dry_run: false };
                 crate::component_cmds::scope_rename(&current_scope_name, &new_scope_name, &opts, skip_dependency_installation)
             }
             Cmd::Scope(ScopeCmd::RenameOwner { current_owner_name, new_owner_name, refactor, ast: _ }) => crate::component_cmds::scope_rename_owner(&current_owner_name, &new_owner_name, refactor),
@@ -3044,7 +3047,7 @@ impl Cli {
                 }
                 crate::component_cmds::delete(&patterns, update_main, lane, range, snaps, silent)
             }
-            Cmd::Rename { current, new_name, scope, refactor, preserve, deprecate, path, .. } => crate::component_cmds::rename(&current, &new_name, bit_core::rename::RenameOptions { scope, refactor, preserve, deprecate, path }),
+            Cmd::Rename { current, new_name, scope, refactor, preserve, deprecate, path, dry_run, .. } => crate::component_cmds::rename(&current, &new_name, bit_core::rename::RenameOptions { scope, refactor, preserve, deprecate, path, dry_run }),
             #[cfg(feature = "dev-tools")]
             Cmd::DebugRebuild { pattern, details, json } => crate::component_cmds::debug_rebuild(pattern.as_deref(), details, json),
             Cmd::New { template, name, aspect, default_scope, skip_git, empty, current_dir, agent, load_from } => {

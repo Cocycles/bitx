@@ -112,8 +112,9 @@ pub trait CoreEnv: Sync {
     fn lock_graph(&self, _root: &Path) -> Option<(&'static str, serde_json::Value)> {
         None
     }
-    /// Brings the lock at `root` up to the workspace's packages before a snap reads it (best effort): nothing by default.
-    fn refresh_lock(&self, _root: &Path) {}
+    /// Brings the lock at `root` up to the workspace's packages before a snap of the components at `dirs` reads it
+    /// (best effort): nothing by default.
+    fn refresh_lock(&self, _root: &Path, _dirs: &[std::path::PathBuf]) {}
     /// The directory whose lock resolves the component at `dir`: the workspace root, unless the language keeps one
     /// lock per project (independent Python projects, each with its own uv.lock).
     fn lock_root(&self, root: &Path, _dir: &Path) -> std::path::PathBuf {
@@ -980,9 +981,10 @@ impl CoreEnv for Cargo {
     fn lock_graph(&self, root: &Path) -> Option<(&'static str, serde_json::Value)> {
         crate::cargo::lock_graph(root).map(|g| ("crates", g))
     }
-    fn refresh_lock(&self, root: &Path) {
+    fn refresh_lock(&self, root: &Path, dirs: &[std::path::PathBuf]) {
         // (a crate never built yet isn't in the lock: its version would record no graph, which sign builds from)
-        crate::cargo::ensure_lock_covers_workspace(root);
+        let snapped: Vec<String> = dirs.iter().filter_map(|d| crate::cargo::crate_name(d)).collect();
+        crate::cargo::ensure_lock_covers_workspace(root, &snapped);
     }
     fn toolchains(&self, root: &Path, dir: &Path) -> serde_json::Value {
         let manifest: Option<toml::Value> = std::fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml::from_str(&s).ok());
