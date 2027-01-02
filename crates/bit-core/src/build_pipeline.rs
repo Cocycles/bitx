@@ -2653,7 +2653,7 @@ fn read_tasks_as_reported(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
 /// - the builder counted it - and says so, never an empty line under a failed task.
 fn error_text(e: &Value) -> String {
     let text = match e {
-        Value::String(s) => crate::test_runner::strip_ansi(s),
+        Value::String(s) => bitx_ansi::strip_csi(s),
         Value::Null => String::new(),
         other => other.to_string(),
     };

@@ -11,12 +11,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Result};
+use bitx_ansi::strip_csi;
+use bitx_tests_result::xml_attr;
 use serde_json::Value;
 
 use crate::compile::{method_body, parent_env_package};
 use crate::node_resolve::{env_main_file, resolve_package};
 use crate::models::{ComponentId, Version};
 use crate::repo::Repository;
+use crate::tester_exec::exec;
 use crate::workspace::files::{component_files, WorkspaceIgnore};
 use crate::workspace::Workspace;
 
@@ -229,11 +232,6 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     Ok((groups.into_values().collect(), selected))
 }
 
-thread_local! {
-    /// set by `run_captured`: the testers' output goes here instead of the terminal
-    static CAPTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
 /// PATH for a package's script, as npm runs one: node_modules/.bin of its folder and every folder above it up to the
 /// workspace root (a nested package reaches its parents' tools), then the PATH it was given
 pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
@@ -249,27 +247,9 @@ pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
     Ok(std::env::join_paths(bins.into_iter().chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()))?)
 }
 
-/// A tester's run: streamed to the terminal, or kept for `run_captured` (in a build, also its output's lines as they're
-/// printed: `build_output`).
-pub(crate) fn exec(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
-    if CAPTURE.with(|c| c.borrow().is_none()) {
-        return crate::diag::proc::status(cmd);
-    }
-    let out = crate::build_output::output(cmd, "tester")?;
-    CAPTURE.with(|c| {
-        if let Some(buf) = c.borrow_mut().as_mut() {
-            buf.push_str(&String::from_utf8_lossy(&out.stdout));
-            buf.push_str(&String::from_utf8_lossy(&out.stderr));
-        }
-    });
-    Ok(out.status)
-}
-
 /// `run` with the testers' output kept instead of streamed (a build shows it only when a test fails): (passed, output).
 pub fn run_captured(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<(bool, String)> {
-    CAPTURE.with(|c| *c.borrow_mut() = Some(String::new()));
-    let r = run(ws, group, results);
-    let output = CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let (r, output) = crate::tester_exec::captured(crate::build_output::output, || run(ws, group, results));
     Ok((r?, output))
 }
 
@@ -548,10 +528,10 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
             let time = time.map(|t| format!(" time=\"{t}\"")).unwrap_or_default();
             let mut children = Vec::new();
             if let Some(f) = failure {
-                children.push(format!("<failure message=\"{}\"/>", xml_attr(&strip_ansi(f))));
+                children.push(format!("<failure message=\"{}\"/>", xml_attr(&strip_csi(f))));
             }
             if let Some(e) = error {
-                children.push(format!("<error message=\"{}\"/>", xml_attr(&strip_ansi(e))));
+                children.push(format!("<error message=\"{}\"/>", xml_attr(&strip_csi(e))));
             }
             if *skipped {
                 children.push("<skipped/>".to_string());
@@ -567,29 +547,6 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
     }
     xml.push_str("</testsuites>");
     xml
-}
-
-/// An XML attribute value, escaped as xmlbuilder escapes it.
-pub(crate) fn xml_attr(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\t', "&#x9;").replace('\n', "&#xA;").replace('\r', "&#xD;")
-}
-
-/// Text without terminal colour codes (`ESC[…m`).
-pub(crate) fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            for n in chars.by_ref() {
-                if n.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// The tester patterns a stored version recorded (`teambit.component/dev-files`).

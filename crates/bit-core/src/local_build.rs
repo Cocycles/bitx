@@ -2113,7 +2113,7 @@ mod tests {
         };
         let base: Vec<String> = ["test", "--offline", "-p", "ledger-x"].iter().map(|s| s.to_string()).collect();
         let (ok, output) = super::cargo_tests(&base, "ledger-x", &cargo);
-        let files = crate::tests_result::libtest_lines(&output);
+        let files = bitx_tests_result::libtest_lines(&output);
         let got: Vec<(String, Vec<(String, String)>)> = files.iter().map(|f| (f.file.clone(), f.tests.iter().map(|t| (t.name.clone(), t.status.clone())).collect())).collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!ok, "a test failed: {got:?}");
@@ -2144,9 +2144,9 @@ mod tests {
         let (ok, output) = super::run_teed(cmd, std::time::Duration::from_millis(300)).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
         assert!(!ok);
-        let mut lines: Vec<(crate::tests_result::Stream, &str)> = output.iter().map(|(s, l)| (*s, l.as_str())).collect();
+        let mut lines: Vec<(bitx_tests_result::Stream, &str)> = output.iter().map(|(s, l)| (*s, l.as_str())).collect();
         lines.sort_by_key(|(_, l)| *l);
-        assert_eq!(lines, vec![(crate::tests_result::Stream::Stderr, "err"), (crate::tests_result::Stream::Stdout, "out")]);
+        assert_eq!(lines, vec![(bitx_tests_result::Stream::Stderr, "err"), (bitx_tests_result::Stream::Stdout, "out")]);
     }
 
     use super::*;
@@ -2534,7 +2534,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
         };
         let out = out_root.join(lang);
         // each component's test results (by its dir), recorded for Bit's Tests tab
-        let tests_of: std::cell::RefCell<std::collections::HashMap<String, crate::tests_result::TestsResult>> = Default::default();
+        let tests_of: std::cell::RefCell<std::collections::HashMap<String, bitx_tests_result::TestsResult>> = Default::default();
         let wants = |name: &str| only.is_empty() || only.iter().any(|t| t == name || *t == format!("{lang}:{name}"));
         let not_asked = "not among --tasks".to_string();
         let mut build_how: &str = "build";
@@ -2588,7 +2588,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                                 // (its tests' output read for their results as it's shown)
                                 let start = now();
                                 let (ok, output) = cargo_tests(&args(&krate), &krate, &cargo);
-                                tests_of.borrow_mut().insert(d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::libtest_lines(&output), ok, Some(start)));
+                                tests_of.borrow_mut().insert(d.clone(), bitx_tests_result::TestsResult::new(bitx_tests_result::libtest_lines(&output), ok, Some(start)));
                                 ok
                             } else {
                                 cmd.stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success())
@@ -2822,7 +2822,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 let full = format!("{id}@{}", v.value["version"].as_str().unwrap_or(hash));
                 let obj = RawObject::source(tests.junit_xml(&full).into_bytes());
                 repo.write(&obj)?;
-                artifacts.push(json!({ "name": "junit", "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": "test" }, "files": [{ "relativePath": crate::tests_result::JUNIT_ARTIFACT, "file": obj.hash }] }));
+                artifacts.push(json!({ "name": "junit", "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": "test" }, "files": [{ "relativePath": bitx_tests_result::JUNIT_ARTIFACT, "file": obj.hash }] }));
             }
             // its schema, where legacy's task records it, and bitx's API model beside
             if let Some((schema, api)) = schemas.remove(id) {
@@ -2878,8 +2878,8 @@ fn artifact_file(how: &str, name: &str) -> bool {
 /// writes to stderr isn't its results), each run after the announcement cargo makes for it - never cargo's stderr
 /// and the binaries' stdout read from two pipes, whose lines can come in either order. Whether every step succeeded,
 /// and that output. All the binaries run, though one fails (as `--no-fail-fast`).
-fn cargo_tests(base: &[String], krate: &str, cargo: &dyn Fn() -> std::process::Command) -> (bool, Vec<(crate::tests_result::Stream, String)>) {
-    use crate::tests_result::Stream;
+fn cargo_tests(base: &[String], krate: &str, cargo: &dyn Fn() -> std::process::Command) -> (bool, Vec<(bitx_tests_result::Stream, String)>) {
+    use bitx_tests_result::Stream;
     let mut list = cargo();
     list.args(base).args(["--no-run", "--message-format=json-render-diagnostics"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
     let Ok(listed) = list.output() else { return (false, Vec::new()) };
@@ -2963,8 +2963,8 @@ const TEED_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 /// as one stream, line by line in the order they came, each line with the stream it came on (cargo's announcement of a test binary before that binary's
 /// lines): whether it succeeded, and that output. Done when the command exits - what its output brings within `drain`
 /// after that is kept, a process it left holding the output doesn't hold the build.
-fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, Vec<(crate::tests_result::Stream, String)>)> {
-    use crate::tests_result::Stream;
+fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, Vec<(bitx_tests_result::Stream, String)>)> {
+    use bitx_tests_result::Stream;
     use std::io::{Read, Write};
     use std::sync::{mpsc, Arc, Mutex};
     type Kept = Arc<Mutex<Vec<(Stream, String)>>>;
@@ -3066,7 +3066,7 @@ fn core_schema(repo: &Repository, env: &dyn crate::core_envs::CoreEnv, id: &Comp
         crate::diag::fault("api-panic");
         let mut problems = Vec::new();
         // (each component's read its own limit: one slow project doesn't skip the reads after it)
-        let items = crate::api_python::each_read_on_its_own(|| env.api(dir, &main, &mut problems));
+        let items = crate::api_python::each_read_on_its_own(|| crate::api::core_reader(env.toolchain())(dir, &main, &mut problems));
         (items, problems)
     })
     .map_err(|p| anyhow!("its API reader failed: {}", crate::diag::panic_message(&*p)))?;

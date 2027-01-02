@@ -19,6 +19,7 @@ bitx-env-rust = { path = "../envs/rust", version = "1.0.0" }
 # a pure lib (crates/libs: below bit-core and every capability, crates/caps/README.md)
 bitx-ansi = { path = "../libs/ansi" }
 bitx-time = { path = "../libs/time" }
+bitx-tests-result = { path = "../libs/tests-result" }
 # `bitx api` for Rust crates: their public items, parsed (no build)
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 quote = { version = "1.0.47", default-features = false }
@@ -45,9 +46,9 @@ swc_ecma_parser = "46.1.2"
 swc_ecma_visit = "29.0.0"
 swc_ecma_codegen = "32.0.5"
 swc_ecma_transforms_base = { version = "50.0.3", features = ["inline-helpers"] }
-toml = "1.1.8"
+toml.workspace = true
 # pom.xml (already in the build through usvg)
-roxmltree = "0.21"
+roxmltree.workspace = true
 yaml-rust2 = "0.13.0"
 diffy = "0.5.2"
 # a language component's README, rendered to its overview page at build time (GFM)

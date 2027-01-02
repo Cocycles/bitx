@@ -16,7 +16,8 @@ Done so far: `crates/caps/kernel`, `crates/caps/ripple` (ripple + change-request
 and libs/sys no longer calls up. The back-edge table (§4.4), the SCC sizes (§4.1) and the move list (§4.3) are
 re-measured after it; the area table (§3) and the module table (appendix) are still the `173ee258` counts, which
 moved by a few refs only. New modules from that PR: `global_config`, `cloud_gate` (both libs/sys), `node_resolve`
-(env) and `workspace::variants`.
+(env) and `workspace::variants`. The S3, S6 and S7 cuts (§4.2) added `crates/libs/tests-result` and the env module
+`tester_exec`; §0, §4.1, §4.4 and §5 are re-measured after them.
 
 ## 0. Headline findings
 
@@ -31,17 +32,19 @@ moved by a few refs only. New modules from that PR: `global_config`, `cloud_gate
   (libs/sys, libs/npmrc, store, sign and ci-sync are out of it), and 13 once the remaining moves are done (lanes
   drops out too, because `lane::Identity` and `now_ms` moved). The 38 structural pairs are unchanged and fall in the 9
   clusters S1–S9 below: the ~8 expected, plus S9 (`install → generator::configured_envs`, one ref).
+  *After S3, S6 and S7 (harmony-2/split-s-env):* 67 back-edge pairs left (37 `move`, 30 `struct`); 26 refs gone, none
+  added. The SCCs stay 18 and 13 areas until the other clusters are cut.
   1. **workspace → env (106 refs).** Manifest-mode workspace loading (`workspace::manifest`, `manifest_version`,
      `workspace/files.rs`) reads POM, Gradle and pyproject files through `java`, `python`, `cargo`, `toolchain` and
      `core_envs`.
   2. **env → install (19).** The Bit runtime: `env_aspects`, `env_get` and `env_host` call `ui::runtime::*` and
      `install::{BIT_RUNTIME, heal_runtime_links, link_missing_core_aspects}`.
-  3. **env → test (19).** `core_envs` calls `tests_result` (pytest and JUnit parsing) and `test_runner::exec`.
+  3. **env → test (19).** `core_envs` calls `tests_result` (pytest and JUnit parsing) and `test_runner::exec`. (Done.)
   4. **units → install (13, plus 5 item moves).** `snap` records the deps graph (`deps_graph`, `install::registry`) and `add`, `clone` and
      `remove` link packages.
-  5. **env → api (5).** `core_envs` dispatches to `api_rust`, `api_python`, `api_java` and `api_kotlin`.
+  5. **env → api (5).** `core_envs` dispatches to `api_rust`, `api_python`, `api_java` and `api_kotlin`. (Done.)
   6. **apps is not a leaf.** `snap` uses `apps::{App, list, legacy_registers}` and `install` uses `apps::legacy_apps`.
-  7. **api → units (2).** `api.rs` calls `status::status`.
+  7. **api → units (2).** `api.rs` calls `status::status`. (Done.)
   8. **workspace → units::snap (3).** `main_file_matches_version`, `released_files_match`, `settle_in`.
 - **`import → install → compile → import` exists at module level.** `import → snap::WORKSPACE_ROOT_ASPECT`, then
   `snap → install`; `install → compile::{find_package_version ×4, resolve_package}`; `compile → install::{link,
@@ -160,6 +163,7 @@ sorted by reference weight.
 | as-is (ripple and change_request removed) | **one SCC, 23 areas:** account api apps ci-sync compile deps env graph impact install lanes libs/npmrc libs/sys misc/generator pipeline quality remote sign store test ui units workspace |
 | after the 69 `move` cuts of §4.3 | **one SCC, 14 areas:** api apps compile deps env graph impact install lanes misc/generator quality test units workspace |
 | after the first item-moves PR (32 of the 69 moves done; 75 back-edge pairs left: 37 `move`, 38 `struct`) | **one SCC, 18 areas:** account api apps compile deps env graph impact install lanes misc/generator pipeline quality remote test ui units workspace |
+| after S3, S6 and S7 as well (67 pairs left: 37 `move`, 30 `struct`) | the same 18-area SCC (the other clusters still close it) |
 | after the 37 remaining `move` cuts | **one SCC, 13 areas:** api apps compile deps env graph impact install misc/generator quality test units workspace |
 | after the `struct` cuts of §4.2 as well | none. The recommended order below has no back-edges left, by construction (`cuts.py --remaining` lists exactly the structural ones). |
 
@@ -175,11 +179,11 @@ misc/generator < impact < test < account < ui < pipeline < sign < ci-sync < apps
 |---|---|---|---|
 | S1 | workspace → env (106): `workspace::manifest_version` → java 25, core_envs 15, python 7, toolchain 6, cargo 1; `workspace::manifest` → core_envs 14, java 10, toolchain 6, python 5; `workspace` (mod, files) → java 9, core_envs 6, toolchain 2 | java: `POM, Pom, parse_pom, read_pom, gradle_build_file, gradle_version, gradle_projects, gradle_includes, gradle_shared_version, pom_dependency_versions, root_tool, is_aggregator_root, is_module, root_module_name, root_build_file, package_name_of, main_file, bit_setting, contained_path, private_build_file`. python: `PYPROJECT, project_name, normalize_name, bit_settings, main_file, version_source, VersionSource, assigned_version_span`. cargo: `vendored_dirs`. toolchain: `Toolchain{,::of,::of_dir}, has_manifest, enabled_in_config, INIT_LANGUAGES, root_manifest`. core_envs: `CoreEnv, all, of, for_dir, normalize, env_id, is_env_component, implied_env_config, env_configured_elsewhere` | **Move the manifest-reading half down.** Put the POM/Gradle/pyproject/Cargo readers and the *identity* of core envs and toolchains (ids, detection, version normalising) into workspace (e.g. `workspace::langs::{java,python,cargo,toolchain,core_env_ids}`). env keeps install/compile/test/run and re-exports. A registry trait isn't a good fit, because every workspace load needs these readers, and workspace would otherwise depend on env being registered. |
 | S2 | env → install (19): env_aspects 13, env_get 4, env_host 2 (+ `cargo → package_script::output_within` 1, a lib move) | `install::{BIT_RUNTIME, heal_runtime_links, link_missing_core_aspects, bit_runtime_version}`, `ui::runtime::{bit_core, installed_bit_core, bit_core_if_installed, CORE_ASPECTS_PENDING, registry_unreachable}` | **Trait in env, implemented by install.** `trait BitRuntime { bit_core(), installed_bit_core(), heal_links(), link_missing_core_aspects(), version() }`, provided at app assembly (harmony `provide`). `BIT_RUNTIME` is a constant and moves to env. `ui::runtime` can't go below env, because it uses install's registry, pnpm_lock and prune (39 refs). |
-| S3 | env → test (19) | `core_envs → tests_result::{TestsResult, TestsFile, pytest_*, PytestReport, jvm_results, clear_surefire_reports, written_since}` (16), `core_envs → test_runner::exec` (3) | **Move down.** tests_result's only bit-core refs are `test_runner::{strip_ansi, xml_attr}` (→ libs/ansi). Move tests_result (1,508 lines) into env, or into a `libs/tests-result` if its file reading is acceptable for a lib, and move `exec` into env (or libs/sys). |
+| S3 | env → test (19) | `core_envs → tests_result::{TestsResult, TestsFile, pytest_*, PytestReport, jvm_results, clear_surefire_reports, written_since}` (16), `core_envs → test_runner::exec` (3) | **Done: moved down.** tests_result is `crates/libs/tests-result` (`bitx-tests-result`): it only reads the reports and configs a tool wrote. `xml_attr` went with it; test_runner's CSI-only `strip_ansi` is `bitx_ansi::strip_csi` (not the same as `bitx_ansi::strip_ansi`, which strips OSC too). `exec` and its capture are the env module `tester_exec`; `run_captured` passes in the runner a captured tester uses (`build_output::output`), so env doesn't call pipeline. |
 | S4 | units → install (13; `eject`/`move_component → recorded_package_name, add_to_policy`, `status → builds_itself` and `fs_version → registry::Store::open` are item moves, see §4.3) | snap → `deps_graph::{InstalledGraph::load, Manifest::from_version, graph_version}`, `install::registry::{Registries::load, Downloader::new}`, `install::{env_with_version, env_peers, link, bit_runtime_version, BIT_RUNTIME}`; add and clone → `install::link`; remove → `install::relink_installed_package` | **Trait in units, implemented by install.** `trait PackageLinker { link, relink_installed_package }` and `trait SnapDeps { installed_graph, manifest_from_version, env_with_version, env_peers, runtime_version }`. The units capability gets the install capability's impl, as in `Ripple<A: Capability>`. The other route, install calling `status` through a trait, is heavier: `install → status` is 26 refs (`StatusReport`, `ComponentStatus`, `status_for_install`). |
 | S5 | units → apps (3), install → apps (3) | `snap → apps::{App, list, legacy_registers}`, `install → apps::legacy_apps` ×3 | **Move discovery down.** apps.rs (1,002 lines, static detection of app files) only needs workspace, `units::{APP, SERVICE, detect_kind}`, core_envs, fs_version and core_aspects. Move it into units (`units::apps`), so the apps crate is run.rs plus the capability. Alternative: units defines an app-type slot that apps registers. |
-| S6 | env → api (5) | `core_envs → api::ApiItem`, `api_rust::crate_api`, `api_python::project_api`, `api_java::module_api`, `api_kotlin::module_api` | **Slot in env.** env defines `ApiItem` (or `libs/api-types`) and a per-language `ApiExtractor` slot; api registers the four extractors. |
-| S7 | api → units (2) | `api.rs → status::status` ×2 | **Invert.** The caller (impact or the units capability) passes the modified-component list in, or the function that needs status moves to impact. (`lang_overview → previews::{README_DOCS, without_title}` is an item move.) |
+| S6 | env → api (5) | `core_envs → api::ApiItem`, `api_rust::crate_api`, `api_python::project_api`, `api_java::module_api`, `api_kotlin::module_api` | **Done, without a slot.** The only callers of `CoreEnv::api` were in api and pipeline (`package_api_in`, `local_build::core_schema`), both above api. So the method left the trait: api has the readers' table, `api::core_reader(Toolchain) -> fn(dir, main_file, problems) -> Vec<ApiItem>`, and the callers look up the env's toolchain. env keeps `reads_api_of` and `api_in_status`; `ApiItem` stays in api. Nothing to register, so no entry point (the CLI, capabilities, tests) can miss one. An env outside bitx with its own reader (docs/env-api.md's `api` export) would then need a slot and `ApiItem` in a lib. |
+| S7 | api → units (2) | `api.rs → status::status` ×2 | **Done: moved up.** `changed_components`, `changed_components_with_pass` and `dependent_changes` are in impact now (callers: bit-cli's ci and remote commands, `impact::impact`). `dependent_changes` picks the dependents from status and hands them to `api::compare_dependents`, which compares them. (`lang_overview → previews::{README_DOCS, without_title}` is an item move.) |
 | S8 | workspace → units (3) | `workspace::manifest → snap::{main_file_matches_version, released_files_match}`, `workspace → snap::settle_in` | **Move down.** These compare released files with the working tree. Move them into `workspace::manifest`; snap keeps calling them. |
 | S9 | install → misc/generator (1) | `install → generator::configured_envs` | Move `configured_envs` (reads `generator.envs` from workspace.jsonc) into workspace. |
 
@@ -224,8 +228,8 @@ In `import → install → compile → import`, every edge is an item move:
 - **env:** `compile::{find_package_version, package_version, resolve_package, env_main_file}` → new `node_resolve`.
 
 **Remaining** (37 pairs in §4.4; each needs more than moving an item, so it was left out of the first PR):
-- **libs/sys:** `preview_build::copy_deref`, `test_runner::exec`, `build_output::{log, output}` (they carry
-  build_output's sink statics with them).
+- **libs/sys:** `preview_build::copy_deref`, `build_output::{log, output}` (they carry build_output's sink statics
+  with them). (`test_runner::exec` went to env's `tester_exec` with S3.)
 - **libs/json:** `version_builder::js_falsy`.
 - **store:** `export::staged` (pulls `staged_with`, the export planning); `deprecation::{matching, matching_any,
   filter_ids}` and `check_types::select` / `defender::select`: component selection by pattern, next to `pattern`.
@@ -252,6 +256,7 @@ In `import → install → compile → import`, every edge is an item move:
 ### 4.4 All back-edges for the recommended order
 
 `kind`: **move** = the listed items move to the lower crate (or a lib) — no design change; **struct** = needs a trait/hook (see §4).
+Re-measured after S3, S6 and S7: their 8 rows are gone, and no row was added.
 
 | lower → higher | module → module (refs) | items used | kind |
 |---|---|---|---|
@@ -278,11 +283,6 @@ In `import → install → compile → import`, every edge is an item move:
 | workspace → units | scope_set → deprecation (1) | matching_any | move |
 | workspace → lanes | workspace → lane (1) | create | move |
 | workspace → install | workspace::manifest → install (2) | pnpm_lock::read_packages, pnpm_lock::enabled | move |
-| env → api | core_envs → api (1) | ApiItem | struct |
-| env → api | core_envs → api_python (1) | project_api | struct |
-| env → api | core_envs → api_java (1) | module_api | struct |
-| env → api | core_envs → api_kotlin (1) | module_api | struct |
-| env → api | core_envs → api_rust (1) | crate_api | struct |
 | env → units | java → units (7) | SERVICE, APP | move |
 | env → units | core_envs → units (4) | KindInfo, python_kind, java_kind, cargo_kind | move |
 | env → units | cargo → import_native (3) | path_deps, join_relative, relative | move |
@@ -298,12 +298,9 @@ In `import → install → compile → import`, every edge is an item move:
 | env → install | env_get → ui::runtime (1) | bit_core | struct |
 | env → compile | scripts → compile (1) | component_envs | move |
 | env → quality | env_aspects → defender (2) | env_main, env_job_base | move |
-| env → test | core_envs → tests_result (16) | TestsResult::new, TestsResult, pytest_collects, nested_tests_note, TestsFile, pytest_config, pytest_report … | struct |
-| env → test | core_envs → test_runner (3) | exec | struct |
 | env → pipeline | java → build_output (2) | log | move |
 | env → pipeline | python → build_output (1) | log | move |
 | api → units | lang_overview → previews (2) | README_DOCS, without_title | move |
-| api → units | api → status (2) | status | struct |
 | api → install | api_python → package_script (1) | output_within | move |
 | api → quality | api → check_types (1) | select | move |
 | units → lanes | merge → lane_merge (1) | prefetch_for_compare | move |
@@ -356,7 +353,7 @@ What blocks each area (`peel.py --all`). "Callers" means callers still in bit-co
 | 1 | account | `ui → account::me` (1) | account's calls to symphony now go to `remote::symphony`. |
 | 2 | pipeline | sign (24, gone after step 1); `java/python → build_output::log` (3); `install → local_build::{stored_tarball, tarball_manifest}` (3); `defender → task_cache` (4); `test_runner → build_output::output` (1); `install → pack` (1); `build_store → preview_build::copy_deref` (1) | All item moves. |
 | 3 | ui | pipeline (5: `ui::artifacts::SchemaExtractor`, `ui::preview::SCRIPT`), gone after step 2 | ui is not in the target list; proposed as its own crate (http capability). |
-| 4 | test | **struct S3:** `core_envs → tests_result` (16), `core_envs → test_runner::exec` (3); `package_script → test_runner::script_path` (1) | |
+| 4 | test | `package_script → test_runner::script_path` (1) (**S3** done) | |
 | 4 | impact | test, ui, account (above); `symphony` is in remote now | |
 | 4 | misc/generator | **S9:** `install → generator::configured_envs` (1) | |
 | 5 | quality | `env_aspects → defender::{env_main, env_job_base}` (2), `api → check_types::select` (1) | |
@@ -364,8 +361,8 @@ What blocks each area (`peel.py --all`). "Callers" means callers still in bit-co
 | 6 | compile | `scripts → compile::component_envs` (1), `status → env_has_compiler` (1), `export`/`install → watch::publish_event` (2) | All move to env, or become a workspace hook. |
 | 7 | install | **struct S2** (env → Bit runtime, 19) and **S4** (units → linker and snap deps, 13), plus item moves (switch, remote, workspace::manifest pnpm_lock, eject, move_component, status, fs_version, api_python, cargo) | The biggest crate (27.6k lines), the main blocker, and the most work. |
 | 8 | lanes | `workspace::init → lane::create`, `merge → prefetch_for_compare` (`now_ms`, `Identity` and `PendingUpdate` are done) | All moves. |
-| 9 | units | ~22 small moves from env, workspace, remote, store, api (§4.3) and **S7**/**S8** | |
-| 10 | api | **S6** (core_envs → api_* slot) | |
+| 9 | units | ~22 small moves from env, workspace, remote, store, api (§4.3) and **S8** (**S7** done) | |
+| 10 | api | none from below (**S6** done) | |
 | 11 | env | **S1** (workspace → language manifests, 106) | Do S1 early, since it's independent: it only edits workspace/ and java/python/cargo/toolchain/core_envs. |
 | 12 | deps, workspace, remote, store | only the item moves already done in 0c | Then delete bit-core. |
 

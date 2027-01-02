@@ -1,0 +1,21 @@
+[package]
+name = "bitx-tests-result"
+description = "Test results as Bit records them, and the readers of the language tools' reports: pytest's and Surefire's / Gradle's JUnit XML, libtest's output (a pure lib: crates/caps/README.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bitx-ansi = { path = "../ansi" }
+serde.workspace = true
+serde_json.workspace = true
+# a pytest config's TOML, a project's pyproject.toml
+toml.workspace = true
+# JUnit XML reports
+roxmltree.workspace = true
+# pytest's `testpaths` globs
+globset.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

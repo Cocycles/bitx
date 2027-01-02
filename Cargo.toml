@@ -33,6 +33,8 @@ tar = "0.4"
 sha2 = "0.10"
 base64 = "0.22"
 libc = "0.2"
+toml = "1.1.8"
+roxmltree = "0.21"
 
 [profile.release]
 lto = "thin"

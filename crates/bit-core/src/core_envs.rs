@@ -10,7 +10,6 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::api::ApiItem;
 use crate::workspace::manifest::Discovered;
 use crate::workspace::manifest_version::VersionWrite;
 use crate::toolchain::{Installed, Toolchain};
@@ -69,14 +68,14 @@ pub fn toml_strings(v: Option<&toml::Value>) -> Vec<String> {
 #[derive(Debug, Default)]
 pub struct TestRun {
     pub passed: bool,
-    pub results: Vec<(String, crate::tests_result::TestsResult)>,
+    pub results: Vec<(String, bitx_tests_result::TestsResult)>,
 }
 
 impl TestRun {
     /// A run that says only whether it passed (the repository's own test command): each component with no test files
     /// reported, its success the run's.
     fn unreported(passed: bool, components: &[(String, Vec<String>)], start: u64) -> Self {
-        TestRun { passed, results: components.iter().map(|(d, _)| (d.clone(), crate::tests_result::TestsResult::new(Vec::new(), passed, Some(start)))).collect() }
+        TestRun { passed, results: components.iter().map(|(d, _)| (d.clone(), bitx_tests_result::TestsResult::new(Vec::new(), passed, Some(start)))).collect() }
     }
 }
 
@@ -246,9 +245,8 @@ pub trait CoreEnv: Sync {
     /// napi-rs's, is read as JavaScript).
     fn reads_api_of(&self, main_file: &str) -> bool;
     /// Whether its API reader is cheap enough for every `bitx status` (runs inside bitx, no process).
+    /// (The reader itself is its language's in the api area: `api::core_reader`.)
     fn api_in_status(&self) -> bool;
-    /// The component's public API, read from its sources; what couldn't be read goes to `problems`.
-    fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem>;
 }
 
 /// Every core env, in the order commands run them.
@@ -542,8 +540,8 @@ impl CoreEnv for Python {
         Some(crate::python::TEST_PATTERNS)
     }
     fn select_tests(&self, dir: &Path, files: Vec<String>, component: &str) -> (Vec<String>, Option<String>) {
-        let (files, skipped) = crate::tests_result::pytest_collects(dir, files);
-        (files, crate::tests_result::nested_tests_note(component, &skipped))
+        let (files, skipped) = bitx_tests_result::pytest_collects(dir, files);
+        (files, bitx_tests_result::nested_tests_note(component, &skipped))
     }
     fn tests_off(&self, dir: &Path) -> bool {
         crate::python::read_pyproject(dir).and_then(|v| v.get("tool")?.get("bit")?.get("test")?.as_bool()) == Some(false)
@@ -566,7 +564,7 @@ impl CoreEnv for Python {
         // (a build's run: pytest's JUnit report too, the project's results - written where its pytest options say,
         // relative to its folder, else in the scope's tmp: this run's own file, there while pytest names it)
         let mut codes = Vec::new();
-        let mut reported: Vec<(String, Option<i32>, Vec<crate::tests_result::TestsFile>)> = Vec::new();
+        let mut reported: Vec<(String, Option<i32>, Vec<bitx_tests_result::TestsFile>)> = Vec::new();
         let mut unplaced: Vec<String> = Vec::new();
         for (dir, specs) in components {
             let prefix = format!("{}/", dir.trim_end_matches('/'));
@@ -574,27 +572,27 @@ impl CoreEnv for Python {
             let cwd = ws.root.join(dir);
             let mut cmd = std::process::Command::new(&python);
             cmd.args(["-m", "pytest"]).args(&specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&cwd);
-            let config = record.then(|| crate::tests_result::pytest_config(&cwd, &specs));
+            let config = record.then(|| bitx_tests_result::pytest_config(&cwd, &specs));
             let ours = ws.scope_path.join("tmp").join("tests").join(format!("pytest-junit-{}-{}.xml", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
-            let read_from = match config.as_ref().map(|c| crate::tests_result::pytest_report(c, &cwd, ours.clone())) {
-                Some(crate::tests_result::PytestReport::Ours(p)) => {
+            let read_from = match config.as_ref().map(|c| bitx_tests_result::pytest_report(c, &cwd, ours.clone())) {
+                Some(bitx_tests_result::PytestReport::Ours(p)) => {
                     if let Some(parent) = p.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
                     cmd.arg(format!("--junitxml={}", p.display()));
                     Some(p)
                 }
-                Some(crate::tests_result::PytestReport::Theirs(p)) => Some(p),
-                Some(crate::tests_result::PytestReport::Off) | None => None,
+                Some(bitx_tests_result::PytestReport::Theirs(p)) => Some(p),
+                Some(bitx_tests_result::PytestReport::Off) | None => None,
             };
             let since = std::time::SystemTime::now();
-            let status = crate::test_runner::exec(&mut cmd)?;
+            let status = crate::tester_exec::exec(&mut cmd)?;
             codes.push(status.code());
             // (theirs only as this run wrote it)
-            let xml = read_from.filter(|p| crate::tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
+            let xml = read_from.filter(|p| bitx_tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
             let _ = std::fs::remove_file(&ours);
             if let (Some(xml), Some(config)) = (xml, config) {
-                let split = crate::tests_result::pytest_results(&xml, &cwd, &config.rootdir, &[(".".to_string(), specs.clone())]);
+                let split = bitx_tests_result::pytest_results(&xml, &cwd, &config.rootdir, &[(".".to_string(), specs.clone())]);
                 unplaced.extend(split.unplaced);
                 reported.push((dir.clone(), status.code(), split.components.into_iter().flat_map(|(_, f)| f).collect()));
             }
@@ -604,7 +602,7 @@ impl CoreEnv for Python {
         }
         let passed = pytest_runs_passed(&codes);
         // (a project whose files collected no test passes as the whole run does)
-        let results = reported.into_iter().map(|(d, code, files)| (d, crate::tests_result::TestsResult::new(files, code == Some(0) || (code == Some(5) && passed), Some(start)))).collect();
+        let results = reported.into_iter().map(|(d, code, files)| (d, bitx_tests_result::TestsResult::new(files, code == Some(0) || (code == Some(5) && passed), Some(start)))).collect();
         Ok(TestRun { passed, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
@@ -644,14 +642,6 @@ impl CoreEnv for Python {
     fn api_in_status(&self) -> bool {
         // (a Python process per project)
         false
-    }
-    fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-        // (a project without Python code of its own - a uv workspace's virtual root, its entry its pyproject.toml - has
-        // no API: its manifest isn't Python source)
-        if !main_file.ends_with(".py") {
-            return Vec::new();
-        }
-        crate::api_python::project_api(dir, main_file, problems)
     }
 }
 
@@ -815,7 +805,7 @@ impl CoreEnv for Java {
         };
         if record {
             for d in dirs.iter().filter(|d| !gradle_module(d)) {
-                crate::tests_result::clear_surefire_reports(&ws.root.join(d));
+                bitx_tests_result::clear_surefire_reports(&ws.root.join(d));
             }
         }
         let since = std::time::SystemTime::now();
@@ -838,7 +828,7 @@ impl CoreEnv for Java {
             dirs.iter()
                 .map(|d| {
                     let p = passed_of(d);
-                    (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d), since, p), p, Some(start)))
+                    (d.clone(), bitx_tests_result::TestsResult::new(bitx_tests_result::jvm_results(&ws.root.join(d), gradle_module(d), since, p), p, Some(start)))
                 })
                 .collect()
         };
@@ -882,12 +872,6 @@ impl CoreEnv for Java {
     }
     fn api_in_status(&self) -> bool {
         true
-    }
-    fn api(&self, dir: &Path, _main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-        // its Java sources' public types, and its Kotlin sources' declarations
-        let mut items = crate::api_java::module_api(dir, problems);
-        items.extend(crate::api_kotlin::module_api(dir, problems));
-        items
     }
 }
 
@@ -1057,7 +1041,7 @@ impl CoreEnv for Cargo {
             cmd.arg("-p").arg(name);
         }
         // (streamed as cargo prints it: `bitx test` records no results - a build's run does, crate by crate)
-        Ok(TestRun { passed: crate::test_runner::exec(&mut cmd)?.success(), results: Vec::new() })
+        Ok(TestRun { passed: crate::tester_exec::exec(&mut cmd)?.success(), results: Vec::new() })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         // the crates laid out together in one isolated workspace (as sign lays them out from their versions), each
@@ -1113,9 +1097,6 @@ impl CoreEnv for Cargo {
     }
     fn api_in_status(&self) -> bool {
         true
-    }
-    fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-        crate::api_rust::crate_api(dir, main_file, problems)
     }
 }
 
@@ -1185,7 +1166,7 @@ fn run_repo_command(root: &Path, cmd: &str) -> Result<bool> {
         c.args(["-c", cmd]);
         c
     };
-    Ok(crate::test_runner::exec(c.current_dir(root))?.success())
+    Ok(crate::tester_exec::exec(c.current_dir(root))?.success())
 }
 
 /// The workspace crates a crate's manifest (`member`, at `dir`, workspace-relative) depends on: its path dependencies,
