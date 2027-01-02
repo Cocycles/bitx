@@ -203,7 +203,7 @@ fn object_stat(repo: &Repository, hash: &str) -> String {
 /// module doc). Never fails the command: what can't be fetched is said on stderr, once a day.
 pub fn heal(ws: &Workspace) {
     let mode = std::env::var("BITX_VERSION_SOURCES").unwrap_or_default().trim().to_ascii_lowercase();
-    if mode == "off" || !ws.scope_path.join("objects").is_dir() {
+    if mode == "off" || !ws.shared_scope().join("objects").is_dir() {
         return;
     }
     let check_only = mode == "check";

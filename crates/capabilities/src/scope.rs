@@ -95,7 +95,7 @@ impl Remote {
         Ok(if global {
             bit_core::file_remote::global_remotes_path()
         } else {
-            bit_core::workspace::Workspace::find(&self.host.cwd)?.scope_path.join("scope.json")
+            bit_core::workspace::Workspace::find(&self.host.cwd)?.shared_scope().join("scope.json")
         })
     }
 

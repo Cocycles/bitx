@@ -606,7 +606,11 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
         update_policy_after_import(ws, &written)?;
     }
     crate::progress::log(&format!("import: native projects and workspace.jsonc's policy in {:?}", took.elapsed()));
-    if let (Some(l), false) = (&ws_lane, lane_adds.is_empty()) {
+    // a child worktree: the Lane is its parent's - the additions are recorded in the child's state, and its `.bitmap`
+    // entries reach the parent's lane through apply and the parent's next snap (crate::worktree)
+    if let (Some(_), false, true) = (&ws_lane, lane_adds.is_empty(), repo.path != repo.shared) {
+        crate::worktree::record_lane_adds(&repo.path, &lane_adds)?;
+    } else if let (Some(l), false) = (&ws_lane, lane_adds.is_empty()) {
         let mut txn = crate::repo::Transaction::new();
         txn.replace_object(crate::checkout::lane_object_with(&repo, l, &lane_adds)?);
         txn.commit(&repo)?;
@@ -1020,7 +1024,7 @@ const COMPONENTS_VALIDATED: &str = "cache/components-validated";
 pub fn repair_orphaned_version_overlaps(repo: &Repository) -> Result<usize> {
     use rayon::prelude::*;
     let index_key = || -> Option<String> {
-        let m = fs::metadata(repo.path.join("index.json")).ok()?;
+        let m = fs::metadata(repo.index_path()).ok()?;
         let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
         Some(format!("v1 {mtime} {}", m.len()))
     };
@@ -1131,7 +1135,7 @@ pub(crate) fn update_index_many(repo: &Repository, entries: &[(ComponentId, Stri
         return Ok(());
     }
     let _writing = crate::scope_write::lock(&repo.path)?;
-    let path = repo.path.join("index.json");
+    let path = repo.index_path();
     let mut v = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if v.is_array() {
         v = json!({ "components": v, "lanes": [] });
@@ -1176,7 +1180,7 @@ fn update_lane_refs(repo: &Repository, remote_scope: &str, lane: &str, entries: 
         return Ok(());
     }
     let _writing = crate::scope_write::lock(&repo.path)?;
-    let path = repo.path.join("refs").join("remotes").join(remote_scope).join(lane);
+    let path = repo.shared.join("refs").join("remotes").join(remote_scope).join(lane);
     let mut items = crate::repo::read_json_opt(&path)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
     replace_id_entries(&mut items, entries, |id, head| json!({ "id": { "scope": id.scope, "name": id.name }, "head": head }));
     fs::create_dir_all(path.parent().unwrap())?;
@@ -1631,7 +1635,7 @@ pub fn register_lane(repo: &Repository, lane: &crate::heads::LaneId, lane_hash: 
     // (index.json, the ref and scope.json each read and written under the scope's write lock)
     let _writing = crate::scope_write::lock(&repo.path)?;
     {
-        let path = repo.path.join("index.json");
+        let path = repo.index_path();
         let mut v = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
         let comps_arr = v["components"].as_array_mut().ok_or_else(|| anyhow!("index.json is malformed"))?;
         for (id, _) in comps {
@@ -1644,14 +1648,14 @@ pub fn register_lane(repo: &Repository, lane: &crate::heads::LaneId, lane_hash: 
         repo.write_pointer_file(&path, format!("{}\n", crate::json::stringify_indent(&v, 2)?).as_bytes())?;
     }
     {
-        let path = repo.path.join("refs").join("remotes").join(&lane.scope).join(&lane.name);
+        let path = repo.shared.join("refs").join("remotes").join(&lane.scope).join(&lane.name);
         let items: Vec<Value> =
             comps.iter().map(|(id, head)| json!({ "id": { "scope": id.scope, "name": id.name }, "head": head })).collect();
         fs::create_dir_all(path.parent().unwrap())?;
         repo.write_pointer_file(&path, crate::json::stringify_indent(&Value::Array(items), 2)?.as_bytes())?;
     }
     {
-        let path = repo.path.join("scope.json");
+        let path = repo.scope_json_path();
         let mut v = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({}));
         // legacy keeps lanes.current as is; the active lane lives in .bitmap
         let tracking = v["lanes"]["tracking"].as_array().cloned().unwrap_or_default();
@@ -2220,7 +2224,7 @@ fn write_index_and_main_refs(repo: &Repository, entries: &[(ComponentId, String,
         return Ok(());
     }
     let _writing = crate::scope_write::lock(&repo.path)?;
-    let path = repo.path.join("index.json");
+    let path = repo.index_path();
     let mut index = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if index.is_array() {
         index = json!({ "components": index, "lanes": [] });
@@ -2239,7 +2243,7 @@ fn write_index_and_main_refs(repo: &Repository, entries: &[(ComponentId, String,
     // (renamed into place: a lane fetched on another thread reads index.json meanwhile)
     repo.write_pointer_file(&path, format!("{}\n", crate::json::stringify_indent(&index, 2)?).as_bytes())?;
     for (scope, heads) in refs {
-        let path = repo.path.join("refs").join("remotes").join(&scope).join("main");
+        let path = repo.shared.join("refs").join("remotes").join(&scope).join("main");
         let mut items = crate::repo::read_json_opt(&path)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
         items.retain(|c| !heads.iter().any(|h| h["id"] == c["id"]));
         items.extend(heads);
@@ -2866,7 +2870,7 @@ mod tests {
     fn a_fetched_version_replaces_the_local_one_unless_the_local_one_is_newer() {
         let dir = std::env::temp_dir().join(format!("bitx-version-merge-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(dir.join("objects")).unwrap();
-        let repo = Repository { path: dir.clone() };
+        let repo = Repository::at(dir.clone());
         let hash = "1".repeat(40);
         let snapped = json!({ "log": { "date": "1000" }, "buildStatus": "pending", "modified": [] });
         let built = json!({ "log": { "date": "1000" }, "buildStatus": "succeed", "modified": [{ "date": "2000", "message": "sign. buildStatus: succeed" }] });
@@ -2922,7 +2926,7 @@ mod tests {
     fn repairs_affected_component_objects_once_and_keeps_the_original() {
         let dir = std::env::temp_dir().join(format!("bitx-repair-orphans-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(dir.join("objects")).unwrap();
-        let repo = Repository { path: dir.clone() };
+        let repo = Repository::at(dir.clone());
         let id = ComponentId::new("org.scope", "button");
         let hash = id.object_hash();
         // written raw, as an older bitx did
@@ -2957,7 +2961,7 @@ mod tests {
         for d in [&one, &many] {
             fs::create_dir_all(d).unwrap();
         }
-        let (r1, r2) = (Repository { path: one.clone() }, Repository { path: many.clone() });
+        let (r1, r2) = (Repository::at(one.clone()), Repository::at(many.clone()));
         let (a, b, c) = (ComponentId::new("org.s1", "a"), ComponentId::new("org.s1", "b"), ComponentId::new("org.s2", "c"));
         // a component already there, one twice in the batch, one of another scope
         for r in [&r1, &r2] {
@@ -2975,7 +2979,7 @@ mod tests {
             assert_eq!(fs::read_to_string(one.join(rel)).unwrap(), fs::read_to_string(many.join(rel)).unwrap(), "{rel}");
         }
         // nothing to write: nothing written
-        let empty = Repository { path: dir.join("empty") };
+        let empty = Repository::at(dir.join("empty"));
         update_index_many(&empty, &[]).unwrap();
         update_remote_refs(&empty, &[]).unwrap();
         assert!(!empty.path.exists());
@@ -2986,7 +2990,7 @@ mod tests {
     fn fetched_objects_written_side_by_side_are_all_there_and_copies_of_one_keep_their_order() {
         let dir = std::env::temp_dir().join(format!("bitx-write-parallel-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(dir.join("objects")).unwrap();
-        let repo = Repository { path: dir.clone() };
+        let repo = Repository::at(dir.clone());
         let mut fetched: Vec<RawFetched> = (0..300).map(|i| fetched_version(&format!("{i:040x}"), &json!({ "log": { "date": i.to_string() } }))).collect();
         // two copies of one Version: the remote's later build, then an older copy (which leaves it)
         let twice = "f".repeat(40);

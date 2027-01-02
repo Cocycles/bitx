@@ -238,7 +238,7 @@ fn finish(ws: &Workspace, bitmap: &crate::workspace::BitMap, config: Option<&Val
     let key = |id: &ComponentId| format!("{}/{}", id.scope, id.name);
     let staged = report.as_ref().map(|r| r.staged.iter().map(|s| (key(&s.id), s.versions.clone())).collect()).unwrap_or_default();
     let status = report.map(|r| r.components.into_iter().map(|c| (key(&c.id), c)).collect()).unwrap_or_default();
-    let scope_name = std::fs::read(ws.scope_path.join("scope.json"))
+    let scope_name = std::fs::read(ws.shared_scope().join("scope.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v["name"].as_str().map(String::from))

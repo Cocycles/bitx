@@ -2482,7 +2482,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // first snaps: a Component object (with no head on a lane, where the lane holds it) and its index entry
     let new_ids: Vec<&Snapped> = snapped.iter().filter(|sn| sn.previous.is_empty()).collect();
     if !new_ids.is_empty() {
-        let index_path = repo.path.join("index.json");
+        let index_path = repo.index_path();
         let mut index_v = crate::repo::read_json_opt(&index_path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
         for sn in &new_ids {
             let owner = sn.id.scope.split_once('.').map(|(o, _)| o).unwrap_or(&sn.id.scope);

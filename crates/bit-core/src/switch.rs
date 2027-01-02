@@ -361,7 +361,7 @@ pub fn reset_lane_components_to_new(ws: &Workspace) -> Result<Vec<ComponentId>> 
     if reset.is_empty() {
         return Ok(reset);
     }
-    let index_path = repo.path.join("index.json");
+    let index_path = repo.index_path();
     if let Some(mut index) = crate::repo::read_json_opt(&index_path)? {
         if let Some(comps) = index["components"].as_array_mut() {
             comps.retain(|c| !reset.iter().any(|id| c["id"]["scope"] == id.scope.as_str() && c["id"]["name"] == id.name.as_str()));

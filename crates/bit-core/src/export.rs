@@ -988,7 +988,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         ref_files.insert((l.id.scope.clone(), l.id.name.clone()), all.into_iter().map(|(id, head)| json!({ "id": { "scope": id.scope, "name": id.name }, "head": head })).collect());
     }
     for ((scope, lane_name), entries) in &ref_files {
-        let path = repo.path.join("refs").join("remotes").join(scope).join(lane_name);
+        let path = repo.shared.join("refs").join("remotes").join(scope).join(lane_name);
         let mut existing: Vec<Value> = read_json_opt(&path)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
         for e in entries {
             match existing.iter_mut().find(|x| x["id"] == e["id"]) {
@@ -1014,7 +1014,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         if let Some(bl) = bitmap.lane.as_mut() {
             bl["exported"] = json!(true);
         }
-        let sj_path = repo.path.join("scope.json");
+        let sj_path = repo.scope_json_path();
         if let Some(mut sj) = read_json_opt(&sj_path)? {
             if let Some(new) = sj["lanes"]["new"].as_array_mut() {
                 new.retain(|n| n.as_str() != Some(l.id.name.as_str()));
@@ -1403,7 +1403,7 @@ pub(crate) fn staged_with(repo: &Repository, bitmap: &crate::workspace::bitmap::
     };
     if scope_only && lane.is_none() {
         let listed: BTreeSet<ComponentId> = bitmap.entries.iter().map(|e| e.id()).collect();
-        let index = read_json_opt(&repo.path.join("index.json"))?.unwrap_or(Value::Null);
+        let index = read_json_opt(&repo.index_path())?.unwrap_or(Value::Null);
         for c in index["components"].as_array().into_iter().flatten() {
             let (Some(scope), Some(name)) = (c["id"]["scope"].as_str(), c["id"]["name"].as_str()) else { continue };
             let id = ComponentId::new(scope, name);
@@ -1459,7 +1459,7 @@ pub fn resolve_target(ws: &Workspace, scope: &str) -> Result<Target> {
 
 /// `resolve_target` for the scope at `scope_path` (a workspace's local scope, or a bare scope)
 pub fn resolve_target_in(scope_path: &Path, scope: &str) -> Result<Target> {
-    let sj = read_json_opt(&scope_path.join("scope.json"))?.unwrap_or(Value::Null);
+    let sj = read_json_opt(&crate::worktree::shared_scope(scope_path).join("scope.json"))?.unwrap_or(Value::Null);
     // the workspace's remote, else a global one (`bitx remote add <url> --global`)
     let global = crate::file_remote::global_remotes();
     if let Some(url) = sj["remotes"][scope].as_str().or_else(|| global[scope].as_str()) {

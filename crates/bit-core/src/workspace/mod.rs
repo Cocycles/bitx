@@ -46,6 +46,21 @@ impl Workspace {
         while let Some(d) = dir {
             if d.join(WORKSPACE_JSONC).is_file() || d.join(BITMAP).is_file() {
                 let scope_path = scope_path_for(d);
+                // a child worktree whose state or shared scope is gone isn't rebuilt as a fresh scope: it can't be
+                // used without its parent's (crate::worktree)
+                if crate::worktree::is_child(d) && !d.join(".bit").is_dir() {
+                    let m = crate::worktree::Marker::read(d)?.context("reading the worktree marker")?;
+                    let shared = crate::worktree::shared_scope(&m.state_dir);
+                    if !m.state_dir.join(crate::worktree::COMMONDIR).is_file() || !shared.join("objects").is_dir() {
+                        bail!(
+                            "{} is a child worktree of {}, whose scope is gone ({}): it can't be used on its own. its files are as they were; copy what you need into a workspace",
+                            d.display(),
+                            m.parent.display(),
+                            m.state_dir.display()
+                        );
+                    }
+                    return Ok(Self { root: d.to_path_buf(), scope_path, caller_dir: None });
+                }
                 // a deleted local scope (.bit, .git/bit) is rebuilt by any command (legacy)
                 if !scope_path.exists() {
                     init::ensure_scope(d, &scope_path)?;
@@ -59,6 +74,18 @@ impl Workspace {
             dir = d.parent();
         }
         bail!("{}", not_a_workspace(start))
+    }
+
+    /// Where the local scope's objects and shared pointers (`index.json`, `refs/`, `scope.json`) are: the local scope
+    /// itself, except in a child worktree (the parent's scope: crate::worktree).
+    pub fn shared_scope(&self) -> PathBuf {
+        crate::worktree::shared_scope(&self.scope_path)
+    }
+
+    /// Whether the local scope holds a scope yet (its objects or its `scope.json`).
+    pub fn has_scope(&self) -> bool {
+        let s = self.shared_scope();
+        s.join("objects").is_dir() || s.join("scope.json").is_file()
     }
 
     /// This workspace, served for a caller working in `dir` (the capabilities' host directory): the remotes and the
@@ -141,7 +168,7 @@ impl Workspace {
             let mut bitmap = manifest::synthesize(&self.root, &self.scope_path, &default_scope, config.as_ref())?;
             // a command that only reads bit.lock: its released soft tags are the current versions here, in memory -
             // bit.lock isn't rewritten for them (crate::read_only::settle_in_memory)
-            if crate::read_only::settles_in_memory() && (self.scope_path.join("objects").is_dir() || self.scope_path.join("scope.json").is_file()) {
+            if crate::read_only::settles_in_memory() && self.has_scope() {
                 if let Ok(repo) = crate::repo::Repository::open(&self.scope_path) {
                     crate::snap::settle_in(&self.root, &mut bitmap, &repo);
                 }
@@ -393,11 +420,15 @@ pub fn not_a_workspace(start: &Path) -> String {
 }
 
 /// Same rule as Bit's `Consumer._getScopePath`: `.bit` if it exists, else `.git/bit` when `.git` is a
-/// real directory, else `.bit`.
+/// real directory, else `.bit`. A child worktree's folder (a `.bitx-worktree` marker, no `.bit`): the state dir the
+/// marker names (crate::worktree).
 pub fn scope_path_for(root: &Path) -> PathBuf {
     let dot_bit = root.join(".bit");
     if dot_bit.is_dir() {
         return dot_bit;
+    }
+    if let Some(state) = crate::worktree::marked_state_dir(root) {
+        return state;
     }
     let dot_git = root.join(".git");
     if dot_git.is_dir() {

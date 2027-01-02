@@ -672,7 +672,7 @@ pub fn env_data_to_store(root: &Path, env: &str, parent: &Value) -> Option<Value
 /// The workspace's scope objects: a probe loads the envs' components from them, as the workspace would, instead of
 /// fetching them from their remotes.
 fn scope_objects(root: &Path) -> Option<std::path::PathBuf> {
-    Some(crate::workspace::Workspace::find(root).ok()?.scope_path.join("objects")).filter(|p| p.is_dir())
+    Some(crate::workspace::Workspace::find(root).ok()?.shared_scope().join("objects")).filter(|p| p.is_dir())
 }
 
 /// A workspace env as Bit would load it: the version installed in node_modules (its compiled package), and that

@@ -12,7 +12,11 @@ use crate::hash::is_hash;
 use crate::object::{ObjectType, RawObject};
 
 pub struct Repository {
+    /// The local scope dir: per-workspace state (staged files, caches, locks).
     pub path: PathBuf,
+    /// Where the objects and the shared pointers (`index.json`, `refs/`, `scope.json`, the journal, the scope write
+    /// lock) are: `path` itself, except in a child worktree's state dir (crate::worktree::shared_scope).
+    pub shared: PathBuf,
 }
 
 static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -25,18 +29,28 @@ fn overlay_path(hash: &str) -> Option<PathBuf> {
 impl Repository {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        if !path.join("objects").is_dir() && !path.join("scope.json").is_file() {
+        let shared = crate::worktree::shared_scope(&path);
+        if !shared.join("objects").is_dir() && !shared.join("scope.json").is_file() {
+            if shared != path {
+                bail!("{} is not a bit scope (no objects dir or scope.json): the scope this worktree shares ({}) is gone", shared.display(), path.display());
+            }
             bail!("{} is not a bit scope (no objects dir or scope.json)", path.display());
         }
-        let repo = Self { path };
+        let repo = Self { path, shared };
         repo.recover()?;
         // (what a commit's merge starts from: crate::scope_write)
         crate::scope_write::snapshot(&repo.path);
         Ok(repo)
     }
 
+    /// A repository at `path` as is (no recovery, no snapshot): tests and tools building a scope.
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        Self { shared: crate::worktree::shared_scope(&path), path }
+    }
+
     pub fn objects_dir(&self) -> PathBuf {
-        self.path.join("objects")
+        self.shared.join("objects")
     }
 
     pub fn object_path(&self, hash: &str) -> PathBuf {
@@ -166,17 +180,37 @@ impl Repository {
     }
 
     pub fn scope_json(&self) -> Result<Option<Value>> {
-        read_json_opt(&self.path.join("scope.json"))
+        read_json_opt(&self.shared.join("scope.json"))
+    }
+
+    /// The shared scope's `index.json`.
+    pub fn index_path(&self) -> PathBuf {
+        self.shared.join("index.json")
+    }
+
+    /// The shared scope's `scope.json`.
+    pub fn scope_json_path(&self) -> PathBuf {
+        self.shared.join("scope.json")
+    }
+
+    /// The shared scope's `refs/remotes/<scope>/<lane>`.
+    pub fn remote_ref_path(&self, remote_scope: &str, lane: &str) -> PathBuf {
+        self.remote_refs_dir().join(remote_scope).join(lane)
+    }
+
+    /// The shared scope's `refs/remotes`.
+    pub fn remote_refs_dir(&self) -> PathBuf {
+        self.shared.join("refs").join("remotes")
     }
 
     pub fn read_index(&self) -> Result<ScopeIndex> {
-        let v = read_json_opt(&self.path.join("index.json"))?;
+        let v = read_json_opt(&self.index_path())?;
         ScopeIndex::from_value(v.unwrap_or(Value::Null))
     }
 
     /// `refs/remotes/<scope>/<lane>`: `[{"id":{"scope","name"},"head"}]`
     pub fn remote_lane_heads(&self, remote_scope: &str, lane: &str) -> Result<Vec<RemoteHead>> {
-        let v = read_json_opt(&self.path.join("refs").join("remotes").join(remote_scope).join(lane))?;
+        let v = read_json_opt(&self.remote_ref_path(remote_scope, lane))?;
         let mut out = Vec::new();
         if let Some(Value::Array(items)) = v {
             for item in items {
@@ -270,6 +304,10 @@ pub struct Transaction {
     files: Vec<(PathBuf, Vec<u8>)>,
     /// objects deleted once the transaction is committed (a reset component's Component)
     remove: Vec<String>,
+    /// files the caller staged itself (a temp name next to the target, with its mode), renamed into place
+    staged_files: Vec<(PathBuf, PathBuf)>,
+    /// files deleted once the transaction is committed (a worktree apply's deletes)
+    remove_files: Vec<PathBuf>,
 }
 
 const JOURNAL: &str = "journal.json";
@@ -298,11 +336,28 @@ impl Transaction {
         self.remove.push(hash.into());
         self
     }
+    /// A file the caller already wrote at `staged` (same directory as `target`, so the rename is atomic) that
+    /// replaces `target` at the commit point. Not merged: the caller checked what it replaces.
+    pub fn staged_file(&mut self, staged: impl Into<PathBuf>, target: impl Into<PathBuf>) -> &mut Self {
+        self.staged_files.push((staged.into(), target.into()));
+        self
+    }
+    /// A file deleted at the commit point (journaled with the renames).
+    pub fn remove_file(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.remove_files.push(path.into());
+        self
+    }
 
     pub fn commit(self, repo: &Repository) -> Result<()> {
         // a scope removed meanwhile (background work in a workspace just deleted) isn't brought back
         if !repo.path.is_dir() {
             bail!("the scope at {} is gone", repo.path.display());
+        }
+        // a child worktree never moves a head, whatever command got here (crate::worktree::guard_commit)
+        if repo.path != repo.shared {
+            let replaced: Vec<(ObjectType, String, Value)> = self.replace.iter().map(|o| (o.kind, o.hash.clone(), o.json_value().unwrap_or(Value::Null))).collect();
+            let files: Vec<PathBuf> = self.files.iter().map(|(p, _)| p.clone()).collect();
+            crate::worktree::guard_commit(repo, &replaced, &files)?;
         }
         // 1. immutable objects (compressed in parallel: a snap of big components writes MBs of graphs)
         {
@@ -386,9 +441,11 @@ impl Transaction {
         for (target, bytes) in &pointers {
             stage(target.clone(), bytes)?;
         }
-        // 3. the commit point: the journal lists the swaps; then apply and drop it
-        let journal = repo.path.join(JOURNAL);
-        let removes: Vec<PathBuf> = self.remove.iter().map(|h| repo.object_path(h)).collect();
+        renames.extend(self.staged_files.iter().cloned());
+        // 3. the commit point: the journal lists the swaps; then apply and drop it (in the shared scope: its entries
+        // are absolute paths, and the next bitx on that scope finishes them)
+        let journal = repo.shared.join(JOURNAL);
+        let removes: Vec<PathBuf> = self.remove.iter().map(|h| repo.object_path(h)).chain(self.remove_files.iter().cloned()).collect();
         let entries: Vec<Value> = renames
             .iter()
             .map(|(a, b)| serde_json::json!({ "from": a.to_string_lossy(), "to": b.to_string_lossy() }))
@@ -482,7 +539,7 @@ impl Repository {
 impl Repository {
     /// Finish a transaction interrupted after its commit point.
     pub fn recover(&self) -> Result<bool> {
-        let journal = self.path.join(JOURNAL);
+        let journal = self.shared.join(JOURNAL);
         if !journal.exists() {
             return Ok(false);
         }
@@ -512,16 +569,17 @@ impl Repository {
     /// (Unix `flock`); on Windows, which can't open a directory as a file, on `<scope>/.bitx-journal.lock`
     /// (`LockFileEx`). `wait: false`: None when another process holds it. None as well when it can't be opened.
     fn journal_lock(&self, wait: bool) -> Option<fs::File> {
+        // (the shared scope's: the journal is there)
         #[cfg(unix)]
-        let f = fs::File::open(&self.path).ok()?;
+        let f = fs::File::open(&self.shared).ok()?;
         #[cfg(not(unix))]
-        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.join(".bitx-journal.lock")).ok()?;
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.shared.join(".bitx-journal.lock")).ok()?;
         if wait {
             // (a wait logged; on Unix the lock is the directory, which names no holder)
             #[cfg(unix)]
-            let path = self.path.clone();
+            let path = self.shared.clone();
             #[cfg(not(unix))]
-            let path = self.path.join(".bitx-journal.lock");
+            let path = self.shared.join(".bitx-journal.lock");
             crate::diag::lock::flock(&f, &path, "the scope's journal lock", None, || {}).ok()?;
         } else {
             f.try_lock().ok()?;

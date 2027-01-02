@@ -40,7 +40,7 @@ pub fn remotes_at(dir: &Path) -> HashMap<String, PathBuf> {
 /// directory bitx runs in), and a scope.json without its objects isn't a scope (as `Workspace::find` judges it).
 fn local_scope_json(dir: &Path) -> Option<Value> {
     let scope = crate::workspace::Workspace::peek(dir)
-        .map(|p| crate::workspace::scope_path_for(&p.root))
+        .map(|p| crate::worktree::shared_scope(&crate::workspace::scope_path_for(&p.root)))
         .filter(|s| !(s.join("scope.json").is_file() && !s.join("objects").is_dir()));
     let path = match scope {
         Some(s) => s.join("scope.json"),
@@ -127,7 +127,7 @@ fn scope_server_name(url: &str) -> Result<String> {
 
 /// Adds (or replaces) the remote `name` in a scope's scope.json.
 pub fn add_remote(scope_path: &Path, name: &str, url: &str) -> Result<()> {
-    edit_scope_remotes(&scope_path.join("scope.json"), |r| {
+    edit_scope_remotes(&crate::worktree::shared_scope(scope_path).join("scope.json"), |r| {
         r.insert(name.to_string(), Value::String(url.to_string()));
     })
 }

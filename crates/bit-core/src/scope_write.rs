@@ -120,8 +120,11 @@ pub fn begin(scope: &Path, bitmap: &Path) {
         return;
     }
     let s = fs::canonicalize(scope).unwrap_or_else(|_| scope.to_path_buf());
+    // (a child worktree's shared pointers are in the scope it shares: crate::worktree)
+    let shared = crate::worktree::shared_scope(scope);
+    let sh = fs::canonicalize(&shared).unwrap_or_else(|_| shared.clone());
     let b = key(bitmap);
-    bases().lock().unwrap().retain(|k, _| !k.starts_with(&s) && !k.starts_with(scope) && *k != b);
+    bases().lock().unwrap().retain(|k, _| !k.starts_with(&s) && !k.starts_with(scope) && !k.starts_with(&sh) && !k.starts_with(&shared) && *k != b);
     {
         let mut seen = seen().lock().unwrap();
         seen.remove(scope);
@@ -136,13 +139,14 @@ pub fn snapshot(scope: &Path) {
     if !enabled() || !seen().lock().unwrap().insert(scope.to_path_buf()) {
         return;
     }
-    for name in ["index.json", "staged-snaps", "scope.json"] {
-        let p = scope.join(name);
+    // (a child worktree's shared pointers are in the scope it shares; its staged files are its own)
+    let shared = crate::worktree::shared_scope(scope);
+    for p in [shared.join("index.json"), scope.join("staged-snaps"), shared.join("scope.json")] {
         if let Ok(b) = fs::read(&p) {
             note(&p, &b);
         }
     }
-    let remotes = scope.join("refs").join("remotes");
+    let remotes = shared.join("refs").join("remotes");
     let mut dirs = vec![scope.join("staged-config"), remotes.clone()];
     while let Some(d) = dirs.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
@@ -183,10 +187,11 @@ pub fn file_kind(scope: &Path, path: &Path) -> Option<FileKind> {
     if name == crate::workspace::BITMAP {
         return Some(FileKind::Bitmap);
     }
-    if parent == scope && (name == "index.json" || name == "scope.json") {
+    let shared = crate::worktree::shared_scope(scope);
+    if (parent == scope || parent == shared) && (name == "index.json" || name == "scope.json") {
         return Some(FileKind::Json);
     }
-    if path.starts_with(scope.join("refs").join("remotes")) && !is_temp_name(path) {
+    if (path.starts_with(scope.join("refs").join("remotes")) || path.starts_with(shared.join("refs").join("remotes"))) && !is_temp_name(path) {
         return Some(FileKind::RemoteRef);
     }
     if parent == scope && name == "staged-snaps" {
@@ -560,6 +565,8 @@ pub fn lock(scope: &Path) -> Result<Option<WriteLock>> {
     if !enabled() || crate::read_only::on() {
         return Ok(None);
     }
+    // (one lock for every workspace sharing the scope: a child worktree's is its parent's - crate::worktree)
+    let scope = &crate::worktree::shared_scope(scope);
     let k = fs::canonicalize(scope).unwrap_or_else(|_| scope.to_path_buf());
     let me = std::thread::current().id();
     let (map, freed) = held();
