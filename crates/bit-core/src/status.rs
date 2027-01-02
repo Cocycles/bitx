@@ -511,7 +511,7 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     let mut bitmap = ws.bitmap()?;
     // no scope yet is no scope; one that can't be opened (an interrupted commit that can't be recovered) is an error,
     // not every component pending import
-    let repo = if ws.scope_path.join("objects").is_dir() || ws.scope_path.join("scope.json").is_file() { Some(Repository::open(&ws.scope_path)?) } else { None };
+    let repo = if ws.has_scope() { Some(Repository::open(&ws.scope_path)?) } else { None };
     if let Some(r) = &repo {
         // (read-only: the synced .bitmap isn't written, so it's the one in memory)
         if sync_bitmap_with_scope(ws, &mut bitmap, r)? && !crate::read_only::on() {
@@ -1454,7 +1454,7 @@ fn only_release_fields_differ(repo: &Repository, root: &std::path::Path, root_di
 pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId>)> {
     let bitmap = ws.bitmap()?;
     // (as `status`: no scope yet is no scope, one that can't be opened is an error - not every component unmodified)
-    let repo = if ws.scope_path.join("objects").is_dir() || ws.scope_path.join("scope.json").is_file() { Some(Repository::open(&ws.scope_path)?) } else { None };
+    let repo = if ws.has_scope() { Some(Repository::open(&ws.scope_path)?) } else { None };
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let cache = if ws.scope_path.is_dir() { StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache")) } else { StatCache::disabled() };
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();

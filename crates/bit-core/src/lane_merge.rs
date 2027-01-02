@@ -1336,7 +1336,7 @@ pub(crate) fn resolve_lane(repo: &Repository, ws: &Workspace, s: &str) -> Result
         return Ok(Some(id));
     }
     // a local name or alias (scope.json's tracking), like legacy parseLaneIdFromString
-    if let Some(sj) = crate::repo::read_json_opt(&repo.path.join("scope.json"))? {
+    if let Some(sj) = crate::repo::read_json_opt(&repo.scope_json_path())? {
         if let Some(t) = sj["lanes"]["tracking"].as_array().and_then(|t| t.iter().find(|t| t["localLane"] == s)) {
             if let (Some(scope), Some(name)) = (t["remoteScope"].as_str(), t["remoteLane"].as_str()) {
                 return Ok(Some(LaneId { scope: scope.into(), name: name.into() }));

@@ -141,7 +141,7 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
         Some(l) => Some(repo.load_required(&l.hash)?.json_value()?),
         None => None,
     };
-    let index_path = repo.path.join("index.json");
+    let index_path = repo.index_path();
     let mut index_v = read_json_opt(&index_path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     let mut index_changed = false;
     for st in &staged {

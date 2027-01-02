@@ -148,7 +148,7 @@ pub fn rename(ws: &Workspace, new_name: &str, lane_name: Option<&str>) -> Result
     let repo = Repository::open(&ws.scope_path)?;
     let mut bitmap = ws.bitmap()?;
     let current = bitmap.lane_id().and_then(|l| LaneId::parse(&l));
-    let scope_json_path = repo.path.join("scope.json");
+    let scope_json_path = repo.scope_json_path();
     let mut sj = read_json_opt(&scope_json_path)?.unwrap_or_else(|| json!({}));
     let tracked = |sj: &Value, local: &str| -> Option<Value> { sj["lanes"]["tracking"].as_array()?.iter().find(|t| t["localLane"] == local).cloned() };
     if let Some(t) = tracked(&sj, new_name) {
@@ -204,7 +204,7 @@ pub fn rename(ws: &Workspace, new_name: &str, lane_name: Option<&str>) -> Result
     }
 
     // pointer files
-    let index_path = repo.path.join("index.json");
+    let index_path = repo.index_path();
     let mut index_v = read_json_opt(&index_path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if let Some(e) = index_v["lanes"].as_array_mut().and_then(|ls| ls.iter_mut().find(|l| l["hash"] == lane.hash.as_str())) {
         e["id"]["name"] = new_name.into();
@@ -382,12 +382,12 @@ pub fn create_with_hash(ws: &Workspace, name: &str, scope: Option<&str>, hash: O
     let history_obj = RawObject::json(ObjectType::LaneHistory, sha1_hex(format!("{hash}:LaneHistory").as_bytes()), &history)?;
 
     // pointer files
-    let index_path = repo.path.join("index.json");
+    let index_path = repo.index_path();
     let mut index_v = read_json_opt(&index_path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if let Some(lanes) = index_v["lanes"].as_array_mut() {
         lanes.push(json!({ "id": { "name": name, "scope": scope }, "hash": hash }));
     }
-    let scope_json_path = repo.path.join("scope.json");
+    let scope_json_path = repo.scope_json_path();
     let mut sj = read_json_opt(&scope_json_path)?.unwrap_or_else(|| json!({}));
     {
         let lanes = sj.as_object_mut().unwrap().entry("lanes").or_insert_with(|| json!({ "current": "main", "tracking": [], "new": [] }));
@@ -486,7 +486,7 @@ pub fn alias(ws: &Workspace, lane_name: &str, alias: &str) -> Result<LaneId> {
         bail!("unable to find a local lane \"{lane_name}\"");
     }
     let _writing = crate::scope_write::lock(&repo.path)?;
-    let path = repo.path.join("scope.json");
+    let path = repo.scope_json_path();
     let mut sj = read_json_opt(&path)?.unwrap_or_else(|| json!({}));
     let lanes = sj.as_object_mut().ok_or_else(|| anyhow::anyhow!("scope.json is malformed"))?.entry("lanes").or_insert_with(|| json!({ "current": "main", "tracking": [], "new": [] }));
     let tracking = lanes.as_object_mut().ok_or_else(|| anyhow::anyhow!("scope.json is malformed"))?.entry("tracking").or_insert_with(|| json!([]));
@@ -703,7 +703,7 @@ pub fn change_scope(ws: &Workspace, scope: &str, lane_name: Option<&str>) -> Res
     }
 
     // tracking, index.json, .bitmap
-    let sj_path = repo.path.join("scope.json");
+    let sj_path = repo.scope_json_path();
     let mut sj = read_json_opt(&sj_path)?.unwrap_or_else(|| json!({}));
     if let Some(t) = sj.get_mut("lanes").and_then(|l| l.get_mut("tracking")).and_then(|t| t.as_array_mut()) {
         match t.iter_mut().find(|x| x["localLane"] == local_name.as_str()) {
@@ -714,7 +714,7 @@ pub fn change_scope(ws: &Workspace, scope: &str, lane_name: Option<&str>) -> Res
             None => t.push(json!({ "localLane": local_name, "remoteLane": id.name, "remoteScope": scope })),
         }
     }
-    let index_path = repo.path.join("index.json");
+    let index_path = repo.index_path();
     let mut index_v = read_json_opt(&index_path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if let Some(e) = index_v["lanes"].as_array_mut().and_then(|ls| ls.iter_mut().find(|l| l["hash"] == lane.hash.as_str())) {
         e["id"]["scope"] = scope.into();
@@ -850,7 +850,7 @@ fn remote_tracked_lanes(repo: &Repository) -> Vec<LaneId> {
     let names = |dir: &Path| -> Vec<String> {
         std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect()
     };
-    let root = repo.path.join("refs").join("remotes");
+    let root = repo.shared.join("refs").join("remotes");
     let mut out: Vec<LaneId> = names(&root)
         .into_iter()
         .filter(|scope| root.join(scope).is_dir())
@@ -1036,21 +1036,21 @@ pub fn adopt_remote_lane(ws: &Workspace, remote: &crate::remote::Remote, lane_id
         txn.remove_object(l.hash.clone());
     }
     // the index points at the adopted lane; it's exported now (out of scope.json's new lanes)
-    let index_path = repo.path.join("index.json");
+    let index_path = repo.index_path();
     let mut index = read_json_opt(&index_path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if let Some(lanes) = index["lanes"].as_array_mut() {
         lanes.retain(|l| !(l["id"]["scope"] == lane_id.scope.as_str() && l["id"]["name"] == lane_id.name.as_str()));
         lanes.push(json!({ "id": { "name": lane_id.name, "scope": lane_id.scope }, "hash": fetched.hash }));
     }
     txn.file(index_path, format!("{}\n", crate::json::stringify_indent(&index, 2)?));
-    let sj_path = repo.path.join("scope.json");
+    let sj_path = repo.scope_json_path();
     if let Some(mut sj) = read_json_opt(&sj_path)? {
         if let Some(new) = sj["lanes"]["new"].as_array_mut() {
             new.retain(|n| n.as_str() != Some(lane_id.name.as_str()));
         }
         txn.file(sj_path, crate::json::stringify_indent(&sj, 4)?);
     }
-    let refs_path = repo.path.join("refs").join("remotes").join(&lane_id.scope).join(&lane_id.name);
+    let refs_path = repo.shared.join("refs").join("remotes").join(&lane_id.scope).join(&lane_id.name);
     let refs: Vec<Value> = fetched.components.iter().map(|(id, h)| json!({ "id": { "scope": id.scope, "name": id.name }, "head": h })).collect();
     txn.file(refs_path, crate::json::stringify_indent(&Value::Array(refs), 2)?);
     let mut bitmap = ws.bitmap()?;

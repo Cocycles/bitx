@@ -8,6 +8,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
+- `bitx worktree` subagent mode, behind `BITX_WORKTREES=1` (experimental): parallel builders each work in a child
+  folder of the workspace and the parent takes their work back as unsnapped edits. `worktree add <name>
+  --from-current [--path <dir>]` copies the workspace's working state (unsnapped edits included; node_modules cloned
+  copy-on-write, never hard-linked) and shares its scope, no objects copied; in a child, build, test, install and
+  import work, while what would move a head (snap, tag, export, lane changes, reset, checkout) is refused with
+  `child-worktree`. `worktree diff <name>` and `worktree apply <name> [--dry-run] [--no-install]` merge the child's
+  changes since its base per file and, structured, per `.bitmap` entry, component config key and dependency: all or
+  nothing, journaled, a conflict writes nothing and exits 1 (`apply-conflict`, the conflicts in the JSON); a second
+  apply is a no-op, a later one applies only what's new. `worktree list`, `remove [--force]` (refuses unapplied
+  changes) and `prune`. Every subcommand takes `--json`. Works in git and non-git folders; children have no `.git`.
 - In a Bit Cloud cloud workspace (`_WORKSPACE_ID` set), bitx tells Bit Cloud when the workspace changed, as legacy
   Bit's `@teambit/workspaces.workspace-events` plugin did: Bit Cloud's lane badge, component list and status no longer
   stay stale after `lane create`, `snap`, `export`, `switch` and the like. A command that changed `.bitmap`,

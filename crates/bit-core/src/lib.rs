@@ -10,6 +10,7 @@ pub mod pattern;
 pub mod object;
 pub mod repo;
 pub mod scope_write;
+pub mod worktree;
 pub mod semver;
 pub mod verify;
 pub mod version_validator;

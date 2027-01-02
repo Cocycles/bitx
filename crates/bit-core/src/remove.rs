@@ -123,7 +123,7 @@ pub fn apply(ws: &Workspace, plan: &RemovePlan, opts: &RemoveOptions) -> Result<
         }
     }
     // the local scope: the components' objects and index entries (exported ones are fetched again by import)
-    let index_path = repo.path.join("index.json");
+    let index_path = repo.index_path();
     let mut index_v = read_json_opt(&index_path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     let mut index_changed = false;
     for p in plan.remove.iter().filter(|p| !p.new) {

@@ -260,7 +260,7 @@ fn env_symlinks(t: &Target) -> Result<ExamineResult> {
 fn scope_objects(t: &Target) -> Result<ExamineResult> {
     let Some(scope) = &t.scope else { return Ok(ExamineResult::passed(SCOPE_OBJECTS, None)) };
     let repo = Repository::open(scope)?;
-    let scope_name = crate::repo::read_json_opt(&scope.join("scope.json"))?.and_then(|v| v["name"].as_str().map(String::from)).unwrap_or_default();
+    let scope_name = crate::repo::read_json_opt(&repo.scope_json_path())?.and_then(|v| v["name"].as_str().map(String::from)).unwrap_or_default();
     let mut missing: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut flag = |id: &ComponentId, version: &str, missing: &mut Vec<Value>| {

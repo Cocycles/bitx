@@ -267,7 +267,7 @@ pub fn config_store_list(origin: ConfigOrigin, ws: Option<&crate::workspace::Wor
             as_pairs(v.get(CONFIG_STORE_ASPECT))
         }
         (ConfigOrigin::Scope, Some(ws)) => {
-            let sj = crate::repo::read_json_opt(&ws.scope_path.join("scope.json"))?.unwrap_or(serde_json::Value::Null);
+            let sj = crate::repo::read_json_opt(&ws.shared_scope().join("scope.json"))?.unwrap_or(serde_json::Value::Null);
             as_pairs(sj.get("config"))
         }
     })
@@ -353,7 +353,7 @@ fn write_local(origin: ConfigOrigin, key: &str, value: Option<&str>, ws: Option<
             }
         }
         _ => {
-            let path = ws.scope_path.join("scope.json");
+            let path = ws.shared_scope().join("scope.json");
             let mut sj = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({}));
             let obj = sj.as_object_mut().ok_or_else(|| anyhow!("scope.json is malformed"))?;
             match value {

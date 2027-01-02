@@ -137,9 +137,9 @@ pub fn remove(ws: &Workspace, names: &[String], force: bool) -> Result<RemoveRep
         }
         lanes.push(lane);
     }
-    let index_path = repo.path.join("index.json");
+    let index_path = repo.index_path();
     let mut index_v = read_json_opt(&index_path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
-    let scope_json_path = repo.path.join("scope.json");
+    let scope_json_path = repo.scope_json_path();
     let mut sj = read_json_opt(&scope_json_path)?.unwrap_or_else(|| json!({}));
     let mut txn = Transaction::new();
     for lane in &lanes {
@@ -163,7 +163,7 @@ pub fn remove(ws: &Workspace, names: &[String], force: bool) -> Result<RemoveRep
     txn.file(scope_json_path, serde_json::to_vec_pretty(&sj)?);
     txn.commit(&repo)?;
     for lane in &lanes {
-        let _ = std::fs::remove_file(repo.path.join("refs").join("remotes").join(&lane.id.scope).join(&lane.id.name));
+        let _ = std::fs::remove_file(repo.shared.join("refs").join("remotes").join(&lane.id.scope).join(&lane.id.name));
     }
     Ok(RemoveReport { removed: lanes.into_iter().map(|l| (l.id, !l.is_new)).collect() })
 }

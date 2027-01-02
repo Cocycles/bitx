@@ -1190,7 +1190,7 @@ pub(crate) fn lane_object_with(repo: &Repository, lane: &Lane, moves: &[(Compone
 
 /// `refs/remotes/<scope>/<lane>`: the remote lane's heads.
 pub(crate) fn remote_lane_refs(repo: &Repository, lane: &LaneId, comps: &[(ComponentId, String)]) -> Result<(std::path::PathBuf, String)> {
-    let path = repo.path.join("refs").join("remotes").join(&lane.scope).join(&lane.name);
+    let path = repo.shared.join("refs").join("remotes").join(&lane.scope).join(&lane.name);
     let items: Vec<Value> = comps.iter().map(|(id, h)| json!({ "id": { "scope": id.scope, "name": id.name }, "head": h })).collect();
     fs::create_dir_all(path.parent().unwrap())?;
     Ok((path, crate::json::stringify_indent(&Value::Array(items), 2)?))
