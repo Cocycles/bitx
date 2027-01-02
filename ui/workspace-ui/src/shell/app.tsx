@@ -15,6 +15,7 @@ import { CardsSkeleton, ListSkeleton, UnitSkeleton } from './skeleton';
 import { Logo } from './logo';
 import { UserMenu } from './user-menu';
 import { MINIMAL, useMinimalBridge } from './minimal';
+import { usePhone } from './phone';
 
 const SIDE_KEY = MINIMAL ? 'bitx.sidebar.minimal' : 'bitx.sidebar';
 const SIDE_W = MINIMAL ? 'bitx.sidebar.minimal.width' : 'bitx.sidebar.width';
@@ -62,6 +63,12 @@ function Shell() {
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
   };
+  // on a phone the tree is a drawer over the page, closed until asked for and again after each navigation
+  const phone = usePhone();
+  const [drawer, setDrawer] = useState(false);
+  useEffect(() => setDrawer(false), [path]);
+  const shown = phone ? drawer : side;
+  const onSideButton = () => (phone ? setDrawer((d) => !d) : toggleSide());
   const list: Unit[] = units.data ?? [];
   const route = useMemo(() => unitRoute(path, list.map((c) => c.id)), [path, list]);
   useMinimalBridge(path, useSearch().toString(), route?.id, navigate);
@@ -108,7 +115,7 @@ function Shell() {
     document.title = title;
   }, [title]);
   return (
-    <div className={`app${side ? ' with-side' : ''}${MINIMAL ? ' minimal' : ''}`} style={{ '--side-w': `${sideW}px` } as CSSProperties}>
+    <div className={`app${shown && !phone ? ' with-side' : ''}${MINIMAL ? ' minimal' : ''}${phone ? ' phone' : ''}${phone && drawer ? ' drawer-open' : ''}`} style={{ '--side-w': `${sideW}px` } as CSSProperties}>
       {/* minimal mode keeps the navigation (workspace, graph, review), not the logo or the account */}
       <nav className="rail">
         {!MINIMAL && (
@@ -118,11 +125,17 @@ function Shell() {
         )}
         <RailLink to="/" active={path === '/' || path.startsWith('/units') || !!route} label="Workspace"><GridIcon size={19} /></RailLink>
         <RailLink to="/graph" active={path === '/graph'} label="Graph (g)"><GraphIcon size={19} /></RailLink>
-        <RailLink to="/review" active={path === '/review'} label={deps ? `Review changes (${code} with code, ${deps} deps only)` : 'Review changes'} badge={code || undefined}><ReviewIcon size={19} /></RailLink>
+        <RailLink to="/review" active={path.startsWith('/review')} label={deps ? `Review changes (${code} with code, ${deps} deps only)` : 'Review changes'} badge={code || undefined}><ReviewIcon size={19} /></RailLink>
+        {phone && (
+          <button className="rail-btn" onClick={() => setPalette(true)} title="Search">
+            <SearchIcon size={19} />
+          </button>
+        )}
         <div className="grow" />
-        {!MINIMAL && <UserMenu info={ws.data} />}
+        {!MINIMAL && !phone && <UserMenu info={ws.data} />}
       </nav>
-      {side &&
+      {phone && drawer && <div className="drawer-backdrop" onClick={() => setDrawer(false)} />}
+      {shown &&
         (units.data ? (
           <Sidebar units={list} active={route?.id} />
         ) : (
@@ -130,7 +143,7 @@ function Shell() {
             <ListSkeleton rows={16} bare />
           </aside>
         ))}
-      {side && (
+      {shown && !phone && (
         <div
           className="side-resize"
           title="Drag to resize · double-click to reset"
@@ -144,10 +157,10 @@ function Shell() {
       <div className="main-col">
         <header className="topbar">
           <button
-            className={`icon-btn${side ? ' on' : ''}`}
-            title={side ? 'Hide units (⌘B)' : 'Show units (⌘B)'}
-            aria-pressed={side}
-            onClick={toggleSide}
+            className={`icon-btn${shown ? ' on' : ''}`}
+            title={shown ? 'Hide units (⌘B)' : 'Show units (⌘B)'}
+            aria-pressed={shown}
+            onClick={onSideButton}
           >
             <SidebarIcon size={16} />
           </button>

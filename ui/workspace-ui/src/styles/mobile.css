@@ -1,0 +1,315 @@
+/* Phones (the Hope app's webview, a mobile browser): a bottom tab bar instead of the rail, the units tree as a
+   drawer, a compact top bar, single-column pages, touch-sized targets, the notch and home indicator kept clear.
+   Wider screens never see these rules. */
+@media (max-width: 760px) and (pointer: coarse) {
+  html,
+  body {
+    overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* the frame: the page, then the tab bar */
+  .app,
+  .app.with-side,
+  .app.minimal,
+  .app.minimal.with-side {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) auto;
+    height: 100dvh;
+  }
+  .app > .main-col {
+    grid-row: 1;
+    grid-column: 1;
+  }
+
+  /* the rail becomes the bottom tab bar */
+  .app > .rail,
+  .app.minimal > .rail {
+    grid-row: 2;
+    grid-column: 1;
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: center;
+    gap: 0;
+    padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
+    border-right: 0;
+    border-top: 1px solid var(--line);
+    background: var(--glass);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    z-index: 30;
+  }
+  .rail .rail-logo,
+  .rail .grow {
+    display: none;
+  }
+  .app .rail .rail-btn,
+  .app.minimal .rail .rail-btn {
+    width: 64px;
+    height: 46px;
+    border-radius: 12px;
+  }
+  .rail-btn.active {
+    box-shadow: none;
+  }
+  .rail-badge {
+    top: 6px;
+    right: 14px;
+  }
+
+  /* the units tree: a drawer over the page */
+  .app .sidebar {
+    position: fixed;
+    z-index: 60;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(340px, 88vw);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: 0 0 0 1px var(--line), 24px 0 60px -20px rgba(0, 0, 0, 0.45);
+    animation: drawer-in 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 59;
+    background: rgba(8, 6, 24, 0.42);
+    animation: fade-in 0.2s ease;
+  }
+  .side-resize {
+    display: none;
+  }
+
+  /* the top bar: the tree button, where you are, what changed */
+  .topbar,
+  .app.minimal .topbar {
+    height: auto;
+    min-height: 48px;
+    padding: env(safe-area-inset-top) 10px 0;
+    gap: 8px;
+  }
+  .topbar .icon-btn {
+    width: 40px;
+    height: 40px;
+  }
+  .crumbs {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .crumbs > :not(:last-child) {
+    display: none;
+  }
+  .crumbs > :last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+  .search-btn {
+    display: none;
+  }
+  .changed-pill {
+    flex: none;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  /* pages: one column, phone margins */
+  .page,
+  .page.wide,
+  .page.narrow {
+    padding: 18px 16px 32px;
+    max-width: none;
+  }
+  .page h1 {
+    font-size: 24px;
+    line-height: 1.2;
+    word-break: break-word;
+  }
+  .ws-head {
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .ws-head > div:first-child {
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+  .ws-head .grow {
+    display: none;
+  }
+  .ws-head .btn {
+    width: 100%;
+    justify-content: center;
+    min-height: 44px;
+  }
+  .toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .toolbar .search {
+    width: 100%;
+  }
+  /* filter rows scroll sideways instead of wrapping into a block */
+  .seg {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    max-width: 100%;
+  }
+  .seg::-webkit-scrollbar {
+    display: none;
+  }
+  .seg > * {
+    flex: none;
+    padding: 8px 12px;
+  }
+  .facts {
+    grid-template-columns: 1fr;
+  }
+  /* the graph: the map first, then its panel under it (not over it) */
+  .home {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    min-height: 100%;
+  }
+  .graph-main {
+    height: 64dvh;
+    min-height: 360px;
+    display: flex;
+    flex-direction: column;
+  }
+  .graph-head {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 12px 16px;
+  }
+  .graph-head .grow {
+    display: none;
+  }
+  .graph-search {
+    position: static;
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .graph-search .search {
+    width: 100%;
+  }
+  .graph-scroll {
+    flex: 1;
+    min-height: 0;
+    -webkit-overflow-scrolling: touch;
+  }
+  .home > .side {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    overflow: visible;
+  }
+  .span2 {
+    grid-column: auto;
+  }
+  .cards,
+  .cards.gallery {
+    grid-template-columns: 1fr;
+  }
+
+  /* a unit: its name on its own line, the chips under it, the tabs swipe */
+  .unit-head2 {
+    padding: 14px 16px 0;
+  }
+  .app .unit-head2 .unit-title {
+    flex-wrap: wrap;
+    gap: 10px 12px;
+  }
+  .app .unit-head2 .unit-title > .grow {
+    display: none;
+  }
+  .app .unit-head2 .chips {
+    flex: 1 1 100%;
+    min-width: 0;
+    gap: 6px;
+  }
+  /* (copying an npm install command is a desk task) */
+  .unit-head2 button[title='Copy the install command'] {
+    display: none;
+  }
+  .unit-head2 .tabs {
+    margin-left: -16px;
+    margin-right: -16px;
+  }
+  /* a unit: its header wraps, its tabs swipe */
+  .unit-head {
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+  .tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin-left: -16px;
+    margin-right: -16px;
+    padding: 0 16px;
+  }
+  .tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .tabs > * {
+    flex: none;
+    min-height: 44px;
+  }
+
+  /* search: a sheet from the top, clear of the notch */
+  .palette-backdrop {
+    padding-top: calc(10px + env(safe-area-inset-top));
+    align-items: flex-start;
+  }
+  .palette {
+    width: calc(100vw - 16px);
+    max-height: 70dvh;
+  }
+  .palette-input kbd {
+    display: none;
+  }
+
+  /* touch: big enough to hit, and no zoom when a field takes focus (iOS zooms under 16px) */
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+  .btn {
+    min-height: 40px;
+  }
+  .chip.link {
+    min-height: 30px;
+  }
+  pre,
+  .term {
+    font-size: 12px;
+  }
+}
+
+@keyframes drawer-in {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: none;
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app .sidebar,
+  .drawer-backdrop {
+    animation: none;
+  }
+}

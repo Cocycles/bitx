@@ -911,6 +911,9 @@ fn changes(ui: &Ui, snap: &Snapshot) -> Value {
 /// breaking or to-check API change, with its file and line - read, never built (`bitx impact --repo`, on the
 /// workspace's own units). A dependent that uses nothing that changed is safe whatever its count.
 /// a direct user's impact verdict (`scope/name` → (what it was computed from, the verdict))
+/// at most this many users read at once (each a TypeScript worker)
+const IMPACT_WORKERS: usize = 4;
+
 static USER_VERDICTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, Value)>>> = std::sync::OnceLock::new();
 
 fn impact(ui: &Ui, snap: &Snapshot) -> Value {
@@ -936,20 +939,38 @@ fn impact(ui: &Ui, snap: &Snapshot) -> Value {
     let users: Vec<Arc<Comp>> = direct.iter().filter_map(|k| ui.model.component(snap, k)).filter(|d| d.root_dir.is_some()).collect();
     let cache = USER_VERDICTS.get_or_init(Default::default);
     let sig_of = |d: &Comp| format!("{changed_sig}|{}", d.hashes.values().cloned().collect::<Vec<_>>().join(","));
-    let mut targets: Option<crate::consumers::Targets> = None;
+    // the users whose verdict isn't kept read at once, a few TypeScript workers at a time (each ~1s and a Node
+    // process of its own: a unit with 63 users took two minutes one after another)
+    // (this request's verdicts are its own: another request with other changes may replace the kept ones meanwhile)
+    let mut mine: HashMap<String, Value> = HashMap::new();
+    let mut missing: Vec<&Arc<Comp>> = Vec::new();
+    for d in &users {
+        match cache.lock().unwrap().get(&d.key()).filter(|(s, _)| *s == sig_of(d)) {
+            Some((_, v)) => drop(mine.insert(d.key(), v.clone())),
+            None => missing.push(d),
+        }
+    }
+    if !missing.is_empty() {
+        let t = crate::consumers::targets(&ui.model.ws, &api_changes);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let read = std::sync::Mutex::new(Vec::new());
+        let workers = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, IMPACT_WORKERS);
+        std::thread::scope(|s| {
+            for _ in 0..workers.min(missing.len()) {
+                s.spawn(|| loop {
+                    let Some(d) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                    let r = crate::consumers::check_dir(&ui.model.ws.root.join(d.root_dir.as_ref().unwrap()), &d.key(), &t);
+                    let v = json!({ "id": d.key(), "verdict": r.verdict(), "uses": r.uses, "filesUsing": r.files_using });
+                    cache.lock().unwrap().insert(d.key(), (sig_of(d), v.clone()));
+                    read.lock().unwrap().push((d.key(), v));
+                });
+            }
+        });
+        mine.extend(read.into_inner().unwrap());
+    }
     let mut out: Vec<Value> = users
         .iter()
-        .map(|d| {
-            let sig = sig_of(d);
-            if let Some(v) = cache.lock().unwrap().get(&d.key()).filter(|(s, _)| *s == sig).map(|(_, v)| v.clone()) {
-                return v;
-            }
-            let t = targets.get_or_insert_with(|| crate::consumers::targets(&ui.model.ws, &api_changes));
-            let r = crate::consumers::check_dir(&ui.model.ws.root.join(d.root_dir.as_ref().unwrap()), &d.key(), t);
-            let v = json!({ "id": d.key(), "verdict": r.verdict(), "uses": r.uses, "filesUsing": r.files_using });
-            cache.lock().unwrap().insert(d.key(), (sig, v.clone()));
-            v
-        })
+        .map(|d| mine.remove(&d.key()).unwrap_or_else(|| json!({ "id": d.key(), "verdict": crate::consumers::NOT_CHECKED, "uses": [], "filesUsing": 0 })))
         .collect();
     let rank = |v: &Value| match v["verdict"].as_str() {
         Some("breaks") => 0,

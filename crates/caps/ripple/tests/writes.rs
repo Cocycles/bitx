@@ -60,9 +60,13 @@ fn operation(query: &str) -> String {
 }
 
 /// Starts the fake API once for this binary, and sets the environment the capabilities read.
-fn fake_cloud() -> Seen {
+/// The returned guard makes the tests take turns: the API's log is shared, so a call from a test
+/// running in parallel could otherwise be the "last" call another test asserts on.
+fn fake_cloud() -> (Seen, std::sync::MutexGuard<'static, ()>) {
+    static TURN: Mutex<()> = Mutex::new(());
     static SEEN: std::sync::OnceLock<Seen> = std::sync::OnceLock::new();
-    SEEN.get_or_init(|| {
+    let turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let seen = SEEN.get_or_init(|| {
         let seen: Seen = Default::default();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -98,7 +102,8 @@ fn fake_cloud() -> Seen {
         std::env::remove_var("BITX_CR_GIT_SOURCE");
         seen
     })
-    .clone()
+    .clone();
+    (seen, turn)
 }
 
 fn app() -> (tempfile::TempDir, harmony::App) {
@@ -122,7 +127,7 @@ fn last(seen: &Seen, op: &str) -> Value {
 
 #[test]
 fn change_requests_create_edit_close_reopen() {
-    let seen = fake_cloud();
+    let (seen, _turn) = fake_cloud();
     let (_dir, app) = app();
     let p = Progress::silent();
 
@@ -151,7 +156,7 @@ fn change_requests_create_edit_close_reopen() {
 
 #[test]
 fn change_request_inputs_are_checked() {
-    fake_cloud();
+    let (_, _turn) = fake_cloud();
     let (_dir, app) = app();
     let err = app.call("cr.close", json!({ "lane": "acme.web/fix-cart" }), &Progress::silent()).unwrap_err();
     assert_eq!(err.code, Code::InvalidInput, "{}", err.message);
@@ -161,7 +166,7 @@ fn change_request_inputs_are_checked() {
 
 #[test]
 fn the_typed_methods_share_one_client() {
-    fake_cloud();
+    let (_, _turn) = fake_cloud();
     let (_dir, app) = app();
     let crs = app.get::<ChangeRequestsCap<Account>>().unwrap();
     assert!(crs.logged_in().unwrap());
@@ -172,7 +177,7 @@ fn the_typed_methods_share_one_client() {
 
 #[test]
 fn ripple_retry_and_stop() {
-    let seen = fake_cloud();
+    let (seen, _turn) = fake_cloud();
     let (_dir, app) = app();
     let p = Progress::silent();
 
@@ -192,7 +197,7 @@ fn ripple_retry_and_stop() {
 
 #[test]
 fn ripple_simulate_needs_a_lane() {
-    fake_cloud();
+    let (_, _turn) = fake_cloud();
     let (_dir, app) = app();
     let err = app.call("ripple.simulate", json!({}), &Progress::silent()).unwrap_err();
     assert_eq!(err.message, "a simulation requires a lane. switch to a lane or pass --lane <scope/lane-name>");
@@ -200,7 +205,7 @@ fn ripple_simulate_needs_a_lane() {
 
 #[test]
 fn ripple_simulate_starts_a_job_in_the_lanes_scope() {
-    let seen = fake_cloud();
+    let (seen, _turn) = fake_cloud();
     let (_dir, app) = app();
     let started = app.call("ripple.simulate", json!({ "lane": "acme.web/fix-cart" }), &Progress::silent()).unwrap();
     assert_eq!(started["job"]["id"], "sim-1", "{started}");
@@ -216,7 +221,7 @@ fn ripple_simulate_starts_a_job_in_the_lanes_scope() {
 
 #[test]
 fn ripple_simulate_typed_deadline_exported_and_no_job() {
-    fake_cloud();
+    let (_, _turn) = fake_cloud();
     let (dir, app) = app();
     let ripple = app.get::<Ripple<Account>>().unwrap();
     let p = Progress::silent();

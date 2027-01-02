@@ -1,4 +1,5 @@
 // ⌘K: jump to any unit, any tab of it, or any page.
+import { usePhone } from './phone';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Avatar } from './avatar';
 import type { Unit } from '../api';
@@ -17,6 +18,7 @@ const TABS = ['overview', 'preview', 'api', 'code', 'changes', 'dependencies', '
 export function Palette({ units, open, onClose }: { units: Unit[]; open: boolean; onClose: () => void }) {
   const [q, setQ] = useState('');
   const [i, setI] = useState(0);
+  const phone = usePhone();
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (open) {
@@ -62,7 +64,7 @@ export function Palette({ units, open, onClose }: { units: Unit[]; open: boolean
           <input
             ref={input}
             value={q}
-            placeholder="Search units, pages… (add a tab: “button api”)"
+            placeholder={phone ? 'Search units, pages…' : 'Search units, pages… (add a tab: “button api”)'}
             onChange={(e) => {
               setQ(e.target.value);
               setI(0);
