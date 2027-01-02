@@ -43,4 +43,4 @@ button.row:hover + .row { box-shadow: none; }
 .check.idle .checkHead { color: var(--fg4); }
 .check :global(.term) { margin: 0 8px 8px; }
 
-@media (max-width: 760px) { .verdict { font-size: 19px; align-items: flex-start; } }
+@media (max-width: 760px) and (pointer: coarse) { .verdict { font-size: 19px; align-items: flex-start; } }

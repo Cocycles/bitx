@@ -1,7 +1,7 @@
 /* Phones (the Hope app's webview, a mobile browser): a bottom tab bar instead of the rail, the units tree as a
    drawer, a compact top bar, single-column pages, touch-sized targets, the notch and home indicator kept clear.
    Wider screens never see these rules. */
-@media (max-width: 760px) {
+@media (max-width: 760px) and (pointer: coarse) {
   html,
   body {
     overscroll-behavior: none;

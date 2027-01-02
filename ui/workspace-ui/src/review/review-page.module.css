@@ -41,7 +41,7 @@
 
 /* the way back to the list: a phone's only (the list is beside the review elsewhere) */
 .back { display: none; }
-@media (max-width: 760px) {
+@media (max-width: 760px) and (pointer: coarse) {
   .page { grid-template-columns: 1fr; }
   .list { position: static; height: auto; border-right: 0; background: transparent; padding: 12px 12px 4px; }
   .picked .list { display: none; }
