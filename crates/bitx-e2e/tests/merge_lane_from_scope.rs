@@ -49,8 +49,15 @@ fn merge_json(h: &Helper, dir: &Path, args: &[&str]) -> (bool, Value) {
 }
 
 /// Bit Cloud reads the merge job's pod log, stdout and stderr joined, and `JSON.parse`s it: with `--json` that
-/// whole log is the JSON document - nothing on stderr (a build's task lines, progress, warnings).
+/// whole log is the JSON document - nothing on stderr (a build's task lines, progress, warnings). A failure (`code`
+/// 1, a non-zero exit: the log isn't parsed then) has the JSON on stdout and, on stderr, the error and the output's
+/// end.
 fn pod_log_json(args: &[&str], stdout: &str, stderr: &str) -> Value {
+    let v: Value = serde_json::from_str(stdout).unwrap_or_else(|e| panic!("_merge-lane {args:?}: stdout isn't JSON ({e}):\n{stdout}\n--- stderr:\n{stderr}"));
+    if v["code"] == 1 {
+        assert!(stderr.starts_with("bitx _merge-lane failed: "), "_merge-lane {args:?}: a failure's stderr isn't its error:\n{stderr}");
+        return v;
+    }
     assert!(stderr.is_empty(), "_merge-lane {args:?}: stderr isn't empty, the pod log isn't JSON:\n{stderr}");
     let log = format!("{stdout}{stderr}");
     serde_json::from_str(&log).unwrap_or_else(|e| panic!("_merge-lane {args:?}: JSON.parse(log) fails ({e}):\n{log}"))
@@ -1278,6 +1285,8 @@ fn v267_build_failure_with_json_saves_nothing() {
     // a failed build too: the job's log is the JSON document only, the error in it
     let out = pod_log_json(&["_merge-lane", "--allow-deps-only-behind", "--build", "--json"], &stdout, &stderr);
     assert!(!ok && out["code"] == 1, "{out}");
+    // (the exit code is 1: the job's log shows the error and the build's output, its end)
+    assert!(stderr.contains("lines of its output ("), "{stderr}");
     let (c1, c2) = (cat_in(&h, &b, &format!("{R}/comp1")), cat_in(&h, &b, &format!("{R}/comp2")));
     eprintln!("BARE comp1 head {} (main {comp1_main}, lane {comp1_lane}); comp2 head {} (main {comp2_main}, lane {comp2_lane})", c1["head"], c2["head"]);
     eprintln!("BARE comp2 lane head object: {}", object_in(&h, &b, &comp2_lane));
@@ -1564,7 +1573,44 @@ fn build_json_log_is_only_the_json_document() {
     assert_eq!(out["mergedNow"], json!([format!("{R}/comp1@{comp1_on_lane}")]), "{out}");
     let merge_snap = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
     assert_ne!(object_in(&h, &b, &merge_snap)["buildStatus"], "pending");
-    // the output went to the logs dir
-    let log = fs::read_to_string(h.root.join("home").join(".bitx").join("logs").join("merge-lane-output.log")).unwrap_or_default();
-    assert!(!log.is_empty(), "the build's output isn't in merge-lane-output.log");
+    // the output went to the logs dir, the process's own file
+    let logs = h.root.join("home").join(".bitx").join("logs");
+    let outputs: Vec<String> = fs::read_dir(&logs).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("merge-lane-output-")).collect();
+    assert!(outputs.iter().any(|n| !fs::read_to_string(logs.join(n)).unwrap_or_default().is_empty()), "the build's output isn't in a merge-lane-output-<pid>.log: {outputs:?}");
+}
+
+/// No file for the output in the logs dir (read-only), nor in the temp dir (a read-only one): the null device takes
+/// it, the job's log is still only the JSON, with a build
+#[cfg(unix)]
+#[test]
+fn build_json_log_without_an_output_file_is_only_the_json_document() {
+    let h = Helper::with_remote(R);
+    let (comp1_on_lane, _) = lane_behind_on_deps_only(&h);
+    let b = bare(&h, "bare-no-log");
+    let logs = h.root.join("home").join(".bitx").join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let tmp = h.root.join("read-only-tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let chmod = |mode: &str| {
+        for d in [&logs, &tmp] {
+            assert!(Command::new("chmod").args([mode, &d.display().to_string()]).status().unwrap().success());
+        }
+    };
+    chmod("a-w");
+    let tmp_s = tmp.display().to_string();
+    let lane = format!("{R}/dev");
+    // the logs dir read-only: the temp dir's file, with a build (which needs the temp dir)
+    let args = ["_merge-lane", lane.as_str(), "--allow-deps-only-behind", "--build", "--partial", "--json"];
+    let (ok, stdout, stderr) = run_raw(&h, &b, &args, &[]);
+    // the temp dir read-only too: the null device (no build)
+    let b2 = bare(&h, "bare-no-log-2");
+    let args2 = ["_merge-lane", lane.as_str(), "--allow-deps-only-behind", "--json"];
+    let (ok2, stdout2, stderr2) = run_raw(&h, &b2, &args2, &[("TMPDIR", tmp_s.as_str())]);
+    chmod("u+w");
+    let out = pod_log_json(&args, &stdout, &stderr);
+    assert!(ok, "{out}");
+    assert_eq!(out["mergedNow"], json!([format!("{R}/comp1@{comp1_on_lane}")]), "{out}");
+    let out2 = pod_log_json(&args2, &stdout2, &stderr2);
+    assert!(ok2, "{out2}");
+    assert_eq!(out2["mergedNow"], json!([format!("{R}/comp1@{comp1_on_lane}")]), "{out2}");
 }

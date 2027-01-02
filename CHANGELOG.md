@@ -28,13 +28,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   depend on it, also through a peer, are snapped along. A file, an aspect or env version, other config or data changed
   on main still refuses the merge, now saying which component and what changed, and so does a dependency both sides
   changed to different versions or ranges (to the same one, it's merged). `mergedNow` lists such a component at its
-  lane head, as any component merged into main, and `snappedIds` its merge snap; the merge snap has no
-  `dependenciesGraphRef` (a scope snap's). `--build` builds the merge snaps (with `--json` too for a merge into main
-  under this flag; Bit's `--json` drops `--build`); a failed build fails the merge with nothing saved or exported.
-  Without the flag nothing changes.
+  lane head, as any component merged into main, and `snappedIds` its merge snap (a tag after the merge takes its
+  version from there). The merge snap drops an npm dependency graph (a scope snap has none); a language component's
+  (`bitx/1`: a crate's Cargo.toml is in it) can't be rebuilt in a scope, so it, or a component to snap along with
+  one, refuses the merge. `--build` builds the merge snaps (with `--json` too for a merge into main under this flag;
+  Bit's `--json` drops `--build`); a failed build fails the merge with nothing saved or exported. Without the flag
+  nothing changes.
 - `_merge-lane --json`: the job's log (stdout and stderr joined) is only the JSON document, as legacy's: whatever the
-  merge and the processes it runs print (a build's tasks, progress, warnings) goes to
-  `~/.bitx/logs/merge-lane-output.log`.
+  merge and the processes it runs print (a build's tasks, progress, warnings) goes to the process's own
+  `~/.bitx/logs/merge-lane-output-<pid>.log` (else the temp dir's, else nowhere). A failure (exit code 1, or a
+  panic) puts stderr back for `bitx _merge-lane failed: <error>` and the output's last 50 lines.
 - `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
   (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
   pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or

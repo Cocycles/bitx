@@ -3584,26 +3584,36 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     if json {
         use std::io::Write;
         // Bit Cloud reads the job's log - stdout and stderr joined - as the JSON document: whatever the run prints (a
-        // build's tasks, progress, warnings, the processes it runs) goes to a file, as legacy's went to its debug log
-        let output = bit_core::platform::bitx_dir().join("logs").join("merge-lane-output.log");
-        let quiet = JsonOnlyStdio::start(&output);
-        if quiet.is_some() {
-            bit_core::progress::log_file(&format!("_merge-lane --json: the command's output goes to {}", output.display()));
+        // build's tasks, progress, warnings, the processes it runs) goes to a file, as legacy's went to its debug log.
+        // (CI output to stderr too: the last guard, should no file take the streams)
+        bit_core::ci_format::to_stderr();
+        let quiet = JsonOnlyStdio::start();
+        if let Some(p) = quiet.as_ref().and_then(|q| q.path.as_ref()) {
+            bit_core::progress::log_file(&format!("_merge-lane --json: the command's output goes to {}", p.display()));
         }
-        let (value, code) = match run() {
-            Ok(r) => (r.to_json(), 0),
-            Err(e) => (bit_core::merge_lane_scope::error_json(&format!("{e:#}")), 1),
+        let (value, error) = match run() {
+            Ok(r) => (r.to_json(), None),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                (bit_core::merge_lane_scope::error_json(&msg), Some(msg))
+            }
         };
         // (stderr stays in the file until the process ends: nothing follows the document)
-        if let Some(q) = quiet {
+        if let Some(q) = quiet.as_ref() {
             q.stdout_back();
         }
         // legacy: JSON.stringify(data, null, 2), nothing after it
         let mut out = std::io::stdout().lock();
         out.write_all(bit_core::json::stringify_indent(&value, 2)?.as_bytes())?;
         out.flush()?;
-        if code != 0 {
-            bit_core::diag::exit(code);
+        drop(out);
+        if let Some(msg) = error {
+            // a failure's exit code: Bit Cloud doesn't parse the log then, the job's log shows why - the error and
+            // the output's end on stderr
+            if let Some(q) = quiet.as_ref() {
+                q.failed(&msg);
+            }
+            bit_core::diag::exit(1);
         }
         return Ok(());
     }
@@ -3639,9 +3649,22 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
 
 /// `_merge-lane --json`: stdout and stderr pointed at a file while the merge runs - this process's and the processes
 /// it starts, which inherit them - so the job's log is only the JSON document. [`JsonOnlyStdio::stdout_back`] puts
-/// stdout back for the document; stderr stays in the file. On Unix the descriptors (`dup2`), on Windows the process's
-/// standard handles, which Rust's stdout and stderr and spawned children look up on each use.
-struct JsonOnlyStdio(#[cfg(unix)] libc::c_int, #[cfg(windows)] *mut std::ffi::c_void);
+/// stdout back for the document; stderr stays in the file unless the command fails ([`JsonOnlyStdio::failed`], or a
+/// panic): then it's put back for the error and the output's last lines. The file is this process's
+/// (`~/.bitx/logs/merge-lane-output-<pid>.log`, else the temp dir's), else the null device. On Unix the descriptors
+/// (`dup2`), on Windows the process's standard handles, which Rust's stdout and stderr and spawned children look up
+/// on each use.
+struct JsonOnlyStdio {
+    saved_out: isize,
+    /// the output's file (None: the null device)
+    path: Option<PathBuf>,
+}
+
+/// the original stderr while it's in the file (for a failure's message, a panic's too); -1: not moved
+static JSON_SAVED_ERR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+static JSON_OUTPUT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// how many of the output's last lines a failure shows
+const JSON_FAILURE_TAIL: usize = 50;
 
 #[cfg(windows)]
 mod json_std_handles {
@@ -3655,71 +3678,124 @@ mod json_std_handles {
 }
 
 impl JsonOnlyStdio {
-    /// None when the file can't be made or the streams can't be moved: the output then stays where it was.
-    fn start(path: &std::path::Path) -> Option<Self> {
+    /// None when not even the null device takes the streams: they stay where they were.
+    fn start() -> Option<Self> {
         use std::io::Write;
-        let _ = std::fs::create_dir_all(path.parent()?);
-        let file = std::fs::File::create(path).ok()?;
+        let name = format!("merge-lane-output-{}.log", std::process::id());
+        let candidates = [bit_core::platform::bitx_dir().join("logs").join(&name), std::env::temp_dir().join(format!("bitx-{name}"))];
+        let opened = candidates.into_iter().find_map(|p| {
+            let _ = std::fs::create_dir_all(p.parent()?);
+            std::fs::File::create(&p).ok().map(|f| (f, Some(p)))
+        });
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let (file, path) = match opened {
+            Some(o) => o,
+            None => (std::fs::OpenOptions::new().write(true).open(null).ok()?, None),
+        };
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         #[cfg(unix)]
-        {
+        let saved = unsafe {
             use std::os::unix::io::AsRawFd;
             let fd = file.as_raw_fd();
-            let saved_out = unsafe { libc::dup(1) };
-            if saved_out < 0 {
-                return None;
-            }
-            if unsafe { libc::dup2(fd, 1) } < 0 {
-                unsafe { libc::close(saved_out) };
-                return None;
-            }
-            if unsafe { libc::dup2(fd, 2) } < 0 {
-                unsafe {
-                    libc::dup2(saved_out, 1);
-                    libc::close(saved_out);
+            // (the copies of the original streams aren't inherited by the processes the merge starts)
+            let saved_out = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 0);
+            let saved_err = libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 0);
+            if saved_out < 0 || saved_err < 0 {
+                for s in [saved_out, saved_err].into_iter().filter(|s| *s >= 0) {
+                    libc::close(s);
                 }
                 return None;
             }
+            if libc::dup2(fd, 1) < 0 || libc::dup2(fd, 2) < 0 {
+                libc::dup2(saved_out, 1);
+                libc::dup2(saved_err, 2);
+                libc::close(saved_out);
+                libc::close(saved_err);
+                return None;
+            }
             // (the file's own descriptor closes with it: 1 and 2 are copies)
-            Some(JsonOnlyStdio(saved_out))
-        }
+            (saved_out as isize, saved_err as isize)
+        };
         #[cfg(windows)]
-        unsafe {
+        let saved = unsafe {
             use json_std_handles::*;
             use std::os::windows::io::IntoRawHandle;
-            let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let (saved_out, saved_err) = (GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE));
             // (the handle stays open for the process: the standard handles point at it)
             let h = file.into_raw_handle();
-            if SetStdHandle(STD_OUTPUT_HANDLE, h) == 0 {
-                return None;
-            }
-            if SetStdHandle(STD_ERROR_HANDLE, h) == 0 {
+            if SetStdHandle(STD_OUTPUT_HANDLE, h) == 0 || SetStdHandle(STD_ERROR_HANDLE, h) == 0 {
                 SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+                SetStdHandle(STD_ERROR_HANDLE, saved_err);
                 return None;
             }
-            Some(JsonOnlyStdio(saved_out))
-        }
+            (saved_out as isize, saved_err as isize)
+        };
         #[cfg(not(any(unix, windows)))]
-        {
+        let saved: (isize, isize) = {
             let _ = file;
-            None
-        }
+            return None;
+        };
+        JSON_SAVED_ERR.store(saved.1, std::sync::atomic::Ordering::SeqCst);
+        *JSON_OUTPUT.lock().unwrap_or_else(|p| p.into_inner()) = path.clone();
+        // a panic fails the command: its message, and the output's end, where the job's log shows them
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !bit_core::diag::in_caught() {
+                json_failure_to_stderr(&format!("panicked: {info}"));
+            }
+            previous(info);
+        }));
+        Some(JsonOnlyStdio { saved_out: saved.0, path })
     }
 
     /// stdout back where it was, for the JSON document.
-    fn stdout_back(self) {
+    fn stdout_back(&self) {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         #[cfg(unix)]
         unsafe {
-            libc::dup2(self.0, 1);
-            libc::close(self.0);
+            libc::dup2(self.saved_out as libc::c_int, 1);
         }
         #[cfg(windows)]
         unsafe {
-            json_std_handles::SetStdHandle(json_std_handles::STD_OUTPUT_HANDLE, self.0);
+            json_std_handles::SetStdHandle(json_std_handles::STD_OUTPUT_HANDLE, self.saved_out as *mut std::ffi::c_void);
         }
+    }
+
+    /// The command failed: stderr back, with the error and the output's last lines (a non-zero exit's log isn't
+    /// parsed as JSON).
+    fn failed(&self, error: &str) {
+        json_failure_to_stderr(error);
+    }
+}
+
+/// stderr back where it was (once), then `error` and the last lines of the run's output on it.
+fn json_failure_to_stderr(error: &str) {
+    let saved = JSON_SAVED_ERR.swap(-1, std::sync::atomic::Ordering::SeqCst);
+    if saved == -1 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::dup2(saved as libc::c_int, 2);
+    }
+    #[cfg(windows)]
+    unsafe {
+        json_std_handles::SetStdHandle(json_std_handles::STD_ERROR_HANDLE, saved as *mut std::ffi::c_void);
+    }
+    eprintln!("bitx _merge-lane failed: {error}");
+    let path = JSON_OUTPUT.lock().map(|p| p.clone()).unwrap_or_default();
+    let Some(path) = path else { return };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let tail = &lines[lines.len().saturating_sub(JSON_FAILURE_TAIL)..];
+    eprintln!("the last {} lines of its output ({}):", tail.len(), path.display());
+    for l in tail {
+        eprintln!("{l}");
     }
 }
 
