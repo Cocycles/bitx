@@ -196,7 +196,7 @@ fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>)
             let cp_file = ws.scope_path.join("tmp").join(format!("run-classpath-{}.txt", std::process::id()));
             std::fs::create_dir_all(cp_file.parent().unwrap_or(&ws.scope_path))?;
             let mut build = crate::java::command(&root, BuildTool::Maven)?;
-            build.args(["-DskipTests", "compile", "dependency:build-classpath", "-Dmdep.includeScope=runtime"]).arg(format!("-Dmdep.outputFile={}", cp_file.display())).args(["-am", "-pl", &rel]);
+            build.args(["-DskipTests", "compile", "dependency:build-classpath", "-Dmdep.includeScope=runtime"]).arg(format!("-Dmdep.outputFile={}", cp_file.display())).args(["-am", "-pl"]).arg(crate::java::maven_selector(&root, &rel));
             if !crate::children::run_tree(&mut build).context("running Maven")?.success() {
                 bail!("{} didn't compile (Maven's output above)", app.id);
             }
