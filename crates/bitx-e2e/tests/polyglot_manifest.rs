@@ -713,8 +713,9 @@ fn a_crate_records_the_registries_its_manifest_publishes_to() {
     assert_eq!(dr(&t)["publish"], false, "{t}");
 }
 
+/// pytest in the Python bitx takes without a venv ([`common::bitx_python`]).
 fn has_pytest() -> bool {
-    common::python().args(["-c", "import pytest"]).output().is_ok_and(|o| o.status.success())
+    common::succeeds(common::bitx_python().args(["-c", "import pytest"]))
 }
 
 /// A single-project repository: the Python project is the workspace's root. Its files are its own (not bitx's

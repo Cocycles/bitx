@@ -186,6 +186,12 @@ pub fn python() -> Command {
     }
 }
 
+/// The Python bitx runs a project's tests with when there's no venv (its system_python): `python` on Windows - which
+/// may be another install than `py -3`'s (a runner's PATH Python 3.12, `py -3` a newer one) - `python3` elsewhere.
+pub fn bitx_python() -> Command {
+    Command::new(if cfg!(windows) { "python" } else { "python3" })
+}
+
 /// An interpreter on PATH of another minor version than the default Python's (as bitx takes it): its `3.11`, the default's
 /// `3.13`; None when the machine has only one. As bitx finds them: `python3.N`, `python3`, `python` (`.exe` on
 /// Windows) - CI's second Python is a whole install (its `python.exe` on Windows) at PATH's end.
@@ -197,8 +203,7 @@ pub fn other_python() -> Option<(String, String)> {
         let mut parts = v.split('.');
         Some(format!("{}.{}", parts.next()?, parts.next()?)).filter(|m| m.starts_with("3."))
     };
-    // (the default as bitx takes it: `python` first on Windows, `python3` elsewhere)
-    let default = minor(&mut Command::new(if cfg!(windows) { "python" } else { "python3" })).or_else(|| minor(&mut python()))?;
+    let default = minor(&mut bitx_python()).or_else(|| minor(&mut python()))?;
     let mut others: Vec<String> = Vec::new();
     for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {

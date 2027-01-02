@@ -234,7 +234,8 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          if [ "$RUNNER_OS" = Windows ]; then PY="py -3"; cygpath -w "$HOME/.local/bin" >> "$GITHUB_PATH"; else PY=python3; echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+          # (Windows: `python`, the one bitx runs - `py -3` is another, newer install there, not on PATH)
+          if [ "$RUNNER_OS" = Windows ]; then PY=python; cygpath -w "$HOME/.local/bin" >> "$GITHUB_PATH"; else PY=python3; echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
           export PATH="$HOME/.local/bin:$PATH"
           pipx install ruff==0.17.8
           # (into the system Python, not the user's site: the cases run with a HOME of their own)
