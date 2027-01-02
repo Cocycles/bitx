@@ -239,6 +239,9 @@ pub fn require(tool: &str, present: bool) -> bool {
 /// [`require`], with what was seen (a failed command's output) in the banner or the failure.
 pub fn require_with(tool: &str, present: bool, detail: &str) -> bool {
     if present {
+        if tool == "mvn" {
+            hold_maven_lock();
+        }
         return true;
     }
     let listed = std::env::var("BITX_E2E_SKIP_TOOLS").unwrap_or_default().split(',').any(|t| t.trim() == tool);
@@ -248,6 +251,23 @@ pub fn require_with(tool: &str, present: bool, detail: &str) -> bool {
     }
     eprintln!("\n*** SKIPPED: no {tool} on this machine - this case (or part of it) did NOT run ***{detail}\n");
     false
+}
+
+/// Taken for the rest of the case by the first [`require`] of `mvn` that finds it: two cases at once resolving the same
+/// artifact into the machine's own `~/.m2` collide on Windows (on its `*.lastUpdated`, or with named file locks on
+/// Maven's own `.locks` file) and one Maven gives up - so the cases that run Maven take turns. (Held in the case's
+/// thread, which ends with it; a case running on the main thread - `--test-threads 1` - keeps holding it, harmlessly.)
+fn hold_maven_lock() {
+    use std::cell::RefCell;
+    use std::sync::{Mutex, MutexGuard};
+    static LOCK: Mutex<()> = Mutex::new(());
+    thread_local!(static HELD: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) });
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_none() {
+            *held = Some(LOCK.lock().unwrap_or_else(|p| p.into_inner()));
+        }
+    });
 }
 
 /// `name` as a program to run: on Windows its `.cmd` / `.bat` shim when there's no `.exe` (`mvn.cmd`,
