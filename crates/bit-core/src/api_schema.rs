@@ -1,6 +1,6 @@
 //! The API schema of a component a core env builds (a Python project, a Java module, a crate): the artifact legacy's
 //! ExtractSchema task records (`artifacts/schema.json`, an `APISchema` of teambit.semantics/schema), which Bit Cloud's
-//! API Reference tab renders. Built from the language's own API reader (`CoreEnv::api`, the one bitx's API diffs
+//! API Reference tab renders. Built from the language's own API reader (`api::core_reader`, the one bitx's API diffs
 //! use), each item mapped to the closest schema node: functions to `FunctionLikeSchema`, classes, structs and records
 //! to `ClassSchema`, interfaces, Protocols and traits to `InterfaceSchema`, enums to `EnumSchema`, variables and
 //! constants to `VariableLikeSchema`, type aliases to `TypeSchema`; doc comments are `DocSchema`s, types

@@ -3066,7 +3066,7 @@ fn core_schema(repo: &Repository, env: &dyn crate::core_envs::CoreEnv, id: &Comp
         crate::diag::fault("api-panic");
         let mut problems = Vec::new();
         // (each component's read its own limit: one slow project doesn't skip the reads after it)
-        let items = crate::api_python::each_read_on_its_own(|| env.api(dir, &main, &mut problems));
+        let items = crate::api_python::each_read_on_its_own(|| crate::api::core_reader(env.toolchain())(dir, &main, &mut problems));
         (items, problems)
     })
     .map_err(|p| anyhow!("its API reader failed: {}", crate::diag::panic_message(&*p)))?;

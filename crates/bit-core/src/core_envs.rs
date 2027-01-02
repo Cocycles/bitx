@@ -10,7 +10,6 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::api::ApiItem;
 use crate::workspace::manifest::Discovered;
 use crate::workspace::manifest_version::VersionWrite;
 use crate::toolchain::{Installed, Toolchain};
@@ -246,9 +245,8 @@ pub trait CoreEnv: Sync {
     /// napi-rs's, is read as JavaScript).
     fn reads_api_of(&self, main_file: &str) -> bool;
     /// Whether its API reader is cheap enough for every `bitx status` (runs inside bitx, no process).
+    /// (The reader itself is its language's in the api area: `api::core_reader`.)
     fn api_in_status(&self) -> bool;
-    /// The component's public API, read from its sources; what couldn't be read goes to `problems`.
-    fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem>;
 }
 
 /// Every core env, in the order commands run them.
@@ -645,14 +643,6 @@ impl CoreEnv for Python {
         // (a Python process per project)
         false
     }
-    fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-        // (a project without Python code of its own - a uv workspace's virtual root, its entry its pyproject.toml - has
-        // no API: its manifest isn't Python source)
-        if !main_file.ends_with(".py") {
-            return Vec::new();
-        }
-        crate::api_python::project_api(dir, main_file, problems)
-    }
 }
 
 /// Whether the projects' pytest runs (their exit codes) passed, as one run of all of them would have: a project whose
@@ -883,12 +873,6 @@ impl CoreEnv for Java {
     fn api_in_status(&self) -> bool {
         true
     }
-    fn api(&self, dir: &Path, _main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-        // its Java sources' public types, and its Kotlin sources' declarations
-        let mut items = crate::api_java::module_api(dir, problems);
-        items.extend(crate::api_kotlin::module_api(dir, problems));
-        items
-    }
 }
 
 // ---- cargo -----------------------------------------------------------------------------------------------------
@@ -1113,9 +1097,6 @@ impl CoreEnv for Cargo {
     }
     fn api_in_status(&self) -> bool {
         true
-    }
-    fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-        crate::api_rust::crate_api(dir, main_file, problems)
     }
 }
 

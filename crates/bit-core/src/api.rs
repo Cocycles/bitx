@@ -231,6 +231,37 @@ pub fn entry_file_at(dir: &Path, main_file: &str, pj: &Value) -> String {
     crate::workspace::manifest::npm_main_file(dir, pj, pj["name"].as_str()).unwrap_or_else(|| main_file.to_string())
 }
 
+/// A core env's API reader: a component's public API read from its sources in `dir` (`main_file`: its entry); what
+/// couldn't be read goes to `problems`.
+pub type CoreReader = fn(&Path, &str, &mut Vec<(String, String)>) -> Vec<ApiItem>;
+
+/// The API reader of a core env's language, one per toolchain: the readers live here, not in the env (core_envs says
+/// only which components it reads, `reads_api_of`, and whether status reads them, `api_in_status`).
+pub fn core_reader(t: crate::toolchain::Toolchain) -> CoreReader {
+    use crate::toolchain::Toolchain;
+    match t {
+        Toolchain::Python => python_api,
+        Toolchain::Java => jvm_api,
+        Toolchain::Cargo => crate::api_rust::crate_api,
+    }
+}
+
+fn python_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
+    // (a project without Python code of its own - a uv workspace's virtual root, its entry its pyproject.toml - has
+    // no API: its manifest isn't Python source)
+    if !main_file.ends_with(".py") {
+        return Vec::new();
+    }
+    crate::api_python::project_api(dir, main_file, problems)
+}
+
+fn jvm_api(dir: &Path, _main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
+    // its Java sources' public types, and its Kotlin sources' declarations
+    let mut items = crate::api_java::module_api(dir, problems);
+    items.extend(crate::api_kotlin::module_api(dir, problems));
+    items
+}
+
 /// The API of the package in `dir`, whose entry is `main_file` (relative to `dir`), and of its other entry points
 /// (its package.json's `exports` subpaths). Re-exports of other packages stay as they're written.
 pub fn package_api(id: &str, dir: &Path, main_file: &str) -> PackageApi {
@@ -249,7 +280,7 @@ pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::syn
     // with a Cargo.toml, napi-rs's, is read as JavaScript)
     if let Some(env) = crate::core_envs::all().into_iter().find(|e| e.reads_api_of(main_file)) {
         let mut problems = Vec::new();
-        let mut items = env.api(dir, main_file, &mut problems);
+        let mut items = core_reader(env.toolchain())(dir, main_file, &mut problems);
         items.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
         return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false, locals: Vec::new() };
     }
