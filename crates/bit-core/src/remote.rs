@@ -54,6 +54,24 @@ pub fn runtime_auth_hint(error: &str) -> Option<&'static str> {
     refused.then(|| crate::cmds!("bit.cloud may have refused access (an expired or missing login): try {BIT} login --refresh-token"))
 }
 
+pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
+    let cfg = crate::global_config::GlobalConfig::load();
+    if !crate::cloud_gate::cloud_url_allowed(&cfg.symphony_url()) {
+        anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
+    }
+    let url = format!("{}/graphql", cfg.symphony_url());
+    let agent: crate::platform::HttpAgent = crate::platform::http_agent("impact", |c| c);
+    let mut req = agent.post(&url).header("content-type", "application/json");
+    if let Some(t) = cfg.token() {
+        req = crate::device::authorize(req, "POST", &url, &t);
+    }
+    let v: Value = req.send_json(&json!({ "query": query, "variables": variables })).map_err(|e| anyhow!("bit.cloud: {e}"))?.body_mut().read_json()?;
+    if let Some(e) = v["errors"].as_array().and_then(|e| e.first()) {
+        return Err(anyhow!("bit.cloud: {}", e["message"].as_str().unwrap_or("query failed")));
+    }
+    Ok(v["data"].clone())
+}
+
 pub struct Remote {
     agent: crate::platform::HttpAgent,
     token: Option<String>,

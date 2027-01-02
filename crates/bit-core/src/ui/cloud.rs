@@ -27,7 +27,7 @@ impl Cloud {
         let v = if !has_token {
             Value::Null
         } else {
-            crate::impact::symphony("query GET_ME { me { id username image displayName } }", json!({}))
+            crate::remote::symphony("query GET_ME { me { id username image displayName } }", json!({}))
                 .ok()
                 .map(|d| d["me"].clone())
                 .filter(|me| me.is_object())
@@ -50,7 +50,7 @@ impl Cloud {
         let v = if valid.is_empty() {
             json!([])
         } else {
-            crate::impact::symphony("query GET_SCOPES($ids: [String]!) { getScopes(ids: $ids) { id scopeStyle { icon backgroundIconColor stripColor } } }", json!({ "ids": valid }))
+            crate::remote::symphony("query GET_SCOPES($ids: [String]!) { getScopes(ids: $ids) { id scopeStyle { icon backgroundIconColor stripColor } } }", json!({ "ids": valid }))
                 .ok()
                 .and_then(|d| d["getScopes"].as_array().cloned())
                 .map(|list| {

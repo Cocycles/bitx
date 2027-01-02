@@ -179,7 +179,7 @@ pub struct FromScopeReport {
 }
 
 pub(crate) fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
-    if !crate::sign::is_bare_scope(scope_dir) {
+    if !crate::file_remote::is_bare_scope(scope_dir) {
         bail!("{msg}");
     }
     Ok(())

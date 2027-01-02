@@ -115,7 +115,7 @@ pub fn owner_scopes(owner: &str) -> Result<Vec<String>> {
     let q = "query listScopes($owners: [String!]!, $limit: Int!, $offset: Int!) { listScopes(filters: { owners: $owners }, limit: $limit, offset: $offset) { id } }";
     let mut out = Vec::new();
     loop {
-        let d = crate::impact::symphony(q, serde_json::json!({ "owners": [owner], "limit": LIMIT, "offset": out.len() }))?;
+        let d = crate::remote::symphony(q, serde_json::json!({ "owners": [owner], "limit": LIMIT, "offset": out.len() }))?;
         let page: Vec<String> = d["listScopes"].as_array().into_iter().flatten().filter_map(|s| s["id"].as_str().map(String::from)).collect();
         let more = page.len() >= LIMIT;
         out.extend(page);

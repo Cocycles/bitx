@@ -90,15 +90,10 @@ pub const SUCCEED: &str = "succeed";
 pub const FAILED: &str = "failed";
 const SKIPPED: &str = "skipped";
 
-/// A bare scope (a scope directory, no workspace): `scope.json` and `objects`, no `workspace.jsonc`/`.bitmap`.
-pub fn is_bare_scope(dir: &Path) -> bool {
-    dir.join("scope.json").is_file() && dir.join("objects").is_dir() && !dir.join("workspace.jsonc").exists() && !dir.join(".bitmap").exists()
-}
-
 /// Signs `ids` (`scope/name@version`; none: every component of the scope, as legacy) from the bare scope at
 /// `scope_dir`. None when there's nothing to sign.
 pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOptions) -> Result<Option<SignReport>> {
-    if !is_bare_scope(scope_dir) {
+    if !crate::file_remote::is_bare_scope(scope_dir) {
         bail!("sign command is not available from a workspace, please create a new bare-scope and run it from there");
     }
     if opts.push && opts.rebuild {

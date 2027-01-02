@@ -24,7 +24,7 @@ pub fn whoami() -> Result<Option<String>> {
     if cfg.token().is_none() {
         return Ok(None);
     }
-    let me = crate::impact::symphony("query GET_ME { me { username } }", json!({})).ok().and_then(|d| d["me"]["username"].as_str().map(String::from));
+    let me = crate::remote::symphony("query GET_ME { me { username } }", json!({})).ok().and_then(|d| d["me"]["username"].as_str().map(String::from));
     Ok(me.or_else(|| cfg.get(NAME_KEY)))
 }
 
@@ -33,7 +33,7 @@ pub fn whoami() -> Result<Option<String>> {
 pub fn me() -> Option<serde_json::Value> {
     let cfg = GlobalConfig::load();
     cfg.token()?;
-    let me = crate::impact::symphony("query GET_ME { me { username displayName image } }", json!({}))
+    let me = crate::remote::symphony("query GET_ME { me { username displayName image } }", json!({}))
         .ok()
         .map(|d| d["me"].clone())
         .filter(|m| m["username"].is_string());
@@ -201,7 +201,7 @@ fn update_npmrc(token: &str, username: Option<&str>) -> Result<Vec<String>> {
     let cfg = GlobalConfig::load();
     let registry = cfg.get("registry_url").filter(|r| !r.is_empty()).unwrap_or_else(|| format!("https://node-registry.{}", cfg.cloud_domain()));
     let host = registry.trim_end_matches('/').split("://").nth(1).unwrap_or(&registry).to_string();
-    let orgs: Vec<String> = crate::impact::symphony("query GET_USER_ORGANIZATIONS { getUserOrganizations { name } }", json!({}))
+    let orgs: Vec<String> = crate::remote::symphony("query GET_USER_ORGANIZATIONS { getUserOrganizations { name } }", json!({}))
         .ok()
         .and_then(|d| d["getUserOrganizations"].as_array().cloned())
         .unwrap_or_default()

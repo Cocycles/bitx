@@ -26,7 +26,7 @@ pub fn bit_cloud_allowed() -> bool {
 
 /// The ids of bit.cloud's components matching `query`, filtered by `owners` (any of them) when there are some.
 pub fn remote(query: &str, owners: &[String]) -> Result<Vec<String>> {
-    let data = crate::impact::symphony(SEARCH_COMPONENTS, json!({ "query": search_query(query, owners) }))?;
+    let data = crate::remote::symphony(SEARCH_COMPONENTS, json!({ "query": search_query(query, owners) }))?;
     Ok(ids(&data))
 }
 
