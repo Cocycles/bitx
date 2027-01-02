@@ -2006,6 +2006,32 @@ fn show(v: Option<&Value>) -> String {
     }
 }
 
+/// A component dependency's version (at `version_path` in the entry) with its `versionRange`, compared as one.
+fn comp_spec(e: &Value, version_path: &[&str]) -> Value {
+    let version = version_path.iter().fold(e, |v, k| &v[*k]).clone();
+    json!({ "version": version, "range": e.get("versionRange").cloned().unwrap_or(Value::Null) })
+}
+
+/// `versionRange` set to `range`, or left out when it's null.
+fn set_range(e: &mut Value, range: &Value) {
+    if range.is_null() {
+        if let Some(o) = e.as_object_mut() {
+            o.shift_remove("versionRange");
+        }
+    } else {
+        e["versionRange"] = range.clone();
+    }
+}
+
+/// A [`comp_spec`] as a conflict shows it: the version, and its range when it has one.
+fn show_spec(s: Option<&Value>) -> String {
+    match s {
+        None => "none".into(),
+        Some(s) if s["range"].is_null() => show(Some(&s["version"])),
+        Some(s) => format!("{} (range {})", show(Some(&s["version"])), show(Some(&s["range"]))),
+    }
+}
+
 /// The merge snap's Version (before its new fields) of a component main moved past on dependency versions only: the
 /// lane head's, with the dependency versions main bumped since `base` and the lane didn't - component and package
 /// dependencies and the dependency-resolver policies - and the dependency-resolver data following them. A dependency
@@ -2014,6 +2040,8 @@ fn show(v: Option<&Value>) -> String {
 fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_set: &HashSet<String>) -> std::result::Result<Value, Vec<String>> {
     let mut v = lane.value.clone();
     let mut conflicts: Vec<String> = Vec::new();
+    // the component dependencies whose spec was taken from main: key → its range (the DR data follows it)
+    let mut taken_ranges: BTreeMap<String, Value> = BTreeMap::new();
     let comp_entry = |val: &Value, key: &str| -> Option<Value> { COMP_DEP_FIELDS.iter().flat_map(|f| val[*f].as_array().cloned().unwrap_or_default()).find(|d| dep_key(d) == key) };
     for f in COMP_DEP_FIELDS {
         for d in v.get_mut(f).and_then(Value::as_array_mut).into_iter().flatten() {
@@ -2021,23 +2049,18 @@ fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_
             if merge_set.contains(&k) {
                 continue;
             }
-            let (b, m) = (comp_entry(&base.value, &k).map(|e| e["id"]["version"].clone()), comp_entry(&main.value, &k));
-            let m_ver = m.as_ref().map(|e| e["id"]["version"].clone());
-            match merge_dep_version(b.as_ref(), &d["id"]["version"], m_ver.as_ref()) {
-                Ok(Some(ver)) => {
-                    d["id"]["version"] = ver;
-                    // (its range along: a peer's is the policy's)
-                    match m.as_ref().and_then(|e| e.get("versionRange")) {
-                        Some(r) => d["versionRange"] = r.clone(),
-                        None => {
-                            if let Some(o) = d.as_object_mut() {
-                                o.shift_remove("versionRange");
-                            }
-                        }
-                    }
+            // (a version and its range are one spec: main's range change alone is taken too, and both sides
+            // changing either refuses)
+            let (b, m) = (comp_entry(&base.value, &k).map(|e| comp_spec(&e, &["id", "version"])), comp_entry(&main.value, &k).map(|e| comp_spec(&e, &["id", "version"])));
+            let lane_spec = comp_spec(d, &["id", "version"]);
+            match merge_dep_version(b.as_ref(), &lane_spec, m.as_ref()) {
+                Ok(Some(spec)) => {
+                    d["id"]["version"] = spec["version"].clone();
+                    set_range(d, &spec["range"]);
+                    taken_ranges.insert(k, spec["range"].clone());
                 }
                 Ok(None) => {}
-                Err(()) => conflicts.push(format!("{k}: base {}, lane {}, main {}", show(b.as_ref()), show(Some(&d["id"]["version"])), show(m_ver.as_ref()))),
+                Err(()) => conflicts.push(format!("{k}: base {}, lane {}, main {}", show_spec(b.as_ref()), show_spec(Some(&lane_spec)), show_spec(m.as_ref()))),
             }
         }
     }
@@ -2094,22 +2117,21 @@ fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_
             if merge_set.contains(&k) {
                 continue;
             }
-            let (b, m) = (bpeers.get(&k).map(|x| x["componentId"]["version"].clone()), mpeers.get(&k));
-            let m_ver = m.map(|x| x["componentId"]["version"].clone());
-            let lane_ver = d["componentId"]["version"].clone();
-            match merge_dep_version(b.as_ref(), &lane_ver, m_ver.as_ref()) {
-                Ok(Some(x)) => {
+            let spec = |x: &Value| comp_spec(x, &["componentId", "version"]);
+            let (b, m) = (bpeers.get(&k).map(spec), mpeers.get(&k).map(spec));
+            let lane_spec = spec(d);
+            match merge_dep_version(b.as_ref(), &lane_spec, m.as_ref()) {
+                Ok(Some(s)) => {
+                    let x = s["version"].clone();
                     d["componentId"]["version"] = x.clone();
                     d["version"] = x.clone();
                     if let Some(s) = x.as_str() {
                         d["id"] = json!(format!("{k}@{s}"));
                     }
-                    if let Some(r) = m.and_then(|x| x.get("versionRange")) {
-                        d["versionRange"] = r.clone();
-                    }
+                    set_range(d, &s["range"]);
                 }
                 Ok(None) => {}
-                Err(()) => conflicts.push(format!("{k} (peer): base {}, lane {}, main {}", show(b.as_ref()), show(Some(&lane_ver)), show(m_ver.as_ref()))),
+                Err(()) => conflicts.push(format!("{k} (peer): base {}, lane {}, main {}", show_spec(b.as_ref()), show_spec(Some(&lane_spec)), show_spec(m.as_ref()))),
             }
         }
     }
@@ -2119,6 +2141,20 @@ fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_
         return Err(conflicts);
     }
     rebuild_dr_data(&mut v, main);
+    // (rebuild_dr_data sets the DR data's component versions, not their ranges)
+    if !taken_ranges.is_empty() {
+        for e in v["extensions"].as_array_mut().into_iter().flatten().filter(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER)) {
+            for d in e.get_mut("data").and_then(|d| d.get_mut("dependencies")).and_then(Value::as_array_mut).into_iter().flatten() {
+                if d["__type"] != "component" || d["lifecycle"] == "peer" {
+                    continue;
+                }
+                let k = format!("{}/{}", d["componentId"]["scope"].as_str().unwrap_or_default(), d["componentId"]["name"].as_str().unwrap_or_default());
+                if let Some(r) = taken_ranges.get(&k) {
+                    set_range(d, r);
+                }
+            }
+        }
+    }
     Ok(v)
 }
 
@@ -2554,7 +2590,6 @@ mod tests {
         let mut m = b.clone();
         m["overrides"] = json!({ "dependencies": { "lodash": "1.1.0" } });
         let r = deps_only_merged_value(&Version { hash: "b".into(), value: b.clone() }, &Version { hash: "m".into(), value: m.clone() }, &Version { hash: "l".into(), value: l }, &HashSet::new());
-        eprintln!("OVERRIDES conflict: {r:?}");
         assert!(r.is_err());
         let mut l2 = b.clone();
         l2.as_object_mut().unwrap().shift_remove("overrides");
@@ -2571,6 +2606,68 @@ mod tests {
         let v = deps_only_merged_value(&base, &main, &lane, &HashSet::new()).unwrap();
         let nulls: Vec<&String> = v.as_object().unwrap().iter().filter(|(_, x)| x.is_null()).map(|(k, _)| k).collect();
         assert!(nulls.is_empty(), "top-level null fields added: {nulls:?}");
+    }
+
+    /// Deprecation, removal, an env set in config, mainFile, an aspect's own data: none is a dependency version.
+    #[test]
+    fn behind_on_config_deprecation_removal_or_env_is_a_real_change() {
+        let base = version_with("0.0.1", "1.0.0", "f1");
+        let with_ext = |e: Value| {
+            let mut m = version_with("0.0.2", "1.1.0", "f1");
+            m["extensions"].as_array_mut().unwrap().push(e);
+            m
+        };
+        let mut b_dep = base.clone();
+        b_dep["extensions"].as_array_mut().unwrap().push(json!({ "name": "teambit.component/deprecation", "config": { "deprecate": false }, "data": {} }));
+        let m_dep = {
+            let mut m = version_with("0.0.2", "1.1.0", "f1");
+            m["extensions"].as_array_mut().unwrap().push(json!({ "name": "teambit.component/deprecation", "config": { "deprecate": true, "newId": null }, "data": {} }));
+            m
+        };
+        assert_eq!(behind_reasons(&b_dep, &m_dep), ["aspect teambit.component/deprecation config"]);
+        assert_eq!(behind_reasons(&base, &with_ext(json!({ "name": "teambit.component/remove", "config": { "removed": true }, "data": {} }))), ["aspect teambit.component/remove added"]);
+        assert_eq!(behind_reasons(&base, &with_ext(json!({ "name": "teambit.envs/envs", "config": { "env": "s/other-env" }, "data": {} }))), ["aspect teambit.envs/envs added"]);
+        let mut m = version_with("0.0.2", "1.1.0", "f1");
+        m["mainFile"] = json!("other.ts");
+        assert_eq!(behind_reasons(&base, &m), ["mainFile"]);
+        let mut m = version_with("0.0.2", "1.1.0", "f1");
+        m["extensions"][2]["data"] = json!({ "x": 1 });
+        assert_eq!(behind_reasons(&base, &m), ["aspect s/my-env data"]);
+        let mut m = version_with("0.0.2", "1.1.0", "f1");
+        m["extensions"][0]["data"]["packageManager"] = json!("yarn");
+        assert_eq!(behind_reasons(&base, &m), [format!("aspect {DEP_RESOLVER} data")]);
+    }
+
+    /// A component dependency's range changed on main alone (its version the same) is a dependency version: the merge
+    /// takes it, in the Version and the DR data; both sides changing its range differently is refused.
+    #[test]
+    fn deps_only_merge_takes_mains_range_change_and_refuses_both_changed_ranges() {
+        let with_range = |file: &str, range: Option<&str>| {
+            let mut v = version_with("0.0.1", "1.0.0", file);
+            if let Some(r) = range {
+                v["dependencies"][0]["versionRange"] = json!(r);
+                v["extensions"][0]["data"]["dependencies"][0]["versionRange"] = json!(r);
+            }
+            v
+        };
+        let base = Version { hash: "b".into(), value: with_range("f1", Some("^0.0.1")) };
+        let main = Version { hash: "m".into(), value: with_range("f1", Some("~0.0.1")) };
+        assert_eq!(behind_reasons(&base.value, &main.value), Vec::<String>::new());
+        let lane = Version { hash: "l".into(), value: with_range("f-lane", Some("^0.0.1")) };
+        let v = deps_only_merged_value(&base, &main, &lane, &HashSet::new()).unwrap();
+        assert_eq!(v["dependencies"][0]["versionRange"], "~0.0.1", "{v}");
+        assert_eq!(v["dependencies"][0]["id"]["version"], "0.0.1", "{v}");
+        assert_eq!(ext_of(&v, DEP_RESOLVER).unwrap()["data"]["dependencies"][0]["versionRange"], "~0.0.1", "{v}");
+        // main dropped the range: dropped
+        let main_none = Version { hash: "m".into(), value: with_range("f1", None) };
+        let v = deps_only_merged_value(&base, &main_none, &lane, &HashSet::new()).unwrap();
+        assert!(v["dependencies"][0].get("versionRange").is_none(), "{v}");
+        // the lane changed the range too, differently: refused, the ranges shown
+        let lane2 = Version { hash: "l".into(), value: with_range("f-lane", Some(">=0.0.1")) };
+        assert_eq!(deps_only_merged_value(&base, &main, &lane2, &HashSet::new()).unwrap_err(), ["s/dep: base 0.0.1 (range ^0.0.1), lane 0.0.1 (range >=0.0.1), main 0.0.1 (range ~0.0.1)"]);
+        // the lane changed the range, main didn't: the lane's
+        let v = deps_only_merged_value(&base, &base, &lane2, &HashSet::new()).unwrap();
+        assert_eq!(v["dependencies"][0]["versionRange"], ">=0.0.1", "{v}");
     }
 
     #[test]

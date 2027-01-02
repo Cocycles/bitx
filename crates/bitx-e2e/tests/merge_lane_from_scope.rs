@@ -1490,3 +1490,40 @@ fn v267r_criss_cross_merge_bases() {
         assert_eq!(v["packageDependencies"]["@ci/lib"], object_in(&h, &b2, &m2)["packageDependencies"]["@ci/lib"]);
     }
 }
+
+/// the lane bumped one package, main another: the merge snap has both - the lane's own dependency change isn't
+/// dropped
+#[test]
+fn deps_only_merge_keeps_the_lanes_own_dependency_change() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    // (deps set: the files don't import @ci/other)
+    let on_lane = v_pkg_base(&h, "deps set comp1 @ci/lib@1.0.0 @ci/other@1.0.0", Some("deps set comp1 @ci/other@1.1.0"));
+    let on_main = v_main(&h, &["deps set comp1 @ci/lib@1.1.0", "install"]);
+    let (b, ok, out) = v_merge(&h, "bare-own", &[]);
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let v = object_in(&h, &b, &head_now);
+    assert_eq!(parents(&v), [on_main, on_lane]);
+    assert_eq!(v["packageDependencies"]["@ci/lib"], "1.1.0", "{v}");
+    assert_eq!(v["packageDependencies"]["@ci/other"], "1.1.0", "{v}");
+    let pkg = |name: &str| v_ext(&v, DR)["data"]["dependencies"].as_array().unwrap().iter().find(|d| d["id"] == name).unwrap_or_else(|| panic!("{name}: {v}"))["version"].clone();
+    assert_eq!(pkg("@ci/lib"), "1.1.0");
+    assert_eq!(pkg("@ci/other"), "1.1.0");
+}
+
+/// both the lane and main bumped the same package to the same version: not a conflict, merged with that version
+/// (to different versions it's refused: v267_package_both_changed_is_refused)
+#[test]
+fn deps_only_merge_same_bump_on_both_sides_is_merged() {
+    let h = Helper::with_remote(R);
+    let _reg = v_registry(&h);
+    v_pkg_base(&h, "install @ci/lib@1.0.0", Some("install @ci/lib@1.1.0"));
+    v_main(&h, &["install @ci/lib@1.1.0"]);
+    let (b, ok, out) = v_merge(&h, "bare-same", &[]);
+    assert!(ok, "{out}");
+    let head_now = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    let v = object_in(&h, &b, &head_now);
+    assert_eq!(v["packageDependencies"]["@ci/lib"], "1.1.0", "{v}");
+    assert_eq!(file_content(&h, &b, &v, "index.js"), V_LANE);
+}

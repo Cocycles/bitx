@@ -23,11 +23,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   packages, the dependency-resolver policy and `deps set` overrides, each a semver version or range to another
   (anything that doesn't parse as one - an alias, URL, `file:`, `git+`, `workspace:`, a dist-tag - is a real
   change) - the component gets a merge snap on main:
-  the lane's files, config and aspects, the versions main bumped that the lane didn't, parents main's head and the
-  lane's (squashed onto their common snap unless `--no-squash`). Components the merge moves that depend on it, also
-  through a peer, are snapped along. A file, an aspect or env version, other config or data changed on main still
-  refuses the merge, now saying which component and what changed, and so does a dependency both sides changed to
-  different versions. `--build` builds the merge snaps (with `--json` too for a merge into main under this flag; Bit's
+  the lane's files, config and aspects, the versions (with their ranges) main bumped that the lane didn't, parents
+  main's head and the lane's (squashed onto their common snap unless `--no-squash`). Components the merge moves that
+  depend on it, also through a peer, are snapped along. A file, an aspect or env version, other config or data changed
+  on main still refuses the merge, now saying which component and what changed, and so does a dependency both sides
+  changed to different versions or ranges (to the same one, it's merged). `--build` builds the merge snaps (with `--json` too for a merge into main under this flag; Bit's
   `--json` drops `--build`); a failed build fails the merge with nothing saved or exported. With `--json`, the
   build's output goes to stderr so stdout stays the JSON. Without the flag nothing changes.
 - `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
