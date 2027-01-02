@@ -588,7 +588,7 @@ impl CoreEnv for Python {
                 Some(bitx_tests_result::PytestReport::Off) | None => None,
             };
             let since = std::time::SystemTime::now();
-            let status = crate::test_runner::exec(&mut cmd)?;
+            let status = crate::tester_exec::exec(&mut cmd)?;
             codes.push(status.code());
             // (theirs only as this run wrote it)
             let xml = read_from.filter(|p| bitx_tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
@@ -1057,7 +1057,7 @@ impl CoreEnv for Cargo {
             cmd.arg("-p").arg(name);
         }
         // (streamed as cargo prints it: `bitx test` records no results - a build's run does, crate by crate)
-        Ok(TestRun { passed: crate::test_runner::exec(&mut cmd)?.success(), results: Vec::new() })
+        Ok(TestRun { passed: crate::tester_exec::exec(&mut cmd)?.success(), results: Vec::new() })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         // the crates laid out together in one isolated workspace (as sign lays them out from their versions), each
@@ -1185,7 +1185,7 @@ fn run_repo_command(root: &Path, cmd: &str) -> Result<bool> {
         c.args(["-c", cmd]);
         c
     };
-    Ok(crate::test_runner::exec(c.current_dir(root))?.success())
+    Ok(crate::tester_exec::exec(c.current_dir(root))?.success())
 }
 
 /// The workspace crates a crate's manifest (`member`, at `dir`, workspace-relative) depends on: its path dependencies,

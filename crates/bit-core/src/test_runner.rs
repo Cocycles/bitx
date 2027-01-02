@@ -19,6 +19,7 @@ use crate::compile::{method_body, parent_env_package};
 use crate::node_resolve::{env_main_file, resolve_package};
 use crate::models::{ComponentId, Version};
 use crate::repo::Repository;
+use crate::tester_exec::exec;
 use crate::workspace::files::{component_files, WorkspaceIgnore};
 use crate::workspace::Workspace;
 
@@ -231,11 +232,6 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     Ok((groups.into_values().collect(), selected))
 }
 
-thread_local! {
-    /// set by `run_captured`: the testers' output goes here instead of the terminal
-    static CAPTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
 /// PATH for a package's script, as npm runs one: node_modules/.bin of its folder and every folder above it up to the
 /// workspace root (a nested package reaches its parents' tools), then the PATH it was given
 pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
@@ -251,27 +247,9 @@ pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
     Ok(std::env::join_paths(bins.into_iter().chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()))?)
 }
 
-/// A tester's run: streamed to the terminal, or kept for `run_captured` (in a build, also its output's lines as they're
-/// printed: `build_output`).
-pub(crate) fn exec(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
-    if CAPTURE.with(|c| c.borrow().is_none()) {
-        return crate::diag::proc::status(cmd);
-    }
-    let out = crate::build_output::output(cmd, "tester")?;
-    CAPTURE.with(|c| {
-        if let Some(buf) = c.borrow_mut().as_mut() {
-            buf.push_str(&String::from_utf8_lossy(&out.stdout));
-            buf.push_str(&String::from_utf8_lossy(&out.stderr));
-        }
-    });
-    Ok(out.status)
-}
-
 /// `run` with the testers' output kept instead of streamed (a build shows it only when a test fails): (passed, output).
 pub fn run_captured(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<(bool, String)> {
-    CAPTURE.with(|c| *c.borrow_mut() = Some(String::new()));
-    let r = run(ws, group, results);
-    let output = CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let (r, output) = crate::tester_exec::captured(crate::build_output::output, || run(ws, group, results));
     Ok((r?, output))
 }
 

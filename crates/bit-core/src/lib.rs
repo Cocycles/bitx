@@ -15,6 +15,7 @@ pub mod version_validator;
 pub mod workspace;
 pub mod status;
 pub mod test_runner;
+pub mod tester_exec;
 pub mod heads;
 pub mod deps;
 pub mod deps_graph;
