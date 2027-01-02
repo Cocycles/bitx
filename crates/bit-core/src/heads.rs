@@ -377,6 +377,6 @@ pub fn ensure_local_head(repo: &Repository, graph: &VersionGraph, model: &ModelC
 }
 
 /// Versions the model's `state` marks as made in this scope (snapped / tagged / merged, not exported yet).
-fn has_local_versions(model: &ModelComponent) -> bool {
+pub(crate) fn has_local_versions(model: &ModelComponent) -> bool {
     model.value["state"]["versions"].as_object().is_some_and(|m| m.values().any(|s| s["local"] == true))
 }

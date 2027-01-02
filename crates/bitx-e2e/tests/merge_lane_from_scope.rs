@@ -515,9 +515,9 @@ fn main_to_lane_diverged_with_aspect_data_conflicts_is_refused() {
     assert_eq!(lane_head_in(&h, &h.root.join(R), &format!("{R}/dev"), "comp1"), before);
 }
 
-/// Bit Cloud's change-request merge, as its capsule job runs it: the config written to BIT_GLOBALS_DIR, `bit init
-/// --bare`, then `bit _merge-lane <source> --json --pattern "<ids>" --push --title "<message>"`; the job's log (stdout)
-/// is `JSON.parse`d for `mergedNow` / `mergedPreviously`, or `{ code, error }`.
+/// Bit Cloud's change-request merge: the config written to BIT_GLOBALS_DIR, a bare scope (the capsule image's working
+/// directory), then `bit _merge-lane <source> --json --pattern "<ids>" --push --title "<message>"`; the job's log is
+/// `JSON.parse`d for `mergedNow` / `mergedPreviously`, or `{ code, error }` (the pod's log: [`bit_cloud_pod_log_is_one_json_document`]).
 #[test]
 fn bit_cloud_change_request_invocation() {
     let f = lane_to_main();
@@ -570,6 +570,108 @@ fn bit_cloud_change_request_invocation() {
     assert_eq!(output["code"], 1, "{output}");
     assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["code", "error"]);
     assert!(output["error"].as_str().unwrap().contains("no-such-lane"), "{output}");
+}
+
+/// `bitx <args>` in `dir` as Bit Cloud's capsule pod runs it: no terminal, no `CI`, its env (the token, JSON_LOGS,
+/// HIDE_PM_OUTPUT), and stdout and stderr in one log (the pod's log is both): (exit code, the log).
+fn pod(h: &Helper, dir: &Path, args: &[&str]) -> (i32, String) {
+    let out = Command::new(bin())
+        .current_dir(dir)
+        .args(args)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .env_remove("CI")
+        .env("BIT_CONFIG_USER_TOKEN", "a-token")
+        .env("JSON_LOGS", "true")
+        .env("HIDE_PM_OUTPUT", "true")
+        .envs(toolchain_env())
+        .output()
+        .unwrap();
+    (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// What Bit Cloud's change-request merge reads back from the capsule (change requests' merge, and "update from main"):
+/// the pod's whole log - stdout and stderr - `JSON.parse`d, read only when the pod succeeded (exit code 0); a failed
+/// pod is a failed merge. Bit Cloud runs `_merge-lane` alone in the image's working directory (it doesn't init a
+/// scope first), passes `--title` with `--json` (which legacy's --json handler ignores, as `--build`), and the pattern's
+/// ids with their versions.
+#[test]
+fn bit_cloud_pod_log_is_one_json_document() {
+    let f = lane_to_main();
+    let h = &f.h;
+    let lane = format!("{R}/dev");
+    // a working directory that isn't a bare scope: the error names it, still one JSON document
+    let empty = h.root.join("not-a-scope");
+    fs::create_dir_all(&empty).unwrap();
+    let (code, log) = pod(h, &empty, &["_merge-lane", &lane, "--json", "--push", "--title", "t"]);
+    assert_eq!(code, 1, "{log}");
+    let out: Value = serde_json::from_str(&log).unwrap_or_else(|e| panic!("JSON.parse(log) fails ({e}):\n{log}"));
+    assert!(out["error"].as_str().unwrap().contains("is not a bare scope"), "{out}");
+    assert!(fs::read_dir(&empty).unwrap().next().is_none(), "nothing written there");
+    // the merge: exit code 0 and the log is the JSON, nothing else (no progress, no build output)
+    let b = bare(h, "capsule");
+    let pattern = format!("{R}/comp1@{},{R}/comp2@{}", f.comp1_on_lane, f.comp2_on_lane);
+    let title = "Merged CR #1: it's a 'quoted' title";
+    let (code, log) = pod(h, &b, &["_merge-lane", &lane, "--json", "--pattern", &pattern, "--push", "--title", title, "--build"]);
+    assert_eq!(code, 0, "{log}");
+    let out: Value = serde_json::from_str(&log).unwrap_or_else(|e| panic!("JSON.parse(log) fails ({e}):\n{log}"));
+    let mut merged = strs(&out["mergedNow"]);
+    merged.sort();
+    assert_eq!(merged, [format!("{R}/comp1@{}", f.comp1_on_lane), format!("{R}/comp2@{}", f.comp2_on_lane)]);
+    assert_eq!(out["mergedPreviously"], json!([]));
+    assert_eq!(strs(&out["exportedIds"]), [format!("{R}/comp1"), format!("{R}/comp2")]);
+    // --title and --build ignored with --json (legacy's json handler): the lane's message kept, no merge snap built
+    let v = object_in(h, &h.root.join(R), &f.comp2_on_lane);
+    assert_eq!(v["log"]["message"], "second-snap-on-lane-dev", "{v}");
+    assert_eq!(out["snappedIds"], json!([]), "{out}");
+    // main moved after the merge: merging the lane again is refused (not up to date), exit code 1, still one JSON
+    sw(h, "switch main -x");
+    h.bit("snap comp2 --unmodified -m moved-on-main");
+    h.bit("export");
+    let b2 = bare(h, "capsule-2");
+    let (code, log) = pod(h, &b2, &["_merge-lane", &lane, "--json", "--pattern", &pattern, "--push", "--title", title]);
+    assert_eq!(code, 1, "{log}");
+    let out: Value = serde_json::from_str(&log).unwrap_or_else(|e| panic!("JSON.parse(log) fails ({e}):\n{log}"));
+    // (comp1, its dependent, was snapped along on main)
+    assert_eq!(out, json!({ "code": 1, "error": format!("unable to merge, the following components are not up-to-date:\n{R}/comp2\n{R}/comp1") }));
+    // "update from main" (`_merge-lane main <lane> --json --push`): the lane takes main's head
+    let b3 = bare(h, "capsule-3");
+    let (code, log) = pod(h, &b3, &["_merge-lane", "main", &lane, "--json", "--push"]);
+    assert_eq!(code, 0, "{log}");
+    let out: Value = serde_json::from_str(&log).unwrap_or_else(|e| panic!("JSON.parse(log) fails ({e}):\n{log}"));
+    assert_eq!(out["conflicts"], json!([]), "{out}");
+    assert_eq!(strs(&out["mergedNow"]).len(), 2, "{out}");
+}
+
+/// A merge stopped after it changed the bare scope but before its export finished (a killed job), run again in the
+/// same scope with --push: the components are "merged previously" there, and the versions the stopped run left
+/// local are exported - the remote gets the merge (legacy exported nothing and reported success).
+#[test]
+fn lane_to_main_run_again_in_the_scope_of_an_unexported_merge_exports_it() {
+    let f = lane_to_main();
+    let h = &f.h;
+    let lane = format!("{R}/dev");
+    let b = bare(h, "stopped");
+    let (ok, out) = merge_json(h, &b, &[&lane]);
+    assert!(ok, "{out}");
+    let remote = h.root.join(R);
+    assert_eq!(cat_in(h, &remote, &format!("{R}/comp2"))["head"], f.comp2_on_main.as_str(), "not exported yet");
+    let (ok, out) = merge_json(h, &b, &[&lane, "--push"]);
+    assert!(ok, "{out}");
+    assert_eq!(out["mergedNow"], json!([]), "{out}");
+    assert_eq!(strs(&out["mergedPreviously"]).len(), 2, "{out}");
+    let mut exported = strs(&out["exportedIds"]);
+    exported.sort();
+    assert_eq!(exported, [format!("{R}/comp1"), format!("{R}/comp2")], "{out}");
+    assert_eq!(cat_in(h, &remote, &format!("{R}/comp1"))["head"], f.comp1_on_lane.as_str());
+    assert_eq!(cat_in(h, &remote, &format!("{R}/comp2"))["head"], f.comp2_on_lane.as_str());
+    // the squashed Version reached the remote as the merge made it
+    assert_eq!(parents(&object_in(h, &remote, &f.comp2_on_lane)), [f.comp2_on_main.clone()]);
+    // nothing left to export
+    let (ok, out) = merge_json(h, &b, &[&lane, "--push"]);
+    assert!(ok, "{out}");
+    assert_eq!(out["exportedIds"], json!([]), "{out}");
 }
 
 #[test]
