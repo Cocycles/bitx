@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Result};
 use bit_core::program::BIT;
-use bit_core::remote::{GlobalConfig, TOKEN_ENV};
+use bit_core::global_config::{GlobalConfig, TOKEN_ENV};
 use bit_core::workspace::Workspace;
 
 /// The scopes on bit.cloud an export from `ws` writes to: the workspace's default scope (`work_scope`: not bitx

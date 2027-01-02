@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::models::ComponentId;
+use crate::remote::symphony;
 use crate::workspace::Workspace;
 
 #[derive(Debug, Serialize, Clone)]
@@ -233,29 +234,6 @@ pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[Component
     out
 }
 
-pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
-    symphony_within(query, variables, None)
-}
-
-/// `symphony`, given up on after `timeout` when there's one (a page waiting on it)
-pub(crate) fn symphony_within(query: &str, variables: Value, timeout: Option<std::time::Duration>) -> Result<Value> {
-    let cfg = crate::remote::GlobalConfig::load();
-    if !crate::remote::cloud_url_allowed(&cfg.symphony_url()) {
-        anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
-    }
-    let url = format!("{}/graphql", cfg.symphony_url());
-    let agent: crate::platform::HttpAgent = crate::platform::http_agent("impact", |c| if timeout.is_some() { c.timeout_global(timeout) } else { c });
-    let mut req = agent.post(&url).header("content-type", "application/json");
-    if let Some(t) = cfg.token() {
-        req = crate::device::authorize(req, "POST", &url, &t);
-    }
-    let v: Value = req.send_json(&json!({ "query": query, "variables": variables })).map_err(|e| anyhow!("bit.cloud: {e}"))?.body_mut().read_json()?;
-    if let Some(e) = v["errors"].as_array().and_then(|e| e.first()) {
-        return Err(anyhow!("bit.cloud: {}", e["message"].as_str().unwrap_or("query failed")));
-    }
-    Ok(v["data"].clone())
-}
-
 /// bit.cloud's own lane impact panel (`laneImpact`), for an exported lane. `None` when the server
 /// doesn't have the query yet.
 fn remote_lane_impact(lane: &crate::heads::LaneId) -> Result<Option<Value>> {
@@ -337,7 +315,7 @@ fn lane_impact(v: &Value, l: &crate::heads::LaneId, seed_ids: &[ComponentId]) ->
         accounts: entities(&v["accounts"]),
         changes: v["changes"].as_array().into_iter().flatten().map(|c| ChangeImpact { component_id: c["componentId"].as_str().unwrap_or_default().to_string(), count: c["count"].as_u64().unwrap_or(0) as usize, scope_count: c["scopeCount"].as_u64().unwrap_or(0) as usize, component_ids: strs(&c["componentIds"]) }).collect(),
         remote: true,
-        public_only: crate::remote::GlobalConfig::load().token().is_none(),
+        public_only: crate::global_config::GlobalConfig::load().token().is_none(),
         ..Default::default()
     }
 }
@@ -397,7 +375,7 @@ pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[
     let (total, components, scopes, accounts, changes) = compute(&dependents, &lane_scope, &seed_strs);
     let within = within(&dependents, &seed_strs);
     let within_through = within_through(&component_deps(st), &within);
-    let public_only = !offline && crate::remote::GlobalConfig::load().token().is_none();
+    let public_only = !offline && crate::global_config::GlobalConfig::load().token().is_none();
     Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, within_through, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new(), base_commit: None, base_missing: Vec::new() })
 }
 

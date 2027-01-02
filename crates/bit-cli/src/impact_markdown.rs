@@ -115,7 +115,7 @@ impl Options<'_> {
 /// (`org.scope`) and goes to Bit Cloud (no remote of its own in the workspace's scope), each scope looked up once. A
 /// workspace unit that was never exported has no page yet: no link.
 pub fn cloud_links(ws: &bit_core::workspace::Workspace) -> impl Fn(&str) -> Option<String> {
-    let domain = bit_core::remote::GlobalConfig::load().cloud_domain();
+    let domain = bit_core::global_config::GlobalConfig::load().cloud_domain();
     let scope_path = ws.scope_path.clone();
     let unexported: std::collections::HashSet<String> = ws.bitmap().map(|b| b.entries.iter().filter(|e| e.is_new()).map(|e| e.id().to_string()).collect()).unwrap_or_default();
     let seen: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();

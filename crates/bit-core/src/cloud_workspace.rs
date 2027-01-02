@@ -73,8 +73,9 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 /// Before the command runs (the CLI's `main`): the workspace's state, to compare with at its end. Nothing outside a
-/// cloud workspace.
+/// cloud workspace. Registers [`finish`] for the command's end ([`crate::diag::end`]).
 pub fn begin() {
+    crate::diag::on_end(finish);
     if workspace_id().is_none() {
         return;
     }
@@ -158,7 +159,7 @@ fn target() -> (String, bool) {
             let trusted = trusted_api(&api);
             (api, trusted)
         }
-        None => (crate::remote::GlobalConfig::load().symphony_url().trim_end_matches('/').to_string(), true),
+        None => (crate::global_config::GlobalConfig::load().symphony_url().trim_end_matches('/').to_string(), true),
     }
 }
 
@@ -181,14 +182,14 @@ fn send(id: &str, why: &str) {
     let (api, trusted) = target();
     let url = format!("{api}{ON_CHANGE_PATH}");
     let shown = crate::diag::redact::url(&url);
-    if !crate::remote::cloud_url_allowed(&url) {
+    if !crate::cloud_gate::cloud_url_allowed(&url) {
         progress::log_file(&format!("cloud workspace: bit.cloud is off (BITX_BIT_CLOUD=off): {shown} isn't told of the change"));
         return;
     }
     // (no redirects: the token never follows one to another host)
     let agent = crate::platform::http_agent("cloud-workspace", |c| c.timeout_global(Some(TIMEOUT)).http_status_as_error(false).max_redirects(0));
     // a loopback target goes direct, never through a proxy (the proxy would see the token over plain http)
-    let loopback = crate::ripple::is_loopback(&url);
+    let loopback = crate::cloud_gate::is_loopback(&url);
     let plain_http = url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("http:"));
     let token = if !trusted {
         progress::log_file(&format!("cloud workspace: {API_ENV} {shown} isn't bit.cloud's: the change notice goes without the token"));
@@ -197,7 +198,7 @@ fn send(id: &str, why: &str) {
         progress::log_file(&format!("cloud workspace: {shown} is plain http through a proxy: the change notice goes without the token"));
         None
     } else {
-        crate::remote::GlobalConfig::load().token()
+        crate::global_config::GlobalConfig::load().token()
     };
     let mut req = if loopback { agent.direct().post(&url) } else { agent.post(&url) }.header("content-type", "application/json");
     if let Some(t) = token.filter(|t| !t.is_empty()) {

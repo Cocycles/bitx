@@ -1,0 +1,12 @@
+[package]
+name = "bitx-cap-kernel"
+description = "What every bitx capability crate shares: the host capability and how bit-core's errors become harmony codes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+harmony = { path = "../../harmony" }
+bit-core = { path = "../../bit-core" }
+anyhow.workspace = true

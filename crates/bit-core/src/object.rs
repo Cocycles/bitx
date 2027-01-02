@@ -92,9 +92,9 @@ impl RawObject {
     /// [`RawObject::json`] without the Version check: only for a Version that never leaves the workspace (a stash's,
     /// made of the workspace's files as they are).
     pub fn json_unchecked(kind: ObjectType, hash: String, value: &serde_json::Value) -> Result<Self> {
-        if kind == ObjectType::Component && crate::import::has_orphans_that_are_versions(value) {
+        if kind == ObjectType::Component && crate::models::has_orphans_that_are_versions(value) {
             let mut v = value.clone();
-            crate::import::drop_orphans_that_are_versions(&mut v);
+            crate::models::drop_orphans_that_are_versions(&mut v);
             return Ok(Self::new(kind, hash, crate::json::stringify(&v)?));
         }
         Ok(Self::new(kind, hash, crate::json::stringify(value)?))

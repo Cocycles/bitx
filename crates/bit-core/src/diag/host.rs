@@ -96,7 +96,7 @@ impl<F: FnMut(String)> Collector<F> {
 
     /// One line the host printed.
     pub fn line(&mut self, raw: &str) {
-        let clean = crate::ripple::strip_ansi(raw.trim_end_matches(['\r', '\n']));
+        let clean = bitx_ansi::strip_ansi(raw.trim_end_matches(['\r', '\n']));
         let l = clean.trim_end();
         // (inside a block, an error's own lines - `TypeError: …` under "Module build failed" - are the block's)
         let in_block = self.block && !l.is_empty() && !l.trim_start().starts_with("[compile error]");
@@ -270,7 +270,7 @@ mod tests {
             "error: the env has no preview",
             "Warning: the tsconfig has no include",
         ] {
-            assert!(starts_message(&crate::ripple::strip_ansi(l)), "{l}");
+            assert!(starts_message(&bitx_ansi::strip_ansi(l)), "{l}");
         }
         for l in [
             "[preview] teambit.react/react-env@1.0.132: env loaded in 490 ms, job 2 ms later",

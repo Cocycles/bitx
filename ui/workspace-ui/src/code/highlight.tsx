@@ -14,6 +14,9 @@ const KEYWORDS = new Set(
 
 const TOKEN = /(\/\/[^\n]*|#(?![{[])[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|(\b\d[\d_.]*(?:e[+-]?\d+)?\b)|([A-Za-z_$][\w$]*)/g;
 
+/// TypeScript's primitive types: coloured as types, as the capitalised ones are
+const PRIMITIVES = new Set('string number boolean any unknown never object symbol bigint'.split(' '));
+
 /// names a signature mentions that aren't worth following (the language's and React's own)
 const BUILTIN = new Set('Promise Array ReadonlyArray Record Partial Required Readonly Pick Omit Exclude Extract NonNullable ReturnType Parameters Awaited Map Set WeakMap WeakSet Date Error RegExp Function Object String Number Boolean Symbol BigInt JSX React ReactNode ReactElement FC ComponentType PropsWithChildren CSSProperties HTMLElement HTMLAttributes Element Event MouseEvent KeyboardEvent Window Document Response Request URL Buffer Uint8Array Iterable AsyncIterable Generator Infinity NaN'.split(' '));
 
@@ -38,6 +41,7 @@ export function highlight(src: string, lang: string, onType?: (name: string) => 
     } else if (m[2]) out.push(<span key={m.index} className="t-str">{t}</span>);
     else if (m[3]) out.push(<span key={m.index} className="t-num">{t}</span>);
     else if (KEYWORDS.has(t)) out.push(<span key={m.index} className="t-kw">{t}</span>);
+    else if (PRIMITIVES.has(t) && lang === 'ts') out.push(<span key={m.index} className="t-type">{t}</span>);
     else if (/^[A-Z]/.test(t))
       out.push(
         onType && !BUILTIN.has(t) && /[a-z]/.test(t) ? (

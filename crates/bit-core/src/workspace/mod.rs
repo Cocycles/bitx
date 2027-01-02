@@ -10,6 +10,7 @@ pub mod manifest_deps;
 pub mod manifest_version;
 pub mod stat_cache;
 pub mod tag_manifests;
+pub mod variants;
 
 use std::path::{Path, PathBuf};
 use crate::program::BIT;
@@ -155,7 +156,7 @@ impl Workspace {
             let ws_config = self.config().ok().flatten();
             for e in bitmap.entries.iter_mut() {
                 let new = e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id());
-                if !new || e.config().is_some_and(|c| c.contains_key(crate::fs_version::ENVS_ASPECT)) {
+                if !new || e.config().is_some_and(|c| c.contains_key(crate::deps::core_aspects::ENVS_ASPECT)) {
                     continue;
                 }
                 // (an npm package has no core env: known before reading its component.json and the variants)
@@ -189,7 +190,7 @@ impl Workspace {
             .filter_map(|e| {
                 let id = e.id();
                 let own = e.config().and_then(|c| c.iter().find(|(k, _)| k.split('@').next() == Some("teambit.pkg/pkg")).map(|(_, v)| v.clone()));
-                let cfg = own.or_else(|| crate::fs_version::variant_aspect_config(ws_config.as_ref()?, &id, e.root_dir(), "teambit.pkg/pkg"))?;
+                let cfg = own.or_else(|| crate::workspace::variants::variant_aspect_config(ws_config.as_ref()?, &id, e.root_dir(), "teambit.pkg/pkg"))?;
                 Some((id.clone(), crate::deps::detect::configured_package_name(&id, &cfg)?))
             })
             .collect();

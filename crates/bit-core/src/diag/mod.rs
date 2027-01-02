@@ -25,6 +25,9 @@ pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 static ENDED: AtomicBool = AtomicBool::new(false);
 static HEARTBEAT: AtomicBool = AtomicBool::new(false);
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// What [`end`] runs first, registered by what needs the command's end ([`on_end`]: cloud_workspace's `finish`), so
+/// diag doesn't call up into it.
+static ON_END: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 /// heartbeat interval in ms (tests shorten it: `BITX_HEARTBEAT_MS`)
 static HEARTBEAT_MS: AtomicU64 = AtomicU64::new(30_000);
 
@@ -48,7 +51,7 @@ pub fn start(build: &str) {
     }
     let cwd = std::env::current_dir().ok();
     let ws = cwd.as_deref().and_then(workspace_root);
-    let version = if build.is_empty() { crate::remote::CLIENT_VERSION.to_string() } else { format!("{}+{build}", crate::remote::CLIENT_VERSION) };
+    let version = if build.is_empty() { crate::program::CLIENT_VERSION.to_string() } else { format!("{}+{build}", crate::program::CLIENT_VERSION) };
     let mut line = format!("bitx {version} {}/{}", std::env::consts::OS, std::env::consts::ARCH);
     if let Some(c) = &cwd {
         line.push_str(&format!(" cwd {}", c.display()));
@@ -71,6 +74,11 @@ pub fn uptime() -> Duration {
     STARTED.get().map(|t| t.elapsed()).unwrap_or_else(progress::elapsed)
 }
 
+/// Registers `f` to run first in [`end`] (once per process: a later registration is ignored).
+pub fn on_end(f: fn()) {
+    let _ = ON_END.set(f);
+}
+
 /// The command's last lines (once): its error's whole chain, the HTTP and process summaries, then
 /// `exit <code> after <duration> (peak RSS N MB)`.
 pub fn end(code: i32, error: Option<&anyhow::Error>) {
@@ -78,7 +86,9 @@ pub fn end(code: i32, error: Option<&anyhow::Error>) {
         return;
     }
     // in a Bit Cloud cloud workspace: Bit Cloud told when the command changed the workspace (logged only, bounded)
-    crate::cloud_workspace::finish();
+    if let Some(f) = ON_END.get() {
+        f();
+    }
     if let Some(e) = error {
         let chain: Vec<String> = e.chain().map(|c| c.to_string()).collect();
         progress::log_file(&format!("error: {}", chain.first().map(String::as_str).unwrap_or_default()));

@@ -952,7 +952,7 @@ fn build_base(mut d: Digest, bit: &Path, node: &Path, bitx: &str) -> String {
 
 /// bitx as an input: its version and the build host's code (the tasks' wrappers: what a cached result goes through).
 fn bitx_identity() -> String {
-    format!("{}:{}", crate::remote::CLIENT_VERSION, crate::hash::sha1_hex(crate::build_pipeline::HOST.as_bytes()))
+    format!("{}:{}", crate::program::CLIENT_VERSION, crate::hash::sha1_hex(crate::build_pipeline::HOST.as_bytes()))
 }
 
 impl BuildCache {

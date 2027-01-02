@@ -666,11 +666,11 @@ fn base_preview(ui: &Ui, snap: &Snapshot, c: &Comp) -> Value {
     }
     let q = "query BASE_PREVIEW($scope: String!, $id: String!) { getHost(id: $scope) { get(id: $id) { server { env url } } } }";
     // (Review waits on it: bit.cloud not answering is a reason shown, not a page stuck)
-    match crate::impact::symphony_within(q, json!({ "scope": c.id.scope, "id": at }), Some(std::time::Duration::from_secs(15))) {
+    match crate::remote::symphony_within(q, json!({ "scope": c.id.scope, "id": at }), Some(std::time::Duration::from_secs(15))) {
         Ok(d) => {
             let server = &d["getHost"]["get"]["server"];
             // its page on bit.cloud, where a logged-in browser sees it whatever the scope's visibility
-            let cfg = crate::remote::GlobalConfig::load();
+            let cfg = crate::global_config::GlobalConfig::load();
             let page = c.id.scope.split_once('.').map(|(owner, scope)| format!("https://{}/{owner}/{scope}/{}/~compositions?version={version}", cfg.cloud_domain(), c.id.name));
             let v = match server["url"].as_str().filter(|u| u.starts_with("https://")) {
                 // the preview host serves a private scope's previews only with a login an iframe here doesn't have:
@@ -797,15 +797,35 @@ fn date_ms(e: &Value) -> i64 {
 
 static CONTRACTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, ApiDiff)>>> = std::sync::OnceLock::new();
 
+/// one computation per unit at a time: Review asks for a unit's contract and, with it, impact asks for the same
+/// comparison - before, each request missed the cache together and ran its own TypeScript check of the same files
+/// (three at once, 8 GB heaps, ~10s each, on a 120-component workspace)
+static COMPUTING: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+
 fn api_diff(ui: &Ui, snap: &Snapshot, c: &Comp) -> ApiDiff {
     let base = review_base(ui, snap, c);
     let sig = format!("{}|{}", base.as_ref().map(|b| b.0.as_str()).unwrap_or(""), c.hashes.values().cloned().collect::<Vec<_>>().join(","));
     let cache = CONTRACTS.get_or_init(Default::default);
-    if let Some((s, v)) = cache.lock().unwrap().get(&c.key()) {
-        if *s == sig {
-            return v.clone();
-        }
+    let cached = || cache.lock().unwrap().get(&c.key()).filter(|(s, _)| *s == sig).map(|(_, v)| v.clone());
+    once_per_key(COMPUTING.get_or_init(Default::default), &c.key(), cached, || compute_api_diff(ui, &base, c, &sig))
+}
+
+/// `compute` for `key` unless `cached` has it - and one at a time per key: a caller that waited for another's turn
+/// takes the answer it cached
+fn once_per_key<T>(turns: &std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>, key: &str, cached: impl Fn() -> Option<T>, compute: impl FnOnce() -> T) -> T {
+    if let Some(v) = cached() {
+        return v;
     }
+    let turn = turns.lock().unwrap().entry(key.to_string()).or_default().clone();
+    let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = cached() {
+        return v;
+    }
+    compute()
+}
+
+fn compute_api_diff(ui: &Ui, base: &Option<(String, crate::models::Version)>, c: &Comp, sig: &str) -> ApiDiff {
+    let cache = CONTRACTS.get_or_init(Default::default);
     let v: ApiDiff = match &c.root_dir {
         None => (None, 0, Vec::new()),
         Some(dir) => {
@@ -817,7 +837,7 @@ fn api_diff(ui: &Ui, snap: &Snapshot, c: &Comp) -> ApiDiff {
             }
         }
     };
-    cache.lock().unwrap().insert(c.key(), (sig, v.clone()));
+    cache.lock().unwrap().insert(c.key(), (sig.to_string(), v.clone()));
     v
 }
 
@@ -946,6 +966,12 @@ fn changes(ui: &Ui, snap: &Snapshot) -> Value {
 /// What the changes under review do to the units using them directly: in each dependent's own code, every use of a
 /// breaking or to-check API change, with its file and line - read, never built (`bitx impact --repo`, on the
 /// workspace's own units). A dependent that uses nothing that changed is safe whatever its count.
+/// a direct user's impact verdict (`scope/name` → (what it was computed from, the verdict))
+/// at most this many users read at once (each a TypeScript worker)
+const IMPACT_WORKERS: usize = 4;
+
+static USER_VERDICTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, Value)>>> = std::sync::OnceLock::new();
+
 fn impact(ui: &Ui, snap: &Snapshot) -> Value {
     let deps = dependents_map(snap);
     let changed = changed_units(ui, snap);
@@ -959,15 +985,48 @@ fn impact(ui: &Ui, snap: &Snapshot) -> Value {
             api_changes.insert(c.id.to_string(), risky);
         }
     }
-    let targets = crate::consumers::targets(&ui.model.ws, &api_changes);
-    let mut out: Vec<Value> = direct
+    // each user's verdict, kept while neither its files nor what changed (the API changes, the changed units' files)
+    // do: reading a user's code runs TypeScript on it (~1s each), and Review asks again each time it's opened
+    let changed_sig = format!(
+        "{}|{}",
+        serde_json::to_string(&api_changes).unwrap_or_default(),
+        changed.iter().map(|c| format!("{}:{}", c.key(), c.hashes.values().cloned().collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(";")
+    );
+    let users: Vec<Arc<Comp>> = direct.iter().filter_map(|k| ui.model.component(snap, k)).filter(|d| d.root_dir.is_some()).collect();
+    let cache = USER_VERDICTS.get_or_init(Default::default);
+    let sig_of = |d: &Comp| format!("{changed_sig}|{}", d.hashes.values().cloned().collect::<Vec<_>>().join(","));
+    // the users whose verdict isn't kept read at once, a few TypeScript workers at a time (each ~1s and a Node
+    // process of its own: a unit with 63 users took two minutes one after another)
+    // (this request's verdicts are its own: another request with other changes may replace the kept ones meanwhile)
+    let mut mine: HashMap<String, Value> = HashMap::new();
+    let mut missing: Vec<&Arc<Comp>> = Vec::new();
+    for d in &users {
+        match cache.lock().unwrap().get(&d.key()).filter(|(s, _)| *s == sig_of(d)) {
+            Some((_, v)) => drop(mine.insert(d.key(), v.clone())),
+            None => missing.push(d),
+        }
+    }
+    if !missing.is_empty() {
+        let t = crate::consumers::targets(&ui.model.ws, &api_changes);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let read = std::sync::Mutex::new(Vec::new());
+        let workers = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, IMPACT_WORKERS);
+        std::thread::scope(|s| {
+            for _ in 0..workers.min(missing.len()) {
+                s.spawn(|| loop {
+                    let Some(d) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                    let r = crate::consumers::check_dir(&ui.model.ws.root.join(d.root_dir.as_ref().unwrap()), &d.key(), &t);
+                    let v = json!({ "id": d.key(), "verdict": r.verdict(), "uses": r.uses, "filesUsing": r.files_using });
+                    cache.lock().unwrap().insert(d.key(), (sig_of(d), v.clone()));
+                    read.lock().unwrap().push((d.key(), v));
+                });
+            }
+        });
+        mine.extend(read.into_inner().unwrap());
+    }
+    let mut out: Vec<Value> = users
         .iter()
-        .filter_map(|k| ui.model.component(snap, k))
-        .filter_map(|d| {
-            let dir = d.root_dir.as_ref()?;
-            let r = crate::consumers::check_dir(&ui.model.ws.root.join(dir), &d.key(), &targets);
-            Some(json!({ "id": d.key(), "verdict": r.verdict(), "uses": r.uses, "filesUsing": r.files_using }))
-        })
+        .map(|d| mine.remove(&d.key()).unwrap_or_else(|| json!({ "id": d.key(), "verdict": crate::consumers::NOT_CHECKED, "uses": [], "filesUsing": 0 })))
         .collect();
     let rank = |v: &Value| match v["verdict"].as_str() {
         Some("breaks") => 0,
@@ -1074,6 +1133,31 @@ pub fn events(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn requests_for_one_unit_compute_its_contract_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let turns = std::sync::Mutex::new(HashMap::new());
+        let cache: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+        let runs = AtomicUsize::new(0);
+        let answers: Vec<u32> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..3)
+                .map(|_| {
+                    s.spawn(|| {
+                        once_per_key(&turns, "my.scope/button", || *cache.lock().unwrap(), || {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            *cache.lock().unwrap() = Some(7);
+                            7
+                        })
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(answers, vec![7, 7, 7]);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "three requests at once ran the check {} times", runs.load(Ordering::SeqCst));
+    }
+
     fn req(headers: &[(&str, &str)]) -> Request {
         Request {
             method: "POST".into(),

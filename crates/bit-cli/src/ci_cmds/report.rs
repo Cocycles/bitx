@@ -28,7 +28,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
-use bit_core::ripple::{self, JobBuildReport, RippleJob};
+use bitx_cap_ripple::ripple::{self, JobBuildReport, RippleJob};
 use serde_json::{json, Value};
 
 use super::annotate;
@@ -180,7 +180,7 @@ impl Job {
         if let Some(j) = &self.job {
             if j.started_at().is_some() {
                 let verb = if j.is_finished() { "took" } else { "running for" };
-                parts.push(format!("{verb} {}", ripple::format_duration(j.started_at(), j.finished_at())));
+                parts.push(format!("{verb} {}", bitx_time::format_duration(j.started_at(), j.finished_at())));
             }
         }
         parts.join(" · ")

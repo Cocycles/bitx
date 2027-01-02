@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde_json::json;
 
-use crate::remote::GlobalConfig;
+use crate::global_config::GlobalConfig;
 
 const TOKEN_KEY: &str = "user.token";
 const NAME_KEY: &str = "user.name";
@@ -24,7 +24,7 @@ pub fn whoami() -> Result<Option<String>> {
     if cfg.token().is_none() {
         return Ok(None);
     }
-    let me = crate::impact::symphony("query GET_ME { me { username } }", json!({})).ok().and_then(|d| d["me"]["username"].as_str().map(String::from));
+    let me = crate::remote::symphony("query GET_ME { me { username } }", json!({})).ok().and_then(|d| d["me"]["username"].as_str().map(String::from));
     Ok(me.or_else(|| cfg.get(NAME_KEY)))
 }
 
@@ -33,7 +33,7 @@ pub fn whoami() -> Result<Option<String>> {
 pub fn me() -> Option<serde_json::Value> {
     let cfg = GlobalConfig::load();
     cfg.token()?;
-    let me = crate::impact::symphony("query GET_ME { me { username displayName image } }", json!({}))
+    let me = crate::remote::symphony("query GET_ME { me { username displayName image } }", json!({}))
         .ok()
         .map(|d| d["me"].clone())
         .filter(|m| m["username"].is_string());
@@ -46,7 +46,7 @@ pub fn me() -> Option<serde_json::Value> {
 pub fn logout() -> Result<()> {
     // the legacy CLI's login is read as a fallback, and its files are never written: remember that this one logged out
     if let Some(t) = GlobalConfig::legacy_login_token() {
-        GlobalConfig::write(crate::remote::LEGACY_LOGGED_OUT_KEY, Some(&crate::remote::token_fingerprint(&t)))?;
+        GlobalConfig::write(crate::global_config::LEGACY_LOGGED_OUT_KEY, Some(&crate::global_config::token_fingerprint(&t)))?;
     }
     crate::keychain::delete_token()?;
     crate::device::delete_key()?;
@@ -201,7 +201,7 @@ fn update_npmrc(token: &str, username: Option<&str>) -> Result<Vec<String>> {
     let cfg = GlobalConfig::load();
     let registry = cfg.get("registry_url").filter(|r| !r.is_empty()).unwrap_or_else(|| format!("https://node-registry.{}", cfg.cloud_domain()));
     let host = registry.trim_end_matches('/').split("://").nth(1).unwrap_or(&registry).to_string();
-    let orgs: Vec<String> = crate::impact::symphony("query GET_USER_ORGANIZATIONS { getUserOrganizations { name } }", json!({}))
+    let orgs: Vec<String> = crate::remote::symphony("query GET_USER_ORGANIZATIONS { getUserOrganizations { name } }", json!({}))
         .ok()
         .and_then(|d| d["getUserOrganizations"].as_array().cloned())
         .unwrap_or_default()
@@ -290,9 +290,9 @@ pub fn config_list_layered(ws: Option<&crate::workspace::Workspace>) -> Result<V
 
 /// A config's value: `BIT_CONFIG_<KEY>` first, then the scope's, the workspace's and the global one.
 pub fn config_get_layered(key: &str, ws: Option<&crate::workspace::Workspace>) -> Result<Option<String>> {
-    // the token's environment variables: BIT_CLOUD_TOKEN, then BIT_CONFIG_USER_TOKEN (remote::env_token)
+    // the token's environment variables: BIT_CLOUD_TOKEN, then BIT_CONFIG_USER_TOKEN (global_config::env_token)
     if key == TOKEN_KEY {
-        if let Some((t, _)) = crate::remote::env_token() {
+        if let Some((t, _)) = crate::global_config::env_token() {
             return Ok(Some(t));
         }
     }

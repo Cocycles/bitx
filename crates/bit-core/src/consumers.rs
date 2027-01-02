@@ -623,7 +623,7 @@ fn repository_url(pj: &serde_json::Value) -> Option<String> {
 /// A published package's tarball in bitx's store (fetched once, as the workspace resolves registries): its directory
 /// and version - `wanted` a version, a dist-tag, or a range (`^4`: its highest match), else `latest`
 fn fetch_package(ws_root: &Path, name: &str, wanted: Option<&str>) -> Result<(PathBuf, String), String> {
-    let regs = crate::install::registry::Registries::load(ws_root, crate::remote::GlobalConfig::load().token());
+    let regs = crate::install::registry::Registries::load(ws_root, crate::global_config::GlobalConfig::load().token());
     let dl = crate::install::registry::Downloader::new();
     let registry = regs.registry_for(name);
     let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));

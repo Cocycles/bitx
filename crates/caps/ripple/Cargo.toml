@@ -1,0 +1,21 @@
+[package]
+name = "bitx-cap-ripple"
+description = "cocycles.cloud/ripple and cocycles.cloud/change-requests: Ripple CI jobs and change requests on bit.cloud, their logic and their capabilities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+harmony = { path = "../../harmony" }
+bit-core = { path = "../../bit-core" }
+bitx-cap-kernel = { path = "../kernel" }
+bitx-ansi = { path = "../../libs/ansi" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+schemars = "1"
+
+[dev-dependencies]
+tempfile = "3"
