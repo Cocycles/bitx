@@ -16,6 +16,29 @@ version this file doesn't describe, and the section becomes the GitHub release's
   stop for 5 s. The bit.cloud token goes only to bit.cloud's API (`https://*.bit.cloud`) or a loopback one. The
   command's output and exit code never change: a failure is logged only, and the command's end waits for it 2 s at
   most. Outside a cloud workspace nothing is sent.
+- `_merge-lane <lane> --allow-deps-only-behind` (or `BITX_MERGE_ALLOW_DEPS_ONLY_BEHIND=1`, which a capsule can set
+  whatever `bit` its image runs): a lane merged into main is no longer refused for components main moved past with
+  dependency-version bumps only, as another lane's merge leaves its dependents. Main's net change since the snap a
+  component shares with the lane is checked: when it's only versions - of component dependencies (peers included),
+  packages, the dependency-resolver policy and `deps set` overrides, each a semver version or range to another
+  (anything that doesn't parse as one - an alias, URL, `file:`, `git+`, `workspace:`, a dist-tag - is a real
+  change) - the component gets a merge snap on main:
+  the lane's files, config and aspects, the versions (with their ranges) main bumped that the lane didn't, parents
+  main's head and the lane's (squashed onto their common snap unless `--no-squash`). Components the merge moves that
+  depend on it, also through a peer, are snapped along. A file, an aspect or env version, other config or data changed
+  on main still refuses the merge, now saying which component and what changed, and so does a dependency both sides
+  changed to different versions or ranges (to the same one, it's merged). `mergedNow` lists such a component at its
+  lane head, as any component merged into main, and `snappedIds` its merge snap (a tag after the merge takes its
+  version from there). The merge snap drops an npm dependency graph (`2.0`, legacy's `1.0`: a scope snap has none);
+  a bitx one (`bitx/…`: a crate's Cargo.toml is in it) can't be rebuilt in a scope, so it, or a component to snap
+  along with one, refuses the merge - and so does a core env component's graph that can't be read. `--build` builds the merge snaps (with `--json` too for a merge into main under this flag;
+  Bit's `--json` drops `--build`); a failed build fails the merge with nothing saved or exported. Without the flag
+  nothing changes.
+- `_merge-lane --json`: the job's log (stdout and stderr joined) is only the JSON document, as legacy's: whatever the
+  merge and the processes it runs print (a build's tasks, progress, warnings) goes to the process's own
+  `~/.bitx/logs/merge-lane-output-<pid>.log` (else the temp dir's, else nowhere), removed on success; the logs dir
+  keeps the last 20 failures'. A failure (exit code 1, a panic too) puts stderr back on the way out for
+  `bitx _merge-lane failed: <error>` and the output's last 50 lines.
 - `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
   (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
   pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or
@@ -79,6 +102,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `_merge-lane` merge snaps (main into a lane): a package that's both a dev dependency and a peer keeps a
+  dependency-resolver entry of each, each its own version; both were rewritten from the first.
 - Java (Maven) builds on Windows: compile, test, jar, `bitx run` and `bitx lint` select a module by its pom's
   `groupId:artifactId`, not its path. Maven there expands a short folder name (`RUNNER~1`) in its modules' paths but
   not in the folder it reads a path selector from, so a workspace under one failed with "Could not find the selected
