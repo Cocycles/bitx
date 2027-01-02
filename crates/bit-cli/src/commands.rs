@@ -3110,6 +3110,7 @@ impl Cli {
                 if reuse_capsules {
                     bit_core::build_pipeline::reuse_capsules();
                 }
+                let _lock = ci_write_lock("ci.verify")?;
                 crate::ci_cmds::verify()
             }
             Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, reuse_capsules, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo, create_scopes }) => {
@@ -3118,11 +3119,13 @@ impl Cli {
                     bit_core::build_pipeline::reuse_capsules();
                 }
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
+                let _lock = ci_write_lock("ci.pr")?;
                 crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None, release_mode: None, pull_title: None })
             }
             Cmd::Ci(CiCmd::Run { lane, dry_run, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo, create_scopes, release_mode }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
+                let _lock = ci_write_lock("ci.run")?;
                 crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run: dry_run || no_export, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo, release_mode })
             }
             Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing, release_mode, ignore_existing_issues }) => {
@@ -3167,6 +3170,7 @@ impl Cli {
                     }
                     None => None,
                 };
+                let _lock = ci_write_lock("ci.merge")?;
                 crate::ci_cmds::merge(crate::ci_cmds::MergeOptions {
                     message,
                     build: crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors },
@@ -3908,23 +3912,24 @@ fn ci_create_scopes(on: bool) {
     }
 }
 
+/// `bitx ci verify|pr|run|merge`: the workspace's write lock (docs/harmony-2.md, D1), taken once here for the whole
+/// flow - its steps (import, install, switch, snap, export, merge, lane cleanup, change requests) take none of their
+/// own (the lock isn't reentrant). As install's: none outside a workspace, nor in a manifest workspace whose
+/// lifecycle scripts run (a script running bitx again would wait on this lock until it gave up).
+fn ci_write_lock(method: &str) -> Result<Option<harmony::WriteLock>> {
+    crate::remote_cmds::install_write_lock(&crate::cap_cmd::app()?, method)
+}
+
 /// `bitx scope create`: bitx-only (legacy creates bit.cloud scopes in the web UI only)
 fn scope_create(scope: &str, description: Option<String>, display_name: Option<String>, public: bool, json: bool) -> Result<()> {
-    use bit_core::scope_create::{create_one, NewScope, Outcome};
-    let remote = bit_core::remote::Remote::new();
-    if !remote.cloud_api_allowed() {
-        bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not creating scope {scope}");
-    }
-    // the workspace's components on that scope, if run in one (bit.cloud describes the scope from them)
-    let packages = bit_core::workspace::Workspace::find(&std::env::current_dir()?)
-        .ok()
-        .and_then(|ws| Some(bit_core::package_naming::package_hints(&ws.root, &ws.bitmap().ok()?.entries, |id| id.scope == scope).remove(scope).unwrap_or_default()))
-        .unwrap_or_default();
-    let outcome = create_one(&remote, scope, &NewScope { description, display_name, public, packages })?;
+    // through the remote-scopes capability (docs/harmony-2.md): the same bit-core call. A write to bit.cloud only
+    // (the workspace is only read): no workspace lock
+    let input = bitx_capabilities::cloud::ScopeCreateInput { scope: scope.to_string(), description, display_name, public };
+    let outcome = crate::cap_cmd::app()?.get::<bitx_capabilities::cloud::RemoteScopes>()?.create(input, &harmony::Progress::silent())?;
     let st = crate::pretty::Style::detect();
     if json {
-        println!("{}", serde_json::json!({ "scope": scope, "created": outcome == Outcome::Created, "alreadyExists": outcome == Outcome::AlreadyExists }));
-    } else if outcome == Outcome::Created {
+        println!("{}", serde_json::json!({ "scope": scope, "created": outcome.created, "alreadyExists": outcome.already_exists }));
+    } else if outcome.created {
         let (owner, name) = scope.split_once('.').unwrap_or((scope, scope));
         println!(" {} created scope {}  {}", st.green("✓"), st.bold(scope), st.dim(&format!("https://bit.cloud/{owner}/{name} · {}", if public { "public" } else { "private" })));
     } else {
@@ -3935,15 +3940,10 @@ fn scope_create(scope: &str, description: Option<String>, display_name: Option<S
 
 /// `bitx scope update`: bitx-only (legacy changes a bit.cloud scope's settings in the web UI only)
 fn scope_update(scope: &str, display_name: Option<String>, description: Option<String>, public: Option<bool>, json: bool) -> Result<()> {
-    use bit_core::scope_update::{update_one, Changes};
-    let remote = bit_core::remote::Remote::new();
-    if !remote.cloud_api_allowed() {
-        bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not updating scope {scope}");
-    }
-    if !remote.is_logged_in() {
-        bail!("not logged in: run `{BIT} login`");
-    }
-    let out = update_one(&remote, scope, &Changes { display_name, description, public })?;
+    // through the remote-scopes capability (docs/harmony-2.md): the same bit-core call; a write to bit.cloud only: no
+    // workspace lock
+    let input = bitx_capabilities::cloud::ScopeUpdateInput { scope: scope.to_string(), display_name, description, public };
+    let out = crate::cap_cmd::app()?.get::<bitx_capabilities::cloud::RemoteScopes>()?.update(input, &harmony::Progress::silent())?.core;
     if json {
         println!("{}", serde_json::json!({ "scope": scope, "changed": out.changed, "before": out.before.to_json(), "after": out.after.to_json() }));
         return Ok(());

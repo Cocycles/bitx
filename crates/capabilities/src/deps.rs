@@ -1,7 +1,6 @@
 //! `cocycles.deps`: the components' dependencies (their policy, usage, history) and the install engine.
 
 use crate::units::Workspace;
-use bit_core::remote::Remote;
 use harmony::{Api, Capability, Progress, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -244,7 +243,7 @@ impl Deps {
     }
 
     pub fn get(&self, input: GetInput, _: &Progress) -> anyhow::Result<DepGraph> {
-        let g = bit_core::comp_graph::DepsGraph::build(self.ws(), &Remote::new(), &input.component, input.scope)?;
+        let g = bit_core::comp_graph::DepsGraph::build(self.ws(), &self.workspace.remote(), &input.component, input.scope)?;
         let dependencies =
             g.dependencies_info().into_iter().map(|d| ComponentDep { id: d.id, depth: d.depth, parent: d.parent, kind: d.kind }).collect();
         Ok(DepGraph { root: g.root, dependencies })
@@ -550,12 +549,12 @@ impl Install {
 
     /// bit-core's install itself, its full report (internal: the CLI renders all of it).
     pub fn install_report(&self, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> anyhow::Result<bit_core::install::InstallReport> {
-        bit_core::install::install(self.ws(), &Remote::new(), force, legacy_roots, frozen, accept_registry_integrity)
+        bit_core::install::install(self.ws(), &self.workspace.remote(), force, legacy_roots, frozen, accept_registry_integrity)
     }
 
     /// Resolve and write bit.lock only (internal: `install --lockfile-only`).
     pub fn lockfile_only(&self) -> anyhow::Result<bit_core::install::InstallReport> {
-        bit_core::install::install_lockfile_only(self.ws(), &Remote::new())
+        bit_core::install::install_lockfile_only(self.ws(), &self.workspace.remote())
     }
 
     /// Install the workspace's packages and link its components, then compile them.

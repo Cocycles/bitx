@@ -23,6 +23,37 @@ const WRITE_WAIT: Duration = Duration::from_secs(300);
 /// locks. Outside a workspace there's nothing to protect.
 struct WorkspaceWriteLock(Option<Arc<Workspace>>);
 
+/// The lock file of the workspace whose write lock a parent bitx holds: set for the processes a lock holder starts
+/// (a git hook, a build or lifecycle script, a test) - their own bitx writes in that workspace are part of the
+/// parent's, and waiting on it would only time out.
+const HELD_ENV: &str = "BITX_WRITE_LOCK_HELD";
+
+/// [`HELD_ENV`] as this process got it from its parent - read before this process sets it for its own children.
+static INHERITED: std::sync::LazyLock<Option<std::ffi::OsString>> = std::sync::LazyLock::new(|| std::env::var_os(HELD_ENV));
+
+/// A process serving many callers at once (`bitx start`'s `/api/v1`): one call holding the lock doesn't make another
+/// call's child processes part of it, so the lock isn't passed down there.
+static SHARED_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark this process as serving many callers at once (see [`SHARED_PROCESS`]).
+pub fn serving_many_callers() {
+    SHARED_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The held lock: its file, and - when it passed the lock down to child processes - that undone on release.
+struct HeldWriteLock {
+    _file: std::fs::File,
+    passed_down: bool,
+}
+
+impl Drop for HeldWriteLock {
+    fn drop(&mut self) {
+        if self.passed_down {
+            std::env::remove_var(HELD_ENV);
+        }
+    }
+}
+
 impl WriteGuard for WorkspaceWriteLock {
     fn acquire(&self, method: &str, progress: &Progress) -> Result<Box<dyn Any + Send>> {
         let Some(ws) = &self.0 else { return Ok(Box::new(())) };
@@ -31,6 +62,11 @@ impl WriteGuard for WorkspaceWriteLock {
         // a local scope that isn't there (yet) or can't be written (read-only, shared): nothing to take, and the
         // command reports what it always did - the lock never adds a failure of its own
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else { return Ok(Box::new(())) };
+        let held = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        // started by the bitx holding this workspace's lock: part of its write
+        if INHERITED.as_deref() == Some(held.as_os_str()) {
+            return Ok(Box::new(()));
+        }
         let what = "the workspace's write lock";
         let got = bit_core::diag::lock::flock(&file, &path, what, Some(WRITE_WAIT), || {
             // (on stderr, as bitx's other locks say it: a command that waits silently looks hung)
@@ -42,7 +78,11 @@ impl WriteGuard for WorkspaceWriteLock {
             return Err(Error::conflict(format!("{method}: another write has held this workspace for over {} s", WRITE_WAIT.as_secs()))
                 .hint("retry when it finishes"));
         }
-        Ok(Box::new(file))
+        let passed_down = !SHARED_PROCESS.load(std::sync::atomic::Ordering::Relaxed);
+        if passed_down {
+            std::env::set_var(HELD_ENV, &held);
+        }
+        Ok(Box::new(HeldWriteLock { _file: file, passed_down }))
     }
 }
 
@@ -56,6 +96,11 @@ impl Workspace {
     /// bit-core's workspace, for capabilities that wrap bit-core functions.
     pub fn core(&self) -> &bit_core::workspace::Workspace {
         &self.ws
+    }
+
+    /// The remotes (import, export, fetch) as they apply in this workspace, whatever directory the process runs in.
+    pub fn remote(&self) -> bit_core::remote::Remote {
+        self.ws.remote()
     }
 
     /// The workspace's local scope.
@@ -100,11 +145,29 @@ impl Workspace {
             report: r,
         })
     }
+
+    /// The new units and those whose files changed, from their files alone: no dependency, config or API check
+    /// (`bitx status --quick`, legacy's mini-status). Much faster than `status`.
+    pub fn quick_status(&self, _: StatusInput, _: &Progress) -> anyhow::Result<QuickStatus> {
+        let (modified, new) = bit_core::status::quick_status(&self.ws)?;
+        let ids = |l: &[bit_core::models::ComponentId]| l.iter().map(|i| i.to_string()).collect();
+        Ok(QuickStatus { modified: ids(&modified), new_components: ids(&new) })
+    }
 }
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct StatusInput {}
+
+/// `bitx status --quick --json`: legacy's `{ modified, newComponents }`.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickStatus {
+    /// units whose files changed (files only)
+    pub modified: Vec<String>,
+    /// units never snapped
+    pub new_components: Vec<String>,
+}
 
 #[derive(Serialize, JsonSchema)]
 pub struct Status {
@@ -173,11 +236,15 @@ impl Capability for Workspace {
         let ws = bit_core::workspace::Workspace::find(&host.cwd).map_err(|e| {
             Error::not_found(format!("{e:#}")).hint("run `bitx init` to make this directory a workspace")
         })?;
+        // (served for the host's directory: bit-core resolves remotes and relative paths there, not in the process's
+        // current directory)
+        let ws = ws.for_caller_in(&host.cwd);
         Ok(Workspace { ws, store })
     }
     fn api(api: &mut Api<Self>) {
         api.read("workspace.info", Self::info);
         api.read("workspace.status", Self::status);
+        api.read("workspace.status-quick", Self::quick_status);
     }
     fn contribute(c: &mut Contributions) {
         c.add::<WriteGuards>(|app| Ok(Arc::new(WorkspaceWriteLock(app.get::<Workspace>().ok()))));
@@ -357,7 +424,7 @@ impl Lanes {
             alias: input.alias,
             scopes: input.scopes,
         };
-        let r = bit_core::switch::switch(self.workspace.core(), &bit_core::remote::Remote::new(), &opts)?;
+        let r = bit_core::switch::switch(self.workspace.core(), &self.workspace.remote(), &opts)?;
         Ok(Switched {
             lane: r.lane.as_ref().map(|l| l.to_string()),
             fetched: r.fetched,
@@ -386,7 +453,7 @@ impl Lanes {
             include_deps: input.include_deps,
             exclude_non_lane_comps: input.exclude_non_lane_comps,
         };
-        let r = bit_core::lane_merge::merge_lane(self.workspace.core(), &bit_core::remote::Remote::new(), &opts)?;
+        let r = bit_core::lane_merge::merge_lane(self.workspace.core(), &self.workspace.remote(), &opts)?;
         Ok(LaneMerged {
             from: r.other.clone(),
             into: r.current.clone(),

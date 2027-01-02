@@ -107,15 +107,30 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Capability methods return `anyhow::Result`, so the CLI keeps getting bit-core's errors untouched (their chains
-/// and downcasts). At the exposed API, a [`Error`] anywhere in the chain keeps its code; anything else is
-/// `internal`, with the whole chain as its message.
-impl From<anyhow::Error> for Error {
-    fn from(e: anyhow::Error) -> Self {
+/// Finds the code of an error the app's capabilities raise with their own types (e.g. a library's "not found"),
+/// given one error of a chain. Set with [`crate::AppBuilder::error_codes`]: this crate knows none of those types.
+pub type CodeOf = fn(&(dyn std::error::Error + 'static)) -> Option<Code>;
+
+impl Error {
+    /// `e` as the exposed API reports it: a [`Error`] anywhere in the chain keeps its code (and hint, details);
+    /// else the first code `code_of` finds in the chain; else `internal`. The message is the whole chain (`{e:#}`),
+    /// what the CLI prints.
+    pub fn from_anyhow(e: anyhow::Error, code_of: Option<CodeOf>) -> Self {
         if let Some(typed) = e.chain().find_map(|c| c.downcast_ref::<Error>()) {
             return typed.clone();
         }
-        Error::internal(format!("{e:#}"))
+        let code = code_of.and_then(|f| e.chain().find_map(f)).unwrap_or(Code::Internal);
+        Error::new(code, format!("{e:#}"))
+    }
+}
+
+/// Capability methods return `anyhow::Result`, so the CLI keeps getting bit-core's errors untouched (their chains
+/// and downcasts). At the exposed API, a [`Error`] anywhere in the chain keeps its code; anything else is
+/// `internal`, with the whole chain as its message. ([`crate::App::call`] also recognizes the app's own coded
+/// errors: [`crate::AppBuilder::error_codes`].)
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        Error::from_anyhow(e, None)
     }
 }
 

@@ -64,6 +64,60 @@ impl Graph {
     }
 }
 
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnitsGraphInput {
+    /// also what the workspace's units depend on outside it, and their dependencies (slower: their recorded
+    /// graphs are read, fetched when missing)
+    pub include_dependencies: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct UnitsGraph {
+    /// `scope/name@version`, sorted
+    pub nodes: Vec<String>,
+    /// sorted by `source->target`
+    pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    /// the edge: `prod`, `dev`, `peer` or `ext`
+    pub kind: String,
+}
+
+/// `graph.units` for a caller holding bit-core's workspace (the CLI's graph views, the IDE server): the nodes and
+/// the edges `(source, target, kind)`, sorted by `source->target`; only the workspace's units unless
+/// `include_dependencies`.
+pub fn units_graph(ws: &bit_core::workspace::Workspace, include_dependencies: bool) -> anyhow::Result<(Vec<String>, Vec<(String, String, String)>)> {
+    let remote = ws.remote();
+    // the workspace components only: what's outside it isn't walked (its recorded graphs fetched and read), as
+    // none of it is shown
+    let g = if include_dependencies { bit_core::comp_graph::DepsGraph::build_workspace(ws, &remote)? } else { bit_core::comp_graph::DepsGraph::build_workspace_local(ws, &remote)? };
+    let local: Option<std::collections::HashSet<String>> = (!include_dependencies).then(|| ws.bitmap().map(|b| b.entries.iter().map(|e| e.id_with_version()).collect())).transpose()?;
+    let keep = |n: &str| local.as_ref().is_none_or(|l| l.contains(n));
+    let nodes: Vec<String> = g.nodes.iter().filter(|n| keep(n)).cloned().collect();
+    let mut edges: Vec<(String, String, String)> =
+        g.edges.iter().flat_map(|(s, ts)| ts.iter().map(move |(t, k)| (s.clone(), t.clone(), k.clone()))).filter(|(s, t, _)| keep(s) && keep(t)).collect();
+    edges.sort_by(|a, b| format!("{}->{}", a.0, a.1).cmp(&format!("{}->{}", b.0, b.1)));
+    Ok((nodes, edges))
+}
+
+impl Graph {
+    /// bit-core's workspace, for the CLI's views of the graph.
+    pub fn workspace(&self) -> &bit_core::workspace::Workspace {
+        self.workspace.core()
+    }
+
+    /// The workspace's units and the dependencies between them.
+    pub fn units(&self, input: UnitsGraphInput, _: &Progress) -> anyhow::Result<UnitsGraph> {
+        let (nodes, edges) = units_graph(self.workspace.core(), input.include_dependencies)?;
+        Ok(UnitsGraph { nodes, edges: edges.into_iter().map(|(source, target, kind)| GraphEdge { source, target, kind }).collect() })
+    }
+}
+
 impl Capability for Graph {
     const ID: &'static str = "cocycles.impact/graph";
     const ALIASES: &'static [&'static str] = &["teambit.component/graph"];
@@ -74,6 +128,145 @@ impl Capability for Graph {
     }
     fn api(api: &mut Api<Self>) {
         api.read("graph.dependents", Self::dependents);
+        api.read("graph.units", Self::units);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// api
+
+/// Each unit's public API, read natively from its source (`bitx api`, alias `schema`).
+pub struct PublicApi {
+    workspace: Arc<Workspace>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiShowInput {
+    /// a unit id or pattern (default: the new and modified units)
+    pub pattern: Option<String>,
+    /// without a pattern: every unit, not only the new and modified ones
+    pub unmodified: bool,
+}
+
+/// One entry per selected unit: its id, main file and exported items (kind, name, signature), its other entry
+/// points and what couldn't be read. Empty when nothing is selected.
+#[derive(Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ApiShown {
+    #[schemars(with = "Vec<Value>")]
+    pub units: Vec<bit_core::api::PackageApi>,
+    /// the units selected, for the CLI's view
+    #[serde(skip)]
+    pub ids: Vec<bit_core::models::ComponentId>,
+}
+
+#[derive(Deserialize, JsonSchema, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiDiffInput {
+    /// a unit id or pattern (default: the new and modified units)
+    pub pattern: Option<String>,
+    /// without a pattern: every unit, not only the new and modified ones
+    pub unmodified: bool,
+    /// a git revision to compare with (default: each unit's current version; in a workspace from manifests whose
+    /// packages were never versioned, where the branch left the default branch)
+    pub base: Option<String>,
+    /// syntax only: don't ask the workspace's TypeScript about the type changes syntax can't judge (faster)
+    pub syntax: bool,
+}
+
+/// Each compared unit's API changes, the verdict they call for and what it rests on.
+#[derive(Serialize, JsonSchema)]
+pub struct ApiDiff {
+    /// the git revision compared with, as named; absent: each unit's current version
+    pub since: Option<String>,
+    /// one per compared unit: its id, `new` (never versioned: nothing to compare), the version `bump` its changes
+    /// call for (`major`, `review`, `minor`, `patch`) and the `changes` (name, kind, change, before, after, verdict,
+    /// reason)
+    #[schemars(with = "Vec<Value>")]
+    pub units: Vec<Value>,
+    /// units whose API couldn't be read, so weren't compared (not "no change"): `[id, why]`
+    pub not_compared: Vec<(String, String)>,
+    /// what the TypeScript pass did (ran, version, refined, skipped…)
+    #[schemars(with = "Value")]
+    pub types: bit_core::api::TypesPass,
+    /// the compared units' changes (`None`: a new unit), for the CLI's view
+    #[serde(skip)]
+    pub changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)>,
+    /// something was compared (false: no unit selected and no git base), for the CLI's view
+    #[serde(skip)]
+    pub compared: bool,
+}
+
+impl PublicApi {
+    /// bit-core's workspace, for the CLI's API views.
+    pub fn workspace(&self) -> &bit_core::workspace::Workspace {
+        self.workspace.core()
+    }
+
+    /// `api.diff` (`bitx api --diff`): each selected unit's API changes since its current version, or since a git
+    /// revision (`base`, or the default base of a never-versioned manifest workspace). Nothing selected: no units,
+    /// no step. One progress step, the comparing.
+    pub fn diff(&self, input: ApiDiffInput, p: &Progress) -> anyhow::Result<ApiDiff> {
+        let ws = self.workspace.core();
+        // against git: an explicit base, or where the branch left main while no component has a version (impact's
+        // default), so a repository never versioned with bitx still gets its API changes
+        let since = match &input.base {
+            Some(b) => Some((b.clone(), b.clone())),
+            None => default_base(ws),
+        };
+        let (since, not_compared, changes, types) = match since {
+            Some((rev, label)) => {
+                p.step("comparing the APIs")?;
+                let r = bit_core::impact::api_changes_since(ws, &rev, input.pattern.as_deref(), !input.syntax)?;
+                // (a component whose API wasn't read - its reader stopped - couldn't be compared: said, not "no change")
+                let unread: Vec<(String, String)> = r.types.partial.iter().filter(|(_, why)| why.starts_with(bit_core::api_python::NOT_READ)).map(|(id, why)| (id.clone(), why.clone())).collect();
+                let changes: Vec<_> = r
+                    .seeds
+                    .iter()
+                    .filter(|id| !unread.iter().any(|(u, _)| *u == id.to_string()))
+                    .map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default())))
+                    .collect();
+                (Some(label), unread, changes, r.types)
+            }
+            None => {
+                let ids = bit_core::api::select(ws, input.pattern.as_deref(), input.unmodified)?;
+                if ids.is_empty() {
+                    return Ok(ApiDiff { since: None, units: Vec::new(), not_compared: Vec::new(), types: Default::default(), changes: Vec::new(), compared: false });
+                }
+                // (the TypeScript pass takes seconds on a large workspace: a step the caller can show)
+                p.step("comparing the APIs")?;
+                let mut changes = bit_core::api::workspace_changes(ws, &ids)?;
+                // the type changes syntax can't judge, judged by the workspace's own TypeScript
+                let types = if input.syntax { bit_core::api::TypesPass { skipped: Some("--syntax".into()), ..Default::default() } } else { bit_core::api::refine_with_typescript(ws, &mut changes) };
+                (None, Vec::new(), changes, types)
+            }
+        };
+        let units = changes.iter().map(|(id, c)| serde_json::json!({ "id": id.to_string(), "new": c.is_none(), "bump": c.as_deref().map(bit_core::api::bump), "changes": c })).collect();
+        Ok(ApiDiff { since, units, not_compared, types, changes, compared: true })
+    }
+
+    pub fn show(&self, input: ApiShowInput, _: &Progress) -> anyhow::Result<ApiShown> {
+        let ws = self.workspace.core();
+        let ids = bit_core::api::select(ws, input.pattern.as_deref(), input.unmodified)?;
+        if ids.is_empty() {
+            return Ok(ApiShown { units: Vec::new(), ids });
+        }
+        Ok(ApiShown { units: bit_core::api::workspace_api(ws, &ids)?, ids })
+    }
+}
+
+impl Capability for PublicApi {
+    const ID: &'static str = "cocycles.impact/api";
+    const ALIASES: &'static [&'static str] = &["teambit.semantics/schema"];
+    type Deps = (Workspace,);
+    type Config = Value;
+    fn new((workspace,): (Arc<Workspace>,), _: Value) -> Result<Self> {
+        Ok(PublicApi { workspace })
+    }
+    fn api(api: &mut Api<Self>) {
+        api.read("api.show", Self::show);
+        api.read("api.diff", Self::diff);
     }
 }
 

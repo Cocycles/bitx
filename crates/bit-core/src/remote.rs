@@ -10,6 +10,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
+use crate::error::{not_found, permission_denied};
+
 use crate::object::RawObject;
 
 /// The Bit release whose protocol we speak; the server only requires a valid semver > 0.0.782.
@@ -412,7 +414,19 @@ pub struct Remote {
 }
 
 impl Remote {
+    /// The remotes of the workspace (or bare scope) around the process's current directory: CLI entry points. Code
+    /// serving a given workspace (the capabilities, servers) calls [`Remote::new_at`] with its directory.
     pub fn new() -> Self {
+        Self::with_remotes(crate::file_remote::remotes(), crate::file_remote::http_remotes())
+    }
+
+    /// The remotes of the workspace at (or above) `dir` - or of the bare scope at `dir` - over the global ones,
+    /// whatever directory the process runs in.
+    pub fn new_at(dir: &std::path::Path) -> Self {
+        Self::with_remotes(crate::file_remote::remotes_at(dir), crate::file_remote::http_remotes_at(dir))
+    }
+
+    fn with_remotes(file_remotes: HashMap<String, std::path::PathBuf>, http_remotes: HashMap<String, String>) -> Self {
         let cfg = GlobalConfig::load();
         let agent: crate::platform::HttpAgent = crate::platform::http_agent("scope", |c| c
             .timeout_global(Some(Duration::from_secs(300)))
@@ -431,7 +445,7 @@ impl Remote {
             (std::env::var("BITX_IMPORTER_URL").unwrap_or_else(|_| format!("{symphony}/importer/api/fetch")), agent)
         });
         let hedge_after = std::env::var("BITX_IMPORTER_HEDGE_MS").ok().or_else(|| cfg.get("bitx.importerHedgeMs")).and_then(|v| v.trim().parse::<u64>().ok()).map_or(Duration::from_secs(5), Duration::from_millis);
-        Self { agent, token: cfg.token(), symphony, scope_urls: Mutex::new(HashMap::new()), importer, importer_shadow, importer_down: std::sync::atomic::AtomicBool::new(false), importer_gaps: Mutex::new(Default::default()), absent_objects: Mutex::new(Default::default()), file_remotes: crate::file_remote::remotes(), http_remotes: crate::file_remote::http_remotes(), hedge_after, quick: false }
+        Self { agent, token: cfg.token(), symphony, scope_urls: Mutex::new(HashMap::new()), importer, importer_shadow, importer_down: std::sync::atomic::AtomicBool::new(false), importer_gaps: Mutex::new(Default::default()), absent_objects: Mutex::new(Default::default()), file_remotes, http_remotes, hedge_after, quick: false }
     }
 
     /// A remote for a refresh that must never stall the command (install's head refresh): resolving and connecting
@@ -678,7 +692,7 @@ impl Remote {
     /// unless the user is an admin of `owner`.
     pub fn create_scope(&self, owner: &str, name: &str, description: Option<&str>, display_name: Option<&str>, public: bool, packages: &Value) -> Result<()> {
         if self.token.is_none() {
-            bail!("not logged in: run `{BIT} login`");
+            return Err(permission_denied(format!("not logged in: run `{BIT} login`")));
         }
         let mut input = json!({ "owner": owner, "name": name, "private": !public });
         if let Some(d) = description {
@@ -716,7 +730,7 @@ impl Remote {
         let data = self.cloud_graphql("query scopeSettings($id: String!) { getScope(id: $id) { displayName description visibility } }", json!({ "id": scope }))?;
         let s = &data["getScope"];
         if s.is_null() {
-            bail!("scope {scope} not found");
+            return Err(not_found(format!("scope {scope} not found")));
         }
         Ok(scope_settings_of(s))
     }
@@ -725,7 +739,7 @@ impl Remote {
     /// website's scope settings page runs (scope admins only), with every one of them given, as that page gives them.
     pub fn edit_scope(&self, scope: &str, to: &crate::scope_update::Settings) -> Result<crate::scope_update::Settings> {
         if self.token.is_none() {
-            bail!("not logged in: run `{BIT} login`");
+            return Err(permission_denied(format!("not logged in: run `{BIT} login`")));
         }
         let mut input = json!({ "id": scope });
         if let Some(n) = &to.display_name {
@@ -816,13 +830,13 @@ impl Remote {
                         }
                         LookupAnswer::Error(msg) => {
                             if msg.contains("access denied") {
-                                bail!("scope \"{scope}\" was not found or you don't have access to it (are you logged in?)");
+                                return Err(not_found(format!("scope \"{scope}\" was not found or you don't have access to it (are you logged in?)")));
                             }
                             bail!("resolving scope \"{scope}\": {msg}");
                         }
                         // (a quick lookup takes one "no such scope" for an answer: it must never stall)
                         LookupAnswer::NoScope if self.quick || no_scope + 1 >= LOOKUP_NO_SCOPE_TRIES => {
-                            bail!("scope \"{scope}\" was not found on bit.cloud");
+                            return Err(not_found(format!("scope \"{scope}\" was not found on bit.cloud")));
                         }
                         LookupAnswer::NoScope => {
                             no_scope += 1;

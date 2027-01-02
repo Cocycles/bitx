@@ -199,7 +199,7 @@ impl Remote {
 
     /// The workspace around the host's directory, if any: its workspace.jsonc and local scope hold the local configs.
     fn config_workspace(&self) -> Option<bit_core::workspace::Workspace> {
-        bit_core::workspace::Workspace::find(&self.host.cwd).ok()
+        bit_core::workspace::Workspace::find(&self.host.cwd).ok().map(|ws| ws.for_caller_in(&self.host.cwd))
     }
 
     /// Every config, the local ones over the global (`origin`: that origin's only, as stored), sorted by key, secret
@@ -367,13 +367,14 @@ pub(crate) fn mask_url_credentials(url: &str) -> String {
     }
 }
 
-/// An error from bit-core as the exposed API reports it: a [`harmony::Error`] in the chain keeps its code; not logged
-/// in or refused by bit.cloud is `permission_denied`; no answer from the network or bit.cloud turned off is
-/// `unavailable`; anything else `internal`. The message is always the original text. (Exposed methods only: a CLI
-/// command calling the typed method gets bit-core's error itself.)
+/// An error from bit-core as the exposed API reports it: a [`harmony::Error`] in the chain keeps its code, a bit-core
+/// coded error gets its code ([`crate::code_of`]); else not logged in or refused by bit.cloud is `permission_denied`;
+/// no answer from the network or bit.cloud turned off is `unavailable`; anything else `internal`. The message is
+/// always the original text. (Exposed methods only: a CLI command calling the typed method gets bit-core's error
+/// itself.)
 pub(crate) fn classify(e: anyhow::Error) -> harmony::Error {
-    if let Some(typed) = e.chain().find_map(|c| c.downcast_ref::<harmony::Error>()) {
-        return typed.clone();
+    if e.chain().any(|c| c.is::<harmony::Error>() || crate::code_of(c).is_some()) {
+        return harmony::Error::from_anyhow(e, Some(crate::code_of));
     }
     let msg = format!("{e:#}");
     let lower = msg.to_ascii_lowercase();

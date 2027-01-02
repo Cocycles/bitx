@@ -271,7 +271,7 @@ To do: confirm, aspect by aspect, that no user-facing legacy command is lost.
 Principle: separate adding the API from moving code. Capabilities start as thin wrappers in `crates/capabilities` that call existing `bit-core` modules (nothing in `bit-core` changes); the code moves out of `bit-core` into each capability's crate only when touched and its boundary is proven.
 
 1. **Decisions:** sync or async API methods, progress and cancellation; the error model (typed codes mapped once per surface); versioning of exposed APIs (semver per capability, deprecation policy, how agents learn of changes); the capability protocol spec (`harmony/protocol`), written together with the bit-cloud MCP server so both use the same names.
-2. **`harmony` core,** plus wrappers for `scope/host`, `scope/store`, `units/workspace`, `units/lanes`, with legacy config aliases, reachable through a hidden `bitx cap [method] [json]`. Gate: `bit --version` and no-op command times no slower than today. *Status: built in `crates/harmony` and `crates/capabilities`; bit-core errors still arrive as `internal` unless a wrapper checks first (bit-core can raise `harmony::Error` through anyhow, one bail at a time).*
+2. **`harmony` core,** plus wrappers for `scope/host`, `scope/store`, `units/workspace`, `units/lanes`, with legacy config aliases, reachable through a hidden `bitx cap [method] [json]`. Gate: `bit --version` and no-op command times no slower than today. *Status: built in `crates/harmony` and `crates/capabilities`; bit-core's common failures carry a code (`bit_core::error`, see D3); the rest still arrive as `internal`, one bail at a time.*
 3. **Generated HTTP and MCP** from those three, `harmony.capabilities`, in-process tests for new work, `test.affected`.
 4. **Review and revise this catalog** from what steps 2–3 taught us. The catalog is a hypothesis until then.
 5. **Extract a kernel crate** (models, objects, ids), then move capabilities into their own crates as they're touched.
@@ -318,6 +318,7 @@ Why: adding async would touch most of bitx for no gain. Everything slow is CPU o
 
 - `hint` tells the caller what to do next ("run `lanes.merge-status` to see conflicts"). For agents this matters as much as the code.
 - Known error types map to codes by downcast; anything unknown is `internal`, with the full chain logged.
+- bit-core raises its common failures (not found, name taken, merge conflicts, local changes in the way, bad ids and patterns) as `bit_core::error::Coded`, which displays exactly the `bail!` text it replaced, so the CLI prints the same bytes. bit-core doesn't know Harmony: the capabilities map its codes (`AppBuilder::error_codes`), and `App::call` applies them.
 
 ### D4. Versioning the exposed API
 

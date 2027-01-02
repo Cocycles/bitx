@@ -2,7 +2,7 @@
 
 use crate::api::{Api, Handler, MethodInfo};
 use crate::capability::{Capability, DepRef, Deps};
-use crate::error::{Error, Result};
+use crate::error::{CodeOf, Error, Result};
 use crate::ext::{Contribution, Contributions, ExtPoint};
 use crate::progress::Progress;
 use once_cell::sync::OnceCell;
@@ -34,6 +34,7 @@ pub struct AppBuilder {
     methods: Vec<crate::api::Method>,
     contributions: Vec<Contribution>,
     config: ConfigSource,
+    code_of: Option<CodeOf>,
 }
 
 /// The `harmony.capabilities` built-in method name.
@@ -72,6 +73,13 @@ impl AppBuilder {
     /// Set where config comes from (default: none, every capability gets its default config).
     pub fn config(mut self, source: impl Fn(&str) -> Option<Value> + Send + Sync + 'static) -> Self {
         self.config = Arc::new(source);
+        self
+    }
+
+    /// Set how the exposed API finds a code for the capabilities' own error types (default: only a
+    /// [`Error`] in an error's chain has one; anything else is `internal`).
+    pub fn error_codes(mut self, code_of: CodeOf) -> Self {
+        self.code_of = Some(code_of);
         self
     }
 
@@ -123,6 +131,7 @@ impl AppBuilder {
             methods,
             contributions: self.contributions,
             config: self.config,
+            code_of: self.code_of,
         })
     }
 }
@@ -134,6 +143,7 @@ pub struct App {
     methods: HashMap<String, crate::api::Method>,
     contributions: Vec<Contribution>,
     config: ConfigSource,
+    code_of: Option<CodeOf>,
 }
 
 impl std::fmt::Debug for App {
@@ -144,7 +154,13 @@ impl std::fmt::Debug for App {
 
 impl App {
     pub fn builder() -> AppBuilder {
-        AppBuilder { regs: Vec::new(), methods: Vec::new(), contributions: Vec::new(), config: Arc::new(|_| None) }
+        AppBuilder { regs: Vec::new(), methods: Vec::new(), contributions: Vec::new(), config: Arc::new(|_| None), code_of: None }
+    }
+
+    /// An error from a capability method as the exposed API reports it ([`Error::from_anyhow`] with the app's
+    /// [`AppBuilder::error_codes`]).
+    pub fn error(&self, e: anyhow::Error) -> Error {
+        Error::from_anyhow(e, self.code_of)
     }
 
     pub fn contains<T: Capability>(&self) -> bool {

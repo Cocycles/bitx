@@ -1,5 +1,6 @@
 //! `cocycles.units/units`: the workspace's units and their versions - snap, tag, export, import, checkout, reset,
-//! remove, delete, eject, fork, rename and merge.
+//! remove, delete, eject, fork, rename and merge; and the reads show, log and diff (`reads.rs`) and blame
+//! (`blame.rs`).
 //!
 //! Each method wraps the bit-core function the CLI called before, unchanged. An output carries a serializable
 //! summary (what HTTP and MCP return) and, where the CLI's view needs more, bit-core's own report in a field that
@@ -8,12 +9,17 @@
 
 use super::Workspace;
 use bit_core::models::ComponentId;
-use bit_core::remote::Remote;
 use harmony::{Api, Capability, Error, Progress, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+mod blame;
+mod reads;
+
+pub use blame::*;
+pub use reads::*;
 
 /// The workspace's units and their versions.
 pub struct Units {
@@ -44,6 +50,20 @@ pub struct SnapInput {
     pub detach_head: bool,
     /// don't snap the dependents of the snapped components
     pub skip_auto_snap: bool,
+    /// a pull request's snap (`ci pr`, the release pull request's mode): these components aren't snapped for a
+    /// change of their dependencies or config alone, only as dependents of what is (bit-core's `snap_leaving_out`);
+    /// `left_out` in the output lists them. Alone: no ids, issues to ignore, unmodified, detach or skip-auto-snap.
+    /// In-process only (component ids as the workspace has them).
+    #[serde(skip)]
+    pub leave_out: Option<LeaveOut>,
+}
+
+/// [`SnapInput::leave_out`]: the components to leave out.
+#[derive(Default, Clone)]
+pub struct LeaveOut {
+    pub ids: std::collections::HashSet<ComponentId>,
+    /// the change touched the workspace's dependencies (a root manifest or lockfile): nothing is left out
+    pub keep_dependency_updates: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -167,9 +187,14 @@ pub struct NewVersions {
     /// manifest mode: the manifests a tag wrote its versions into
     pub manifests: Vec<String>,
     pub notes: Vec<String>,
+    /// `leave_out`: the components it left out
+    pub left_out: Vec<String>,
     /// bit-core's report, for the CLI's view
     #[serde(skip)]
     pub report: bit_core::snap::SnapReport,
+    /// `left_out`, as bit-core returned them
+    #[serde(skip)]
+    pub left_out_ids: Vec<ComponentId>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -204,7 +229,9 @@ impl From<bit_core::snap::SnapReport> for NewVersions {
             skipped: r.skipped.iter().map(|(id, why)| Skipped { id: id.to_string(), reason: why.clone() }).collect(),
             manifests: r.manifests.clone(),
             notes: r.notes.clone(),
+            left_out: Vec::new(),
             report: r,
+            left_out_ids: Vec::new(),
         }
     }
 }
@@ -235,6 +262,12 @@ pub struct ExportInput {
     /// an interactive yes/no question for a missing scope (in-process callers only)
     #[serde(skip)]
     pub ask_create_scope: Option<fn(&str) -> bool>,
+    /// a CI export: bit.cloud queueing it behind another export of the scope is waited out for this many seconds
+    /// (absent: the queue is reported at once)
+    pub busy_wait_secs: Option<u64>,
+    /// a CI export's git context, sent to bit.cloud's exporter (`ci pr` / `ci merge`; in-process callers only)
+    #[serde(skip)]
+    pub git: Option<bit_core::git_context::GitContext>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -384,6 +417,10 @@ pub struct CheckoutInput {
     /// `head` on a lane: don't bring in lane components that aren't in the workspace
     #[serde(default)]
     pub workspace_only: bool,
+    /// each component's local config (`.bitmap`'s `config`) stays as it is, not three-way merged with the
+    /// checked-out version's (`ci merge`'s checkout to main head)
+    #[serde(default)]
+    pub keep_local_config: bool,
 }
 
 impl From<&bit_core::checkout::Options> for CheckoutInput {
@@ -396,7 +433,7 @@ impl From<&bit_core::checkout::Options> for CheckoutInput {
             To::Reset => "reset".to_string(),
             To::Version(v) => v.clone(),
         };
-        CheckoutInput { to, patterns: o.patterns.clone(), all: o.all, strategy: CheckoutStrategy::of(o.strategy), workspace_only: o.workspace_only }
+        CheckoutInput { to, patterns: o.patterns.clone(), all: o.all, strategy: CheckoutStrategy::of(o.strategy), workspace_only: o.workspace_only, keep_local_config: false }
     }
 }
 
@@ -735,6 +772,17 @@ impl Units {
     }
 
     pub fn snap(&self, input: SnapInput, p: &Progress) -> anyhow::Result<NewVersions> {
+        if let Some(l) = &input.leave_out {
+            if !input.ids.is_empty() || input.ignore_issues.is_some() || input.unmodified || input.detach_head || input.skip_auto_snap {
+                return Err(invalid("leave_out snaps every modified or new component, without other options"));
+            }
+            p.step("snapping")?;
+            let (r, left) = bit_core::snap::snap_leaving_out(self.ws(), &input.message, &l.ids, l.keep_dependency_updates)?;
+            let mut out = NewVersions::from(r);
+            out.left_out = ids(&left);
+            out.left_out_ids = left;
+            return Ok(out);
+        }
         p.step("snapping")?;
         let ws = self.ws();
         let ignore = input.ignore_issues.as_deref();
@@ -763,16 +811,16 @@ impl Units {
             fork_lane_new_scope: input.fork_lane_new_scope,
             origin_directly: input.origin_directly,
             resume: input.resume,
-            git: None,
+            git: input.git,
             create_scopes: input.create_scopes,
             ask_create_scope: input.ask_create_scope,
             resend: Vec::new(),
             origin: None,
             only: None,
-            busy_wait: None,
+            busy_wait: input.busy_wait_secs.map(std::time::Duration::from_secs),
             check: input.check,
         };
-        let r = bit_core::export::export_with(self.ws(), &Remote::new(), &opts)?;
+        let r = bit_core::export::export_with(self.ws(), &self.workspace.remote(), &opts)?;
         let check = r.version_check.as_ref();
         Ok(Exported {
             nothing_to_export: r.nothing_to_export,
@@ -801,7 +849,7 @@ impl Units {
             missing: input.allow_missing.then(Default::default),
             ..Default::default()
         };
-        let r = bit_core::import::import(self.ws(), &Remote::new(), &input.ids, &opts)?;
+        let r = bit_core::import::import(self.ws(), &self.workspace.remote(), &input.ids, &opts)?;
         Ok(ImportedUnits {
             imported: r
                 .iter()
@@ -821,7 +869,12 @@ impl Units {
             strategy: CheckoutStrategy::core(input.strategy),
             workspace_only: input.workspace_only,
         };
-        Ok(bit_core::checkout::checkout_merging_local_config(self.ws(), &Remote::new(), &opts)?.into())
+        let r = if input.keep_local_config {
+            bit_core::checkout::checkout(self.ws(), &self.workspace.remote(), &opts)
+        } else {
+            bit_core::checkout::checkout_merging_local_config(self.ws(), &self.workspace.remote(), &opts)
+        };
+        Ok(r?.into())
     }
 
     pub fn reset(&self, input: ResetInput, p: &Progress) -> anyhow::Result<ResetDone> {
@@ -888,7 +941,7 @@ impl Units {
     pub fn fork(&self, input: ForkInput, p: &Progress) -> anyhow::Result<Forked> {
         p.step("forking")?;
         let opts = bit_core::fork::ForkOptions { scope: input.scope, path: input.path, refactor: input.refactor, preserve: input.preserve, no_link: input.no_link, env: input.env, skip_config: input.skip_config };
-        let reports = bit_core::fork::fork_many(self.ws(), &Remote::new(), &input.source, input.target_name.as_deref(), &opts)?;
+        let reports = bit_core::fork::fork_many(self.ws(), &self.workspace.remote(), &input.source, input.target_name.as_deref(), &opts)?;
         Ok(Forked {
             forks: reports.iter().map(|r| ForkedUnit { source: r.source.clone(), target: r.target.to_string(), dir: r.dir.clone(), remote: r.remote, files: r.files }).collect(),
             reports,
@@ -905,7 +958,7 @@ impl Units {
     pub fn merge(&self, input: MergeInput, p: &Progress) -> anyhow::Result<Merged> {
         p.step("merging")?;
         let opts = bit_core::merge::MergeOptions { pattern: input.pattern, strategy: input.strategy.map(MergeStrategy::core), no_snap: input.no_snap, message: input.message };
-        let r = bit_core::merge::merge(self.ws(), &Remote::new(), &opts)?;
+        let r = bit_core::merge::merge(self.ws(), &self.workspace.remote(), &opts)?;
         Ok(Merged { components: merged_units(&r.components), snapped: snaps(&r.snapped), snap_skipped: r.snap_skipped.clone(), report: r })
     }
 }
@@ -942,5 +995,9 @@ impl Capability for Units {
         api.write("units.fork", Self::fork);
         api.write("units.rename", Self::rename);
         api.write("units.merge", Self::merge);
+        api.read("units.show", Self::show);
+        api.read("units.log", Self::log);
+        api.read("units.diff", Self::diff);
+        api.read("units.blame", Self::blame);
     }
 }

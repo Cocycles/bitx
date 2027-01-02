@@ -113,6 +113,7 @@ fn input(opts: &ExportOptions) -> bitx_capabilities::units::ExportInput {
         create_scopes: opts.create_scopes,
         check: opts.check,
         ask_create_scope: opts.ask_create_scope,
+        ..Default::default()
     }
 }
 
