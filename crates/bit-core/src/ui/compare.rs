@@ -53,7 +53,7 @@ fn pair(ui: &Arc<Ui>, snap: &Snapshot, base_id: &str, compare_id: &str, repo: Op
         let hash = m.resolve(v).ok_or_else(|| anyhow!("{key} has no version {v}"))?;
         // (a missing file would compare as emptied)
         if !c.id.scope.is_empty() {
-            if let Err(e) = crate::checkout::ensure_version(repo, &crate::remote::Remote::new(), &c.id, &hash) {
+            if let Err(e) = crate::checkout::ensure_version(repo, &ui.model.ws.remote(), &c.id, &hash) {
                 eprintln!("unable to fetch {key}@{v}: {e:#}");
             }
         }
@@ -139,7 +139,7 @@ fn fields(ui: &Arc<Ui>, c: &Comp, bv: &str, cv: &str) -> Result<Vec<Value>> {
         to_version: if at_ws(cv) { None } else { Some(cv.to_string()) },
         ..Default::default()
     };
-    let diffs = crate::diff::diff(&ui.model.ws, &crate::remote::Remote::new(), &opts)?;
+    let diffs = crate::diff::diff(&ui.model.ws, &ui.model.ws.remote(), &opts)?;
     let Some(d) = diffs.into_iter().next() else { return Ok(vec![]) };
     let (red, green, reset) = ("\u{1b}[31m", "\u{1b}[32m", "\u{1b}[m");
     let mut out = Vec::new();

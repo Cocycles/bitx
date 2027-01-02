@@ -172,10 +172,16 @@ pub fn remove(names: &[String], force: bool, silent: bool, remote: bool) -> Resu
             return Ok(());
         }
     }
-    let r = bit_core::lanes::remove(&ws, names, force)?;
-    for (id, exported) in &r.removed {
-        let note = if *exported { "local only; the remote lane stays" } else { "it was never exported" };
-        println!(" {} {} {}", st.green("✓"), st.bold(&format!("removed {id}")), st.dim(&format!("({note})")));
+    // through the lanes capability (docs/harmony-2.md): the same bit-core removal, under the workspace's write lock
+    // - taken after the question above (a prompt waiting for a person doesn't hold other writers)
+    drop(ws);
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("lanes.remove", &progress)?;
+    let removed = app.get::<bitx_capabilities::units::Lanes>()?.remove(bitx_capabilities::units::RemoveInput { names: names.to_vec(), force }, &progress)?;
+    for r in &removed {
+        let note = if r.exported { "local only; the remote lane stays" } else { "it was never exported" };
+        println!(" {} {} {}", st.green("✓"), st.bold(&format!("removed {}", r.lane)), st.dim(&format!("({note})")));
     }
     Ok(())
 }
@@ -214,7 +220,13 @@ fn author_and_age(log: &serde_json::Value) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: bool, workspace_only: bool, no_snap: bool, no_auto_snap: bool, message: Option<&str>, skip_fetch: bool, squash: Option<bool>, ignore_config_changes: bool, skip_install: bool, detach_head: bool, resolve_unrelated: Option<bit_core::merge::Strategy>, tag: bool, include_deps: bool, exclude_non_lane_comps: bool, build: bool) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
+    // through the lanes capability (docs/harmony-2.md): the same bit-core merge, under the workspace's write lock
+    // (only the dispatch calls this: the lock is taken once, and the snap, install and build below run under it)
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("lanes.merge", &progress)?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let remote = bit_core::remote::Remote::new();
     if no_snap && message.is_some() {
         bail!("unable to use \"noSnap\" and \"message\" flags together");
@@ -229,11 +241,12 @@ pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: 
     if tag && ws.bitmap()?.lane_id().is_some() {
         bail!("--tag only possible when on main. switch to main to merge {lane} with --tag");
     }
-    let opts = bit_core::lane_merge::LaneMergeOptions {
+    use bitx_capabilities::units::MergeStrategy;
+    let input = bitx_capabilities::units::LaneMergeInput {
         lane: lane.to_string(),
         pattern: pattern.map(String::from),
         workspace_only,
-        strategy,
+        strategy: strategy.map(MergeStrategy::of),
         no_snap,
         no_auto_snap,
         message: message.map(String::from),
@@ -242,14 +255,14 @@ pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: 
         ignore_config_changes,
         defer_snap: true,
         detach_head,
-        resolve_unrelated,
+        resolve_unrelated: resolve_unrelated.map(MergeStrategy::of),
         include_deps,
         exclude_non_lane_comps,
     };
     let prog = crate::progress_view::Progress::start("lane merge");
-    let r = bit_core::lane_merge::merge_lane(&ws, &remote, &opts);
+    let r = app.get::<bitx_capabilities::units::Lanes>()?.merge(input, &progress);
     prog.finish();
-    let mut r = r?;
+    let mut r = r?.report;
     let n = r.components.len() + r.added.len() + r.removed.len();
     println!(" {} {}", st.bold(&format!("{} → {}", r.other, r.current)), st.dim(&format!("{n} {}", if n == 1 { "component" } else { "components" })));
     if r.components.iter().all(|c| matches!(c.outcome, bit_core::merge::Outcome::AlreadyMerged)) && r.added.is_empty() && r.removed.is_empty() {
@@ -362,6 +375,8 @@ fn install_brief(ws: &Workspace, remote: &bit_core::remote::Remote, st: &Style) 
 /// `bitx lane merge-abort`
 pub fn merge_abort() -> Result<()> {
     let st = Style::detect();
+    // the workspace's write lock (docs/harmony-2.md, D1)
+    let _lock = crate::cap_cmd::lock_writes("lanes.merge-abort")?;
     let ws = workspace()?;
     let r = bit_core::lane_merge::merge_abort(&ws, &bit_core::remote::Remote::new())?;
     let what = if ws.is_manifest_mode() { "workspace, bit.lock and lane back to before the merge" } else { "workspace, .bitmap and lane back to before the merge" };
@@ -378,8 +393,12 @@ pub fn merge_abort() -> Result<()> {
 /// `bitx lane rename <new-name> [--lane-name <lane>]`
 pub fn rename(new_name: &str, lane_name: Option<&str>) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
-    let old = bit_core::lane::rename(&ws, new_name, lane_name)?;
+    // through the lanes capability (docs/harmony-2.md): the same bit-core rename, under the workspace's write lock
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("lanes.rename", &progress)?;
+    let input = bitx_capabilities::units::RenameLaneInput { new_name: new_name.to_string(), lane: lane_name.map(String::from) };
+    let old = app.get::<bitx_capabilities::units::Lanes>()?.rename(input, &progress)?.old;
     println!(" {} {} {}", st.green("✓"), st.bold(&format!("lane {old} renamed to {new_name}")), st.dim(bit_core::cmds!("the remote lane is renamed by the next {BIT} export")));
     Ok(())
 }
@@ -440,7 +459,12 @@ fn render_lane_diff(st: &Style, r: &bit_core::lane_diff::LaneDiffReport, stat: b
 /// `bitx lane alias <lane> <alias>`
 pub fn alias(lane: &str, alias: &str) -> Result<()> {
     let st = Style::detect();
-    let id = bit_core::lane::alias(&workspace()?, lane, alias)?;
+    // through the lanes capability (docs/harmony-2.md): the same bit-core alias, under the workspace's write lock
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let _lock = app.lock_writes("lanes.alias", &progress)?;
+    let input = bitx_capabilities::units::AliasInput { lane: lane.to_string(), alias: alias.to_string() };
+    let id = app.get::<bitx_capabilities::units::Lanes>()?.alias(input, &progress)?;
     println!(" {} {} {}", st.green("✓"), st.bold(&format!("{alias} → {id}")), st.dim("a local alias: it never reaches the remote"));
     Ok(())
 }
@@ -635,7 +659,11 @@ fn remove_remote(names: &[String], force: bool, silent: bool, st: &Style) -> Res
             return Ok(());
         }
     }
-    let removed = bit_core::remote::Remote::new().delete_lanes(&ids, force)?;
+    // through the remote-scopes capability (docs/harmony-2.md): the same bit-core deletion (the ids checked above,
+    // before the question, as the capability checks them). A write to the remote only: no workspace lock
+    drop(ids);
+    let input = bitx_capabilities::cloud::RemoteLanesRemoveInput { lanes: names.to_vec(), force };
+    let removed = crate::cap_cmd::app()?.get::<bitx_capabilities::cloud::RemoteScopes>()?.remove_lanes(input, &harmony::Progress::silent())?.removed;
     for id in names {
         if removed.iter().any(|r| r == id) {
             println!(" {} {}", st.green("✓"), st.bold(&format!("deleted {id} on the remote")));

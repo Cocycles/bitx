@@ -489,7 +489,7 @@ fn humanize(s: &str) -> String {
 
 /// the dependency graph around a component (or the whole workspace): nodes and edges, workspace components marked
 fn graph(ui: &Ui, snap: &Snapshot, id: &str) -> Value {
-    let remote = crate::remote::Remote::new();
+    let remote = ui.model.ws.remote();
     let seeds: Vec<String> = if id.is_empty() { snap.comps.iter().map(|c| c.key()).collect() } else { vec![id.to_string()] };
     let mut nodes = std::collections::BTreeSet::new();
     let mut edges = std::collections::BTreeSet::new();
