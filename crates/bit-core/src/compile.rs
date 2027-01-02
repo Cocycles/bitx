@@ -269,7 +269,7 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
         let res = (|| -> Result<Option<(usize, usize)>> {
             let prefix = format!("{}/", t.root_dir);
             let nested: Vec<String> = all_dirs.iter().filter(|d| d.starts_with(&prefix)).cloned().collect();
-            let files = component_files(&ignore, &t.root_dir, &nested)?;
+            let mut files = component_files(&ignore, &t.root_dir, &nested)?;
             let src_root = ws.root.join(&t.root_dir);
             let pkg_dir = nm.join(&t.package_name);
             if !is_component_link_dir(&nm, &t.package_name) {
@@ -295,15 +295,38 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
                 h.push_str(&crate::hash::sha1_hex(&main));
                 h.push('\n');
             }
-            let mut contents = Vec::with_capacity(files.len());
-            for f in &files {
-                let bytes = fs::read(&f.abs)?;
-                h.push_str(&f.relative_path);
-                h.push(':');
-                h.push_str(&crate::hash::sha1_hex(&bytes));
-                h.push('\n');
-                contents.push(bytes);
-            }
+            // (a file renamed or removed between the listing and its read - an editor's or an agent's rename while
+            // `bitx start` watches - lists them once more; still gone, the error names it)
+            let setup = h;
+            let mut tries = 0;
+            let (h, contents) = loop {
+                let mut h = setup.clone();
+                let mut contents = Vec::with_capacity(files.len());
+                let mut gone = None;
+                for f in &files {
+                    let bytes = match fs::read(&f.abs) {
+                        Ok(b) => b,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            gone = Some(f.relative_path.clone());
+                            break;
+                        }
+                        Err(e) => return Err(e).with_context(|| format!("reading {}", f.relative_path)),
+                    };
+                    h.push_str(&f.relative_path);
+                    h.push(':');
+                    h.push_str(&crate::hash::sha1_hex(&bytes));
+                    h.push('\n');
+                    contents.push(bytes);
+                }
+                match gone {
+                    None => break (h, contents),
+                    Some(file) if tries > 0 => return Err(anyhow!("{file} was renamed or deleted while compiling")),
+                    Some(_) => {
+                        tries += 1;
+                        files = component_files(&ignore, &t.root_dir, &nested)?;
+                    }
+                }
+            };
             let key = crate::hash::sha1_hex(h.as_bytes());
             // (and its output still there: a legacy install or compile rewrites node_modules/<package>, and a dist
             // missing a file - an app's .bit-app.js - left `bitx run` with no app to start)
