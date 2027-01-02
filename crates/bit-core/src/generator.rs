@@ -385,7 +385,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     if let Some(t) = built_in.filter(|_| from_envs.is_empty()) {
         return create_core(ws, t, names, opts);
     }
-    let remote = crate::remote::Remote::new();
+    let remote = ws.remote();
     let runtime = match crate::ui::runtime::generators() {
         Ok(r) => r,
         Err(_) if built_in.is_some() => return create_core(ws, built_in.unwrap(), names, opts),

@@ -217,7 +217,7 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
             if opts.external_package_manager {
                 set_external_package_manager(dir)?;
             }
-            let ws = Workspace { root: dir.to_path_buf(), scope_path };
+            let ws = Workspace { root: dir.to_path_buf(), scope_path, caller_dir: None };
             recreate_new_lane(&ws)?;
             return Ok(ws);
         }
@@ -301,7 +301,7 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
     // --standalone: `.bit`, even in a git repository
     let scope_path = if opts.standalone { dir.join(".bit") } else { scope_path_for(dir) };
     ensure_scope(dir, &scope_path)?;
-    let ws = Workspace { root: dir.to_path_buf(), scope_path };
+    let ws = Workspace { root: dir.to_path_buf(), scope_path, caller_dir: None };
     if manifest_mode {
         // bit.lock lists the discovered components right away (new until their first snap)
         ws.write_bitmap(&ws.bitmap()?)?;
