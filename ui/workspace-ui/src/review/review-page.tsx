@@ -14,6 +14,7 @@ import { Overview } from './overview';
 import { EmptyReview } from './empty-review';
 import { StepDetail } from './step-detail';
 import { SigDiff, ApiName } from './sig-diff';
+import { LooksCard } from './looks-card';
 import s from './review-page.module.css';
 import { cx } from '../shell/cx';
 
@@ -226,9 +227,10 @@ function UnitReview({ c, reviewed, onToggle }: { c: ChangedUnit; reviewed: boole
           )}
         </section>
         <ImpactCard c={c} />
+        <LooksCard c={c} num={3} />
         <section className="card span2">
           <div className="card-h">
-            <span className="num">3</span> Red flags <span className="muted small">patterns worth a look</span>
+            <span className="num">4</span> Red flags <span className="muted small">patterns worth a look</span>
           </div>
           {!diff ? (
             <div className="muted">Reading the diff…</div>
@@ -268,7 +270,7 @@ function UnitReview({ c, reviewed, onToggle }: { c: ChangedUnit; reviewed: boole
         </section>
         <section className="card span2">
           <div className="card-h">
-            <span className="num">4</span> Checks <span className="muted small">tests, types and lint on it and what it reaches</span>
+            <span className="num">5</span> Checks <span className="muted small">tests, types and lint on it and what it reaches</span>
             <span className="grow" />
             {(['test', 'check-types', 'lint'] as const).map((t) => (
               <button key={t} className={`btn xs ${v.checks[t]?.state ?? ''}`} disabled={v.checks[t]?.state === 'running'} onClick={() => v.run(t)}>

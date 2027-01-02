@@ -55,12 +55,17 @@ pub fn runtime_auth_hint(error: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
+    symphony_within(query, variables, None)
+}
+
+/// `symphony`, given up on after `timeout` when there's one (a page waiting on it)
+pub(crate) fn symphony_within(query: &str, variables: Value, timeout: Option<std::time::Duration>) -> Result<Value> {
     let cfg = crate::global_config::GlobalConfig::load();
     if !crate::cloud_gate::cloud_url_allowed(&cfg.symphony_url()) {
         anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
     }
     let url = format!("{}/graphql", cfg.symphony_url());
-    let agent: crate::platform::HttpAgent = crate::platform::http_agent("impact", |c| c);
+    let agent: crate::platform::HttpAgent = crate::platform::http_agent("impact", |c| if timeout.is_some() { c.timeout_global(timeout) } else { c });
     let mut req = agent.post(&url).header("content-type", "application/json");
     if let Some(t) = cfg.token() {
         req = crate::device::authorize(req, "POST", &url, &t);

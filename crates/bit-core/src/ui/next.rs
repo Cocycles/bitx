@@ -91,6 +91,10 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
                 Some(c) => Response::json(&contract(ui, &snap, &c)),
                 None => Response::not_found(),
             },
+            "base-preview" => match ui.model.component(&snap, &q("id")) {
+                Some(c) => Response::json(&base_preview(ui, &snap, &c)),
+                None => Response::not_found(),
+            },
             "diff" => match ui.model.component(&snap, &q("id")) {
                 Some(c) => Response::json(&file_diffs(ui, &snap, &c)),
                 None => Response::not_found(),
@@ -643,6 +647,58 @@ fn review_base(ui: &Ui, snap: &Snapshot, c: &Comp) -> Option<(String, crate::mod
     }
     let hash = model.resolve(&c.version)?;
     crate::models::Version::load(&repo, &hash).ok().flatten().map(|v| (c.version.clone(), v))
+}
+
+/// Where Bit Cloud serves the review base's built preview (its build's preview artifacts, on Bit's preview host),
+/// for Review to show it beside the working tree's live one: `{ version, url, env }`, or `{ version?, reason }`
+/// when there's none (a new unit, a base never exported, no built preview, bit.cloud off or unreachable). Answers
+/// are kept per version; a failure is asked again next time.
+fn base_preview(ui: &Ui, snap: &Snapshot, c: &Comp) -> Value {
+    static ANSWERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Value>>> = std::sync::OnceLock::new();
+    let Some((version, _)) = review_base(ui, snap, c) else { return json!({ "reason": "new" }) };
+    if c.id.scope.is_empty() {
+        return json!({ "version": version, "reason": "never exported" });
+    }
+    let at = format!("{}@{version}", c.key());
+    let cache = ANSWERS.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(&at) {
+        return v.clone();
+    }
+    let q = "query BASE_PREVIEW($scope: String!, $id: String!) { getHost(id: $scope) { get(id: $id) { server { env url } } } }";
+    // (Review waits on it: bit.cloud not answering is a reason shown, not a page stuck)
+    match crate::remote::symphony_within(q, json!({ "scope": c.id.scope, "id": at }), Some(std::time::Duration::from_secs(15))) {
+        Ok(d) => {
+            let server = &d["getHost"]["get"]["server"];
+            // its page on bit.cloud, where a logged-in browser sees it whatever the scope's visibility
+            let cfg = crate::global_config::GlobalConfig::load();
+            let page = c.id.scope.split_once('.').map(|(owner, scope)| format!("https://{}/{owner}/{scope}/{}/~compositions?version={version}", cfg.cloud_domain(), c.id.name));
+            let v = match server["url"].as_str().filter(|u| u.starts_with("https://")) {
+                // the preview host serves a private scope's previews only with a login an iframe here doesn't have:
+                // asked once without one, so Review says so instead of framing bit.cloud's "not found"
+                Some(url) => {
+                    let agent: crate::platform::HttpAgent = crate::platform::http_agent("ui", |c| c.timeout_global(Some(std::time::Duration::from_secs(10))));
+                    match agent.get(url).call() {
+                        Ok(_) => json!({ "version": version, "url": url, "env": server["env"], "open": true, "page": page }),
+                        // (the host's answer: private to this page)
+                        Err(ureq::Error::StatusCode(_)) => json!({ "version": version, "url": url, "env": server["env"], "open": false, "page": page }),
+                        // (no answer - offline, a timeout: asked again next time, never kept as private)
+                        Err(e) => {
+                            crate::progress::log_file(&format!("ui: the base preview of {at} didn't answer: {e}"));
+                            return json!({ "version": version, "url": url, "env": server["env"], "open": false, "page": page });
+                        }
+                    }
+                }
+                None if d["getHost"]["get"].is_null() => json!({ "version": version, "reason": "not on bit.cloud" }),
+                None => json!({ "version": version, "reason": "no built preview", "page": page }),
+            };
+            cache.lock().unwrap().insert(at, v.clone());
+            v
+        }
+        Err(e) => {
+            crate::progress::log_file(&format!("ui: no base preview for {at}: {e:#}"));
+            json!({ "version": version, "reason": format!("{e:#}") })
+        }
+    }
 }
 
 /// The unit's public API changes against its review base: (base, exports now, changes). Kept while its files and
