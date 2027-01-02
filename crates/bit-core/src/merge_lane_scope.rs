@@ -692,6 +692,11 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
                 let (files, config) = conflicts_of.get(&c.id).cloned().unwrap_or_default();
                 if !files.is_empty() || config {
                     result.conflicts.push(ConflictPerId { id: display(&c.id, current), files, config });
+                } else if deps_only.iter().any(|d| d.id == c.id) {
+                    // a deps-only merge into main reports the lane's head, as a merge into main of a component main
+                    // hadn't moved does (Bit Cloud matches each lane component at its lane head in mergedNow to
+                    // complete the change request); the merge snap is in snappedIds
+                    result.merged_now.push(display(&c.id, &c.other_head));
                 } else {
                     result.merged_now.push(display(&c.id, current));
                 }
@@ -794,13 +799,8 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
                 bail!("unable to merge {other_name} into main: the merge snaps of the components main moved past on dependency versions only failed, nothing was merged:\n{e:#}");
             }
         };
-        for (id, hash) in &snapped.merged {
-            let s = format!("{id}@{hash}");
-            if let Some(m) = result.merged_now.iter_mut().find(|m| ComponentId::parse_scoped(m).0 == *id) {
-                *m = s.clone();
-            }
-            result.snapped_ids.push(s);
-        }
+        // (mergedNow keeps the lane's heads: the merge snaps are in snappedIds)
+        result.snapped_ids.extend(snapped.merged.iter().map(|(id, hash)| format!("{id}@{hash}")));
         result.auto_snapped_ids = snapped.auto.iter().map(|(id, h)| format!("{id}@{h}")).collect();
     }
     for c in &statuses {
@@ -1430,7 +1430,7 @@ fn rebuild_dr_data(v: &mut Value, other: &Version) {
     };
     let mut out: Vec<Value> = Vec::new();
     let mut done_comps: HashSet<String> = HashSet::new();
-    let mut done_pkgs: HashSet<String> = HashSet::new();
+    let mut done_pkgs: HashSet<(String, String)> = HashSet::new();
     let mut last_comp = 0usize;
     for e in &current {
         if is_comp(e) {
@@ -1444,12 +1444,16 @@ fn rebuild_dr_data(v: &mut Value, other: &Version) {
             }
         } else if e["__type"] == "package" {
             let n = e["id"].as_str().unwrap_or_default().to_string();
-            if let Some((_, l, ver)) = pkgs.iter().find(|(x, _, _)| *x == n) {
+            // (a package in two lifecycles - dev and peer - has an entry of each: matched by its lifecycle first, by
+            // name when the merge moved it to another)
+            let lifecycle = e["lifecycle"].as_str().unwrap_or_default();
+            let found = pkgs.iter().find(|(x, l, _)| *x == n && l == lifecycle).or_else(|| pkgs.iter().find(|(x, l, _)| *x == n && !done_pkgs.contains(&(n.clone(), l.clone()))));
+            if let Some((_, l, ver)) = found {
                 let mut e = e.clone();
                 e["version"] = ver.clone();
                 e["lifecycle"] = json!(l);
                 out.push(e);
-                done_pkgs.insert(n);
+                done_pkgs.insert((n, l.clone()));
             }
         } else {
             out.push(e.clone());
@@ -1463,8 +1467,9 @@ fn rebuild_dr_data(v: &mut Value, other: &Version) {
         out.insert(last_comp, e);
         last_comp += 1;
     }
-    for (n, l, ver) in pkgs.iter().filter(|(n, _, _)| !done_pkgs.contains(n)) {
-        let mut e = other_entries.iter().find(|e| e["__type"] == "package" && e["id"].as_str() == Some(n.as_str())).cloned().unwrap_or_else(|| json!({ "id": n, "version": "", "__type": "package", "lifecycle": l, "source": "auto" }));
+    for (n, l, ver) in pkgs.iter().filter(|(n, l, _)| !done_pkgs.contains(&(n.clone(), l.clone()))) {
+        let other_pkg = |same_lifecycle: bool| other_entries.iter().find(|e| e["__type"] == "package" && e["id"].as_str() == Some(n.as_str()) && (!same_lifecycle || e["lifecycle"].as_str() == Some(l.as_str()))).cloned();
+        let mut e = other_pkg(true).or_else(|| other_pkg(false)).unwrap_or_else(|| json!({ "id": n, "version": "", "__type": "package", "lifecycle": l, "source": "auto" }));
         e["version"] = ver.clone();
         e["lifecycle"] = json!(l);
         out.push(e);
@@ -2006,6 +2011,13 @@ fn show(v: Option<&Value>) -> String {
     }
 }
 
+/// A Version without its resolved package tree (`dependenciesGraphRef`).
+fn drop_dependencies_graph(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        o.shift_remove("dependenciesGraphRef");
+    }
+}
+
 /// A component dependency's version (at `version_path` in the entry) with its `versionRange`, compared as one.
 fn comp_spec(e: &Value, version_path: &[&str]) -> Value {
     let version = version_path.iter().fold(e, |v, k| &v[*k]).clone();
@@ -2064,10 +2076,18 @@ fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_
             }
         }
     }
-    let pkg_version = |val: &Value, name: &str| -> Option<Value> { PKG_DEP_FIELDS.iter().find_map(|f| val[*f].get(name).cloned()) };
+    // (by name and lifecycle field: a package can be in two - dev and peer - at different versions; by name alone when
+    // the base doesn't have it in that field, the lane having moved it)
+    let pkg_version = |val: &Value, field: Option<&str>, name: &str| -> Option<Value> {
+        match field {
+            Some(f) => val[f].get(name).cloned(),
+            None => PKG_DEP_FIELDS.iter().find_map(|f| val[*f].get(name).cloned()),
+        }
+    };
     for f in PKG_DEP_FIELDS {
         for (name, ver) in v.get_mut(f).and_then(Value::as_object_mut).into_iter().flatten() {
-            let (b, m) = (pkg_version(&base.value, name), pkg_version(&main.value, name));
+            let field = base.value[f].get(name.as_str()).is_some().then_some(f);
+            let (b, m) = (pkg_version(&base.value, field, name), pkg_version(&main.value, field, name));
             match merge_dep_version(b.as_ref(), ver, m.as_ref()) {
                 Ok(Some(x)) => *ver = x,
                 Ok(None) => {}
@@ -2140,6 +2160,9 @@ fn deps_only_merged_value(base: &Version, main: &Version, lane: &Version, merge_
         conflicts.dedup();
         return Err(conflicts);
     }
+    // the lane head's resolved package tree is of its own dependencies, not the merged ones: a snap made in a scope
+    // has none (the tree comes from a workspace's install, as legacy's scope snaps)
+    drop_dependencies_graph(&mut v);
     rebuild_dr_data(&mut v, main);
     // (rebuild_dr_data sets the DR data's component versions, not their ranges)
     if !taken_ranges.is_empty() {
@@ -2231,6 +2254,8 @@ fn snap_deps_only_into_main(repo: &Repository, ctx: &MainSnapContext, deps_only:
     let auto_ids: Vec<ComponentId> = candidates.iter().filter(|(id, _, _)| triggered(id)).map(|(id, _, _)| id.clone()).collect();
     for (id, head, base) in candidates.into_iter().filter(|(id, _, _)| auto_ids.contains(id)) {
         let mut v = base.value.clone();
+        // (its dependencies move to the merge snaps: the lane head's package tree isn't theirs)
+        drop_dependencies_graph(&mut v);
         // (as the lane merge's: no planned tasks of its own)
         for e in v["extensions"].as_array_mut().into_iter().flatten() {
             if ext_id(e).as_deref() == Some(BUILDER) {
@@ -2668,6 +2693,53 @@ mod tests {
         // the lane changed the range, main didn't: the lane's
         let v = deps_only_merged_value(&base, &base, &lane2, &HashSet::new()).unwrap();
         assert_eq!(v["dependencies"][0]["versionRange"], ">=0.0.1", "{v}");
+    }
+
+    /// The lane head's resolved package tree isn't the merged dependencies': the merge snap has none (as a snap made in
+    /// a scope).
+    #[test]
+    fn deps_only_merge_drops_the_lanes_dependencies_graph() {
+        let base = Version { hash: "b".into(), value: version_with("0.0.1", "1.0.0", "f1") };
+        let main = Version { hash: "m".into(), value: version_with("0.0.2", "1.1.0", "f1") };
+        let mut l = version_with("0.0.1", "1.0.0", "f-lane");
+        l["dependenciesGraphRef"] = json!("0123456789abcdef0123456789abcdef01234567");
+        let v = deps_only_merged_value(&base, &main, &Version { hash: "l".into(), value: l }, &HashSet::new()).unwrap();
+        assert!(v.get("dependenciesGraphRef").is_none(), "{v}");
+        assert_eq!(v["packageDependencies"]["lodash"], "1.1.0");
+    }
+
+    /// A package in two lifecycles (react as a dev dependency and a peer): main's peer change is taken, the dev one
+    /// kept, and each DR data entry keeps its lifecycle.
+    #[test]
+    fn deps_only_merge_matches_packages_by_lifecycle() {
+        let with_react = |file: &str, dev: &str, peer: &str| {
+            let mut v = version_with("0.0.1", "1.0.0", file);
+            v["devPackageDependencies"] = json!({ "react": dev });
+            v["peerPackageDependencies"] = json!({ "react": peer });
+            let deps = v["extensions"][0]["data"]["dependencies"].as_array_mut().unwrap();
+            deps.push(json!({ "id": "react", "version": dev, "__type": "package", "lifecycle": "dev", "source": "auto" }));
+            deps.push(json!({ "id": "react", "version": peer, "__type": "package", "lifecycle": "peer", "source": "auto" }));
+            v
+        };
+        let base = Version { hash: "b".into(), value: with_react("f1", "18.2.0", "^18.0.0") };
+        let main = Version { hash: "m".into(), value: with_react("f1", "18.2.0", "^18.0.0 || ^19.0.0") };
+        assert_eq!(behind_reasons(&base.value, &main.value), Vec::<String>::new());
+        let lane = Version { hash: "l".into(), value: with_react("f-lane", "18.2.0", "^18.0.0") };
+        let v = deps_only_merged_value(&base, &main, &lane, &HashSet::new()).unwrap();
+        assert_eq!(v["devPackageDependencies"]["react"], "18.2.0", "{v}");
+        assert_eq!(v["peerPackageDependencies"]["react"], "^18.0.0 || ^19.0.0", "{v}");
+        let react: Vec<(String, String)> = ext_of(&v, DEP_RESOLVER).unwrap()["data"]["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["id"] == "react")
+            .map(|d| (d["lifecycle"].as_str().unwrap().to_string(), d["version"].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(react, [("dev".to_string(), "18.2.0".to_string()), ("peer".to_string(), "^18.0.0 || ^19.0.0".to_string())]);
+        // the lane changed the dev one, main the peer: both kept
+        let lane = Version { hash: "l".into(), value: with_react("f-lane", "18.3.0", "^18.0.0") };
+        let v = deps_only_merged_value(&base, &main, &lane, &HashSet::new()).unwrap();
+        assert_eq!((v["devPackageDependencies"]["react"].as_str(), v["peerPackageDependencies"]["react"].as_str()), (Some("18.3.0"), Some("^18.0.0 || ^19.0.0")));
     }
 
     #[test]

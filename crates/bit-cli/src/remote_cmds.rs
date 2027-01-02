@@ -3583,12 +3583,21 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     };
     if json {
         use std::io::Write;
-        // (a build's CI output too: stdout is the JSON document)
-        bit_core::ci_format::to_stderr();
+        // Bit Cloud reads the job's log - stdout and stderr joined - as the JSON document: whatever the run prints (a
+        // build's tasks, progress, warnings, the processes it runs) goes to a file, as legacy's went to its debug log
+        let output = bit_core::platform::bitx_dir().join("logs").join("merge-lane-output.log");
+        let quiet = JsonOnlyStdio::start(&output);
+        if quiet.is_some() {
+            bit_core::progress::log_file(&format!("_merge-lane --json: the command's output goes to {}", output.display()));
+        }
         let (value, code) = match run() {
             Ok(r) => (r.to_json(), 0),
             Err(e) => (bit_core::merge_lane_scope::error_json(&format!("{e:#}")), 1),
         };
+        // (stderr stays in the file until the process ends: nothing follows the document)
+        if let Some(q) = quiet {
+            q.stdout_back();
+        }
         // legacy: JSON.stringify(data, null, 2), nothing after it
         let mut out = std::io::stdout().lock();
         out.write_all(bit_core::json::stringify_indent(&value, 2)?.as_bytes())?;
@@ -3626,6 +3635,92 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     }
     println!("{}", blocks.join("\n\n"));
     Ok(())
+}
+
+/// `_merge-lane --json`: stdout and stderr pointed at a file while the merge runs - this process's and the processes
+/// it starts, which inherit them - so the job's log is only the JSON document. [`JsonOnlyStdio::stdout_back`] puts
+/// stdout back for the document; stderr stays in the file. On Unix the descriptors (`dup2`), on Windows the process's
+/// standard handles, which Rust's stdout and stderr and spawned children look up on each use.
+struct JsonOnlyStdio(#[cfg(unix)] libc::c_int, #[cfg(windows)] *mut std::ffi::c_void);
+
+#[cfg(windows)]
+mod json_std_handles {
+    pub const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    pub const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        pub fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+}
+
+impl JsonOnlyStdio {
+    /// None when the file can't be made or the streams can't be moved: the output then stays where it was.
+    fn start(path: &std::path::Path) -> Option<Self> {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(path.parent()?);
+        let file = std::fs::File::create(path).ok()?;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            let saved_out = unsafe { libc::dup(1) };
+            if saved_out < 0 {
+                return None;
+            }
+            if unsafe { libc::dup2(fd, 1) } < 0 {
+                unsafe { libc::close(saved_out) };
+                return None;
+            }
+            if unsafe { libc::dup2(fd, 2) } < 0 {
+                unsafe {
+                    libc::dup2(saved_out, 1);
+                    libc::close(saved_out);
+                }
+                return None;
+            }
+            // (the file's own descriptor closes with it: 1 and 2 are copies)
+            Some(JsonOnlyStdio(saved_out))
+        }
+        #[cfg(windows)]
+        unsafe {
+            use json_std_handles::*;
+            use std::os::windows::io::IntoRawHandle;
+            let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            // (the handle stays open for the process: the standard handles point at it)
+            let h = file.into_raw_handle();
+            if SetStdHandle(STD_OUTPUT_HANDLE, h) == 0 {
+                return None;
+            }
+            if SetStdHandle(STD_ERROR_HANDLE, h) == 0 {
+                SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+                return None;
+            }
+            Some(JsonOnlyStdio(saved_out))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            None
+        }
+    }
+
+    /// stdout back where it was, for the JSON document.
+    fn stdout_back(self) {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        #[cfg(unix)]
+        unsafe {
+            libc::dup2(self.0, 1);
+            libc::close(self.0);
+        }
+        #[cfg(windows)]
+        unsafe {
+            json_std_handles::SetStdHandle(json_std_handles::STD_OUTPUT_HANDLE, self.0);
+        }
+    }
 }
 
 /// The dependencies outside the build whose compile failed the build pipeline, named apart from the versions it

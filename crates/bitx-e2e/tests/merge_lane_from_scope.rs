@@ -45,12 +45,15 @@ fn run_in(h: &Helper, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool,
 
 /// `_merge-lane <args> --json`: stdout is exactly one JSON value (Bit Cloud's `JSON.parse(log)`).
 fn merge_json(h: &Helper, dir: &Path, args: &[&str]) -> (bool, Value) {
-    let mut all = vec!["_merge-lane"];
-    all.extend_from_slice(args);
-    all.push("--json");
-    let (ok, stdout, stderr) = run_raw(h, dir, &all, &[]);
-    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("_merge-lane {args:?} --json: stdout isn't JSON ({e}):\n{stdout}\n{stderr}"));
-    (ok, v)
+    merge_json_env(h, dir, args, &[])
+}
+
+/// Bit Cloud reads the merge job's pod log, stdout and stderr joined, and `JSON.parse`s it: with `--json` that
+/// whole log is the JSON document - nothing on stderr (a build's task lines, progress, warnings).
+fn pod_log_json(args: &[&str], stdout: &str, stderr: &str) -> Value {
+    assert!(stderr.is_empty(), "_merge-lane {args:?}: stderr isn't empty, the pod log isn't JSON:\n{stderr}");
+    let log = format!("{stdout}{stderr}");
+    serde_json::from_str(&log).unwrap_or_else(|e| panic!("_merge-lane {args:?}: JSON.parse(log) fails ({e}):\n{log}"))
 }
 
 fn json_in(h: &Helper, dir: &Path, args: &[&str]) -> Value {
@@ -537,7 +540,7 @@ fn bit_cloud_change_request_invocation() {
     let title = "Merged CR #1: my change";
     let (ok, stdout, stderr) = run_raw(h, &dir, &["_merge-lane", &format!("{R}/dev"), "--json", "--pattern", &pattern, "--push", "--title", title], &env);
     assert!(ok, "{stdout}{stderr}");
-    let output: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("JSON.parse(log) fails ({e}):\n{stdout}"));
+    let output = pod_log_json(&["_merge-lane", "--json", "--push"], &stdout, &stderr);
     assert!(output.get("code").is_none() || output["code"] == 0, "{output}");
     let mut merged = strs(&output["mergedNow"]);
     merged.sort();
@@ -558,15 +561,15 @@ fn bit_cloud_change_request_invocation() {
     fs::create_dir_all(&dir2).unwrap();
     assert!(run_in(h, &dir2, &["init", "--bare"], &env).0);
     connect_bare(&dir2, R, &h.root.join(R));
-    let (ok, stdout, _) = run_raw(h, &dir2, &["_merge-lane", &format!("{R}/dev"), "--json", "--pattern", &pattern, "--push", "--title", title], &env);
+    let (ok, stdout, stderr) = run_raw(h, &dir2, &["_merge-lane", &format!("{R}/dev"), "--json", "--pattern", &pattern, "--push", "--title", title], &env);
     assert!(ok);
-    let output: Value = serde_json::from_str(&stdout).unwrap();
+    let output = pod_log_json(&["_merge-lane", "--json", "(again)"], &stdout, &stderr);
     assert_eq!(output["mergedNow"], json!([]));
     assert_eq!(strs(&output["mergedPreviously"]).len(), 2, "{output}");
     // a failure: `{ code, error }`, the exit code 1
-    let (ok, stdout, _) = run_raw(h, &dir2, &["_merge-lane", &format!("{R}/no-such-lane"), "--json", "--push", "--title", title], &env);
+    let (ok, stdout, stderr) = run_raw(h, &dir2, &["_merge-lane", &format!("{R}/no-such-lane"), "--json", "--push", "--title", title], &env);
     assert!(!ok);
-    let output: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("JSON.parse(log) fails ({e}):\n{stdout}"));
+    let output = pod_log_json(&["_merge-lane", "--json", "(no such lane)"], &stdout, &stderr);
     assert_eq!(output["code"], 1, "{output}");
     assert_eq!(output.as_object().unwrap().keys().collect::<Vec<_>>(), ["code", "error"]);
     assert!(output["error"].as_str().unwrap().contains("no-such-lane"), "{output}");
@@ -590,8 +593,7 @@ fn merge_json_env(h: &Helper, dir: &Path, args: &[&str], env: &[(&str, &str)]) -
     all.extend_from_slice(args);
     all.push("--json");
     let (ok, stdout, stderr) = run_raw(h, dir, &all, env);
-    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("_merge-lane {args:?} --json: stdout isn't JSON ({e}):\n{stdout}\n{stderr}"));
-    (ok, v)
+    (ok, pod_log_json(&all, &stdout, &stderr))
 }
 
 fn file_content(h: &Helper, dir: &Path, v: &Value, path: &str) -> String {
@@ -635,7 +637,9 @@ fn lane_to_main_behind_on_deps_only_is_merge_snapped_with_the_flag() {
     let head_now = cat_in(&h, &b2, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
     assert_ne!(head_now, comp1_on_main);
     assert_ne!(head_now, comp1_on_lane);
-    assert_eq!(out["mergedNow"], json!([format!("{R}/comp1@{head_now}")]), "{out}");
+    // mergedNow: the lane's head (what Bit Cloud matches the change request's components by); the merge snap is in
+    // snappedIds
+    assert_eq!(out["mergedNow"], json!([format!("{R}/comp1@{comp1_on_lane}")]), "{out}");
     assert_eq!(out["snappedIds"], json!([format!("{R}/comp1@{head_now}")]), "{out}");
     let v = object_in(&h, &b2, &head_now);
     // a real merge: main's head and the lane's
@@ -653,10 +657,13 @@ fn lane_to_main_behind_on_deps_only_is_merge_snapped_with_the_flag() {
     let remote = h.root.join(R);
     assert_eq!(cat_in(&h, &remote, &format!("{R}/comp1"))["head"], head_now.as_str());
     assert!(object_in(&h, &remote, &comp1_on_lane)["parents"].is_array());
-    // the environment variable does what the flag does
+    // the environment variable does what the flag does; merged again (Bit Cloud retries a change request): the lane's
+    // head is in main's history now, mergedPreviously
     let b3 = bare(&h, "bare-merge-3");
     let (ok, out) = merge_json_env(&h, &b3, &[&lane], &[("BITX_MERGE_ALLOW_DEPS_ONLY_BEHIND", "1")]);
     assert!(ok, "{out}");
+    assert_eq!(out["mergedNow"], json!([]), "{out}");
+    assert_eq!(out["mergedPreviously"], json!([format!("{R}/comp1@{comp1_on_lane}")]), "{out}");
 }
 
 #[test]
@@ -1163,9 +1170,10 @@ fn v267_pattern_merges_the_deps_only_component_only() {
     eprintln!("PATTERN OUT: {out:#}");
     let head_now = v_remote_head(&h, "comp1");
     let v = object_in(&h, &b, &head_now);
-    assert_eq!(parents(&v), [on_main, comp1_lane]);
+    assert_eq!(parents(&v), [on_main, comp1_lane.clone()]);
     assert_eq!(v_remote_head(&h, "comp3"), comp3_main);
-    assert_eq!(strs(&out["mergedNow"]), [format!("{R}/comp1@{head_now}")]);
+    assert_eq!(strs(&out["mergedNow"]), [format!("{R}/comp1@{comp1_lane}")]);
+    assert_eq!(strs(&out["snappedIds"]), [format!("{R}/comp1@{head_now}")]);
 }
 
 #[test]
@@ -1266,8 +1274,10 @@ fn v267_build_failure_with_json_saves_nothing() {
     let b = bare(&h, "bare-v17");
     let lane = format!("{R}/dev");
     let (ok, stdout, stderr) = run_raw(&h, &b, &["_merge-lane", &lane, "--allow-deps-only-behind", "--build", "--json", "--push"], &[]);
-    eprintln!("BUILD-FAIL ok={ok}\nSTDOUT:\n{stdout}\nSTDERR (tail):\n{}", stderr.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
-    let out: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("stdout isn't JSON ({e})"));
+    eprintln!("BUILD-FAIL ok={ok}\nSTDOUT:\n{stdout}");
+    // a failed build too: the job's log is the JSON document only, the error in it
+    let out = pod_log_json(&["_merge-lane", "--allow-deps-only-behind", "--build", "--json"], &stdout, &stderr);
+    assert!(!ok && out["code"] == 1, "{out}");
     let (c1, c2) = (cat_in(&h, &b, &format!("{R}/comp1")), cat_in(&h, &b, &format!("{R}/comp2")));
     eprintln!("BARE comp1 head {} (main {comp1_main}, lane {comp1_lane}); comp2 head {} (main {comp2_main}, lane {comp2_lane})", c1["head"], c2["head"]);
     eprintln!("BARE comp2 lane head object: {}", object_in(&h, &b, &comp2_lane));
@@ -1337,10 +1347,10 @@ fn v267r_failure_restores_every_object() {
     let hs: Vec<&str> = lane_heads.iter().map(|s| s.as_str()).collect();
     let before = v_state(&h, &b, &comps, &hs);
     let objs_before = v_objects(&b);
-    let (ok, stdout, _stderr) = run_raw(&h, &b, &["_merge-lane", &lane, "--allow-deps-only-behind", "--build", "--json", "--push"], &[]);
+    let (ok, stdout, stderr) = run_raw(&h, &b, &["_merge-lane", &lane, "--allow-deps-only-behind", "--build", "--json", "--push"], &[]);
     eprintln!("R1 ok={ok} stdout={stdout}");
     assert!(!ok, "{stdout}");
-    let _: Value = serde_json::from_str(&stdout).unwrap();
+    pod_log_json(&["_merge-lane", "--allow-deps-only-behind", "--build", "--json"], &stdout, &stderr);
     let after = v_state(&h, &b, &comps, &hs);
     for ((k, x), (_, y)) in before.iter().zip(&after) {
         assert_eq!(x, y, "{k} not restored");
@@ -1371,8 +1381,9 @@ fn v267r_push_failure_leaves_a_consistent_local_merge() {
     let b = bare(&h, "bare-r2");
     let (ok, stdout, stderr) = run_raw(&h, &b, &["_merge-lane", &format!("{R}/dev"), "--allow-deps-only-behind", "--json", "--push"], &[]);
     chmod("u+w");
-    eprintln!("R2 ok={ok} stdout={stdout} stderr-tail={}", stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | "));
+    eprintln!("R2 ok={ok} stdout={stdout}");
     assert!(!ok, "{stdout}");
+    pod_log_json(&["_merge-lane", "--allow-deps-only-behind", "--json", "--push"], &stdout, &stderr);
     let c = cat_in(&h, &b, &format!("{R}/comp1"));
     let head_now = c["head"].as_str().unwrap().to_string();
     eprintln!("R2 bare comp1 head {head_now} (main {on_main}, lane {on_lane}) versions {}", c["versions"]);
@@ -1526,4 +1537,34 @@ fn deps_only_merge_same_bump_on_both_sides_is_merged() {
     let v = object_in(&h, &b, &head_now);
     assert_eq!(v["packageDependencies"]["@ci/lib"], "1.1.0", "{v}");
     assert_eq!(file_content(&h, &b, &v, "index.js"), V_LANE);
+}
+
+/// `--build --json`, with the flag and without: the job's log (stdout and stderr joined, in CI format) is exactly the
+/// JSON document - the build's task lines and progress go to bitx's logs dir
+#[test]
+fn build_json_log_is_only_the_json_document() {
+    // without the flag (legacy's --json drops --build): a plain merge into main
+    let f = lane_to_main();
+    let b = bare(&f.h, "bare-plain");
+    let args = [format!("{R}/dev"), "--build".into(), "--json".into()];
+    let args: Vec<&str> = std::iter::once("_merge-lane").chain(args.iter().map(|s| s.as_str())).collect();
+    let (ok, stdout, stderr) = run_raw(&f.h, &b, &args, &[]);
+    assert!(ok, "{stdout}{stderr}");
+    let out = pod_log_json(&args, &stdout, &stderr);
+    assert_eq!(strs(&out["mergedNow"]).len(), 2, "{out}");
+    // with it: a deps-only merge snap built
+    let h = Helper::with_remote(R);
+    let (comp1_on_lane, _) = lane_behind_on_deps_only(&h);
+    let b = bare(&h, "bare-built");
+    let lane = format!("{R}/dev");
+    let args = ["_merge-lane", lane.as_str(), "--allow-deps-only-behind", "--build", "--partial", "--json"];
+    let (ok, stdout, stderr) = run_raw(&h, &b, &args, &[]);
+    let out = pod_log_json(&args, &stdout, &stderr);
+    assert!(ok, "{out}");
+    assert_eq!(out["mergedNow"], json!([format!("{R}/comp1@{comp1_on_lane}")]), "{out}");
+    let merge_snap = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
+    assert_ne!(object_in(&h, &b, &merge_snap)["buildStatus"], "pending");
+    // the output went to the logs dir
+    let log = fs::read_to_string(h.root.join("home").join(".bitx").join("logs").join("merge-lane-output.log")).unwrap_or_default();
+    assert!(!log.is_empty(), "the build's output isn't in merge-lane-output.log");
 }
