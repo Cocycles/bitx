@@ -864,7 +864,9 @@ impl Previews {
             if st.failed.is_none() {
                 let log = super::console::get().log_path().map(|p| format!(" (log: {})", p.display())).unwrap_or_default();
                 super::console::get().server(&name, super::console::State::Failed(format!("exited{log}")));
-                if st.port.is_none() {
+                // (crashed past its restarts: failed, not a dead port the previews would keep asking)
+                if st.port.is_none() || crashes > 3 {
+                    st.port = None;
                     st.failed = Some("the preview server exited".into());
                 }
             }
