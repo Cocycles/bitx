@@ -490,7 +490,7 @@ pub(crate) fn add_lane_history(repo: &Repository, scope_dir: &Path, lane_id: &La
         log.insert("email".into(), e.clone().into());
     }
     log.insert("message".into(), message.into());
-    log.insert("date".into(), crate::lane::now_ms().into());
+    log.insert("date".into(), bitx_time::now_ms().into());
     let components: Vec<Value> = lv["components"].as_array().into_iter().flatten().map(|c| json!(format!("{}/{}@{}", c["id"]["scope"].as_str().unwrap_or(""), c["id"]["name"].as_str().unwrap_or(""), c["head"].as_str().unwrap_or("")))).collect();
     let ud = lv["updateDependents"].as_array().cloned().map(Value::Array).unwrap_or_else(|| json!([]));
     if !hist["history"].is_object() {
@@ -588,7 +588,7 @@ pub fn update_dependencies(scope_dir: &Path, remote: &Remote, items: &[DepUpdate
 
     // 2. each component's new version: its current one (the lane's head on a lane), the dependencies at their exact
     //    versions, the version to snap (or tag)
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     let log = log_entry(opts.message.as_deref().unwrap_or("update-dependencies"), &date, Some(opts.username.as_deref().unwrap_or("ci")), Some(opts.email.as_deref().unwrap_or("ci@bit.dev")));
     let mut planned: Vec<Planned> = Vec::new();
     let mut deps_of: Vec<Vec<(ComponentId, String)>> = Vec::new();
@@ -736,7 +736,7 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
     }
     import_objects(&tmp, remote, &deps_to_fetch).context("importing the dependencies of the components to tag")?;
     // 2. each tag: the version tagged, the dependencies (not tagged here) at the highest version their range allows
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     // (legacy's VersionMaker: one batch id for the run's versions)
     let batch_id = uuid::Uuid::new_v4().to_string();
     let mut planned: Vec<Planned> = Vec::new();
@@ -835,7 +835,7 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
                 m.insert("email".into(), e.clone().into());
             }
             m.insert("message".into(), "marked as hidden".into());
-            m.insert("date".into(), crate::lane::now_ms().into());
+            m.insert("date".into(), bitx_time::now_ms().into());
             v["modified"].as_array_mut().expect("modified").push(Value::Object(m));
             undo.remember(&repo, &p.base_hash)?;
             txn.replace_object(RawObject::json(ObjectType::Version, p.base_hash.clone(), &v)?);
@@ -882,7 +882,8 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
 /// The tag's builder data is then legacy's combineBuildDataFrom: these tasks' report, artifact and pkg data first, the
 /// snap's others after. Returns the packages published (`name@version`).
 fn tag_pipeline_on_copied_build(repo: &Repository, remote: &Remote, planned: &[Planned]) -> Result<Vec<String>> {
-    use crate::local_build::{now, PACK_ARTIFACT, PACK_DESCRIPTION};
+    use bitx_time::now;
+    use crate::local_build::{PACK_ARTIFACT, PACK_DESCRIPTION};
     const PKG: &str = "teambit.pkg/pkg";
     const BUILDER: &str = "teambit.pipelines/builder";
     let mut published = Vec::new();

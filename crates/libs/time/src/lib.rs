@@ -68,8 +68,21 @@ fn js_date_string_to_iso(s: &str) -> Option<String> {
     Some(format!("{year}-{m:02}-{:0>2}T{time}{}", day, if offset.is_empty() { "Z" } else { offset }))
 }
 
-fn now_ms() -> i64 {
+fn epoch_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default()
+}
+
+/// Milliseconds since the epoch, as the decimal string legacy's logs record (their `date` fields).
+pub fn now_ms() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_default()
+}
+
+/// Milliseconds since the epoch, as a number ([`now_ms`] parsed; 0 if it can't be).
+pub fn now() -> u64 {
+    now_ms().parse().unwrap_or(0)
 }
 
 /// JS `new Date(s).toLocaleString()` in en-US, in the local time zone: `11/7/2026, 3:04:05 PM`
@@ -132,7 +145,7 @@ fn utc_parts(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
 /// A job's run time: `42s`, `3m 5s`, `2h 10m` (until now while it runs; `-` without a start)
 pub fn format_duration(started_at: Option<&str>, finished_at: Option<&str>) -> String {
     let Some(start) = started_at.and_then(parse_iso_ms) else { return "-".into() };
-    let end = finished_at.and_then(parse_iso_ms).unwrap_or_else(now_ms);
+    let end = finished_at.and_then(parse_iso_ms).unwrap_or_else(epoch_ms);
     let ms = end - start;
     if ms < 0 {
         return "-".into();
@@ -151,7 +164,7 @@ pub fn format_duration(started_at: Option<&str>, finished_at: Option<&str>) -> S
 /// How long ago: `just now`, `2 minutes ago`, `3 days ago`
 pub fn format_age(timestamp: &str) -> String {
     let Some(at) = parse_iso_ms(timestamp) else { return "just now".into() };
-    let ms = now_ms() - at;
+    let ms = epoch_ms() - at;
     let plural = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
     let seconds = ms / 1000;
     if ms < 0 || seconds < 60 {

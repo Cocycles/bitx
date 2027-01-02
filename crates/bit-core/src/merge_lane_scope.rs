@@ -556,7 +556,7 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
     // 6. squash into main (legacy squashSnaps / squashOneComp)
     let mut txn = Transaction::new();
     let who = crate::lane::Identity::load(scope_dir);
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     if should_squash {
         let other = from_id.as_ref().expect("squashing merges a lane");
         let other_lane_json = json!({ "scope": other.scope, "name": other.name });
@@ -1344,7 +1344,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
     let lane_keys: HashSet<String> = lane_ids_all.iter().map(|(id, _)| id.to_string()).collect();
     let tag_or = |id: &ComponentId, h: &str| ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.tag_of(h)).unwrap_or_else(|| h.to_string());
     let batch_id = uuid::Uuid::new_v4().to_string();
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     let (user, email) = (ctx.who.username.as_deref(), ctx.who.email.as_deref());
     let mut planned: Vec<crate::from_scope::Planned> = Vec::new();
 

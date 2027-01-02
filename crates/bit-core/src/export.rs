@@ -720,7 +720,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     }
     let exporting: BTreeSet<&ComponentId> = plans.iter().map(|p| &p.id).collect();
     report.custom_packages = crate::package_naming::custom_packages(&ws.root, &bitmap.entries).into_iter().filter(|(id, _)| exporting.contains(id)).collect();
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     let mut sent_components: HashMap<ComponentId, Value> = HashMap::new();
     // (every push to bit.cloud answered: Some(true); one answer lost: Some(false) - its Ripple CI jobs are unknown)
     let mut hub_answers: Option<bool> = None;
@@ -903,7 +903,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                     let entries: Vec<(String, Vec<u8>)> = objects.iter().map(|o| (format!("{scope}/{}", o.hash), o.compressed.clone())).collect();
                     IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
                     let push_options = crate::remote::push_options_header_from(opts.origin.unwrap_or("export"), opts.git.as_ref());
-                    let push_started = crate::lane::now_ms().parse::<u64>().unwrap_or_default();
+                    let push_started = bitx_time::now_ms().parse::<u64>().unwrap_or_default();
                     let pushed = remote.push_hub_with(&entries, push_options.clone());
                     IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                     // queued behind another export of the scope: waited for (`busy_wait`, CI) - sent again until
@@ -1184,7 +1184,7 @@ const FAILED_EXPORTS: &str = "failed-exports.json";
 fn record_failed_export(repo: &Repository, scope: &str, started_ms: u64, error: &str) {
     let path = repo.path.join(FAILED_EXPORTS);
     let mut all = read_json_opt(&path).ok().flatten().filter(Value::is_object).unwrap_or_else(|| json!({}));
-    let ended = crate::lane::now_ms().parse::<u64>().unwrap_or_default();
+    let ended = bitx_time::now_ms().parse::<u64>().unwrap_or_default();
     all[scope] = json!({ "started": started_ms, "ended": ended, "error": error });
     if let Ok(b) = serde_json::to_vec_pretty(&all) {
         let _ = fs::write(&path, b);
@@ -2161,7 +2161,7 @@ mod failed_export_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("objects")).unwrap();
         let repo = Repository::open(&dir).unwrap();
-        let now: u64 = crate::lane::now_ms().parse().unwrap();
+        let now: u64 = bitx_time::now_ms().parse().unwrap();
         record_failed_export(&repo, "org.s", now - 5_000, "org.s: Persist failed: unable to save Version abc");
         assert_eq!(own_failed_export(&repo, "org.s", &format!("{}-3384443", now - 4_000)).as_deref(), Some("org.s: Persist failed: unable to save Version abc"));
         assert_eq!(own_failed_export(&repo, "org.s", &format!("{}-1", now + 10 * 60_000)), None);

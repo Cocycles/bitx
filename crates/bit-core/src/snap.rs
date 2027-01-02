@@ -19,7 +19,8 @@ use crate::error::{conflict, invalid_input, not_found};
 
 use crate::hash::{random_hash, sha1_hex};
 use crate::heads::{Lane, LaneId};
-use crate::lane::{now_ms, Identity};
+use bitx_time::now_ms;
+use crate::lane::Identity;
 use crate::models::{ext_id, ComponentId, ModelComponent, Version};
 use crate::object::{ObjectType, RawObject};
 use crate::repo::{Repository, Transaction};

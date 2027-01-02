@@ -751,7 +751,7 @@ fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crat
     if let Some(e) = &who.email {
         log.insert("email".into(), e.clone().into());
     }
-    log.insert("date".into(), crate::lane::now_ms().into());
+    log.insert("date".into(), bitx_time::now_ms().into());
     log.insert("message".into(), format!("sign. buildStatus: {status}").into());
     if !v["modified"].is_array() {
         v["modified"] = json!([]);

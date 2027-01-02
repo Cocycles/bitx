@@ -1561,7 +1561,7 @@ pub fn push_direct(remote: &Remote, base: &str, objects: &[(String, Vec<u8>)]) -
 
 /// `push_direct` with more push options on the put (a sign's `{"sign": true}`)
 pub fn push_direct_with(remote: &Remote, base: &str, objects: &[(String, Vec<u8>)], extra: &Value) -> Result<()> {
-    let client_id = format!("{}-{:016x}", crate::lane::now_ms(), (rand_u32() as u64) << 32 | rand_u32() as u64);
+    let client_id = format!("{}-{:016x}", bitx_time::now_ms(), (rand_u32() as u64) << 32 | rand_u32() as u64);
     let body = object_tar(objects)?;
     let put_url = format!("{base}/api/scope/put");
     let mut options = json!({ "clientId": client_id });

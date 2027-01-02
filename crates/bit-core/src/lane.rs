@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::program::BIT;
 
 use anyhow::{bail, Result};
+use bitx_time::now_ms;
 use serde_json::{json, Value};
 
 use crate::error::{conflict, invalid_input, not_found};
@@ -82,13 +83,6 @@ fn git_user(ws_root: &Path) -> (Option<String>, Option<String>) {
         }
     }
     (name, email)
-}
-
-pub fn now_ms() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().to_string())
-        .unwrap_or_default()
 }
 
 /// The lane's LaneHistory with one more entry: `message`, by `who`, recording the heads of `lane_v` (the Lane

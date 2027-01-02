@@ -556,7 +556,7 @@ impl CoreEnv for Python {
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], record: bool) -> Result<TestRun> {
         // (the repository's own test command, when its root pyproject.toml declares one)
-        let start = crate::local_build::now();
+        let start = bitx_time::now();
         if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Python).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Python, components)) {
             return run_repo_command(&ws.root, &cmd).map(|ok| TestRun::unreported(ok, components, start));
         }
@@ -804,7 +804,7 @@ impl CoreEnv for Java {
         if gradle(ws) { "gradle test" } else { "mvn test" }.into()
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], record: bool) -> Result<TestRun> {
-        let start = crate::local_build::now();
+        let start = bitx_time::now();
         let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();
         // a build's run: each module's JUnit reports read after it (its build tool's: Surefire's, cleared first - it
         // never removes one - or Gradle's, which it replaces itself)
@@ -1045,7 +1045,7 @@ impl CoreEnv for Cargo {
         crate::tools::require(crate::tools::Tool::Cargo, "building and testing crates").map(|_| ())
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], _record: bool) -> Result<TestRun> {
-        let start = crate::local_build::now();
+        let start = bitx_time::now();
         // (the repository's own test command, when its root Cargo.toml declares one: run as its CI runs it)
         if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Cargo).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Cargo, components)) {
             return run_repo_command(&ws.root, &cmd).map(|ok| TestRun::unreported(ok, components, start));

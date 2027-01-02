@@ -13,6 +13,7 @@ use crate::program::BIT;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
+use bitx_time::now;
 use serde_json::{json, Map, Value};
 
 use crate::models::{ext_id, ComponentId, Version};
@@ -251,10 +252,6 @@ fn dedupe_test_failures(lines: &[String]) -> Vec<String> {
     flush_same(&mut out, &mut same);
     // the "same error" lines sit right after the first block: a blank line before what follows
     out
-}
-
-pub(crate) fn now() -> u64 {
-    crate::lane::now_ms().parse().unwrap_or(0)
 }
 
 /// Builds the new versions (component, Version hash) of the workspace's components and stores their artifacts:

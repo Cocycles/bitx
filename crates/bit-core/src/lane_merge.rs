@@ -475,7 +475,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
 
     let mut txn = Transaction::new();
     let who = crate::lane::Identity::load(&ws.root);
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     let other_lane_json = match &other_id {
         Some(l) => json!({ "scope": l.scope, "name": l.name }),
         None => json!({ "scope": "", "name": "main" }),
@@ -789,7 +789,7 @@ pub(crate) fn squash_version(
     if let Some(msg) = replace_message {
         let original = value["log"]["message"].as_str().filter(|m| !m.is_empty()).unwrap_or("<empty>").to_string();
         if let Some(m) = value["modified"].as_array_mut() {
-            m.push(json!({ "date": crate::lane::now_ms(), "message": format!("squashing: replacing the original log.message, which was: \"{original}\"") }));
+            m.push(json!({ "date": bitx_time::now_ms(), "message": format!("squashing: replacing the original log.message, which was: \"{original}\"") }));
         }
         value["log"]["message"] = json!(msg);
     }
