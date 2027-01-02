@@ -249,6 +249,14 @@ pub fn require_with(tool: &str, present: bool, detail: &str) -> bool {
     false
 }
 
+/// Held by a case whose `bitx` runs resolve Maven dependencies into the machine's own `~/.m2` alongside another such
+/// case: two Mavens resolving the same artifact at once on Windows collide on its files (a `*.lastUpdated`, or Maven's
+/// own `.locks` file with named locks on) and one gives up. The cases take turns instead.
+pub fn maven_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// `name` as a program to run: on Windows its `.cmd` / `.bat` shim when there's no `.exe` (`mvn.cmd`,
 /// `gradle.bat`), which a process started without a shell only finds by its full name.
 pub fn tool(name: &str) -> Command {
