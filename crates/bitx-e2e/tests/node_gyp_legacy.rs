@@ -228,7 +228,7 @@ fn dependency_is_built_through_node_gyp() {
     // needs a C++ toolchain node-gyp can use: a machine without one (a Windows image whose Visual Studio the bundled
     // node-gyp doesn't know) can't build the package, whatever installs it - skipped there, failing on anything else
     if !out.status.success() && text.contains("Could not find any Visual Studio installation") {
-        eprintln!("skipped: no C++ toolchain node-gyp can use on this machine");
+        common::require_with("node-gyp-toolchain", false, &text);
         return;
     }
     assert!(out.status.success(), "install failed:\n{text}");

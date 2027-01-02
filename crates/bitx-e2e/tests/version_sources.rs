@@ -9,7 +9,6 @@
 use crate::common;
 
 use common::*;
-use std::process::Command;
 
 const R: &str = "remote-scope";
 
@@ -223,17 +222,8 @@ exports.loadBit = async (ws) => {
     );
 }
 
-/// Whether a case that needs `what` runs: skipped where it's missing, except in CI (`CI` set), where its absence fails
-/// the case instead of passing it unrun.
-fn available(what: &str, here: bool) -> bool {
-    if !here {
-        assert!(std::env::var("CI").map_or(true, |v| v.is_empty() || v == "0" || v == "false"), "CI is set but {what} isn't here: the case would pass without running");
-    }
-    here
-}
-
 fn has_node() -> bool {
-    available("Node.js", Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()))
+    common::require("node", common::has("node"))
 }
 
 /// node-env exported at 0.0.1; a second workspace with an app on it (`env set` at that version), whose local scope
@@ -344,7 +334,7 @@ fn real_runtime_installed() -> bool {
     // (the home bitx itself takes: platform::home_dir, USERPROFILE on Windows)
     #[allow(deprecated)]
     let home = std::env::home_dir().unwrap_or_default();
-    available("bitx's Bit runtime (~/.bitx/runtime)", std::fs::read_dir(home.join(".bitx/runtime")).into_iter().flatten().flatten().any(|e| e.path().join("node_modules/@teambit/bit/dist/load-bit.js").exists()))
+    common::require("bit-runtime", std::fs::read_dir(home.join(".bitx/runtime")).into_iter().flatten().flatten().any(|e| e.path().join("node_modules/@teambit/bit/dist/load-bit.js").exists()))
 }
 
 /// An env the workspace configures nowhere, only recorded by a workspace component's version (an app imported with

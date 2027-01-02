@@ -18,7 +18,6 @@ use crate::harmony_helpers;
 use common::*;
 use harmony_helpers::*;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const R: &str = "remote-scope";
 
@@ -89,7 +88,7 @@ fn assert_marked(js: &str, what: &str) {
 }
 
 fn has_node() -> bool {
-    Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+    common::require("node", common::has("node"))
 }
 
 /// `bitx compile`: comp1, on the env installed as a published package (a stand-in in pnpm's layout - the store copy,
