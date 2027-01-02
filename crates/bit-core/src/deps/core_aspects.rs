@@ -246,6 +246,47 @@ pub fn is_core_aspect_package(name: &str) -> bool {
     CORE_ASPECT_PACKAGES.binary_search(&name).is_ok()
 }
 
+pub const ENVS_ASPECT: &str = "teambit.envs/envs";
+pub const DEP_RESOLVER_ASPECT: &str = "teambit.dependencies/dependency-resolver";
+pub const DEV_FILES_ASPECT: &str = "teambit.component/dev-files";
+
+pub(crate) const WORKSPACE_ROOT_ASPECT: &str = "teambit.workspace/workspace-root";
+
+/// The env of a workspace-root component no env was configured for (legacy WORKSPACE_ROOT_ENV).
+pub const WORKSPACE_ROOT_ENV: &str = "teambit.harmony/empty-env";
+
+/// `EnvsMain.getCoreEnvsIds()`: envs that ship with Bit and are never installed as packages.
+pub const CORE_ENVS: &[&str] = &[
+    "teambit.harmony/aspect",
+    "teambit.react/react",
+    "teambit.harmony/node",
+    "teambit.react/react-native",
+    "teambit.html/html",
+    "teambit.mdx/mdx",
+    "teambit.envs/env",
+    "teambit.mdx/readme",
+    "teambit.harmony/bit-custom-aspect",
+    "teambit.harmony/empty-env",
+];
+
+/// Bit's empty env (2.2.164 on): no compiler, tester, preview nor dependency policy - bitx's env crates are on it.
+pub const EMPTY_ENV: &str = "teambit.harmony/empty-env";
+
+pub fn is_core_env(id: &str) -> bool {
+    let bare = id.split('@').next().unwrap_or(id);
+    CORE_ENVS.contains(&bare) || is_bitx_env(bare)
+}
+
+/// The scope of the envs built into bitx (Python, Java, Rust): `cocycles.envs/<lang>`. Recorded on every version of
+/// such a component, so permanent: one constant. Not on Bit Cloud yet - `bitx export` refuses their components until
+/// it is (see `export::bitx_env_guard`).
+pub const BITX_ENVS_SCOPE: &str = "cocycles.envs";
+
+/// Whether `id` is one of bitx's built-in envs (`cocycles.envs/python`): built in, never loaded as a package.
+pub fn is_bitx_env(id: &str) -> bool {
+    id.split('@').next().unwrap_or(id).strip_prefix(BITX_ENVS_SCOPE).is_some_and(|r| r.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

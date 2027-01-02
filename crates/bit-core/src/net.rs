@@ -22,7 +22,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::install::npm_config::redact;
+use crate::diag::redact::url_credentials as redact;
 
 /// A setting's value and where it came from.
 pub type Sourced<T> = (T, String);
@@ -351,7 +351,7 @@ pub fn current() -> Arc<Shared> {
     static CURRENT: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
     let mut cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     refresh(&mut cur, config_stamp(), || {
-        let cfg = crate::remote::GlobalConfig::load();
+        let cfg = crate::global_config::GlobalConfig::load();
         let settings = BitNetwork::resolve(&|k| cfg.get(k), &|k| std::env::var(k).ok(), &crate::platform::home_dir());
         for w in &settings.warnings {
             warn_once(w);
@@ -381,7 +381,7 @@ fn refresh(cur: &mut Cached, stamp: Option<std::time::SystemTime>, load: impl Fn
 
 /// When Bit's global config file last changed (None: there's none).
 fn config_stamp() -> Option<std::time::SystemTime> {
-    std::fs::metadata(crate::remote::GlobalConfig::config_dir().join("config.json")).and_then(|m| m.modified()).ok()
+    std::fs::metadata(crate::global_config::GlobalConfig::config_dir().join("config.json")).and_then(|m| m.modified()).ok()
 }
 
 type Builder = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;

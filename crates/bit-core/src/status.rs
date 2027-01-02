@@ -268,7 +268,7 @@ pub struct StatusReport {
     pub pending_update_dependents: Vec<ComponentId>,
     pub lane: Option<LaneId>,
     /// `--updates`: main's snaps the lane doesn't have (None: not asked, it fetches main)
-    pub updates_from_main: Option<Vec<crate::lane_merge::PendingUpdate>>,
+    pub updates_from_main: Option<Vec<crate::models::PendingUpdate>>,
     /// the API changes of the components with changes of their own, by id (None: not asked)
     pub api: Option<std::collections::BTreeMap<ComponentId, Vec<crate::api::ApiChange>>>,
     /// why the API changes couldn't be worked out, when asked for and they couldn't (`api` stays None)
@@ -394,7 +394,7 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
             let new = e.is_new();
             // manifest mode: a package added back after its deletion was released - its scope's head records the
             // deletion: recovered by the next tag (legacy `bit recover`), not left deleted with unchanged files
-            let recovering = new && ws.is_manifest_mode() && crate::import::head_is_deleted(r, &head);
+            let recovering = new && ws.is_manifest_mode() && crate::models::head_is_deleted(r, &head);
             if let Some(o) = e.value.as_object_mut() {
                 if new {
                     o.insert("version".into(), model.display_version(&head).into());
@@ -673,7 +673,7 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
                 }
             }
             for (name, _, version) in &c.issues.extensions {
-                let Some(version) = version.as_deref().filter(|_| name.contains('/') && !crate::fs_version::is_core_aspect_id(name)) else { continue };
+                let Some(version) = version.as_deref().filter(|_| name.contains('/') && !crate::deps::core_aspects::is_core_aspect_id(name)) else { continue };
                 let cid = ctx.parse_id(name).0;
                 if !removed_at(&cid, version) {
                     continue;
@@ -840,7 +840,7 @@ fn deprecated_at(repo: &Repository, model: &ModelComponent, version: &str) -> bo
 fn env_not_loaded(ctx: &WorkspaceContext, env: &str, comp_dir: &std::path::Path) -> Option<String> {
     let bare = env.split('@').next().unwrap_or(env);
     let cid = ctx.parse_id(bare).0;
-    if ctx.components.contains_key(&cid) || crate::env_policy::is_core_env(bare) || crate::fs_version::is_core_aspect_id(bare) {
+    if ctx.components.contains_key(&cid) || crate::deps::core_aspects::is_core_env(bare) || crate::deps::core_aspects::is_core_aspect_id(bare) {
         return None;
     }
     let pkg = crate::deps::detect::component_package_name(&cid);
@@ -856,7 +856,7 @@ fn package_name_of(version: &Version, id: &ComponentId) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|e| crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT))
+        .find(|e| crate::models::ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT))
         .and_then(|e| e["data"]["packageName"].as_str().map(String::from))
         .unwrap_or_else(|| crate::deps::detect::component_package_name(id))
 }
@@ -1212,7 +1212,7 @@ fn component_status(
     let own_toolchain = crate::toolchain::Toolchain::of(&ws.root, &dir).is_some();
     if own_toolchain || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
         // a version recorded with a core env newer than this bitx's: built with this one's (sign says so too)
-        if crate::snap::env_of(&version.value).is_some_and(|e| crate::core_envs::newer_than_this_bitx(&e).is_some()) {
+        if crate::models::env_of(&version.value).is_some_and(|e| crate::core_envs::newer_than_this_bitx(&e).is_some()) {
             st.warnings.push("NewerCoreEnv");
         }
     } else {

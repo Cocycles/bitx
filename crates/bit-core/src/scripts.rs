@@ -68,12 +68,12 @@ pub fn groups(ws: &Workspace) -> Result<Groups> {
 
 /// An env's built main file in the workspace's node_modules; none for a core env (it ships inside Bit).
 fn env_main(ws: &Workspace, env: &str, ver: &str) -> Option<std::path::PathBuf> {
-    if crate::env_policy::is_core_env(env) {
+    if crate::deps::core_aspects::is_core_env(env) {
         return None;
     }
     let nm = ws.root.join("node_modules");
     let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(env).0);
-    crate::compile::find_package_version(&nm, &pkg, ver).or_else(|| crate::compile::find_package_version(&nm, &pkg, "")).as_deref().and_then(crate::compile::env_main_file)
+    crate::node_resolve::find_package_version(&nm, &pkg, ver).or_else(|| crate::node_resolve::find_package_version(&nm, &pkg, "")).as_deref().and_then(crate::node_resolve::env_main_file)
 }
 
 /// An env's scripts; `None` when it defines none (or isn't built, so there is nothing to load).

@@ -399,6 +399,124 @@ pub fn matches_pattern(id: &ComponentId, pattern: &str) -> bool {
     crate::pattern::Pattern::parse(pattern).matches(id)
 }
 
+/// Whether the Version `hash` records its component's deletion (false when the scope doesn't have it).
+pub(crate) fn head_is_deleted(repo: &Repository, hash: &str) -> bool {
+    Version::load(repo, hash).ok().flatten().is_some_and(|v| is_deleted(&v))
+}
+
+/// Whether the Version `hash` records its component's deletion: None when the local scope can't say (the Version
+/// isn't here, or can't be read) - for a guard that must not let an unknown through.
+pub fn deleted_state(repo: &Repository, hash: &str) -> Option<bool> {
+    Version::load(repo, hash).ok().flatten().map(|v| is_deleted(&v))
+}
+
+/// Whether a Version records its component's deletion (`teambit.component/remove` removed: true).
+pub(crate) fn is_deleted(v: &Version) -> bool {
+    v.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true)
+}
+
+/// A tag is either a version or an orphaned version, never both (legacy's model-component validation refuses to
+/// persist such an object: "exists in orphanedVersions but it exists also in versions"). A version wins.
+pub(crate) fn drop_orphans_that_are_versions(component: &mut Value) {
+    let versions: std::collections::HashSet<String> = component["versions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    if let Some(orphaned) = component.get_mut("orphanedVersions").and_then(|o| o.as_object_mut()) {
+        orphaned.retain(|k, _| !versions.contains(k));
+    }
+}
+
+/// Whether a Component has a tag in both `versions` and `orphanedVersions`.
+pub(crate) fn has_orphans_that_are_versions(component: &Value) -> bool {
+    let Some(orphaned) = component["orphanedVersions"].as_object() else { return false };
+    component["versions"].as_object().is_some_and(|versions| orphaned.keys().any(|k| versions.contains_key(k)))
+}
+
+/// The component's VersionHistory object (hash, value), a new empty one when missing.
+pub(crate) fn load_version_history(repo: &Repository, id: &ComponentId) -> Result<(String, Value)> {
+    let hash = sha1_hex(format!("{id}:VersionHistory").as_bytes());
+    let vh = match repo.load(&hash)? {
+        Some(o) => o.json_value()?,
+        None => serde_json::json!({ "name": id.name, "scope": id.scope, "versions": [], "graphCompleteRefs": [] }),
+    };
+    Ok((hash, vh))
+}
+
+/// A Version into a VersionHistory (legacy addFromVersionsObjects): `{hash, parents, unrelated?, squashed?}`,
+/// an existing item's parents refreshed (a squash or merge rewrites them).
+pub(crate) fn add_to_version_history(vh: &mut Value, hash: &str, version: &Value) -> Result<()> {
+    let list = vh["versions"].as_array_mut().ok_or_else(|| anyhow!("malformed VersionHistory of {hash}"))?;
+    let mut item = serde_json::Map::new();
+    item.insert("hash".into(), serde_json::json!(hash));
+    item.insert("parents".into(), version["parents"].clone());
+    if let Some(h) = version["unrelated"].get("head").filter(|x| !x.is_null()) {
+        item.insert("unrelated".into(), h.clone());
+    }
+    if let Some(p) = version["squashed"].get("previousParents").filter(|x| !x.is_null()) {
+        item.insert("squashed".into(), p.clone());
+    }
+    match list.iter_mut().find(|x| x["hash"] == hash) {
+        Some(x) => *x = Value::Object(item),
+        None => list.push(Value::Object(item)),
+    }
+    Ok(())
+}
+
+/// The flattened dependencies of a Version (legacy loadFlattenedDependencies): `flattenedDependencies`, else the
+/// object `flattenedDependenciesRef` points to.
+pub(crate) fn flattened_deps(repo: &Repository, v: &Version) -> Result<Vec<(ComponentId, Option<String>)>> {
+    let mut vals: Vec<Value> = v.value["flattenedDependencies"].as_array().cloned().unwrap_or_default();
+    if let Some(r) = v.value["flattenedDependenciesRef"].as_str() {
+        if let Some(o) = repo.load(r)? {
+            vals = serde_json::from_slice(&o.body)?;
+        }
+    }
+    Ok(vals
+        .iter()
+        .filter_map(|d| match d.as_str() {
+            Some(s) => {
+                let (id, ver) = ComponentId::parse_scoped(s);
+                Some((id, ver))
+            }
+            None => Some((ComponentId::new(d["scope"].as_str()?, d["name"].as_str()?), d["version"].as_str().map(String::from))),
+        })
+        .collect())
+}
+
+pub(crate) const CURRENT_VERSION_SCHEMA: &str = "2.0.0";
+
+/// A Version's env as `id@version` (the envs aspect's id, the version its extension entry pins).
+pub(crate) fn env_of(v: &Value) -> Option<String> {
+    env_of_extensions(v["extensions"].as_array()?)
+}
+
+pub(crate) fn env_of_extensions(exts: &[Value]) -> Option<String> {
+    let id = exts.iter().find(|e| ext_id(e).as_deref() == Some("teambit.envs/envs"))?["data"]["id"].as_str()?.to_string();
+    let ver = exts.iter().find_map(|e| {
+        let x = &e["extensionId"];
+        (x.is_object() && format!("{}/{}", x["scope"].as_str().unwrap_or_default(), x["name"].as_str().unwrap_or_default()) == id).then(|| x["version"].as_str().map(String::from)).flatten()
+    });
+    Some(match ver {
+        Some(v) => format!("{id}@{v}"),
+        None => id,
+    })
+}
+
+/// A workspace component main has snaps for that the current lane doesn't (legacy's pending updates from main)
+#[derive(Debug, Clone)]
+pub struct PendingUpdate {
+    pub id: ComponentId,
+    /// snaps on main only
+    pub main_ahead: usize,
+    /// snaps on the lane only (> 0: diverged)
+    pub lane_ahead: usize,
+    /// the snaps on main only, and on the lane only (legacy's divergeData snapsOnTargetOnly / snapsOnSourceOnly)
+    pub main_snaps: Vec<String>,
+    pub lane_snaps: Vec<String>,
+    /// the last snap both have, when diverged
+    pub common: Option<String>,
+    /// why the histories couldn't be compared
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod pattern_tests {
     use super::*;

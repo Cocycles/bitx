@@ -137,14 +137,14 @@ fn load(ws: &Workspace) -> Result<Context> {
     let mut kinds: Vec<WriterKind> = Vec::new();
     let mut envs_failed = Vec::new();
     for (env_id, (ver, ids, paths)) in &by_env {
-        if crate::env_policy::is_core_env(env_id) {
+        if crate::deps::core_aspects::is_core_env(env_id) {
             // core envs ship inside Bit's runtime; their writers aren't loadable on their own (yet)
             envs_failed.push((env_id.clone(), CORE_ENV_NOTE.into()));
             continue;
         }
         let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(env_id).0);
-        let dir = crate::compile::find_package_version(&nm, &pkg, ver).or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
-        let Some(main) = dir.as_deref().and_then(crate::compile::env_main_file) else {
+        let dir = crate::node_resolve::find_package_version(&nm, &pkg, ver).or_else(|| crate::node_resolve::find_package_version(&nm, &pkg, ""));
+        let Some(main) = dir.as_deref().and_then(crate::node_resolve::env_main_file) else {
             // installed and built with no env file: an older aspect-based env (no command helps); installed without its
             // build: a workspace env not compiled yet
             let why = match dir.as_deref() {
@@ -726,7 +726,7 @@ pub fn ts_projects(ws: &Workspace) -> Result<(BTreeMap<String, PathBuf>, Vec<(St
         let nm = ws.root.join("node_modules");
         let bitmap = ws.bitmap()?;
         for (env_id, (ver, _, paths)) in &by_env {
-            if crate::env_policy::is_core_env(env_id) || paths.iter().all(|p| projects.contains_key(p)) {
+            if crate::deps::core_aspects::is_core_env(env_id) || paths.iter().all(|p| projects.contains_key(p)) {
                 continue;
             }
             let Ok(job) = crate::defender::env_job_base(ws, &nm, &bitmap, env_id, ver) else { continue };

@@ -179,7 +179,7 @@ pub struct FromScopeReport {
 }
 
 pub(crate) fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
-    if !crate::sign::is_bare_scope(scope_dir) {
+    if !crate::file_remote::is_bare_scope(scope_dir) {
         bail!("{msg}");
     }
     Ok(())
@@ -272,7 +272,7 @@ pub(crate) fn apply_dep_versions(v: &mut Value, id: &ComponentId, updated: &[(Co
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT))
+        .filter(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT))
         .flat_map(|e| e["data"]["dependencies"].as_array().cloned().unwrap_or_default())
         .filter(|d| d["__type"] == "component" || d["componentId"].is_object())
         .filter_map(|d| Some((key(&d["componentId"]), d["packageName"].as_str()?.to_string())))
@@ -300,7 +300,7 @@ pub(crate) fn apply_dep_versions(v: &mut Value, id: &ComponentId, updated: &[(Co
                 *eid = json!({ "scope": scope, "name": name, "version": ver });
             }
         }
-        if ext_id(e).as_deref() != Some(crate::fs_version::DEP_RESOLVER_ASPECT) {
+        if ext_id(e).as_deref() != Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT) {
             continue;
         }
         for d in e["data"]["dependencies"].as_array_mut().into_iter().flatten() {
@@ -344,7 +344,7 @@ pub(crate) fn new_version_fields(v: &mut Value, id: &ComponentId, log: Map<Strin
     o.insert("log".into(), Value::Object(log));
     o.insert("parents".into(), json!([parent]));
     o.insert("bitVersion".into(), crate::snap::version_bit_version().into());
-    o.insert("schema".into(), crate::snap::CURRENT_VERSION_SCHEMA.into());
+    o.insert("schema".into(), crate::models::CURRENT_VERSION_SCHEMA.into());
     o.insert("buildStatus".into(), "pending".into());
     let mut origin = Map::new();
     origin.insert("id".into(), json!({ "scope": id.scope, "name": id.name }));
@@ -481,7 +481,7 @@ pub(crate) fn add_lane_history(repo: &Repository, scope_dir: &Path, lane_id: &La
         Some(o) => o.json_value()?,
         None => json!({ "name": lane_id.name, "scope": lane_id.scope, "laneHash": lane.hash, "history": {} }),
     };
-    let who = crate::lane::Identity::load(scope_dir);
+    let who = crate::global_config::Identity::load(scope_dir);
     let mut log = Map::new();
     if let Some(u) = &who.username {
         log.insert("username".into(), u.clone().into());
@@ -490,7 +490,7 @@ pub(crate) fn add_lane_history(repo: &Repository, scope_dir: &Path, lane_id: &La
         log.insert("email".into(), e.clone().into());
     }
     log.insert("message".into(), message.into());
-    log.insert("date".into(), crate::lane::now_ms().into());
+    log.insert("date".into(), bitx_time::now_ms().into());
     let components: Vec<Value> = lv["components"].as_array().into_iter().flatten().map(|c| json!(format!("{}/{}@{}", c["id"]["scope"].as_str().unwrap_or(""), c["id"]["name"].as_str().unwrap_or(""), c["head"].as_str().unwrap_or("")))).collect();
     let ud = lv["updateDependents"].as_array().cloned().map(Value::Array).unwrap_or_else(|| json!([]));
     if !hist["history"].is_object() {
@@ -588,7 +588,7 @@ pub fn update_dependencies(scope_dir: &Path, remote: &Remote, items: &[DepUpdate
 
     // 2. each component's new version: its current one (the lane's head on a lane), the dependencies at their exact
     //    versions, the version to snap (or tag)
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     let log = log_entry(opts.message.as_deref().unwrap_or("update-dependencies"), &date, Some(opts.username.as_deref().unwrap_or("ci")), Some(opts.email.as_deref().unwrap_or("ci@bit.dev")));
     let mut planned: Vec<Planned> = Vec::new();
     let mut deps_of: Vec<Vec<(ComponentId, String)>> = Vec::new();
@@ -736,7 +736,7 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
     }
     import_objects(&tmp, remote, &deps_to_fetch).context("importing the dependencies of the components to tag")?;
     // 2. each tag: the version tagged, the dependencies (not tagged here) at the highest version their range allows
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     // (legacy's VersionMaker: one batch id for the run's versions)
     let batch_id = uuid::Uuid::new_v4().to_string();
     let mut planned: Vec<Planned> = Vec::new();
@@ -819,7 +819,7 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
             }
         }
         // the snaps tagged are marked hidden (legacy updateHiddenProp: `hidden`, a modified entry "marked as hidden")
-        let who = crate::lane::Identity::load(scope_dir);
+        let who = crate::global_config::Identity::load(scope_dir);
         let mut txn = Transaction::new();
         for p in &planned {
             let mut v = p.base.value.clone();
@@ -835,7 +835,7 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
                 m.insert("email".into(), e.clone().into());
             }
             m.insert("message".into(), "marked as hidden".into());
-            m.insert("date".into(), crate::lane::now_ms().into());
+            m.insert("date".into(), bitx_time::now_ms().into());
             v["modified"].as_array_mut().expect("modified").push(Value::Object(m));
             undo.remember(&repo, &p.base_hash)?;
             txn.replace_object(RawObject::json(ObjectType::Version, p.base_hash.clone(), &v)?);
@@ -882,7 +882,8 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
 /// The tag's builder data is then legacy's combineBuildDataFrom: these tasks' report, artifact and pkg data first, the
 /// snap's others after. Returns the packages published (`name@version`).
 fn tag_pipeline_on_copied_build(repo: &Repository, remote: &Remote, planned: &[Planned]) -> Result<Vec<String>> {
-    use crate::local_build::{now, PACK_ARTIFACT, PACK_DESCRIPTION};
+    use bitx_time::now;
+    use crate::local_build::{PACK_ARTIFACT, PACK_DESCRIPTION};
     const PKG: &str = "teambit.pkg/pkg";
     const BUILDER: &str = "teambit.pipelines/builder";
     let mut published = Vec::new();
@@ -895,7 +896,7 @@ fn tag_pipeline_on_copied_build(repo: &Repository, remote: &Remote, planned: &[P
         let mut pack_errors: Vec<String> = Vec::new();
         let snap_builder = p.base.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(BUILDER)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
         // the package.json: the snap's build's (pkgJson), at the tag (legacy mergePkgJsonFromLastBuild)
-        let dr = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
+        let dr = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
         let (deps, dev, peers) = crate::local_build::dependency_maps(&v, &dr);
         let last = snap_builder["aspectsData"].as_array().into_iter().flatten().find(|a| a["aspectId"] == PKG).map(|a| a["data"]["pkgJson"].clone()).filter(|p| p.is_object());
         let pj: Option<Value> = match last {

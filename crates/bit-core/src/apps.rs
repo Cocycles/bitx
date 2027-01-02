@@ -438,7 +438,7 @@ fn configured_aspects(root: &Path, ws_config: &Value, e: &crate::workspace::bitm
     let id = e.id();
     let variant_keys: BTreeSet<&String> = ws_config["teambit.workspace/variants"].as_object().into_iter().flat_map(|v| v.values()).filter_map(|c| c.as_object()).flat_map(|c| c.keys()).collect();
     for key in variant_keys {
-        if let Some(cfg) = crate::fs_version::variant_aspect_config(ws_config, &id, e.root_dir(), key) {
+        if let Some(cfg) = crate::workspace::variants::variant_aspect_config(ws_config, &id, e.root_dir(), key) {
             apply(key, &cfg);
         }
     }

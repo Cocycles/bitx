@@ -28,6 +28,8 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::git_context::azure_repo;
+
 /// A pull request, as the event names it (the change request's source).
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,42 +199,6 @@ fn detect_azure(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
         _ => Event::Other { name: reason.clone() },
     };
     Some(Detected { provider: "azure-devops", repo_provider: if github { "github" } else { "azure-devops" }, name: reason, event, repo, default_branch: None })
-}
-
-/// An Azure Repos repository: its organization (or collection), project and name, from SYSTEM_COLLECTIONURI,
-/// SYSTEM_TEAMPROJECT and BUILD_REPOSITORY_NAME.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AzureRepo {
-    /// `https://dev.azure.com/acme`, `https://acme.visualstudio.com` or a server's collection (no trailing `/`)
-    pub collection_uri: String,
-    pub organization: String,
-    pub project: String,
-    pub name: String,
-}
-
-impl AzureRepo {
-    /// `organization/project/repository`
-    pub fn full(&self) -> String {
-        format!("{}/{}/{}", self.organization, self.project, self.name)
-    }
-
-    /// The repository's web page: `<collection>/<project>/_git/<name>` (spaces escaped).
-    pub fn web_url(&self) -> String {
-        format!("{}/{}/_git/{}", self.collection_uri, self.project.replace(' ', "%20"), self.name.replace(' ', "%20"))
-    }
-}
-
-/// The Azure Repos repository of an Azure Pipelines job, when its variables are there.
-pub fn azure_repo(env: &dyn Fn(&str) -> Option<String>) -> Option<AzureRepo> {
-    let collection_uri = env("SYSTEM_COLLECTIONURI").or_else(|| env("SYSTEM_TEAMFOUNDATIONCOLLECTIONURI"))?.trim_end_matches('/').to_string();
-    let rest = collection_uri.split_once("://")?.1;
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    // dev.azure.com/<org>, <org>.visualstudio.com, a server's https://host/tfs/<collection>
-    let organization = match path.rsplit('/').find(|s| !s.is_empty()) {
-        Some(seg) => seg.to_string(),
-        None => host.split('.').next()?.to_string(),
-    };
-    Some(AzureRepo { organization, project: env("SYSTEM_TEAMPROJECT")?, name: env("BUILD_REPOSITORY_NAME")?, collection_uri })
 }
 
 /// Bitbucket Pipelines: a pull request pipeline (BITBUCKET_PR_ID; its branch is the source), a tag's, or a branch's.

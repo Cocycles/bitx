@@ -2,10 +2,12 @@
 //! GraphQL requests, lane / last-export auto-detection, the phase refusals, text and JSON output, and the error
 //! paths. Nothing reaches bit.cloud: every run sets BITX_BIT_CLOUD=off (bitx then only talks to a loopback API),
 //! points the API at the mock and uses a fake token in a private HOME.
+//!
+//! Its own crate (crates/e2e/ripple), so an edit here rebuilds this binary, not the whole suite's. The behavior these
+//! cases don't cover - how a job is found, the refusals, not logged in, API failures, bit.cloud off - is tested
+//! in-process against the capability (crates/caps/ripple/tests/ripple.rs).
 
-use crate::common;
-
-use common::*;
+use bitx_e2e_support::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
@@ -308,22 +310,8 @@ fn log_of_a_component_asks_for_its_built_version() {
 }
 
 #[test]
-fn log_finds_the_latest_job_of_the_current_lane() {
-    let h = on_lane(true);
-    let m = Mock::graphql(vec![("listJobs", json!([listed_job("job-7", "SUCCESS")])), ("getJob", full_job("job-7", "SUCCESS"))]);
-    let j = ok_json(&h, &m, "log --json");
-    assert_eq!(j["source"], "lane");
-    assert_eq!(j["job"]["id"], "job-7");
-    let reqs = m.reqs();
-    assert_eq!(reqs[0].body["variables"], json!({ "filters": { "lanes": [LANE] }, "limit": 1, "offset": null }));
-    assert_eq!(reqs[1].body["variables"], json!({ "jobId": "job-7" }));
-    // --lane wins over the current lane
-    ok(&h, &m, "log --lane org.scope/other");
-    assert_eq!(m.reqs()[2].body["variables"]["filters"], json!({ "lanes": ["org.scope/other"] }));
-}
-
-#[test]
 fn log_on_main_follows_your_last_export() {
+    // (which job, and the requests: crates/caps/ripple/tests/ripple.rs `status_on_main_follows_your_last_export`)
     let h = workspace();
     let last = json!({ "timestamp": "2026-01-01T00:00:00.000Z", "rippleJobs": ["old-slug", "job-1-slug"], "exportedComponents": ["org.scope/comp1@0.0.2"] });
     let scope = if h.path(".bit").is_dir() { h.path(".bit") } else { h.path(".git/bit") };
@@ -331,18 +319,9 @@ fn log_on_main_follows_your_last_export() {
     let m = Mock::graphql(vec![("getJobBySlug", full_job("job-1", "FAILURE"))]);
     let out = ok(&h, &m, "log");
     assert!(out.starts_with("✗ Your last export (") && out.lines().next().unwrap().ends_with("days ago) to main failed."), "{out}");
-    let r = &m.reqs()[0];
-    assert_eq!(r.op(), "getJobBySlug");
-    assert!(r.body["query"].as_str().unwrap().contains("getJob(slug: $slug)"));
-    assert_eq!(r.body["variables"], json!({ "slug": "job-1-slug" }));
     let j = ok_json(&h, &m, "log --json");
     assert_eq!(j["source"], "last-export");
     assert_eq!(j["lastExport"], last);
-    // bitx's own export writes `"lane": null` on main: the same
-    let mut bitx_written = last.clone();
-    bitx_written["lane"] = Value::Null;
-    std::fs::write(scope.join("last-export.json"), bitx_written.to_string()).unwrap();
-    assert_eq!(ok_json(&h, &m, "log --json")["source"], "last-export");
     // a last export of a lane isn't used for main: nothing to resolve
     let mut on_lane = last.clone();
     on_lane["lane"] = json!({ "scope": "org.scope", "name": "dev" });
@@ -455,28 +434,15 @@ fn stop_only_running_lane_jobs() {
     assert_eq!(ok_json(&h, &m, "stop --json"), json!({ "error": msg }));
     assert!(!m.ops().contains(&"stopJob".to_string()));
 
+    // (the other running phases, any case: crates/caps/ripple/tests/ripple.rs `stop_takes_the_running_phases_in_any_case`)
     let stopped = json!({ "id": "job-2", "slug": "s", "name": "n", "laneId": LANE, "status": { "phase": "STOPPED" } });
-    for phase in ["RUNNING", "IN_PROGRESS", "processing"] {
-        let m = Mock::graphql(vec![("listJobs", json!([listed_job("job-2", phase)])), ("stopJob", stopped.clone())]);
-        assert_eq!(ok(&h, &m, "stop").trim(), "Successfully stopped job \"job-2\".");
-        assert_eq!(m.reqs().last().unwrap().body["variables"], json!({ "jobId": "job-2" }));
-    }
+    let m = Mock::graphql(vec![("listJobs", json!([listed_job("job-2", "RUNNING")])), ("stopJob", stopped.clone())]);
+    assert_eq!(ok(&h, &m, "stop").trim(), "Successfully stopped job \"job-2\".");
+    assert_eq!(m.reqs().last().unwrap().body["variables"], json!({ "jobId": "job-2" }));
     let m = Mock::graphql(vec![("stopJob", stopped.clone())]);
     assert_eq!(ok_json(&h, &m, "stop job-2 --json"), json!({ "job": stopped }));
     let null = Mock::graphql(vec![]);
     assert_eq!(ok(&h, &null, "stop job-3").trim(), "Failed to stop job \"job-3\". Make sure the job exists and is currently running.");
-}
-
-#[test]
-fn retry_follows_the_last_export_of_the_current_lane() {
-    let h = on_lane(true);
-    let scope = if h.path(".bit").is_dir() { h.path(".bit") } else { h.path(".git/bit") };
-    let last = json!({ "timestamp": "2026-01-01T00:00:00.000Z", "rippleJobs": ["job-1-slug"], "lane": { "scope": "org.scope", "name": "dev" }, "exportedComponents": ["org.scope/comp1"] });
-    std::fs::write(scope.join("last-export.json"), last.to_string()).unwrap();
-    let m = Mock::graphql(vec![("getJobBySlug", full_job("job-1", "SUCCESS"))]);
-    assert_eq!(ok(&h, &m, "retry").trim(), "Last export job is SUCCESS (job-1), cannot retry. Provide a specific job ID.");
-    let missing = Mock::graphql(vec![]);
-    assert_eq!(ok(&h, &missing, "retry").trim(), "Could not find Ripple CI job for your last export \"job-1-slug\".");
 }
 
 // ---------------------------------------------------------------- simulate
@@ -512,59 +478,16 @@ fn simulate_flags_and_the_persisted_job_lookup() {
     assert_eq!(m.reqs()[0].body["variables"]["laneId"], "org.scope/other");
 }
 
-#[test]
-fn simulate_refusals_send_nothing() {
-    let h = on_lane(false);
-    let m = Mock::graphql(vec![("simulateLane", simulated())]);
-    for (args, msg) in [
-        ("simulate", "lane \"org.scope/dev\" was never exported. a simulation runs against the lane on bit.cloud, run \"bitx export\" first"),
-        ("simulate --lane org.scope/dev", "was never exported"),
-        ("simulate --lane main", "\"main\" is the default lane. a simulation needs a lane whose changes are tested against their dependents on main"),
-        ("simulate --lane org.scope/main", "is the default lane"),
-        ("simulate --lane nodelimiter", "invalid --lane \"nodelimiter\", expected \"scope/lane-name\". invalid lane-id, \"nodelimiter\" is missing a delimiter \"(/)\""),
-    ] {
-        let r = ripple(&h, &m.url, Some(TOKEN), args);
-        assert!(!r.ok && r.out.contains(msg), "{args}:\n{}", r.out);
-    }
-    let main = workspace();
-    let r = ripple(&main, &m.url, Some(TOKEN), "simulate");
-    assert!(!r.ok && r.out.contains("a simulation requires a lane. switch to a lane or pass --lane <scope/lane-name>"), "{}", r.out);
-    assert!(m.reqs().is_empty(), "{:?}", m.reqs());
-}
-
 // ---------------------------------------------------------------- errors paths
 
 #[test]
-fn not_logged_in_fails_without_a_request() {
+fn a_refusal_or_failure_is_the_commands_error() {
+    // (which refusals and failures: crates/caps/ripple/tests/ripple.rs; here only that the CLI fails with their text)
     let h = workspace();
-    let m = Mock::graphql(vec![("listJobs", json!([]))]);
-    for args in ["list", "log job-1", "errors job-1", "retry job-1", "stop job-1", "simulate --lane org.scope/dev"] {
-        let r = ripple(&h, &m.url, None, args);
-        assert!(!r.ok && r.out.contains("You are not logged in. Please run \"bitx login\" first."), "{args}:\n{}", r.out);
-    }
-    assert!(m.reqs().is_empty());
-}
-
-#[test]
-fn api_failures_are_errors() {
-    let h = workspace();
-    // nothing listening
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let r = ripple(&h, &format!("http://127.0.0.1:{port}"), Some(TOKEN), "list");
-    assert!(!r.ok && r.out.contains("Ripple CI API request failed"), "{}", r.out);
-    let m = Mock::new(Box::new(|_| (500, json!({ "message": "down" }))), vec![]);
-    let r = ripple(&h, &m.url, Some(TOKEN), "log job-1");
-    assert!(!r.ok && r.out.contains("Ripple CI API returned HTTP 500"), "{}", r.out);
-    let m = Mock::new(Box::new(|_| (200, json!({ "errors": [{ "message": "boom" }, { "message": "bang" }] }))), vec![]);
-    let r = ripple(&h, &m.url, Some(TOKEN), "list");
-    assert!(!r.ok && r.out.contains("Ripple CI API error: boom, bang"), "{}", r.out);
-}
-
-#[test]
-fn bit_cloud_off_allows_only_a_local_api() {
-    let h = workspace();
-    let r = ripple(&h, "https://api.ripple.invalid", Some(TOKEN), "list");
-    assert!(!r.ok && r.out.contains("BITX_BIT_CLOUD=off"), "{}", r.out);
+    let r = ripple(&h, "http://127.0.0.1:9", Some(TOKEN), "simulate");
+    assert!(!r.ok && r.out.contains("a simulation requires a lane. switch to a lane or pass --lane <scope/lane-name>"), "{}", r.out);
+    let r = ripple(&h, "http://127.0.0.1:9", None, "list");
+    assert!(!r.ok && r.out.contains("You are not logged in. Please run \"bitx login\" first."), "{}", r.out);
 }
 
 #[test]

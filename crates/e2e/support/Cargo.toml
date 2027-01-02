@@ -1,0 +1,18 @@
+[package]
+name = "bitx-e2e-support"
+description = "The e2e harness every e2e crate shares (bitx-e2e, crates/e2e/<area>): a case's directories, the bitx runs, the registry proxy, stand-in packages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# bitx: a test harness, no tests of its own
+[package.metadata.bit]
+test = false
+
+[dependencies]
+serde_json.workspace = true
+# (the registry proxy's cache keys)
+sha1_smol.workspace = true
+# (the registry proxy's upstream requests)
+ureq.workspace = true

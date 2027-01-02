@@ -1,0 +1,21 @@
+[package]
+name = "bitx-e2e-ripple"
+description = "bitx ripple's end-to-end cases (run against a built bitx, BITX_E2E_BIN): its own test binary, apart from bitx-e2e's"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+
+# bitx: its tests drive a built bitx binary (BITX_E2E_BIN) - the repository's CI runs them (scripts/e2e.sh)
+[package.metadata.bit]
+test = false
+
+# (named after the area: scripts/e2e.sh runs and times it as `ripple`, as when it was bitx-e2e's tests/ripple.rs)
+[[test]]
+name = "ripple"
+path = "tests/ripple.rs"
+
+[dev-dependencies]
+bitx-e2e-support = { path = "../support" }
+serde_json.workspace = true

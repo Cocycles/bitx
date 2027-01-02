@@ -178,7 +178,7 @@ pub(crate) fn workspace_deps(repo: &Repository, remote: &crate::remote::Remote, 
         // (a workspace env is at its .bitmap version: none while it's new)
         match ComponentId::parse_scoped(env) {
             (cid, _) if ws_ids.contains_key(&cid) => exts.push((cid, String::new())),
-            (cid, Some(v)) if !crate::env_policy::is_core_env(env) => exts.push((cid, v)),
+            (cid, Some(v)) if !crate::deps::core_aspects::is_core_env(env) => exts.push((cid, v)),
             _ => {}
         }
     }

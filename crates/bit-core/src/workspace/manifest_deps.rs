@@ -12,7 +12,16 @@
 //! exceptions, in the env.jsonc / legacy policy shape: a version forces a package in, "-" leaves a detected one out.
 use serde_json::{Map, Value};
 
-use crate::fs_version::OrderedPackageDep;
+/// A package dependency with its recorded source (`auto`, `env`, `env-own`, `config`…).
+#[derive(Debug, Clone)]
+pub struct OrderedPackageDep {
+    pub name: String,
+    pub version: String,
+    pub lifecycle: &'static str,
+    pub source: String,
+    pub optional: Option<bool>,
+    pub hidden: Option<bool>,
+}
 
 /// Whether Bit manages the package's dependencies: its package.json declares none of the dependency fields (not even
 /// empty ones). Then they're computed from its imports and its env on every command - installed by bitx install,

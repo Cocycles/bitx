@@ -418,7 +418,7 @@ pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, patt
                 Some(l) => (l.head_of(&id).cloned(), refs.get(&l.id, &id)?),
                 None => (model.head(), refs.get(&crate::heads::LaneId { scope: id.scope.clone(), name: crate::heads::DEFAULT_LANE.into() }, &id)?),
             };
-            if let Some(h) = head.filter(|h| remote.as_ref() != Some(h) && crate::import::head_is_deleted(&repo, h)) {
+            if let Some(h) = head.filter(|h| remote.as_ref() != Some(h) && crate::models::head_is_deleted(&repo, h)) {
                 let _ = h;
                 report.to_import.push(id.to_string());
             }
@@ -546,7 +546,7 @@ pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Res
         // (on a lane, the lane's head)
         let bitmap = ws.bitmap()?;
         let lane_head = bitmap.lane_id().and_then(|l| crate::heads::LaneId::parse(&l)).and_then(|l| crate::heads::Lane::load(&repo, &l).ok().flatten()).and_then(|l| l.head_of(&cid).cloned());
-        let head = lane_head.or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)).filter(|h| crate::import::head_is_deleted(&repo, h)).map(|h| model.display_version(&h));
+        let head = lane_head.or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)).filter(|h| crate::models::head_is_deleted(&repo, h)).map(|h| model.display_version(&h));
         let recorded_version = head.filter(|v| crate::semver::Semver::parse(v).is_some()).unwrap_or_else(|| version.clone());
         if crate::semver::Semver::parse(&recorded_version).is_some() {
             let tagged = [(cid.clone(), recorded_version)];
@@ -567,7 +567,7 @@ pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Res
     pj.insert("name".into(), name.into());
     // the version bit.lock records for it: the head that recorded its deletion (the recovery sits there), else the
     // version its files come from
-    let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).filter(|h| crate::import::head_is_deleted(&repo, h)).map(|h| model.display_version(&h));
+    let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).filter(|h| crate::models::head_is_deleted(&repo, h)).map(|h| model.display_version(&h));
     let recorded_version = head.filter(|v| crate::semver::Semver::parse(v).is_some()).unwrap_or_else(|| version.clone());
     if crate::semver::Semver::parse(&recorded_version).is_some() {
         pj.insert("version".into(), recorded_version.into());
@@ -712,7 +712,7 @@ pub fn last_version_before_deletion(ws: &Workspace, remote: &crate::remote::Remo
     let graph = crate::heads::VersionGraph::load(&repo, &cid).ok()?;
     let mut h = model.head().or_else(|| model.latest_tag().map(|(_, h)| h))?;
     for _ in 0..1000 {
-        if !crate::import::head_is_deleted(&repo, &h) {
+        if !crate::models::head_is_deleted(&repo, &h) {
             return model.tag_of(&h);
         }
         h = graph.parents_of(&h).ok()?.into_iter().next()?;

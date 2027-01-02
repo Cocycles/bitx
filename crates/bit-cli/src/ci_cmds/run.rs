@@ -12,7 +12,7 @@
 //!   Ripple CI build reported on the pull request (`report.rs`: running, or with `--wait` its result) - with
 //!   `--build`, the build this job ran before the export;
 //! - a push to the default branch: `ci merge`, then the merged pull request's change request closed as merged (bit.cloud
-//!   has no "mark merged" from outside: see bit_core::change_request) before its lane is archived;
+//!   has no "mark merged" from outside: see bitx_cap_ripple::change_request) before its lane is archived;
 //! - a pull request closed without merging: its change request closed, its lane archived;
 //! - a deleted branch: its lane deleted;
 //! - anything else: nothing, said so, exit 0. No CI event at all is an error naming the explicit commands.
@@ -24,7 +24,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use bit_core::program::BIT;
-use bit_core::change_request::ChangeRequest;
+use bitx_cap_ripple::change_request::ChangeRequest;
 use bitx_capabilities::cloud::{ChangeRequestsCap, CrCreateInput, CrEditInput, CrGitSource, CrRef, CrStatusInput};
 use bit_core::ci_event::{self, Action, Detected, PullRequest};
 use bit_core::heads::LaneId;

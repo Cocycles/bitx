@@ -2,7 +2,8 @@
 //! Cargo's default (a binary per file) built and linked ~300 of them, each with its own copy of the harness - most of
 //! CI's e2e build. Tests are named `<area>::<case>`; scripts/e2e.sh still runs and times one area at a time.
 
-mod common;
+// the harness, shared with the areas' own e2e crates (crates/e2e/<area>): `crate::common` to every area here
+use bitx_e2e_support as common;
 mod core_env_flow;
 mod harmony_helpers;
 mod lane_support;
@@ -312,7 +313,6 @@ mod reset_after_merge_main_legacy;
 mod reset_legacy;
 mod reset_on_lanes_legacy;
 mod revert_legacy;
-mod ripple;
 mod root_components_legacy;
 mod run_app;
 mod run_behind_proxy;

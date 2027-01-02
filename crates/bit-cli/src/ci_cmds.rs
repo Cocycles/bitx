@@ -490,7 +490,7 @@ impl Summary {
             match pull_request_base(&ws.root, &base) {
                 Some(commit) => {
                     // Bit Cloud's dependents when logged in (never with BITX_BIT_CLOUD=off), else the workspace's
-                    let offline = bit_core::remote::bit_cloud_off() || bit_core::remote::GlobalConfig::load().token().is_none();
+                    let offline = bit_core::cloud_gate::bit_cloud_off() || bit_core::global_config::GlobalConfig::load().token().is_none();
                     match bit_core::impact::impact_base(ws, &commit, None, offline) {
                         Ok(mut impact) => {
                             // only what merging releases: a component the merge doesn't tag (moved, or changed back) has
@@ -1714,7 +1714,7 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
                         let (Some(repo), Some(bitmap)) = (repo.as_ref(), bitmap.as_ref()) else { return false };
                         let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { return false };
                         let Some(head) = bit_core::models::ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.head().or_else(|| m.latest_tag().map(|(_, h)| h))) else { return false };
-                        bit_core::import::deleted_state(repo, &head) == Some(false) && bit_core::snap::files_match_version(&w.root, e.root_dir(), repo, &head)
+                        bit_core::models::deleted_state(repo, &head) == Some(false) && bit_core::snap::files_match_version(&w.root, e.root_dir(), repo, &head)
                     };
                     preview.changed.retain(|id| !sc.unchanged.iter().any(|u| u.to_string() == *id && at_released(u)));
                 }
@@ -2365,7 +2365,7 @@ fn at_main_released_versions(st: &Style, w: &Workspace, sc: &BranchScope) -> Res
         let id = e.id();
         let Some(model) = bit_core::models::ModelComponent::load(&repo, &id)? else { continue };
         let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
-        if model.resolve(e.version()).as_deref() == Some(head.as_str()) || bit_core::import::deleted_state(&repo, &head) != Some(false) {
+        if model.resolve(e.version()).as_deref() == Some(head.as_str()) || bit_core::models::deleted_state(&repo, &head) != Some(false) {
             continue;
         }
         let Some(o) = e.value.as_object_mut() else { continue };

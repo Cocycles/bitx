@@ -807,7 +807,7 @@ pub struct Found {
 /// TypeScript's diagnostics: `path(line,col): error TS2322: message` and the pretty `path:line:col - error TS2322:
 /// message`; a message's continuation lines (indented) go with it.
 pub fn parse_tsc(text: &str) -> Vec<Found> {
-    let text = crate::ripple::strip_ansi(text);
+    let text = bitx_ansi::strip_ansi(text);
     let mut out: Vec<Found> = Vec::new();
     let mut last: Option<usize> = None;
     for l in text.lines() {
@@ -863,7 +863,7 @@ fn level(sev: &str) -> Level {
 
 /// ESLint's (and oxlint's) stylish output: a file's path on its own line, then `  line:col  error  message  rule`.
 pub fn parse_eslint(text: &str) -> Vec<Found> {
-    let text = crate::ripple::strip_ansi(text);
+    let text = bitx_ansi::strip_ansi(text);
     let mut out = Vec::new();
     let mut file: Option<String> = None;
     for l in text.lines() {
@@ -925,7 +925,7 @@ pub fn eslint_json(results: &serde_json::Value) -> Vec<Found> {
 /// `FAIL path > suite > test` - each with its first message line and its location: the first stack frame outside
 /// node_modules (`at … (path:line:col)`, `❯ path:line:col`).
 pub fn parse_test_failures(text: &str) -> Vec<Found> {
-    let text = crate::ripple::strip_ansi(text);
+    let text = bitx_ansi::strip_ansi(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut starts: Vec<(usize, String)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
@@ -964,7 +964,7 @@ pub fn parse_test_failures(text: &str) -> Vec<Found> {
 /// A failed test as a runner's results report it (its name, its failure with the stack): located at the stack's
 /// first frame outside node_modules, else in its spec file.
 pub fn test_failure(name: &str, failure: &str, spec: &str) -> Found {
-    let text = crate::ripple::strip_ansi(failure);
+    let text = bitx_ansi::strip_ansi(failure);
     let at = text.lines().filter_map(|l| frame(l.trim())).find(|(f, _, _)| !f.contains("node_modules") && !f.starts_with("node:") && !f.starts_with("internal/"));
     let message = text.lines().map(str::trim).find(|l| !l.is_empty() && frame(l).is_none()).unwrap_or("failed").to_string();
     let (file, line, col) = match at {
@@ -979,7 +979,7 @@ pub fn test_failure(name: &str, failure: &str, spec: &str) -> Found {
 /// the capsule, not the copy in dist/ the bundler read - and the line the loader reports, with the loader's own message
 /// (`format-price.docs.mdx:12:2: Unexpected character …` → line 12, col 2, `Unexpected character …`).
 pub fn parse_module_build_errors(text: &str) -> Vec<Found> {
-    let text = crate::ripple::strip_ansi(text);
+    let text = bitx_ansi::strip_ansi(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for (i, l) in lines.iter().enumerate() {
