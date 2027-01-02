@@ -76,6 +76,15 @@ export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src:
   // the last page shown stays over the stage until the next one shows: no empty stage between two units' previews
   const [lastShown, setLastShown] = useState<{ fk: string; src: string; title: string; style?: React.CSSProperties; emptyNode?: React.ReactNode }>();
   const ghost = !shown && lastShown && lastShown.fk !== fk ? lastShown : undefined;
+  // nothing on screen yet (no page loaded, none before it kept): a loader, after a moment - a dev server compiling
+  // holds the page's request until its build is done, and the frame stays empty meanwhile
+  const [waitedKey, setWaitedKey] = useState<string>();
+  useEffect(() => {
+    if (shown) return;
+    const t = setTimeout(() => setWaitedKey(fk), 250);
+    return () => clearTimeout(t);
+  }, [shown, fk]);
+  const waiting = !shown && !ghost && waitedKey === fk;
   // follows the page as it renders and hot-reloads (the docs render after load, and grow as they do)
   useEffect(() => {
     if (!fit || !loaded) return;
@@ -187,6 +196,11 @@ export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src:
             }}
           />
           {empty && (emptyView ?? <div className="frame-empty"><b>Nothing to show</b></div>)}
+          {waiting && (
+            <div className="frame-loading" role="status">
+              <span className="spin" /> Waiting for the env&apos;s dev server (it may be compiling)…
+            </div>
+          )}
         </div>
       </div>
     </div>

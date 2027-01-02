@@ -505,6 +505,7 @@ body.resizing iframe { pointer-events: none; }
 .live-stage .frame iframe { opacity: 0; transition: opacity .18s; } .live-stage .frame iframe.shown { opacity: 1; }
 /* the previous page's frame, over the stage until the next one shows (live-frame.tsx) */
 .live-stage .frame { position: relative; }
+.frame-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--fg2); font-size: 13px; background: var(--bg); border-radius: inherit; animation: fade .3s; }
 .live-stage .frame iframe.ghost { position: absolute; top: 0; left: 0; width: 100%; pointer-events: none; transition: none; }
 .live-stage:not(.fit) .frame iframe.ghost { height: 100%; }
 .live-stage .frame .ghost-empty { position: absolute; top: 0; left: 0; right: 0; display: flex; pointer-events: none; z-index: 1; }
