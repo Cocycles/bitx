@@ -134,7 +134,7 @@ pub fn summary() {
 /// `ureq::Agent::config_builder()` otherwise.
 pub fn config_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     // (and `BITX_BIT_CLOUD=off`'s last guard: a request to bit.cloud's registry refused before it's sent)
-    ureq::Agent::config_builder().middleware(Logger).middleware(crate::remote::CloudGate)
+    ureq::Agent::config_builder().middleware(Logger).middleware(crate::cloud_gate::CloudGate)
 }
 
 /// For an HTTP client bitx doesn't build with ureq (pnpm's engine): one request's outcome, counted and logged as

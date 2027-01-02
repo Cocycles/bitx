@@ -73,7 +73,7 @@ static KEY: Mutex<Option<Option<SigningKey>>> = Mutex::new(None);
 
 /// Where the key lives without an OS credential store: bitx's config dir, readable by the user only.
 fn key_file() -> PathBuf {
-    crate::remote::GlobalConfig::config_dir().join("device-key")
+    crate::global_config::GlobalConfig::config_dir().join("device-key")
 }
 
 /// This machine's signing key, if a login made one.

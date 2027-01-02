@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde_json::json;
 
-use crate::remote::GlobalConfig;
+use crate::global_config::GlobalConfig;
 
 const TOKEN_KEY: &str = "user.token";
 const NAME_KEY: &str = "user.name";
@@ -46,7 +46,7 @@ pub fn me() -> Option<serde_json::Value> {
 pub fn logout() -> Result<()> {
     // the legacy CLI's login is read as a fallback, and its files are never written: remember that this one logged out
     if let Some(t) = GlobalConfig::legacy_login_token() {
-        GlobalConfig::write(crate::remote::LEGACY_LOGGED_OUT_KEY, Some(&crate::remote::token_fingerprint(&t)))?;
+        GlobalConfig::write(crate::global_config::LEGACY_LOGGED_OUT_KEY, Some(&crate::global_config::token_fingerprint(&t)))?;
     }
     crate::keychain::delete_token()?;
     crate::device::delete_key()?;
@@ -290,9 +290,9 @@ pub fn config_list_layered(ws: Option<&crate::workspace::Workspace>) -> Result<V
 
 /// A config's value: `BIT_CONFIG_<KEY>` first, then the scope's, the workspace's and the global one.
 pub fn config_get_layered(key: &str, ws: Option<&crate::workspace::Workspace>) -> Result<Option<String>> {
-    // the token's environment variables: BIT_CLOUD_TOKEN, then BIT_CONFIG_USER_TOKEN (remote::env_token)
+    // the token's environment variables: BIT_CLOUD_TOKEN, then BIT_CONFIG_USER_TOKEN (global_config::env_token)
     if key == TOKEN_KEY {
-        if let Some((t, _)) = crate::remote::env_token() {
+        if let Some((t, _)) = crate::global_config::env_token() {
             return Ok(Some(t));
         }
     }

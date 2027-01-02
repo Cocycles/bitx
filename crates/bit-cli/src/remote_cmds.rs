@@ -92,7 +92,7 @@ pub fn fetch_pending_objects() {
 fn fetch_pending(install: bool) -> Option<String> {
     // (BITX_BIT_CLOUD=off: only the scopes the workspace has as its own remotes - file:// or http:// in scope.json -
     // never bit.cloud)
-    let cloud_off = bit_core::remote::bit_cloud_off();
+    let cloud_off = bit_core::cloud_gate::bit_cloud_off();
     let Ok(cwd) = std::env::current_dir() else { return None };
     let Ok(ws) = Workspace::find(&cwd) else { return None };
     if !ws.is_manifest_mode() {
@@ -142,7 +142,7 @@ fn fetch_pending(install: bool) -> Option<String> {
     // status runs often, and each would pay the lookup again
     let unanswered = ws.scope_path.join("cache").join("nbit").join("lookups-unanswered");
     // (with the credentials it was asked with: a login since, or a token in the environment now, asks again)
-    let credentials = bit_core::remote::GlobalConfig::load().token().map(|t| bit_core::hash::sha1_hex(t.as_bytes())[..12].to_string()).unwrap_or_else(|| "none".into());
+    let credentials = bit_core::global_config::GlobalConfig::load().token().map(|t| bit_core::hash::sha1_hex(t.as_bytes())[..12].to_string()).unwrap_or_else(|| "none".into());
     let all_key = format!("{credentials}\n{}\n--\n{key}", wanted.join("\n"));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let recently_unanswered = std::fs::read_to_string(&unanswered).ok().and_then(|t| {
@@ -287,9 +287,9 @@ fn start_head_refresh() -> HeadRefresh {
         return none;
     }
     let remote = Remote::quick();
-    let cloud_off = bit_core::remote::bit_cloud_off();
+    let cloud_off = bit_core::cloud_gate::bit_cloud_off();
     // (and with BITX_BIT_CLOUD=off, a loopback scope lookup - a local stand-in for bit.cloud - is the workspace's own)
-    let local_lookup = bit_core::remote::is_loopback(&bit_core::remote::GlobalConfig::load().symphony_url());
+    let local_lookup = bit_core::cloud_gate::is_loopback(&bit_core::global_config::GlobalConfig::load().symphony_url());
     let reachable = |id: &bit_core::models::ComponentId| !cloud_off || local_lookup || id.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s));
     let Ok(bitmap) = ws.bitmap() else { return none };
     // (exported ones only: a component never exported has no remote to come from - legacy's hasScope; nor one kept
@@ -386,7 +386,7 @@ fn fetch_bitmap_objects_with(remote: &Remote) {
         return fetch_pending_objects();
     }
     let Ok(missing) = crate::ci_cmds::missing_bitmap_objects() else { return };
-    let wanted: Vec<String> = if bit_core::remote::bit_cloud_off() {
+    let wanted: Vec<String> = if bit_core::cloud_gate::bit_cloud_off() {
         missing.into_iter().filter(|w| bit_core::models::ComponentId::parse_scoped(w).0.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s))).collect()
     } else {
         missing
@@ -1422,7 +1422,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         let n = r.failures.len();
         println!(" {} {}", st.red("✖"), st.bold(&format!("install failed: {n} {} couldn't be fetched - node_modules and bit.lock are unchanged", plural(n, "package", "packages"))));
         // every download cut off at one host (a network that blocks it): one message, with the settings bitx used
-        let regs = bit_core::install::registry::Registries::load(&ws.root, bit_core::remote::GlobalConfig::load().token());
+        let regs = bit_core::install::registry::Registries::load(&ws.root, bit_core::global_config::GlobalConfig::load().token());
         if let Some(lines) = bit_core::install::registry::unreachable_summary(&r.failures, &regs) {
             let mut lines = lines.into_iter();
             if let Some(head) = lines.next() {
@@ -1929,7 +1929,7 @@ fn envs_not_installed_line(ws: &Workspace, comps: &[(bit_core::models::Component
     ids.dedup();
     let shown = if ids.len() > 3 { format!("{}, +{} more", ids[..3].join(", "), ids.len() - 3) } else { ids.join(", ") };
     let pkgs: Vec<String> = ids.iter().map(|e| bit_core::deps::detect::component_package_name(&bit_core::models::ComponentId::parse_scoped(e).0)).collect();
-    let regs = bit_core::install::registry::Registries::load(&ws.root, bit_core::remote::GlobalConfig::load().token());
+    let regs = bit_core::install::registry::Registries::load(&ws.root, bit_core::global_config::GlobalConfig::load().token());
     let mut registries: Vec<String> = pkgs.iter().map(|p| regs.registry_for(p)).collect();
     registries.sort();
     registries.dedup();
@@ -2811,7 +2811,7 @@ fn new_versions_mark(st: &Style, pending_build: bool) -> (String, &'static str) 
 
 /// Whether the `force_local_build` config (legacy's CFG_FORCE_LOCAL_BUILD) asks every tag and snap to build locally.
 pub(crate) fn force_local_build() -> bool {
-    bit_core::remote::GlobalConfig::load().get("force_local_build").is_some_and(|v| v == "true")
+    bit_core::global_config::GlobalConfig::load().get("force_local_build").is_some_and(|v| v == "true")
 }
 
 /// The local build of the versions a tag or snap just created. Asked for (`--build`, or the `force_local_build`

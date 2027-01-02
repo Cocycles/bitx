@@ -2906,7 +2906,7 @@ enum LaneCmd {
 
 impl Cli {
     pub fn run(self) -> Result<()> {
-        bit_core::remote::init_token_env(self.token.as_deref());
+        bit_core::global_config::init_token_env(self.token.as_deref());
         // --log: the command's log lines on the console too, starting with legacy's first line
         if self.log.is_some() {
             bit_core::progress::log_to_console();

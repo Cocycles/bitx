@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use crate::remote::GlobalConfig;
+use crate::global_config::GlobalConfig;
 use crate::workspace::Workspace;
 
 /// (label, path), legacy's directories first (its labels), then bitx's own

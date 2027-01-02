@@ -14,7 +14,7 @@ use crate::heads::{diverge_unexported, Heads, Lane, LaneId, RemoteRefs, VersionG
 use crate::models::{ComponentId, ModelComponent};
 use crate::object::{ObjectType, RawObject};
 use crate::repo::{read_json_opt, Repository, Transaction};
-use crate::remote::GlobalConfig;
+use crate::global_config::GlobalConfig;
 use crate::workspace::Workspace;
 
 /// Who is acting: Bit's `user.name`/`user.email`, then - in CI - the user who started the run, then git's config

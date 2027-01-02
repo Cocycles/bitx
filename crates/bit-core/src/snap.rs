@@ -1427,7 +1427,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         // (an entry pinned to a tarball on a private host is recorded with its integrity only while the workspace's
         // configured registry publishes that integrity for its name and version - see deps_graph::portable_resolution)
         {
-            let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+            let regs = crate::install::registry::Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
             let downloader = crate::install::registry::Downloader::new();
             g.check_integrity_with(Box::new(move |name, version| downloader.dist_integrity(&regs, name, version).ok()));
         }
@@ -3849,7 +3849,7 @@ pub(crate) fn flatten_scope_versions(repo: &Repository, items: &mut [ScopeVersio
 pub(crate) const CURRENT_VERSION_SCHEMA: &str = "2.0.0";
 
 pub(crate) fn version_bit_version() -> String {
-    format!("{}+bitx.{}", crate::install::bit_runtime_version(), crate::remote::CLIENT_VERSION.replace('+', "."))
+    format!("{}+bitx.{}", crate::install::bit_runtime_version(), crate::program::CLIENT_VERSION.replace('+', "."))
 }
 
 /// A Version as legacy's toObject writes it: its keys, in its order, falsy values dropped like pickBy, and what a

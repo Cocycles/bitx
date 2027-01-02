@@ -490,7 +490,7 @@ impl Summary {
             match pull_request_base(&ws.root, &base) {
                 Some(commit) => {
                     // Bit Cloud's dependents when logged in (never with BITX_BIT_CLOUD=off), else the workspace's
-                    let offline = bit_core::remote::bit_cloud_off() || bit_core::remote::GlobalConfig::load().token().is_none();
+                    let offline = bit_core::cloud_gate::bit_cloud_off() || bit_core::global_config::GlobalConfig::load().token().is_none();
                     match bit_core::impact::impact_base(ws, &commit, None, offline) {
                         Ok(mut impact) => {
                             // only what merging releases: a component the merge doesn't tag (moved, or changed back) has

@@ -764,7 +764,7 @@ fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crat
 /// sets it to its capsules volume) with its build-capsules directory (`capsules_build_components_base_dir`, relative to
 /// the root), else the scope's own `tmp`.
 pub fn build_root(scope_dir: &Path) -> PathBuf {
-    let cfg = crate::remote::GlobalConfig::load();
+    let cfg = crate::global_config::GlobalConfig::load();
     let clean = |v: String| v.trim().trim_matches('\'').trim_matches('"').to_string();
     match cfg.get("capsules_root_base_dir").map(clean).filter(|v| !v.is_empty()) {
         Some(root) => {

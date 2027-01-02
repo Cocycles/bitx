@@ -893,7 +893,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     // 3b. resolve what the stored graphs don't cover: packages a component declares (or imports without a
     // version) that nothing installed provides — new components, new dependencies
-    let regs = Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    let regs = Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
     // (an env this install installs: read from the store, its components' peers planned in this pass)
     if env_roots.unplanned() && !plan_only && !lockfile_only {
         if let Ok(store) = Store::open() {
@@ -4639,7 +4639,7 @@ fn still_unpublished(root: &Path, recorded: &[String]) -> bool {
         return true;
     }
     let Some(names) = recorded.iter().map(|f| unpublished_package(f)).collect::<Option<Vec<&str>>>() else { return false };
-    let regs = Registries::load(root, crate::remote::GlobalConfig::load().token());
+    let regs = Registries::load(root, crate::global_config::GlobalConfig::load().token());
     let dl = Downloader::new();
     names.par_iter().all(|name| match dl.metadata_tries(&regs, name, false, 1, std::time::Duration::from_secs(20)) {
         Ok(_) => false,
@@ -4963,7 +4963,7 @@ fn pnpm_importers(
 /// dependency policy - `dependencies`, or `peerDependencies` with `peer` - as given (`name@range`) or as
 /// `<prefix><latest>` (`^` by default), comments and formatting kept. Returns (name, range, field).
 pub fn add_to_policy(ws: &Workspace, specs: &[String], peer: bool, prefix: &str) -> Result<Vec<(String, String, &'static str)>> {
-    let regs = Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    let regs = Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
     let dl = Downloader::new();
     let age = age_policy(ws)?;
     let field = if peer { "peerDependencies" } else { "dependencies" };
@@ -6704,7 +6704,7 @@ pub fn package_dir_before_install(ws: &Workspace, name: &str, version: &str) -> 
     if let Some(d) = crate::compile::find_package_version(&ws.root.join("node_modules"), name, &at) {
         return Some(d);
     }
-    let regs = Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    let regs = Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
     store_package_dir(&regs, &Downloader::new(), &Store::open().ok()?, name, version, None)
 }
 

@@ -56,7 +56,7 @@ fn file_urls(v: &Value) -> HashMap<String, PathBuf> {
 
 /// the global remotes file (legacy's format): `<global config dir>/global-remotes.json`, `{ name: url }`
 pub fn global_remotes_path() -> PathBuf {
-    crate::remote::GlobalConfig::config_dir().join("global-remotes.json")
+    crate::global_config::GlobalConfig::config_dir().join("global-remotes.json")
 }
 
 pub fn global_remotes() -> Value {

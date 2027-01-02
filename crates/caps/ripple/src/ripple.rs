@@ -16,7 +16,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 
-use bit_core::remote::is_loopback;
+use bit_core::cloud_gate::is_loopback;
 use bitx_ansi::strip_ansi;
 
 const LIST_JOBS: &str = r#"
@@ -630,9 +630,9 @@ pub struct Client {
 impl Client {
     /// From Bit's global config. `BITX_BIT_CLOUD=off` allows only a local API (loopback), for tests.
     pub fn new() -> Result<Self> {
-        let cfg = bit_core::remote::GlobalConfig::load();
+        let cfg = bit_core::global_config::GlobalConfig::load();
         let api = cfg.symphony_url().trim_end_matches('/').to_string();
-        if bit_core::remote::bit_cloud_off() && !is_loopback(&api) {
+        if bit_core::cloud_gate::bit_cloud_off() && !is_loopback(&api) {
             bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not sending Ripple CI requests to {api}");
         }
         let agent = bit_core::platform::http_agent("ripple", |c| c.timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false));

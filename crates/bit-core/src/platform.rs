@@ -53,7 +53,7 @@ pub fn store_dir() -> PathBuf {
     }
     static CONFIGURED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     CONFIGURED
-        .get_or_init(|| crate::remote::GlobalConfig::load().get("package-manager.cache").map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string()).filter(|v| !v.is_empty()).map(PathBuf::from))
+        .get_or_init(|| crate::global_config::GlobalConfig::load().get("package-manager.cache").map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string()).filter(|v| !v.is_empty()).map(PathBuf::from))
         .clone()
         .unwrap_or_else(|| bitx_dir().join("store"))
 }

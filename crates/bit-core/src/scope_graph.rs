@@ -113,8 +113,8 @@ pub fn scope_graph(remote: &Remote, scope: &str) -> Result<RemoteGraph> {
 
 /// The org's scopes, as bit.cloud lists them (an owner's scopes).
 fn org_scopes(org: &str) -> Result<Vec<String>> {
-    let api = crate::remote::GlobalConfig::load().symphony_url();
-    if crate::remote::bit_cloud_off() && !crate::remote::is_loopback(&api) {
+    let api = crate::global_config::GlobalConfig::load().symphony_url();
+    if crate::cloud_gate::bit_cloud_off() && !crate::cloud_gate::is_loopback(&api) {
         bail!("bit.cloud is off (BITX_BIT_CLOUD=off), and an org's scopes are listed there");
     }
     let mut scopes = crate::import::owner_scopes(org).with_context(|| format!("listing the scopes of org \"{org}\""))?;

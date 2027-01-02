@@ -234,8 +234,8 @@ pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[Component
 }
 
 pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
-    let cfg = crate::remote::GlobalConfig::load();
-    if !crate::remote::cloud_url_allowed(&cfg.symphony_url()) {
+    let cfg = crate::global_config::GlobalConfig::load();
+    if !crate::cloud_gate::cloud_url_allowed(&cfg.symphony_url()) {
         anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
     }
     let url = format!("{}/graphql", cfg.symphony_url());
@@ -332,7 +332,7 @@ fn lane_impact(v: &Value, l: &crate::heads::LaneId, seed_ids: &[ComponentId]) ->
         accounts: entities(&v["accounts"]),
         changes: v["changes"].as_array().into_iter().flatten().map(|c| ChangeImpact { component_id: c["componentId"].as_str().unwrap_or_default().to_string(), count: c["count"].as_u64().unwrap_or(0) as usize, scope_count: c["scopeCount"].as_u64().unwrap_or(0) as usize, component_ids: strs(&c["componentIds"]) }).collect(),
         remote: true,
-        public_only: crate::remote::GlobalConfig::load().token().is_none(),
+        public_only: crate::global_config::GlobalConfig::load().token().is_none(),
         ..Default::default()
     }
 }
@@ -392,7 +392,7 @@ pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[
     let (total, components, scopes, accounts, changes) = compute(&dependents, &lane_scope, &seed_strs);
     let within = within(&dependents, &seed_strs);
     let within_through = within_through(&component_deps(st), &within);
-    let public_only = !offline && crate::remote::GlobalConfig::load().token().is_none();
+    let public_only = !offline && crate::global_config::GlobalConfig::load().token().is_none();
     Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, within_through, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new(), base_commit: None, base_missing: Vec::new() })
 }
 
