@@ -40,7 +40,7 @@ pub fn registry_proxy() -> Option<&'static str> {
             }
             let (dir, fresh_for) = match std::env::var_os("BITX_E2E_REGISTRY_CACHE").filter(|d| !d.is_empty()) {
                 Some(d) => (PathBuf::from(d), None),
-                None => (PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("e2e-registry-cache"), Some(DEFAULT_CACHE_FOR)),
+                None => (target_tmpdir().join("e2e-registry-cache"), Some(DEFAULT_CACHE_FOR)),
             };
             fs::create_dir_all(&dir).unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -57,6 +57,17 @@ pub fn registry_proxy() -> Option<&'static str> {
             Some(base)
         })
         .as_deref()
+}
+
+/// `<target>/tmp`, cargo's `CARGO_TARGET_TMPDIR` (which only a test target sees, not this library): from the running
+/// test binary, `<target>/<profile>/deps/<binary>`; the system's temp directory for a binary run from elsewhere.
+fn target_tmpdir() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let in_deps = exe.as_deref().and_then(Path::parent).filter(|d| d.file_name().is_some_and(|n| n == "deps"));
+    match in_deps.and_then(|d| d.parent()).and_then(Path::parent) {
+        Some(target) => target.join("tmp"),
+        None => std::env::temp_dir(),
+    }
 }
 
 /// The registry variables a case's bitx gets: npm's through the proxy always, bit.cloud's too unless bit.cloud is off

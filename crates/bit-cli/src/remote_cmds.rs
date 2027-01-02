@@ -289,7 +289,7 @@ fn start_head_refresh() -> HeadRefresh {
     let remote = Remote::quick();
     let cloud_off = bit_core::remote::bit_cloud_off();
     // (and with BITX_BIT_CLOUD=off, a loopback scope lookup - a local stand-in for bit.cloud - is the workspace's own)
-    let local_lookup = bit_core::ripple::is_loopback(&bit_core::remote::GlobalConfig::load().symphony_url());
+    let local_lookup = bit_core::remote::is_loopback(&bit_core::remote::GlobalConfig::load().symphony_url());
     let reachable = |id: &bit_core::models::ComponentId| !cloud_off || local_lookup || id.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s));
     let Ok(bitmap) = ws.bitmap() else { return none };
     // (exported ones only: a component never exported has no remote to come from - legacy's hasScope; nor one kept

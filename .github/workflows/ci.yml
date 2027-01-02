@@ -55,9 +55,10 @@ jobs:
       - name: workspace UI
         shell: bash
         run: scripts/build-ui.sh --check-types
-      # the crates' own tests (the end-to-end suite runs in the e2e job, against the built binary)
+      # the crates' own tests (the end-to-end suite - bitx-e2e and the areas' crates/e2e/* - runs in the e2e job, against
+      # the built binary; scripts/e2e.sh builds every e2e crate)
       - name: unit tests
-        run: cargo test --release --workspace --exclude bitx-e2e
+        run: cargo test --release --workspace --exclude "bitx-e2e*"
         env:
           BITX_REQUIRE_UI: 1
       - name: build bitx

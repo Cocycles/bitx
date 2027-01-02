@@ -17,6 +17,8 @@ name = "e2e"
 path = "tests/main.rs"
 
 [dev-dependencies]
+# the harness (tests/main.rs names it `common`), shared with the areas' own e2e crates (crates/e2e/<area>)
+bitx-e2e-support = { path = "../e2e/support" }
 serde_json.workspace = true
 # (to write a scope object as an older bitx did)
 flate2.workspace = true
@@ -27,8 +29,6 @@ toml = "1.1.8"
 sha1_smol.workspace = true
 # (a `.pnpm` slot's name as bitx cuts a long one, with a hash of the whole)
 sha2.workspace = true
-# (the suite's caching registry proxy: common/registry_proxy.rs)
-ureq.workspace = true
 # (a loopback TLS registry with its own CA, for npm's cafile / strict-ssl settings)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 

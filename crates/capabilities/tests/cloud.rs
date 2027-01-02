@@ -132,15 +132,18 @@ fn whoami_without_a_token() {
     assert_eq!(who, json!({ "username": null, "logged_in": false }));
 }
 
+/// Ripple and change requests (their own crate, bitx-cap-ripple; its tests cover their behavior) are in the app with
+/// the dependencies they always had: the host and the account.
 #[test]
-fn ripple_with_bit_cloud_off_is_unavailable() {
-    let ws = workspace();
-    let app = app(ws.path());
-    for method in ["ripple.list", "ripple.status", "ripple.errors"] {
-        let err = app.call(method, json!({}), &Progress::silent()).unwrap_err();
-        assert_eq!(err.code, Code::Unavailable, "{method}: {}", err.message);
-        assert!(err.message.contains("bit.cloud is off"), "{method}: {}", err.message);
-    }
+fn ripple_and_change_requests_keep_their_dependencies() {
+    offline();
+    let described = bitx_capabilities::app(std::env::temp_dir()).unwrap().describe();
+    let deps = |id: &str| {
+        let cap = described["capabilities"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("{id} missing"));
+        cap["deps"].clone()
+    };
+    assert_eq!(deps("cocycles.cloud/ripple"), json!([{ "id": "cocycles.scope/host", "required": true }, { "id": "cocycles.cloud/account", "required": true }]));
+    assert_eq!(deps("cocycles.cloud/change-requests"), json!([{ "id": "cocycles.cloud/account", "required": true }]));
 }
 
 #[test]

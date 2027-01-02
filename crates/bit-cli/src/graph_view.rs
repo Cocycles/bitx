@@ -76,7 +76,7 @@ fn ui_type(kind: &str) -> Option<&'static str> {
 /// The `table` npm package's default look (legacy's dependents tables): double outer border, a line between rows,
 /// cells padded by one space.
 pub(crate) fn boxed_table(head: &[String], rows: &[Vec<String>]) -> String {
-    let width = |s: &str| bit_core::ripple::strip_ansi(s).chars().count();
+    let width = |s: &str| bitx_ansi::strip_ansi(s).chars().count();
     let mut widths: Vec<usize> = head.iter().map(|h| width(h)).collect();
     for row in rows {
         for (i, c) in row.iter().enumerate() {

@@ -278,7 +278,7 @@ pub fn log_entries(ws: &Workspace, id: &str, d: &LogData, limit: Option<usize>) 
             let log = &v.value["log"];
             let mut e = json!({
                 "message": v.message(),
-                "date": v.date_ms().map(bit_core::ripple::format_local_datetime),
+                "date": v.date_ms().map(bitx_time::format_local_datetime),
                 "username": log["username"].as_str().unwrap_or("unknown"),
                 "email": log["email"].as_str().unwrap_or("unknown"),
             });
