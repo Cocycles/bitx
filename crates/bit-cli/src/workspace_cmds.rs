@@ -195,6 +195,8 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                         let data = match *t {
                             "ImportFromDirectory" => json!(s.issues.import_from_directory),
                             "PinnedDependencies" => json!(s.pinned_deps),
+                            "DeprecatedDependencies" => json!(s.deprecated_deps),
+                            "MissingPackagesDependenciesOnFs" => json!(missing_packages_by_file(&s.issues)),
                             _ => json!(true),
                         };
                         issue_json(t, data, false)
@@ -418,15 +420,15 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             item(&warn, format!("{}{}", cyan(&s.id.to_string()), yellow(" ... warnings found")))
         };
         if warnings {
-            for w in &s.warnings {
+            for (w, details) in s.warning_list() {
                 let (desc, solution) = issue_text(w);
-                if *w == "PinnedDependencies" && !s.pinned_deps.is_empty() {
+                if details.is_empty() {
+                    r.push_str(&yellow(&format!("\n       {desc}  ({solution})")));
+                } else {
                     r.push_str(&yellow(&format!("\n       {desc}  ({solution}): ")));
-                    for d in &s.pinned_deps {
+                    for d in details {
                         r.push_str(&format!("\n          {d}"));
                     }
-                } else {
-                    r.push_str(&yellow(&format!("\n       {desc}  ({solution})")));
                 }
             }
         }

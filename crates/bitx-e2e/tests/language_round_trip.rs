@@ -846,8 +846,13 @@ fn a_crates_version_records_the_workspace_crates_it_depends_on() {
 
 /// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
 fn edit_local_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+    edit_object_in(&h.ws.join(".bit").join("objects"), hash, edit)
+}
+
+/// Rewrite a JSON object of the scope whose objects are in `objects` (in place, under its hash) with `edit`.
+fn edit_object_in(objects: &std::path::Path, hash: &str, edit: impl FnOnce(&mut serde_json::Value)) {
     use std::io::{Read, Write};
-    let path = h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..]);
+    let path = objects.join(&hash[..2]).join(&hash[2..]);
     let mut raw = Vec::new();
     flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
     let nul = raw.iter().position(|b| *b == 0).unwrap();
@@ -1005,6 +1010,158 @@ fn an_imported_crates_git_patch_is_added_to_a_commented_root_as_text() {
     assert_eq!(b.read("Cargo.toml"), after, "importing again changes nothing:\n{again}");
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{again}");
+}
+
+/// A crate whose version has no dependency graph - no Cargo.lock, and cargo can't resolve one (a git dependency that
+/// can't be reached) - says so at the tag; imported elsewhere, it brings the crates its Version records as component
+/// dependencies along (placed where its path dependency has them), status is clean, and importing again changes
+/// nothing.
+#[test]
+fn an_imported_crate_without_a_graph_brings_its_recorded_dependencies() {
+    let h = app_and_util("util = { version = \"0.1\", path = \"../crates/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }", "");
+    let r = h.run("tag -m first --skip-build");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("no Cargo.lock, and cargo couldn't resolve one") && r.out.contains("record no dependency graph"), "said at the tag:\n{}", r.out);
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+    assert!(v.get("dependenciesGraphRef").is_none_or(|g| g.is_null()), "no graph: {v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let parsed: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let util_dir = parsed["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("util brought along:\n{parsed}\n{out}")).to_string();
+    let app_dir = parsed["app"]["rootDir"].as_str().unwrap().to_string();
+    // (where app's `../crates/util` has it)
+    assert!(b.ws.join(&app_dir).join("../crates/util/Cargo.toml").is_file(), "util at app's path dependency ({util_dir}):\n{out}");
+    let clean = |b: &Helper, why: &str| {
+        let status = b.bit("status");
+        assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{why}:\n{status}");
+    };
+    clean(&b, &out);
+    let (root, bitmap) = (b.read("Cargo.toml"), b.read(".bitmap"));
+    let again = b.run(&format!("import {R}/app -x"));
+    assert!(again.ok, "{}", again.out);
+    assert_eq!((b.read("Cargo.toml"), b.read(".bitmap")), (root, bitmap), "importing again changes nothing:\n{}", again.out);
+    clean(&b, &again.out);
+}
+
+/// A crate imported with its repository's `[patch.crates-io]` into a workspace whose root Cargo.toml has CRLF line
+/// endings and, before its own `[patch.crates-io]`, a multi-line string with that header in it: the patch goes into the
+/// real table, the file stays CRLF throughout, and status is clean.
+#[test]
+fn an_imported_crates_patch_keeps_a_crlf_root_and_skips_strings() {
+    let h = app_and_util("util = \"0.1\"", "\n[patch.crates-io]\nutil = { path = \"crates/util\" }\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\ndependencies = [\n \"util\",\n]\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n");
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's workspace\r\n[workspace]\r\nmembers = []\r\nresolver = \"2\"\r\n\r\n[workspace.metadata.notes]\r\ntext = \"\"\"\r\n[patch.crates-io]\r\nnot a table\r\n\"\"\"\r\n\r\n[patch.crates-io] # ours\r\n";
+    b.write("Cargo.toml", root);
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let util_dir = serde_json::from_str::<serde_json::Value>(&map[map.find('{').unwrap()..]).unwrap()["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("{map}\n{out}")).to_string();
+    let after = b.read("Cargo.toml");
+    assert!(after.contains(&format!("[patch.crates-io] # ours\r\nutil = {{ path = \"{util_dir}\" }}\r\n")), "into the real table:\n{after:?}\n{out}");
+    assert!(after.contains("text = \"\"\"\r\n[patch.crates-io]\r\nnot a table\r\n\"\"\"\r\n"), "{after:?}");
+    assert!(!after.replace("\r\n", "").contains('\n'), "CRLF throughout:\n{after:?}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// A crate tagged without a graph (an unreachable git dependency) depending on one tagged with a graph, which depends
+/// on a third: importing the first brings both others - the second for the first's recorded dependency, the third from
+/// the second's graph - and status is clean.
+#[test]
+fn recorded_and_graph_dependencies_are_brought_together() {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n");
+    for (name, dep) in [("a", "b = { path = \"../b\" }\n"), ("b", "c = { path = \"../c\" }\n"), ("c", "")] {
+        h.write(&format!("{name}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dep}"));
+        h.write(&format!("{name}/src/lib.rs"), "pub fn f() {}\n");
+        h.bit(&format!("add {name} --main src/lib.rs"));
+    }
+    h.bit("tag -m first --skip-build");
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let head = |id: &str| parse(h.bit(&format!("cat-object {}", parse(h.bit(&format!("cat-component {R}/{id}")))["head"].as_str().unwrap())));
+    if !has("cargo") {
+        eprintln!("skipped: no cargo on this machine (the graphs come from a lock cargo resolves)");
+        return;
+    }
+    for id in ["a", "b", "c"] {
+        assert!(head(id)["dependenciesGraphRef"].is_string(), "{id} tagged with a graph: {}", head(id));
+    }
+    // a, tagged again without a graph
+    h.write("a/Cargo.toml", &h.read("a/Cargo.toml").replace("[dependencies]\n", "[dependencies]\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }\n"));
+    let r = h.run("tag -m gone --skip-build");
+    // (the warning names the crates tagged, not the workspace's others)
+    assert!(r.ok && r.out.contains("the versions of a record no dependency graph"), "{}", r.out);
+    let a = head("a");
+    assert!(a.get("dependenciesGraphRef").is_none_or(|g| g.is_null()) && a["dependencies"].to_string().contains("\"b\""), "{a}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/a -x"));
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    assert!(map["b"]["rootDir"].is_string() && map["c"]["rootDir"].is_string(), "b and c brought:\n{map}\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// Crates without graphs (the workspace unresolvable: an unreachable git dependency, no lock), a brought crate with a
+/// dev-dependency: Cargo resolves every member's dev-dependencies, so importing the first brings the dev dependency of
+/// the one it depends on too, and status is clean.
+#[test]
+fn a_brought_crates_recorded_dev_dependencies_come_too() {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/app\", \"libs/util\", \"libs/core\", \"libs/testkit\"]\nresolver = \"2\"\n");
+    let krate = |dir: &str, name: &str, deps: &str| {
+        h.write(&format!("{dir}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{deps}"));
+        h.write(&format!("{dir}/src/lib.rs"), "pub fn f() {}\n");
+        h.bit(&format!("add {dir} --main src/lib.rs"));
+    };
+    krate("crates/app", "app", "[dependencies]\nutil = { path = \"../../libs/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }\n");
+    krate("libs/util", "util", "[dependencies]\ncore = { path = \"../core\" }\n\n[dev-dependencies]\ntestkit = { path = \"../testkit\" }\n");
+    krate("libs/core", "core", "");
+    krate("libs/testkit", "testkit", "");
+    h.bit("tag -m first --skip-build");
+    let (dev, v) = version_deps(&h, &format!("{R}/util"), "devDependencies");
+    assert_eq!(dev, vec![format!("{R}/testkit@{}", bitmap_version(&h, "testkit"))], "{v}");
+    assert!(v.get("dependenciesGraphRef").is_none_or(|g| g.is_null()), "no graph: {v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    for id in ["app", "util", "core", "testkit"] {
+        assert!(map[id]["rootDir"].is_string(), "{id} brought:\n{map}\n{out}");
+    }
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// A recorded dependency that can't be had (here: one the scope doesn't have) is said, and the import goes on: the
+/// crate and its other dependencies come.
+#[test]
+fn a_recorded_dependency_that_cant_be_fetched_is_a_note() {
+    let h = app_and_util("util = { version = \"0.1\", path = \"../crates/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }", "");
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    // app's version in the remote, recording a dependency the remote doesn't have
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let head = parse(h.bit(&format!("cat-component {R}/app")))["head"].as_str().unwrap().to_string();
+    let remote = h.root.join(R);
+    let objects = [remote.join("objects"), remote.join(".bit").join("objects")].into_iter().find(|d| d.join(&head[..2]).join(&head[2..]).is_file()).unwrap_or_else(|| panic!("app's version in {}", remote.display()));
+    edit_object_in(&objects, &head, |v| {
+        v["dependencies"].as_array_mut().unwrap().push(serde_json::json!({ "id": { "scope": R, "name": "ghost", "version": "0.0.1" }, "relativePaths": [] }));
+    });
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let r = b.run(&format!("import {R}/app -x"));
+    assert!(r.ok, "the import goes on:\n{}", r.out);
+    assert!(r.out.contains(&format!("couldn't import {R}/ghost@0.0.1")), "said:\n{}", r.out);
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    assert!(map["app"]["rootDir"].is_string() && map["util"]["rootDir"].is_string() && map.get("ghost").is_none(), "{map}\n{}", r.out);
 }
 
 /// A uv workspace as uv's docs lay one out: a virtual root (`[tool.uv] package = false`, no build system) whose dev
@@ -1204,6 +1361,31 @@ fn an_authors_uv_root_keeps_its_text_and_its_pytest() {
     assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
     let r = b.run("test --unmodified");
     assert!(r.ok && r.out.contains("2 spec files"), "bitx test failed:\n{}\n{out}", r.out);
+}
+
+/// A commented CRLF root whose groups don't name pytest: one import adds the members to its multi-line `members` and
+/// the members' pytest to a `dev` group, each edit on the other's result - a `#` in a URL string and an item starting
+/// like `dev` (`"dev==1.0"`) read as TOML reads them, every added line in CRLF, the rest of the file as written.
+#[test]
+fn a_commented_crlf_root_takes_members_and_groups() {
+    let Some(h) = uv_workspace() else { return };
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's Python projects\r\n[tool.uv.workspace]\r\nmembers = [\r\n    \"libs/*\",  # globbed\r\n]\r\n\r\n[dependency-groups]  # ours\r\nlint = [\r\n    \"dev==1.0\",\r\n    \"ruff @ https://h/x#egg=ruff\"  # pinned\r\n]\r\n\r\n[tool.ruff]\r\nline-length = 100\r\n";
+    b.write("pyproject.toml", root);
+    let out = b.bit(&format!("import {R}/acme-tax -x"));
+    let after = b.read("pyproject.toml");
+    assert!(!after.replace("\r\n", "").contains('\n'), "an LF-only line:\n{after:?}\n{out}");
+    // the added lines: each member on its own, after the glob; one `dev` group under the header
+    let added: Vec<&str> = after.split_inclusive("\r\n").filter(|l| !root.split_inclusive("\r\n").any(|r| r == *l)).collect();
+    let mut members: Vec<&str> = added.iter().copied().filter(|l| !l.starts_with("dev = [")).collect();
+    members.sort();
+    assert_eq!(members, vec![format!("    \"{R}/acme-money\",\r\n"), format!("    \"{R}/acme-tax\",\r\n")], "{after}\n{out}");
+    assert!(after.contains("  # globbed\r\n    \"") && after.contains("[dependency-groups]  # ours\r\ndev = ["), "{after}\n{out}");
+    let kept: String = after.split_inclusive("\r\n").filter(|l| !added.contains(l)).collect();
+    assert_eq!(kept, root, "{after}\n{out}");
+    let groups = dependency_groups(&b);
+    assert!(groups["dev"].as_array().unwrap().iter().all(|r| r.as_str().unwrap().starts_with("pytest")), "{after}\n{out}");
+    assert_eq!(groups["lint"].as_array().unwrap().len(), 2, "{after}\n{out}");
 }
 
 /// Members tagged at different times record different pins of the root's pytest (CI tags only what changed): acme-money

@@ -631,6 +631,8 @@ pub struct RenameInput {
     pub deprecate: bool,
     /// where the new component goes (exported components)
     pub path: Option<String>,
+    /// report what would change (files renamed, the directory) and change nothing
+    pub dry_run: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -895,7 +897,7 @@ impl Units {
 
     pub fn rename(&self, input: RenameInput, p: &Progress) -> anyhow::Result<Renamed> {
         p.step("renaming")?;
-        let opts = bit_core::rename::RenameOptions { scope: input.scope, refactor: input.refactor, preserve: input.preserve, deprecate: input.deprecate, path: input.path };
+        let opts = bit_core::rename::RenameOptions { scope: input.scope, refactor: input.refactor, preserve: input.preserve, deprecate: input.deprecate, path: input.path, dry_run: input.dry_run };
         let r = bit_core::rename::rename(self.ws(), &input.source, &input.new_name, &opts)?;
         Ok(Renamed { source: r.source.to_string(), target: r.target.to_string(), exported: r.exported, dir: r.target_dir.clone(), report: r })
     }
