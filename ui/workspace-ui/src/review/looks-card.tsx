@@ -8,7 +8,12 @@ import s from './looks-card.module.css';
 
 /** bit.cloud's overview address for a version, made its compositions page for one composition */
 export function baseCompositionUrl(url: string, name: string, theme: string): string | null {
-  const id = new URL(url).searchParams.get('compId');
+  let id: string | null = null;
+  try {
+    id = new URL(url).searchParams.get('compId');
+  } catch {
+    return null; // (a malformed address from bit.cloud: no frame, never a blank page)
+  }
   if (!id) return null;
   const page = url.replace('/~aspect/env-template/overview/', '/~aspect/env-template/compositions/').split('#')[0];
   return `${page}#${id}?preview=compositions&name=${encodeURIComponent(name)}&theme=${theme}`;

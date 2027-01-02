@@ -667,7 +667,8 @@ fn base_preview(ui: &Ui, snap: &Snapshot, c: &Comp) -> Value {
         return v.clone();
     }
     let q = "query BASE_PREVIEW($scope: String!, $id: String!) { getHost(id: $scope) { get(id: $id) { server { env url } } } }";
-    match crate::impact::symphony(q, json!({ "scope": c.id.scope, "id": at })) {
+    // (Review waits on it: bit.cloud not answering is a reason shown, not a page stuck)
+    match crate::impact::symphony_within(q, json!({ "scope": c.id.scope, "id": at }), Some(std::time::Duration::from_secs(15))) {
         Ok(d) => {
             let server = &d["getHost"]["get"]["server"];
             // its page on bit.cloud, where a logged-in browser sees it whatever the scope's visibility
@@ -677,9 +678,17 @@ fn base_preview(ui: &Ui, snap: &Snapshot, c: &Comp) -> Value {
                 // the preview host serves a private scope's previews only with a login an iframe here doesn't have:
                 // asked once without one, so Review says so instead of framing bit.cloud's "not found"
                 Some(url) => {
-                    let agent: crate::platform::HttpAgent = crate::platform::http_agent("ui", |c| c);
-                    let open = agent.get(url).call().is_ok();
-                    json!({ "version": version, "url": url, "env": server["env"], "open": open, "page": page })
+                    let agent: crate::platform::HttpAgent = crate::platform::http_agent("ui", |c| c.timeout_global(Some(std::time::Duration::from_secs(10))));
+                    match agent.get(url).call() {
+                        Ok(_) => json!({ "version": version, "url": url, "env": server["env"], "open": true, "page": page }),
+                        // (the host's answer: private to this page)
+                        Err(ureq::Error::StatusCode(_)) => json!({ "version": version, "url": url, "env": server["env"], "open": false, "page": page }),
+                        // (no answer - offline, a timeout: asked again next time, never kept as private)
+                        Err(e) => {
+                            crate::progress::log_file(&format!("ui: the base preview of {at} didn't answer: {e}"));
+                            return json!({ "version": version, "url": url, "env": server["env"], "open": false, "page": page });
+                        }
+                    }
                 }
                 None if d["getHost"]["get"].is_null() => json!({ "version": version, "reason": "not on bit.cloud" }),
                 None => json!({ "version": version, "reason": "no built preview", "page": page }),
