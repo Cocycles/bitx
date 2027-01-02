@@ -6,7 +6,6 @@
 use crate::common;
 
 use common::*;
-use std::process::Command;
 
 const ENV: &str = r#"const fs = require('fs');
 class FrameworkVitestTester {
@@ -48,7 +47,7 @@ fn workspace() -> Helper {
 
 #[test]
 fn an_env_s_own_tester_runs_through_the_env() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = workspace();
@@ -94,7 +93,7 @@ module.exports.default = new FailingEnv();
 
 #[test]
 fn an_env_s_own_tester_s_failed_test_is_named_at_its_line() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = workspace();
@@ -131,7 +130,7 @@ module.exports.default = new CircularEnv();
 
 #[test]
 fn an_env_s_own_tester_s_unserializable_results_dont_fail_the_run() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = workspace();

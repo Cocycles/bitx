@@ -600,6 +600,23 @@ pub fn uv_workspace(root: &Path) -> Option<(Vec<String>, Vec<String>)> {
     Some((list("members"), list("exclude")))
 }
 
+/// A uv workspace's virtual root (`[tool.uv] package = false` beside `[tool.uv.workspace]`): no wheel, nothing to
+/// install of its own - only its members and groups. A project on its own with `package = false` isn't: it's
+/// installed and built as any other.
+pub fn is_virtual(dir: &Path) -> bool {
+    let Some(v) = read_pyproject(dir) else { return false };
+    let uv = v.get("tool").and_then(|t| t.get("uv"));
+    uv.and_then(|u| u.get("package")).and_then(|p| p.as_bool()) == Some(false) && uv.and_then(|u| u.get("workspace")).is_some()
+}
+
+/// Whether the project resolves a dependency through its uv workspace (`[tool.uv.sources] x = { workspace = true }`):
+/// uv refuses to build it outside a uv workspace that has `x` as a member.
+pub fn uses_workspace_sources(dir: &Path) -> bool {
+    let Some(v) = read_pyproject(dir) else { return false };
+    let Some(sources) = v.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("sources")).and_then(|s| s.as_table()) else { return false };
+    sources.values().any(|s| s.get("workspace").and_then(|w| w.as_bool()) == Some(true))
+}
+
 // ---- the toolchain ---------------------------------------------------------------------------------------------
 
 fn uv() -> Option<PathBuf> {
@@ -903,7 +920,10 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
         for d in dirs {
             let path = if d == "." { ".".to_string() } else { format!("./{d}") };
             let (extras, dev_groups) = dev_dependencies(&root.join(d));
-            cmd.arg("-e").arg(if extras.is_empty() { path.clone() } else { format!("{path}[{}]", extras.join(",")) });
+            // (a virtual project: its groups, nothing of its own to install)
+            if !is_virtual(&root.join(d)) {
+                cmd.arg("-e").arg(if extras.is_empty() { path.clone() } else { format!("{path}[{}]", extras.join(",")) });
+            }
             for g in dev_groups.iter().filter(|_| groups) {
                 cmd.arg("--group").arg(format!("{path}/{PYPROJECT}:{g}"));
             }
@@ -1316,7 +1336,10 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
         let mut cmd = match &uv {
             Some(uv) => {
                 let mut c = Command::new(uv);
-                c.args(["pip", "install", "--quiet", "--python"]).arg(&python);
+                // (never the projects' `[tool.uv.sources]`: nothing resolves here - every package is the graph's, the
+                // workspace components its folders and wheels - and a `{ workspace = true }` source fails outside the
+                // uv workspace it names, as a build's layout is: a dependency installed from its wheel is no member)
+                c.args(["pip", "install", "--quiet", "--no-sources", "--python"]).arg(&python);
                 c
             }
             None => {
@@ -1353,7 +1376,8 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
     };
     let arg = |d: &str| -> std::ffi::OsString { if d == "." { ".".into() } else { format!("./{d}").into() } };
     let mut locals: Vec<std::ffi::OsString> = Vec::new();
-    for d in local {
+    // (a virtual project - a uv workspace's root - has nothing of its own to install)
+    for d in local.iter().filter(|d| !is_virtual(&root.join(d))) {
         match versions.get(d).filter(|_| git_versioned(d)) {
             Some(v) => {
                 if !pip_env(&["--no-deps", "-e"], &[arg(d)], &git_version_overrides(v))? {
@@ -1692,6 +1716,87 @@ wheels = [{ url = "https://files.pythonhosted.org/uvloop.whl", hash = "sha256:dd
         assert_eq!(g["packages"]["pkg:pypi/pytest@8.3.4"]["source"], serde_json::json!({ "type": "registry", "url": "https://pypi.acme.internal/simple" }));
     }
 
+    /// a uv workspace's members: the root's default dependency groups (`dev`, and `test` / `tests`) recorded as each
+    /// member's dev edges - their test tooling, which `uv sync` installs for them - never a workspace project, nor a
+    /// group uv doesn't install by default
+    #[test]
+    fn a_uv_workspace_members_graph_has_the_roots_dev_groups() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n").unwrap();
+        std::fs::write(d.join("uv.lock"), r#"version = 1
+requires-python = ">=3.10"
+
+[manifest]
+members = ["money", "root", "tax"]
+
+[[package]]
+name = "root"
+version = "0.0.0"
+source = { virtual = "." }
+dependencies = [{ name = "tax" }]
+
+[package.dev-dependencies]
+dev = [{ name = "pytest" }, { name = "money" }]
+docs = [{ name = "mkdocs" }]
+tests = [{ name = "pytest-cov" }]
+
+[[package]]
+name = "money"
+version = "1.0.0"
+source = { editable = "packages/money" }
+
+[[package]]
+name = "tax"
+version = "1.0.0"
+source = { editable = "packages/tax" }
+dependencies = [{ name = "money" }]
+
+[[package]]
+name = "pytest"
+version = "8.3.4"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest-cov"
+version = "6.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "mkdocs"
+version = "1.6.0"
+source = { registry = "https://pypi.org/simple" }
+"#).unwrap();
+        let g = lock_graph(&d).unwrap();
+        let dev = serde_json::json!([{ "group": "tests", "id": "pkg:pypi/pytest-cov@6.0.0", "kind": "dev" }, { "id": "pkg:pypi/pytest@8.3.4", "kind": "dev" }]);
+        assert_eq!(g["packages"]["pkg:pypi/money@1.0.0"], serde_json::json!({ "workspace": true, "dependencies": dev }));
+        let tax = g["packages"]["pkg:pypi/tax@1.0.0"]["dependencies"].as_array().unwrap();
+        assert_eq!(tax.len(), 3, "{tax:?}");
+        // the root as it is: its own groups, docs among them
+        assert!(g["packages"]["pkg:pypi/root@0.0.0"]["dependencies"].as_array().unwrap().iter().any(|e| e["id"] == "pkg:pypi/mkdocs@1.6.0"));
+        // default-groups naming others: those (and test / tests)
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv]\ndefault-groups = [\"docs\"]\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n").unwrap();
+        let g = lock_graph(&d).unwrap();
+        let ids: Vec<&str> = g["packages"]["pkg:pypi/money@1.0.0"]["dependencies"].as_array().unwrap().iter().filter_map(|e| e["id"].as_str()).collect();
+        assert_eq!(ids, vec!["pkg:pypi/mkdocs@1.6.0", "pkg:pypi/pytest-cov@6.0.0"]);
+        // no uv workspace - a project whose editable path dependencies the lock has too: their nodes as they are
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"root\"\nversion = \"0.0.0\"\n\n[tool.uv.sources]\nmoney = { path = \"packages/money\", editable = true }\n").unwrap();
+        let g = lock_graph(&d).unwrap();
+        assert_eq!(g["packages"]["pkg:pypi/money@1.0.0"], serde_json::json!({ "workspace": true }));
+        assert_eq!(g["packages"]["pkg:pypi/tax@1.0.0"]["dependencies"], serde_json::json!([{ "id": "pkg:pypi/money@1.0.0" }]));
+    }
+
+    /// only a uv workspace's root is virtual: a project on its own with `package = false` installs and builds
+    #[test]
+    fn only_a_uv_workspace_root_is_virtual() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"app\"\nversion = \"1.0.0\"\n\n[tool.uv]\npackage = false\n").unwrap();
+        assert!(!is_virtual(&d));
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"app\"\nversion = \"1.0.0\"\n\n[tool.uv]\npackage = false\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n").unwrap();
+        assert!(is_virtual(&d));
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"app\"\nversion = \"1.0.0\"\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n").unwrap();
+        assert!(!is_virtual(&d));
+    }
+
     /// uv's forked resolution: a package locked at two versions, each for some Python versions - the graph keeps each
     /// one's forks (`resolutionMarkers`), so an install picks the one for its Python, not both
     #[test]
@@ -1957,6 +2062,36 @@ pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
         e.extend(extra);
         Some(serde_json::Value::Object(e))
     };
+    // a uv workspace's root project (its source `.`): the dependency groups `uv sync` installs for every member - uv's
+    // default groups (`[tool.uv] default-groups`, else `dev`) and the `test` / `tests` groups bitx's install adds - are
+    // the members' test tooling (pytest in the root's `dev`): each member's graph records them as its own dev edges,
+    // so a member built on its own (a sign without the root) has them. Never a workspace project through them.
+    let at_root = |p: &toml::Value| p.get("source").and_then(|s| s.as_table()).is_some_and(|s| ["editable", "virtual"].iter().any(|k| s.get(*k).and_then(|v| v.as_str()) == Some(".")));
+    // (only a uv workspace's - its root pyproject.toml's `[tool.uv.workspace]` - and only for its members, uv.lock's
+    // `[manifest] members`: never a project's editable path dependency)
+    let members: std::collections::HashSet<String> = if uv_workspace(root).is_some() {
+        lock.get("manifest").and_then(|m| m.get("members")).and_then(|m| m.as_array()).into_iter().flatten().filter_map(|m| m.as_str().map(normalize_name)).collect()
+    } else {
+        Default::default()
+    };
+    let root_project = packages.iter().find(|p| at_root(p));
+    let mut shared_dev: Vec<serde_json::Value> = Vec::new();
+    if let Some(rp) = root_project.filter(|_| !members.is_empty()) {
+        let defaults = read_pyproject(root).and_then(|v| v.get("tool")?.get("uv")?.get("default-groups").cloned());
+        let installed = |g: &str| match &defaults {
+            Some(toml::Value::String(all)) if all == "all" => true,
+            Some(toml::Value::Array(list)) => list.iter().any(|x| x.as_str() == Some(g)) || g == "test" || g == "tests",
+            _ => matches!(g, "dev" | "test" | "tests"),
+        };
+        for (group, list) in rp.get("dev-dependencies").and_then(|o| o.as_table()).into_iter().flatten().filter(|(g, _)| installed(g)) {
+            let mut extra: serde_json::Map<String, serde_json::Value> = [("kind".to_string(), json!("dev"))].into_iter().collect();
+            if group != "dev" {
+                extra.insert("group".into(), json!(group));
+            }
+            let tooling = list.as_array().into_iter().flatten().filter(|d| d.get("name").and_then(|n| n.as_str()).is_some_and(|n| !workspace.contains(&normalize_name(n))));
+            shared_dev.extend(tooling.filter_map(|d| edge(d, extra.clone())));
+        }
+    }
     let mut out = serde_json::Map::new();
     let mut roots = serde_json::Map::new();
     for p in packages {
@@ -2003,6 +2138,9 @@ pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
                 extra.insert("group".into(), json!(group));
             }
             deps.extend(list.as_array().into_iter().flatten().filter_map(|d| edge(d, extra.clone())));
+        }
+        if members.contains(&normalize_name(name)) && !at_root(p) {
+            deps.extend(shared_dev.iter().cloned());
         }
         crate::toolchain::sort_edges(&mut deps);
         deps.dedup();

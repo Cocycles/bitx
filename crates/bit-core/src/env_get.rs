@@ -27,6 +27,8 @@ pub struct EnvInfo {
 pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: bool) -> Result<EnvInfo> {
     let bitmap = ws.bitmap()?;
     let Some(entry) = crate::show::find_entry(ws, &bitmap.entries, pattern) else { bail!("component for env {pattern} was not found") };
+    // (the files of the env and aspect versions Bit loads from the local scope: there before it loads them)
+    crate::version_sources::heal(ws);
     // Bit's framework: the workspace's own, else bitx's runtime in ~/.bitx (as `bitx run` loads it)
     crate::install::heal_runtime_links(&ws.root);
     let mut bit_nm = ws.root.join("node_modules");
@@ -47,6 +49,11 @@ pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: boo
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("asking the env's services failed:\n{}", err.trim());
+    }
+    // (what bitx's own code in the runtime said - a missing file it fetched as Bit loaded a component - passed on)
+    for line in String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.starts_with("bitx: ")) {
+        eprintln!("{line}");
+        crate::progress::log(&format!("env get: {line}"));
     }
     let v: Value = serde_json::from_slice(&out.stdout).context("reading the env's services")?;
     let services = v["services"]

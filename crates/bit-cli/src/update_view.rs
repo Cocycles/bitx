@@ -6,18 +6,20 @@ use bit_core::program::BIT;
 
 use anyhow::Result;
 use bit_core::update::{Bump, Outdated};
-use bit_core::workspace::Workspace;
 
 use crate::pretty::Style;
 
 pub fn update(patterns: &[String], yes: bool, bump: Bump) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
-    anyhow::ensure!(!ws.is_manifest_mode(), "{BIT} update works in a .bitmap workspace; in a manifest workspace, change the ranges in package.json and run {BIT} install");
+    // through the install capability (docs/harmony-2.md): the same bit-core calls
+    let app = crate::cap_cmd::app()?;
+    let ws = app.get::<bitx_capabilities::units::Workspace>()?;
+    let install = app.get::<bitx_capabilities::deps::Install>()?;
+    anyhow::ensure!(!ws.core().is_manifest_mode(), "{BIT} update works in a .bitmap workspace; in a manifest workspace, change the ranges in package.json and run {BIT} install");
     let st = Style::detect();
     // "a,b c" → a, b, c (legacy splitPatterns)
     let patterns: Vec<String> = patterns.iter().flat_map(|p| p.split([',', ' '])).filter(|p| !p.is_empty()).map(String::from).collect();
     let prog = crate::progress_view::Progress::start("update");
-    let found = bit_core::update::outdated(&ws, &patterns, bump);
+    let found = install.outdated_report(&patterns, bump);
     prog.finish();
     let found = found?;
     if found.is_empty() {
@@ -50,7 +52,10 @@ pub fn update(patterns: &[String], yes: bool, bump: Bump) -> Result<()> {
         println!(" {} nothing picked", st.dim("·"));
         return Ok(());
     }
-    let applied = bit_core::update::apply(&ws, &picked)?;
+    // the workspace's write lock from here (not while the picker waits for an answer) through the install: an update
+    // runs in a .bitmap workspace, where the install runs no scripts of the workspace's own that could run bitx again
+    let _lock = crate::remote_cmds::install_write_lock(&app, "deps.update")?;
+    let applied = install.apply_updates(&picked)?;
     let mut wrote = Vec::new();
     if applied.workspace_jsonc > 0 {
         wrote.push("workspace.jsonc".to_string());

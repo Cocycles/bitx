@@ -13,20 +13,26 @@ use crate::pretty::Style;
 
 pub fn show(id: &str, json: bool, remote: bool, classic: bool, legacy: bool) -> Result<()> {
     let started = Instant::now();
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core show (a read: no write lock)
+    let app = crate::cap_cmd::app()?;
+    let ws = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws.core();
+    let units = app.get::<bitx_capabilities::units::Units>()?;
+    let input = bitx_capabilities::units::ShowUnitInput { id: id.to_string(), remote };
     if legacy {
         if !json || remote {
             anyhow::bail!("--legacy is legacy's ConsumerComponent JSON of a workspace component: use it with --json (and without --remote)");
         }
-        println!("{}", serde_json::to_string_pretty(&bit_core::show::show_legacy(&ws, id)?)?);
+        println!("{}", serde_json::to_string_pretty(&units.show_legacy(input, &harmony::Progress::silent())?.0)?);
         return Ok(());
     }
-    load_configured_aspects(&ws, json);
-    let r = if remote { bit_core::show::show_remote(&ws, &bit_core::remote::Remote::new(), id)? } else { bit_core::show::show(&ws, id)? };
+    load_configured_aspects(ws, json);
+    let shown = units.show(input, &harmony::Progress::silent())?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&r.to_json())?);
+        println!("{}", serde_json::to_string_pretty(&shown.json)?);
         return Ok(());
     }
+    let r = shown.core;
     let st = Style::detect();
     if classic {
         print!("{}", classic_table(&st, &r.rows()));

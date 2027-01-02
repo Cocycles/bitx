@@ -140,6 +140,19 @@ fn poll_scan(root: &Path, recursive: bool, into: &mut std::collections::HashMap<
 
 /// Watch until the process ends, calling `on_event` after each batch of changes (changes within 100 ms are one).
 pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
+    // in a Bit Cloud cloud workspace: a change Bit Cloud shows (a component's files, .bitmap, workspace.jsonc) tells
+    // it, debounced (not the start, nor another process's IPC event: that process tells it itself)
+    let mut on_event = |e: Event| {
+        let tells_cloud = match &e {
+            Event::Compiled { .. } | Event::Touched(_) | Event::Components { .. } | Event::Bitmap => true,
+            Event::Ignored(p) => p.file_name().is_some_and(|n| n == crate::workspace::WORKSPACE_JSONC),
+            Event::Ready(_) | Event::Ipc { .. } => false,
+        };
+        if tells_cloud {
+            crate::cloud_workspace::changed_while_watching();
+        }
+        on_event(e)
+    };
     let (tx, rx) = mpsc::channel::<PathBuf>();
     let handler = |tx: mpsc::Sender<PathBuf>| {
         move |res: notify::Result<notify::Event>| {
@@ -242,7 +255,7 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     on_event(Event::Ready(dirs.iter().map(|(_, id)| id.clone()).collect()));
     let mut last_rediscover = Instant::now();
     // one env host for the watch's compiles (Node and the env's compiler loaded once, not per edit)
-    let host = crate::env_host::EnvHost::new();
+    let host = crate::env_host::EnvHost::for_workspace(ws);
     // (loaded beside the loop: the first edit doesn't wait for Node and the env's compilers, and edits that don't
     // need them aren't held up - a compile that does waits on the host's lock)
     std::thread::scope(|s| -> Result<()> {

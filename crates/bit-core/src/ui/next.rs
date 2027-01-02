@@ -44,9 +44,7 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
         return None;
     }
     if let Some(api) = p.strip_prefix("/api/next/") {
-        // a write (run checks, add a README) only from the app's own page: another site open in the browser can
-        // send a request to localhost, but not one its browser marks same-origin
-        if req.method != "GET" && req.method != "HEAD" && !same_origin(req) {
+        if req.method != "GET" && req.method != "HEAD" && !write_allowed(req) {
             return Some(Response::new(403, "application/json", json!({ "error": "not from this workspace's UI" }).to_string()));
         }
         let snap = ui.model.snapshot();
@@ -495,7 +493,7 @@ fn humanize(s: &str) -> String {
 
 /// the dependency graph around a component (or the whole workspace): nodes and edges, workspace components marked
 fn graph(ui: &Ui, snap: &Snapshot, id: &str) -> Value {
-    let remote = crate::remote::Remote::new();
+    let remote = ui.model.ws.remote();
     let seeds: Vec<String> = if id.is_empty() { snap.comps.iter().map(|c| c.key()).collect() } else { vec![id.to_string()] };
     let mut nodes = std::collections::BTreeSet::new();
     let mut edges = std::collections::BTreeSet::new();
@@ -706,20 +704,43 @@ fn base_preview(ui: &Ui, snap: &Snapshot, c: &Comp) -> Value {
 /// The unit's public API changes against its review base: (base, exports now, changes). Kept while its files and
 /// base stay the same - extracting a stored version's API writes it to a temporary directory and parses it.
 type ApiDiff = (Option<String>, usize, Vec<crate::api::ApiChange>);
-/// Whether a write comes from the app's own page on this machine. The host it was asked as must be a loopback name
-/// (the UI listens on every interface, and a site rebound to 127.0.0.1 by its DNS sends its own name as the host -
-/// with a matching Origin), and the browser must say where it came from: Sec-Fetch-Site same-origin, else an
-/// Origin naming that host. A request saying neither (another machine's curl) isn't a write the app made.
-fn same_origin(req: &Request) -> bool {
+/// A write (run checks, add a README) only from the app's own page on this machine: a connection from another
+/// machine (`start --host`) is refused whatever its headers say, and another site open in the browser can send a
+/// request to localhost, but not one its browser marks same-origin. BITX_START_BEHIND_PROXY=1 (a hosted
+/// workspace, reached only through its proxy - on another machine, or beside it keeping the public name) drops the
+/// first check and lets the page's name be any, never the second.
+///
+/// A connection from this machine is trusted as this machine: a local process (or a tunnel - ssh -R, ngrok, an
+/// editor's port forwarding - that delivers from 127.0.0.1) can send these headers itself, as it can edit the files.
+fn write_allowed(req: &Request) -> bool {
+    write_allowed_with(req, server::behind_proxy())
+}
+
+fn write_allowed_with(req: &Request, behind_proxy: bool) -> bool {
+    if behind_proxy {
+        same_origin(req, true)
+    } else {
+        req.from_this_machine() && same_origin(req, false)
+    }
+}
+
+/// Whether a write comes from the app's own page (the connection being from this machine is checked apart:
+/// `Request::from_this_machine`). The host it was asked as must be a loopback name (a site rebound to 127.0.0.1 by
+/// its DNS sends its own name as the host - with a matching Origin) - any name with `any_host` (behind a trusted
+/// proxy: the workspace's own domain) - and the browser must say where it came from: Sec-Fetch-Site same-origin, else
+/// an Origin naming that host (http, or https with `any_host`). A request saying neither (a script's request) isn't
+/// a write the app made.
+fn same_origin(req: &Request, any_host: bool) -> bool {
     let Some(host) = req.header("Host") else { return false };
-    let name = if host.starts_with('[') { host.split(']').next().map(|h| format!("{h}]")).unwrap_or_default() } else { host.split(':').next().unwrap_or_default().to_string() };
-    if !matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+    if !any_host && !server::is_loopback_host(host) {
         return false;
     }
     if let Some(site) = req.header("Sec-Fetch-Site") {
         return site == "same-origin";
     }
-    req.header("Origin").and_then(|o| o.strip_prefix("http://")).is_some_and(|o| o.eq_ignore_ascii_case(host))
+    let origin = req.header("Origin");
+    let named = |scheme: &str| origin.and_then(|o| o.strip_prefix(scheme)).is_some_and(|o| o.eq_ignore_ascii_case(host));
+    named("http://") || (any_host && named("https://"))
 }
 
 /// Write `content` as the unit's README.md (its directory's): refused when it has one, or lives only in the scope
@@ -1054,23 +1075,96 @@ pub fn events(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
 #[cfg(test)]
 mod tests {
     fn req(headers: &[(&str, &str)]) -> Request {
-        Request { method: "POST".into(), path: "/api/next/readme".into(), query: String::new(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: Vec::new() }
+        Request {
+            method: "POST".into(),
+            path: "/api/next/readme".into(),
+            query: String::new(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+            peer: Some("127.0.0.1:50000".parse().unwrap()),
+        }
     }
 
     /// A write only from the app's page on this machine: a loopback host, and the browser saying same-origin
     #[test]
     fn writes_only_from_the_apps_own_page_on_this_machine() {
-        assert!(super::same_origin(&req(&[("Host", "localhost:3001"), ("Sec-Fetch-Site", "same-origin")])));
-        assert!(super::same_origin(&req(&[("Host", "127.0.0.1:3001"), ("Origin", "http://127.0.0.1:3001")])));
-        assert!(super::same_origin(&req(&[("Host", "[::1]:3001"), ("Sec-Fetch-Site", "same-origin")])));
+        let same_origin = |h: &[(&str, &str)]| super::same_origin(&req(h), false);
+        assert!(same_origin(&[("Host", "localhost:3001"), ("Sec-Fetch-Site", "same-origin")]));
+        assert!(same_origin(&[("Host", "127.0.0.1:3001"), ("Origin", "http://127.0.0.1:3001")]));
+        assert!(same_origin(&[("Host", "[::1]:3001"), ("Sec-Fetch-Site", "same-origin")]));
         // another site open in the browser
-        assert!(!super::same_origin(&req(&[("Host", "localhost:3001"), ("Sec-Fetch-Site", "cross-site")])));
-        assert!(!super::same_origin(&req(&[("Host", "localhost:3001"), ("Origin", "http://evil.test")])));
+        assert!(!same_origin(&[("Host", "localhost:3001"), ("Sec-Fetch-Site", "cross-site")]));
+        assert!(!same_origin(&[("Host", "localhost:3001"), ("Origin", "http://evil.test")]));
         // a site rebound to 127.0.0.1 by its DNS: its own name as the host, "same-origin"
-        assert!(!super::same_origin(&req(&[("Host", "evil.test:3001"), ("Sec-Fetch-Site", "same-origin")])));
+        assert!(!same_origin(&[("Host", "evil.test:3001"), ("Sec-Fetch-Site", "same-origin")]));
         // another machine on the network, or a request saying nothing of where it came from
-        assert!(!super::same_origin(&req(&[("Host", "192.168.1.20:3001")])));
-        assert!(!super::same_origin(&req(&[("Host", "localhost:3001")])));
+        assert!(!same_origin(&[("Host", "192.168.1.20:3001")]));
+        assert!(!same_origin(&[("Host", "localhost:3001")]));
+    }
+
+    fn from(peer: &str, headers: &[(&str, &str)]) -> Request {
+        let mut r = req(headers);
+        r.peer = Some(peer.parse().unwrap());
+        r
+    }
+
+    /// A write needs both: a connection from this machine, and the app's own page's headers
+    #[test]
+    fn writes_only_from_connections_on_this_machine() {
+        let page = [("Host", "localhost:3001"), ("Origin", "http://localhost:3001"), ("Sec-Fetch-Site", "same-origin")];
+        assert!(super::write_allowed_with(&req(&page), false));
+        for peer in ["192.168.1.20:50000", "[::ffff:10.0.0.7]:50000", "[fe80::1]:50000"] {
+            assert!(!super::write_allowed_with(&from(peer, &page), false), "a write from {peer}");
+        }
+        let mut r = req(&page);
+        r.peer = None;
+        assert!(!super::write_allowed_with(&r, false), "a write from an unknown peer");
+        assert!(!super::write_allowed_with(&req(&[("Host", "localhost:3001"), ("Origin", "http://evil.test")]), false));
+    }
+
+    /// BITX_START_BEHIND_PROXY: other machines' connections (a hosted workspace's proxy) get past the peer
+    /// check, under the workspace's own name - never without the app's own page's headers
+    #[test]
+    fn writes_behind_a_proxy_still_need_the_apps_own_page() {
+        let proxy = "10.4.0.12:50000";
+        let page = [("Host", "ws-1.example.test"), ("Origin", "https://ws-1.example.test"), ("Sec-Fetch-Site", "same-origin")];
+        assert!(super::write_allowed_with(&from(proxy, &page), true));
+        assert!(!super::write_allowed_with(&from(proxy, &page), false), "off by default");
+        assert!(super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Origin", "https://ws-1.example.test")]), true));
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Sec-Fetch-Site", "cross-site")]), true));
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Origin", "https://evil.test")]), true));
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test")]), true), "a request saying nothing of where it came from");
+        // a proxy beside it (peer 127.0.0.1) still needs the page's headers
+        assert!(!super::write_allowed_with(&req(&[("Host", "ws-1.example.test")]), true));
+        assert!(!super::write_allowed_with(&req(&[("Host", "ws-1.example.test"), ("Sec-Fetch-Site", "cross-site")]), true));
+    }
+
+    /// Trust mode behind a proxy on the same machine (sidecar / in-pod nginx) that keeps the public Host
+    #[test]
+    fn review_trusted_proxy_on_loopback_keeping_host() {
+        let page = [("Host", "ws-1.example.test"), ("Origin", "https://ws-1.example.test"), ("Sec-Fetch-Site", "same-origin")];
+        assert!(super::write_allowed_with(&req(&page), true), "loopback-peer proxy in trust mode refused");
+        assert!(!super::write_allowed_with(&req(&page), false), "a public name from loopback without trust mode");
+    }
+
+    /// A non-browser client on this machine (or through a local tunnel: peer 127.0.0.1) that sends the page's headers
+    /// itself is accepted - by design: it's this machine, which can edit the workspace's files anyway. Documented in
+    /// `start --help` (tunnels make the UI reachable as if it were local).
+    #[test]
+    fn review_forged_headers_via_local_tunnel() {
+        assert!(super::write_allowed_with(&req(&[("Host", "localhost:3001"), ("Sec-Fetch-Site", "same-origin")]), false));
+        // a loopback address other than 127.0.0.1 is a loopback name too (`--host 127.0.0.2`)
+        assert!(super::write_allowed_with(&req(&[("Host", "127.0.0.2:3001"), ("Origin", "http://127.0.0.2:3001")]), false));
+    }
+
+    /// A same-site sibling (another workspace on the same registrable domain), a null origin, and a duplicated
+    /// Sec-Fetch-Site (the first wins) aren't the page's own
+    #[test]
+    fn review_trusted_same_site_sibling() {
+        let proxy = "10.4.0.12:50000";
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Sec-Fetch-Site", "same-site"), ("Origin", "https://ws-2.example.test")]), true));
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Origin", "null")]), true));
+        assert!(!super::write_allowed_with(&from(proxy, &[("Host", "ws-1.example.test"), ("Sec-Fetch-Site", "cross-site"), ("Sec-Fetch-Site", "same-origin")]), true));
     }
 
 

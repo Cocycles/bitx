@@ -147,6 +147,18 @@ jobs:
           df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # a case skips a missing tool only through common::require / common::has: a hand-rolled skip or tool check
+      # would pass unrun in CI
+      - name: no hand-rolled skips in the suite
+        if: runner.os == 'Linux'
+        run: |
+          T=crates/bitx-e2e/tests
+          if grep -rniE 'print(ln)?!\([^)]*skip' "$T" --include='*.rs' --exclude-dir=common; then
+            echo "::error::skip through common::require (it fails the case in CI), not a print"; exit 1
+          fi
+          if grep -rnE 'Command::new\("[^"]+"\)\.arg\("--version"\)\.output\(\)' "$T" --include='*.rs' --exclude-dir=common; then
+            echo "::error::check a tool with common::require(tool, common::has(tool)), not its --version"; exit 1
+          fi
       - name: build bitx and the suite's test binaries
         shell: bash
         env:
@@ -166,6 +178,10 @@ jobs:
 
   e2e:
     needs: e2e-build
+    # the shards run once every build has ended, whatever another platform's did: a macOS build no runner picked up
+    # (cancelled after ~40 minutes in the queue) skipped every Linux and Windows shard. A shard whose own build didn't
+    # finish fails at its artifact's download, loudly. (Not when the run itself was cancelled: a newer push)
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -183,6 +199,9 @@ jobs:
       BITX_BIT_CLOUD: "off"
       # (the binary carries the workspace UI: `start --next`'s case checks it, not skips)
       BITX_REQUIRE_UI: 1
+      # a case missing a tool fails in CI (common::require), unless its runner lacks it on purpose: no legacy Bit
+      # anywhere; no uv on macOS (see the toolchains step); no C++ toolchain node-gyp knows on Windows
+      BITX_E2E_SKIP_TOOLS: ${{ matrix.os == 'macos-latest' && 'uv,legacy-bit' || (matrix.os == 'windows-latest' && 'legacy-bit,node-gyp-toolchain' || 'legacy-bit') }}
     steps:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)
@@ -195,11 +214,40 @@ jobs:
             sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
           fi
           df -h /
-      # (cases build Cargo crates: the toolchain, not a build of bitx)
+      # (cases build Cargo crates: the toolchain, not a build of bitx; clippy for `bitx lint`'s case)
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # a second Python for the `requires-python` cases, older than any runner's default, left off PATH here: the suite
+      # step appends it, so the default Python stays the default
+      - uses: actions/setup-python@v5
+        id: other-python
+        with:
+          python-version: "3.11"
+          update-environment: false
+      # the language cases' tools, pinned, from PyPI (and Gradle's distribution): every case runs. No uv on macOS: with
+      # uv on PATH bitx takes uv for Python - macOS keeps the pip path
+      - name: language toolchains
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # (Windows: `python`, the one bitx runs - `py -3` is another, newer install there, not on PATH)
+          if [ "$RUNNER_OS" = Windows ]; then PY=python; cygpath -w "$HOME/.local/bin" >> "$GITHUB_PATH"; else PY=python3; echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+          export PATH="$HOME/.local/bin:$PATH"
+          pipx install ruff==0.17.8
+          # (into the system Python, not the user's site: the cases run with a HOME of their own)
+          SUDO=""; if [ "$RUNNER_OS" = Linux ]; then SUDO=sudo; fi
+          $SUDO $PY -m pip install --break-system-packages --disable-pip-version-check pytest==9.2.0
+          if [ "$RUNNER_OS" != macOS ]; then pipx install uv==0.14.0; fi
+          # the Gradle wrapper case's pinned distribution, unpacked in ~/.gradle
+          if command -v gradle; then
+            mkdir -p "$RUNNER_TEMP/gradle-9.5.1" && cd "$RUNNER_TEMP/gradle-9.5.1" && touch settings.gradle.kts
+            gradle wrapper --gradle-version 9.5.1 && ./gradlew --version
+          fi
+          ruff --version && $PY -m pytest --version
       - uses: actions/download-artifact@v4
         with:
           name: e2e-${{ matrix.os }}
@@ -234,19 +282,25 @@ jobs:
           EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=.exe; fi
           BITX="$GITHUB_WORKSPACE/dist/e2e/bit$EXE"
           W="$RUNNER_TEMP/warm"
-          # a fresh workspace each try: a registry that didn't answer once (one shard of six) isn't the suite's failure
-          warm() {
-            rm -rf "$W" && mkdir -p "$W" && cd "$W" &&
-            "$BITX" init --bitmap --default-scope warm.up &&
-            "$BITX" create react ui/button --env teambit.react/react &&
-            "$BITX" create module lib/util &&
-            "$BITX" install
-          }
-          for try in 1 2 3; do
-            if warm; then break; fi
-            if [ "$try" = 3 ]; then exit 1; fi
-            echo "::warning::warming Bit's runtime failed (try $try of 3) - trying again"; sleep $((try * 20))
-          done
+          # one try: bitx itself tries a runtime install 3 times (INSTALL_ATTEMPTS) and each request 4 (with a 429's
+          # waits on top), so a registry that didn't answer once is tried again inside. A runner bit.cloud doesn't
+          # answer at all (twice a Windows VM, its siblings warm in seconds) failed the old 3 tries here in ~21 min
+          # instead of ~7. On failure: bitx's log (each request's error) into the uploaded logs, and one request to
+          # bit.cloud's registry by hand - its status, Retry-After and Cloudflare ray say whether this runner is blocked
+          mkdir -p "$W" && cd "$W"
+          if ! { "$BITX" init --bitmap --default-scope warm.up &&
+                 "$BITX" create react ui/button --env teambit.react/react &&
+                 "$BITX" create module lib/util &&
+                 "$BITX" install; }; then
+            set +e
+            mkdir -p "$GITHUB_WORKSPACE/target/e2e-logs"
+            # (bitx.log and the rotated ones: it rotates at 10 MB)
+            for f in "$HOME"/.bitx/logs/bitx.log*; do cp "$f" "$GITHUB_WORKSPACE/target/e2e-logs/warm-$(basename "$f")"; done
+            curl -sS -o /dev/null -D - -A bitx/probe -H 'accept: application/vnd.npm.install-v1+json' https://node-registry.bit.cloud/camelcase \
+              | grep -iE '^(HTTP/|retry-after|cf-ray)'
+            echo "::error::warming Bit's runtime failed - bitx's log is in the test logs artifact (warm-bitx.log)"
+            exit 1
+          fi
           "$BITX" build --skip-tests || true   # (warms the preview's runtime; a build failure here isn't the suite's)
           ls "$HOME/.bitx/runtime"
       # (saved here, not at the job's end: the cases write into ~/.bitx too)
@@ -260,6 +314,10 @@ jobs:
         run: |
           export BITX_E2E_BIN="$GITHUB_WORKSPACE/dist/e2e/bit$( [ "$RUNNER_OS" = Windows ] && echo .exe )"
           export E2E_BINS="$GITHUB_WORKSPACE/dist/e2e/bins.txt"
+          # the second Python at PATH's end (see setup-python above)
+          OTHER_PY="${{ steps.other-python.outputs.python-path }}"
+          if [ "$RUNNER_OS" = Windows ]; then OTHER_PY=$(cygpath -u "$OTHER_PY"); fi
+          export PATH="$PATH:$(dirname "$OTHER_PY")"
           # one test file at a time, `threads` tests at once; Node capped a process (Bit's runtime builds ask for
           # 8 GB): 1.5 GB on Linux's 8 GB runners - 4 tests' Node processes at 3 GB each ran one out of memory and
           # GitHub shut it down - 3 GB on macOS

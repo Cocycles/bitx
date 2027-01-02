@@ -9,7 +9,6 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
 use clap::Parser;
-use serde_json::Value;
 
 use bit_core::repo::Repository;
 use bit_core::workspace::Workspace;
@@ -307,54 +306,30 @@ pub fn remote(args: Vec<OsString>) -> Result<()> {
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => e.exit(),
         Err(e) => bail!("{e}"),
     };
-    let path = if a.global {
-        bit_core::file_remote::global_remotes_path()
-    } else {
-        Workspace::find(&std::env::current_dir()?)?.scope_path.join("scope.json")
-    };
-    let read = |p: &Path| -> Value {
-        let v: Value = std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-        if a.global { v } else { v["remotes"].clone() }
-    };
-    let write = |p: &Path, f: &dyn Fn(&mut serde_json::Map<String, Value>)| -> Result<()> {
-        if a.global {
-            let mut v = read(p);
-            if !v.is_object() {
-                v = Value::Object(Default::default());
-            }
-            f(v.as_object_mut().expect("object"));
-            // (beside the config that holds the token, and a URL can carry credentials: owner-only)
-            bit_core::platform::write_private(p, bit_core::json::stringify_indent(&v, 2)?.as_bytes())
-        } else {
-            bit_core::file_remote::edit_scope_remotes(p, |m| f(m))
-        }
-    };
+    // through the remote capability (docs/harmony-2.md): the same reads and writes; adding or removing one takes the
+    // workspace's write lock (the local scope's scope.json; a global one changes no workspace, the lock is harmless)
+    use bitx_capabilities::scope::{Remote, RemoteAddInput, RemoteListInput, RemoteRemoveInput};
+    let app = crate::cap_cmd::app()?;
+    let progress = harmony::Progress::silent();
+    let global = a.global;
     match a.cmd.unwrap_or(RemoteCmd::List) {
         RemoteCmd::Add { url } => {
-            let (name, url) = bit_core::file_remote::resolve_url(&url)?;
-            write(&path, &|m| {
-                m.insert(name.clone(), Value::String(url.clone()));
-            })?;
-            println!(" ✓ added remote {name} ({url}){}", if a.global { " globally" } else { "" });
+            let _lock = app.lock_writes("remote.add", &progress)?;
+            let added = app.get::<Remote>()?.add(RemoteAddInput { url, global }, &progress)?;
+            println!(" ✓ added remote {} ({}){}", added.name, added.url, if global { " globally" } else { "" });
         }
         RemoteCmd::Del { name } => {
-            if !read(&path).get(&name).is_some() {
-                bail!("remote \"{name}\" not found{}", if a.global { " in the global remotes" } else { "" });
-            }
-            write(&path, &|m| {
-                m.remove(&name);
-            })?;
+            let _lock = app.lock_writes("remote.remove", &progress)?;
+            app.get::<Remote>()?.remove(RemoteRemoveInput { name: name.clone(), global }, &progress)?;
             println!(" ✓ removed remote {name}");
         }
         RemoteCmd::List => {
-            // the workspace's remotes over the global ones, as legacy's getScopeRemotes merges them
-            let mut m = if a.global { serde_json::Map::new() } else { bit_core::file_remote::global_remotes().as_object().cloned().unwrap_or_default() };
-            m.extend(read(&path).as_object().cloned().unwrap_or_default());
-            if m.is_empty() {
-                println!("no remotes{}", if a.global { " (global)" } else { "" });
+            let list = app.get::<Remote>()?.list(RemoteListInput { global }, &progress)?;
+            if list.remotes.is_empty() {
+                println!("no remotes{}", if global { " (global)" } else { "" });
             }
-            for (k, u) in m {
-                println!("{k}\t{}", u.as_str().unwrap_or_default());
+            for r in list.remotes {
+                println!("{}\t{}", r.name, r.url);
             }
         }
     }

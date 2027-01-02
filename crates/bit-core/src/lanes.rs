@@ -1,7 +1,8 @@
 //! `bitx lane list | show | current | remove` (legacy scopes/lanes/lanes/lane.cmd.ts): the lanes the local
 //! scope has (or a remote scope's), one lane's details, and removing local lanes.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
+use crate::error::{invalid_input, not_found, precondition_failed};
 use crate::program::BIT;
 use serde_json::{json, Value};
 
@@ -85,7 +86,7 @@ pub fn get(ws: &Workspace, name: Option<&str>) -> Result<LaneInfo> {
     };
     match id {
         None => main_lane(ws, &repo),
-        Some(id) => load(&repo, &id)?.ok_or_else(|| anyhow!("lane {id} isn't in the local scope ({BIT} lane show {id} --remote, or {BIT} lane import {id})")),
+        Some(id) => load(&repo, &id)?.ok_or_else(|| not_found(format!("lane {id} isn't in the local scope ({BIT} lane show {id} --remote, or {BIT} lane import {id})"))),
     }
 }
 
@@ -123,15 +124,15 @@ pub fn remove(ws: &Workspace, names: &[String], force: bool) -> Result<RemoveRep
     let current = ws.bitmap()?.lane_id().and_then(|l| LaneId::parse(&l));
     let mut lanes = Vec::new();
     for n in names {
-        let id = resolve(&repo, n)?.ok_or_else(|| anyhow!("main can't be removed"))?;
+        let id = resolve(&repo, n)?.ok_or_else(|| invalid_input("main can't be removed"))?;
         if current.as_ref() == Some(&id) {
-            bail!("lane {id} is checked out: switch to another lane first ({BIT} switch main)");
+            return Err(precondition_failed(format!("lane {id} is checked out: switch to another lane first ({BIT} switch main)")));
         }
-        let lane = Lane::load(&repo, &id)?.ok_or_else(|| anyhow!("lane {id} isn't in the local scope"))?;
+        let lane = Lane::load(&repo, &id)?.ok_or_else(|| not_found(format!("lane {id} isn't in the local scope")))?;
         if !force {
             let comps: Vec<(ComponentId, String)> = lane.components.iter().map(|(c, h)| (c.clone(), h.clone())).collect();
             if !is_merged(&repo, &comps) {
-                bail!("lane {id} has changes main doesn't have yet: merge it first, or remove it anyway with --force");
+                return Err(precondition_failed(format!("lane {id} has changes main doesn't have yet: merge it first, or remove it anyway with --force")));
             }
         }
         lanes.push(lane);
@@ -247,7 +248,7 @@ pub fn resolve(repo: &Repository, s: &str) -> Result<Option<LaneId>> {
     let found: Vec<LaneId> = index.lanes.iter().filter(|l| l.name == s).filter_map(|l| Some(LaneId { scope: l.scope.clone()?, name: l.name.clone() })).collect();
     match found.as_slice() {
         [one] => Ok(Some(one.clone())),
-        [] => bail!("lane \"{s}\" isn't in the local scope: use its full id (scope/{s})"),
-        _ => bail!("more than one local lane is named \"{s}\": use the full id ({})", found.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ")),
+        [] => Err(not_found(format!("lane \"{s}\" isn't in the local scope: use its full id (scope/{s})"))),
+        _ => Err(invalid_input(format!("more than one local lane is named \"{s}\": use the full id ({})", found.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ")))),
     }
 }

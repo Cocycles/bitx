@@ -10,6 +10,8 @@ use crate::program::BIT;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
+use crate::error::{invalid_input, precondition_failed};
+
 use crate::heads::{diverge, Heads, Lane, LaneId, RemoteRefs, VersionGraph};
 use crate::models::{ComponentId, ModelComponent, Version};
 use crate::repo::Repository;
@@ -29,7 +31,7 @@ impl Strategy {
             "ours" => Ok(Strategy::Ours),
             "theirs" => Ok(Strategy::Theirs),
             "manual" => Ok(Strategy::Manual),
-            _ => bail!("--auto-merge-resolve must be one of the following: [ours, theirs, manual]"),
+            _ => Err(invalid_input("--auto-merge-resolve must be one of the following: [ours, theirs, manual]")),
         }
     }
 }
@@ -407,13 +409,13 @@ pub fn abort(ws: &Workspace, remote: &crate::remote::Remote, pattern: Option<&st
 fn selected(ws: &Workspace, unmerged: &Unmerged, pattern: Option<&str>, what: &str) -> Result<Vec<ComponentId>> {
     let during: Vec<ComponentId> = unmerged.ids();
     match pattern {
-        None if during.is_empty() => bail!("all components are resolved already, nothing to do"),
+        None if during.is_empty() => Err(precondition_failed("all components are resolved already, nothing to do")),
         None => Ok(during),
         Some(p) => {
             let ids = crate::deprecation::matching(ws, &ws.bitmap()?.entries, p)?;
             for id in &ids {
                 if !during.contains(id) {
-                    bail!("unable to {what} {id}, it is not marked as unresolved");
+                    return Err(precondition_failed(format!("unable to {what} {id}, it is not marked as unresolved")));
                 }
             }
             Ok(ids)

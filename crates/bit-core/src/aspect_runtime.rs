@@ -85,7 +85,7 @@ pub fn load(ws: &Workspace, host: &EnvHost) -> Result<Option<Loaded>> {
 /// Runs `name`, when a configured aspect registered it, with `args` (positional arguments and flags as typed):
 /// None when none did. The aspects load first (what they print is in `logs`).
 pub fn run_command(ws: &Workspace, name: &str, args: &[String]) -> Result<Option<CommandRun>> {
-    let host = EnvHost::new();
+    let host = EnvHost::for_workspace(ws);
     let Some(loaded) = load(ws, &host)? else { return Ok(None) };
     if !loaded.commands.iter().any(|c| c.name == name) {
         return Ok(None);

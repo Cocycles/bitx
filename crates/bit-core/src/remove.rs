@@ -11,6 +11,8 @@ use crate::program::BIT;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+use crate::error::not_found;
+
 use crate::heads::{Lane, LaneId};
 use crate::models::{ComponentId, ModelComponent};
 use crate::object::{ObjectType, RawObject};
@@ -427,7 +429,7 @@ pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, patt
             return Ok(report);
         }
         if wild {
-            bail!("no workspace component matches \"{pattern}\"");
+            return Err(not_found(format!("no workspace component matches \"{pattern}\"")));
         }
         // not in the workspace: import it (legacy imports a deleted component back)
         report.to_import.push(pattern.to_string());
