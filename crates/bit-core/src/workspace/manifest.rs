@@ -1783,7 +1783,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     let entries: Vec<BitMapEntry> = entries.into_values().collect();
     // released deletions' records whose path no package took again
     let released_deletions = read_released_deletions(root).into_iter().filter(|(p, _)| !lock.contains_key(p) && !entries.iter().any(|e| e.root_dir() == p)).collect();
-    Ok(BitMap { schema: String::new(), lane: (!lane.is_null()).then_some(lane), entries, released_deletions, displaced, unsure_packages: unsure })
+    Ok(BitMap { schema: String::new(), lane: (!lane.is_null()).then_some(lane), entries, released_deletions, displaced, unsure_packages: unsure, loaded_from: None })
 }
 
 /// The files that persist a `BitMap` in manifest mode: `bit.lock` and the local lane state.

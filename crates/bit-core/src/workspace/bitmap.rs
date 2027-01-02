@@ -119,6 +119,9 @@ pub struct BitMap {
     /// manifest mode: paths whose package has another name than bit.lock's entry there and the local scope can't tell
     /// whether it's the same component (adopted; a tag refuses it until an import)
     pub unsure_packages: Vec<String>,
+    /// The `.bitmap` text this was loaded from (None: not loaded from a file) - the base a direct write of it merges
+    /// against (crate::scope_write), whatever this process read before or since
+    pub loaded_from: Option<std::sync::Arc<str>>,
 }
 
 impl BitMap {
@@ -133,7 +136,11 @@ impl BitMap {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Self::parse(&src).with_context(|| format!("parsing {}", path.display()))
+        // (what a commit's merge starts from: crate::scope_write)
+        crate::scope_write::note(path, src.as_bytes());
+        let mut map = Self::parse(&src).with_context(|| format!("parsing {}", path.display()))?;
+        map.loaded_from = Some(src.into());
+        Ok(map)
     }
 
     pub fn parse(src: &str) -> Result<Self> {

@@ -1047,7 +1047,8 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         let _ = fs::write(repo.path.join("last-export.json"), crate::json::stringify_indent(&last, 2)?);
     }
     // the export is final: no more merge-abort (last-merged is a directory) nor staged snaps
-    let _ = fs::remove_file(repo.path.join("staged-snaps"));
+    // (a snap another bitx command staged meanwhile stays staged: crate::scope_write)
+    let _ = crate::scope_write::clear_staged_snaps(&repo.path);
     crate::cascade::clear(&repo);
     let _ = fs::remove_dir_all(repo.path.join("last-merged"));
     Ok(report)

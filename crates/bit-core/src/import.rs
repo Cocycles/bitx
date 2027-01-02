@@ -700,13 +700,16 @@ pub(crate) fn write_objects_non_origin(repo: &Repository, fetched: &[RawFetched]
     let (components, rest): (Vec<&RawFetched>, Vec<&RawFetched>) = fetched.iter().partition(|f| f.object.kind == ObjectType::Component);
     let rest: Vec<RawFetched> = rest.into_iter().map(|f| RawFetched { hash: f.hash.clone(), compressed: f.compressed.clone(), object: f.object.clone() }).collect();
     write_objects_from(repo, &rest, true)?;
+    // (each read-modify-write of a Component under the scope's write lock: another bitx command's commit can't land
+    // between the read and the write)
+    let _writing = crate::scope_write::lock(&repo.path)?;
     for f in components {
         let _guard = component_writes();
         let incoming = f.object.json_value()?;
         let existing = repo.load(&f.hash)?.map(|o| o.json_value()).transpose()?;
         let merged = merge_non_origin(existing.as_ref(), &incoming);
         let obj = crate::object::RawObject::json(ObjectType::Component, f.hash.clone(), &merged)?;
-        repo.write_compressed(&f.hash, &obj.compress()?)?;
+        repo.write_pointer_object(&f.hash, &obj.compress()?)?;
     }
     Ok(())
 }
@@ -751,11 +754,16 @@ fn merge_non_origin(local: Option<&Value>, incoming: &Value) -> Value {
 pub(crate) fn write_objects_from(repo: &Repository, fetched: &[RawFetched], own_scope: bool) -> Result<()> {
     use rayon::prelude::*;
     let (pointers, content): (Vec<&RawFetched>, Vec<&RawFetched>) = fetched.iter().partition(|f| matches!(f.object.kind, ObjectType::Component | ObjectType::Lane | ObjectType::LaneHistory));
+    let (histories, content): (Vec<&RawFetched>, Vec<&RawFetched>) = content.into_iter().partition(|f| f.object.kind == ObjectType::VersionHistory);
     let mut copies: HashMap<&str, Vec<&RawFetched>> = HashMap::new();
     for f in content {
         copies.entry(f.hash.as_str()).or_default().push(f);
     }
     copies.into_par_iter().try_for_each(|(_, same)| same.into_iter().try_for_each(|f| write_content_object(repo, f)))?;
+    // (the histories merged and the pointers read, merged and written under the scope's write lock, taken once after
+    // the lock-free content writes above)
+    let _writing = if pointers.is_empty() && histories.is_empty() { None } else { crate::scope_write::lock(&repo.path)? };
+    write_version_histories(repo, &histories)?;
     for f in pointers {
         if f.object.kind == ObjectType::Component {
             let _guard = component_writes();
@@ -764,14 +772,14 @@ pub(crate) fn write_objects_from(repo: &Repository, fetched: &[RawFetched], own_
                     let merged = merge_component(&existing.json_value()?, &f.object.json_value()?, own_scope);
                     let obj = crate::object::RawObject::json(ObjectType::Component, f.hash.clone(), &merged)?;
                     // renamed over the old one: the object is never missing, not even for a moment
-                    repo.write_compressed(&f.hash, &obj.compress()?)?;
+                    repo.write_pointer_object(&f.hash, &obj.compress()?)?;
                 }
-                None => repo.write_compressed(&f.hash, &f.compressed)?,
+                None => repo.write_pointer_object(&f.hash, &f.compressed)?,
             }
             continue;
         }
         // a Lane or a LaneHistory: as fetched
-        repo.write_compressed(&f.hash, &f.compressed)?;
+        repo.write_pointer_object(&f.hash, &f.compressed)?;
     }
     Ok(())
 }
@@ -834,25 +842,54 @@ fn component_writes() -> std::sync::MutexGuard<'static, ()> {
 /// main and on a lane in another scope come from different scopes and neither copy has the other's snaps:
 /// overwriting one with the other loses half the graph, and divergence falls back to walking Version objects.
 pub(crate) fn write_version_history(repo: &Repository, f: &RawFetched) -> Result<()> {
+    // (across processes: a snap's commit re-reads and merges histories under the same lock - taken before the
+    // in-process stripe, the order write_version_histories takes them in)
+    let _writing = crate::scope_write::lock(&repo.path)?;
+    merge_version_history(repo, f)
+}
+
+/// [`write_version_history`] for many histories: the scope's write lock taken once, on this thread, and the merges
+/// side by side under it. (One lock per history serialized a bulk fetch's threads on it.)
+pub(crate) fn write_version_histories(repo: &Repository, fetched: &[&RawFetched]) -> Result<()> {
+    if fetched.is_empty() {
+        return Ok(());
+    }
+    let _writing = crate::scope_write::lock(&repo.path)?;
+    // (the workers don't take the lock: this process holds it, and the stripes keep them apart. Plain scoped threads,
+    // not rayon: a rayon worker waiting inside the loop could steal another task that takes the lock, and wait for
+    // this thread, which waits for it)
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(fetched.len().div_ceil(16)).max(1);
+    if threads == 1 {
+        return fetched.iter().try_for_each(|f| merge_version_history(repo, f));
+    }
+    let chunk = fetched.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = fetched.chunks(chunk).map(|part| s.spawn(move || part.iter().try_for_each(|f| merge_version_history(repo, f)))).collect();
+        handles.into_iter().try_for_each(|h| h.join().unwrap_or_else(|_| Err(anyhow!("a VersionHistory merge panicked"))))
+    })
+}
+
+/// The merge itself; the caller holds the scope's write lock (or this process does, for its workers).
+fn merge_version_history(repo: &Repository, f: &RawFetched) -> Result<()> {
     // (one read-modify-write of a history at a time: parallel fetches may bring the same component's history from two
     // scopes - a lock per first hex digit of its hash, so different histories are written side by side)
     static MERGING: [std::sync::Mutex<()>; 16] = [const { std::sync::Mutex::new(()) }; 16];
     let stripe = f.hash.as_bytes().first().and_then(|b| (*b as char).to_digit(16)).unwrap_or(0) as usize;
     let _guard = MERGING[stripe].lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut local) = repo.load(&f.hash)?.and_then(|o| o.json_value().ok()) else {
-        return repo.write_compressed(&f.hash, &f.compressed);
+        return repo.write_pointer_object(&f.hash, &f.compressed);
     };
     let incoming = f.object.json_value()?;
     let mut versions: Vec<Value> = incoming["versions"].as_array().cloned().unwrap_or_default();
     let known: std::collections::HashSet<String> = versions.iter().filter_map(|v| v["hash"].as_str().map(String::from)).collect();
     let local_only: Vec<Value> = local["versions"].as_array().into_iter().flatten().filter(|v| !v["hash"].as_str().is_some_and(|h| known.contains(h))).cloned().collect();
     if local_only.is_empty() {
-        return repo.write_compressed(&f.hash, &f.compressed);
+        return repo.write_pointer_object(&f.hash, &f.compressed);
     }
     versions.extend(local_only);
     local["versions"] = Value::Array(versions);
     let merged = crate::object::RawObject::json(ObjectType::VersionHistory, f.hash.clone(), &local)?;
-    repo.write_compressed(&f.hash, &merged.compress()?)
+    repo.write_pointer_object(&f.hash, &merged.compress()?)
 }
 
 /// The flattened dependencies of `comps` (component, Version hash) that the local scope lacks, fetched into it (with
@@ -1062,6 +1099,7 @@ pub(crate) fn update_index_many(repo: &Repository, entries: &[(ComponentId, Stri
     if entries.is_empty() {
         return Ok(());
     }
+    let _writing = crate::scope_write::lock(&repo.path)?;
     let path = repo.path.join("index.json");
     let mut v = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if v.is_array() {
@@ -1069,7 +1107,8 @@ pub(crate) fn update_index_many(repo: &Repository, entries: &[(ComponentId, Stri
     }
     let comps = v["components"].as_array_mut().ok_or_else(|| anyhow!("index.json is malformed"))?;
     replace_id_entries(comps, entries, |id, hash| json!({ "id": { "scope": id.scope, "name": id.name }, "isSymlink": false, "hash": hash }));
-    fs::write(path, format!("{}\n", crate::json::stringify_indent(&v, 2)?))?;
+    // (renamed into place: a reader never sees it half written)
+    repo.write_pointer_file(&path, format!("{}\n", crate::json::stringify_indent(&v, 2)?).as_bytes())?;
     Ok(())
 }
 
@@ -1105,11 +1144,12 @@ fn update_lane_refs(repo: &Repository, remote_scope: &str, lane: &str, entries: 
     if entries.is_empty() {
         return Ok(());
     }
+    let _writing = crate::scope_write::lock(&repo.path)?;
     let path = repo.path.join("refs").join("remotes").join(remote_scope).join(lane);
     let mut items = crate::repo::read_json_opt(&path)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
     replace_id_entries(&mut items, entries, |id, head| json!({ "id": { "scope": id.scope, "name": id.name }, "head": head }));
     fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(path, crate::json::stringify_indent(&Value::Array(items), 2)?)?;
+    repo.write_pointer_file(&path, crate::json::stringify_indent(&Value::Array(items), 2)?.as_bytes())?;
     Ok(())
 }
 
@@ -1557,6 +1597,8 @@ pub fn import_lane(ws: &Workspace, remote: &Remote, lane_id: &str, full: bool) -
 /// Record a fetched lane in the local scope: its Components and the Lane in index.json, the remote lane's
 /// heads in refs/remotes, and the tracking entry in scope.json (legacy keeps lanes.current as is).
 pub fn register_lane(repo: &Repository, lane: &crate::heads::LaneId, lane_hash: &str, comps: &[(ComponentId, String)]) -> Result<()> {
+    // (index.json, the ref and scope.json each read and written under the scope's write lock)
+    let _writing = crate::scope_write::lock(&repo.path)?;
     {
         let path = repo.path.join("index.json");
         let mut v = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
@@ -1568,14 +1610,14 @@ pub fn register_lane(repo: &Repository, lane: &crate::heads::LaneId, lane_hash: 
         let lanes_arr = v["lanes"].as_array_mut().ok_or_else(|| anyhow!("index.json is malformed"))?;
         lanes_arr.retain(|l| !(l["id"]["scope"].as_str() == Some(lane.scope.as_str()) && l["id"]["name"].as_str() == Some(lane.name.as_str())));
         lanes_arr.push(json!({ "id": { "name": lane.name, "scope": lane.scope }, "hash": lane_hash }));
-        fs::write(path, format!("{}\n", crate::json::stringify_indent(&v, 2)?))?;
+        repo.write_pointer_file(&path, format!("{}\n", crate::json::stringify_indent(&v, 2)?).as_bytes())?;
     }
     {
         let path = repo.path.join("refs").join("remotes").join(&lane.scope).join(&lane.name);
         let items: Vec<Value> =
             comps.iter().map(|(id, head)| json!({ "id": { "scope": id.scope, "name": id.name }, "head": head })).collect();
         fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, crate::json::stringify_indent(&Value::Array(items), 2)?)?;
+        repo.write_pointer_file(&path, crate::json::stringify_indent(&Value::Array(items), 2)?.as_bytes())?;
     }
     {
         let path = repo.path.join("scope.json");
@@ -1585,7 +1627,7 @@ pub fn register_lane(repo: &Repository, lane: &crate::heads::LaneId, lane_hash: 
         let mut tracking: Vec<Value> = tracking.into_iter().filter(|t| t["localLane"] != lane.name.as_str()).collect();
         tracking.push(json!({ "localLane": lane.name, "remoteLane": lane.name, "remoteScope": lane.scope }));
         v["lanes"]["tracking"] = Value::Array(tracking);
-        fs::write(path, crate::json::stringify_indent(&v, 4)?)?;
+        repo.write_pointer_file(&path, crate::json::stringify_indent(&v, 4)?.as_bytes())?;
     }
     Ok(())
 }
@@ -1666,16 +1708,17 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
         // non-Component objects in parallel; Components need a merge with any local copy
         let (components_objs, others): (Vec<&RawFetched>, Vec<&RawFetched>) =
             objs.iter().partition(|f| f.object.kind == ObjectType::Component);
+        let (histories, others): (Vec<&RawFetched>, Vec<&RawFetched>) = others.into_iter().partition(|f| f.object.kind == ObjectType::VersionHistory);
         others.par_iter().try_for_each(|f| -> Result<()> {
-            if f.object.kind == ObjectType::VersionHistory {
-                write_version_history(&repo, f)?;
-            } else if f.object.kind == ObjectType::Version {
+            if f.object.kind == ObjectType::Version {
                 write_version(&repo, f)?;
             } else if !repo.has(&f.hash) {
                 repo.write_compressed(&f.hash, &f.compressed)?;
             }
             Ok(())
         })?;
+        // (the histories under the scope's write lock, taken once for the batch)
+        write_version_histories(&repo, &histories)?;
         for f in components_objs {
             write_objects(&repo, std::slice::from_ref(f))?;
         }
@@ -2145,6 +2188,7 @@ fn write_index_and_main_refs(repo: &Repository, entries: &[(ComponentId, String,
     if entries.is_empty() {
         return Ok(());
     }
+    let _writing = crate::scope_write::lock(&repo.path)?;
     let path = repo.path.join("index.json");
     let mut index = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if index.is_array() {
@@ -2162,14 +2206,14 @@ fn write_index_and_main_refs(repo: &Repository, entries: &[(ComponentId, String,
         }
     }
     // (renamed into place: a lane fetched on another thread reads index.json meanwhile)
-    crate::platform::write_replacing(&path, format!("{}\n", crate::json::stringify_indent(&index, 2)?).as_bytes())?;
+    repo.write_pointer_file(&path, format!("{}\n", crate::json::stringify_indent(&index, 2)?).as_bytes())?;
     for (scope, heads) in refs {
         let path = repo.path.join("refs").join("remotes").join(&scope).join("main");
         let mut items = crate::repo::read_json_opt(&path)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
         items.retain(|c| !heads.iter().any(|h| h["id"] == c["id"]));
         items.extend(heads);
         fs::create_dir_all(path.parent().unwrap())?;
-        crate::platform::write_replacing(&path, crate::json::stringify_indent(&Value::Array(items), 2)?.as_bytes())?;
+        repo.write_pointer_file(&path, crate::json::stringify_indent(&Value::Array(items), 2)?.as_bytes())?;
     }
     Ok(())
 }
