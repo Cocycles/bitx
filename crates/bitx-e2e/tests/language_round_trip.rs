@@ -53,7 +53,7 @@ fn assert_clean(b: &Helper, out: &str) {
 }
 
 fn run_ok(dir: &std::path::Path, cmd: &str, args: &[&str]) {
-    let out = Command::new(cmd).args(args).current_dir(dir).envs(toolchain_env()).output().unwrap();
+    let out = common::tool(cmd).args(args).current_dir(dir).envs(toolchain_env()).output().unwrap();
     assert!(out.status.success(), "{cmd} {}:\n{}{}", args.join(" "), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
