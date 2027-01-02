@@ -13,7 +13,8 @@ use std::process::Command;
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
-use crate::compile::{env_main_file, method_body, parent_env_package, resolve_package};
+use crate::compile::{method_body, parent_env_package};
+use crate::node_resolve::{env_main_file, resolve_package};
 use crate::models::{ComponentId, Version};
 use crate::repo::Repository;
 use crate::workspace::files::{component_files, WorkspaceIgnore};
@@ -613,7 +614,7 @@ fn env_runner(ws: &Workspace, env: &str) -> Runner {
     let (id, ver) = ComponentId::parse_scoped(env);
     let pkg = crate::deps::detect::component_package_name(&id);
     let nm = ws.root.join("node_modules");
-    let Some(dir) = crate::compile::find_package_version(&nm, &pkg, ver.as_deref().unwrap_or("")).or_else(|| crate::compile::find_package_version(&nm, &pkg, "")) else {
+    let Some(dir) = crate::node_resolve::find_package_version(&nm, &pkg, ver.as_deref().unwrap_or("")).or_else(|| crate::node_resolve::find_package_version(&nm, &pkg, "")) else {
         return Runner::Unsupported(format!("not installed (run {BIT} install)"));
     };
     if let Some(runner) = tester_of(&dir, 0) {

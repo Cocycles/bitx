@@ -73,7 +73,7 @@ fn env_main(ws: &Workspace, env: &str, ver: &str) -> Option<std::path::PathBuf> 
     }
     let nm = ws.root.join("node_modules");
     let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(env).0);
-    crate::compile::find_package_version(&nm, &pkg, ver).or_else(|| crate::compile::find_package_version(&nm, &pkg, "")).as_deref().and_then(crate::compile::env_main_file)
+    crate::node_resolve::find_package_version(&nm, &pkg, ver).or_else(|| crate::node_resolve::find_package_version(&nm, &pkg, "")).as_deref().and_then(crate::node_resolve::env_main_file)
 }
 
 /// An env's scripts; `None` when it defines none (or isn't built, so there is nothing to load).

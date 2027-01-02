@@ -77,7 +77,7 @@ pub fn select(ws: &Workspace, pattern: Option<&str>, changed: bool) -> Result<Ve
 /// `@teambit/react` from Bit's runtime in ~/.bitx (installed once), for a workspace that doesn't have it
 fn react_from_runtime() -> Option<std::path::PathBuf> {
     let nm = crate::ui::runtime::bit_core().map_err(|e| crate::progress::log(&format!("defender: {e:#}"))).ok()?;
-    crate::compile::find_package_version(&nm, "@teambit/react", "")
+    crate::node_resolve::find_package_version(&nm, "@teambit/react", "")
 }
 
 /// Components per env-host job (lint and format), at most
@@ -348,7 +348,7 @@ pub(crate) fn env_main(nm: &std::path::Path, env_id: &str, ver: &str) -> std::re
     let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(env_id).0);
     // the version the components use, never another one installed: its config (prettier's printWidth, lint rules)
     // can differ, and the results would silently be another env's
-    let dir = crate::compile::find_package_version(nm, &pkg, ver);
+    let dir = crate::node_resolve::find_package_version(nm, &pkg, ver);
     let at = if ver.is_empty() { String::new() } else { format!("@{ver}") };
     // an env class file (`*.env.js`) next to an aspect's main runtime is an aspect-based env: the class is built by
     // the aspect's provider on a core env, it doesn't stand alone like a *.bit-env.js
@@ -358,7 +358,7 @@ pub(crate) fn env_main(nm: &std::path::Path, env_id: &str, ver: &str) -> std::re
             n.ends_with(".main.runtime.js") || n.ends_with(".extension.js")
         })
     });
-    let main = dir.as_deref().and_then(crate::compile::env_main_file);
+    let main = dir.as_deref().and_then(crate::node_resolve::env_main_file);
     if aspect_based && !main.as_ref().is_some_and(|m| m.to_string_lossy().contains(".bit-env.")) {
         return Err("an aspect-based env (no *.bit-env.js): it runs inside Bit".into());
     }
@@ -583,7 +583,7 @@ pub(crate) fn env_job_base(ws: &Workspace, nm: &std::path::Path, bitmap: &crate:
     let ver = ver.to_string();
     // the core envs whose linter and formatter are the React env's: built from Bit's runtime (@teambit/react)
     let core_react = if CORE_REACT_FAMILY.contains(&env_id.as_str()) {
-        match crate::compile::find_package_version(&nm, "@teambit/react", "").or_else(react_from_runtime) {
+        match crate::node_resolve::find_package_version(&nm, "@teambit/react", "").or_else(react_from_runtime) {
             Some(d) => Some(d),
             None => {
                 return Err(crate::cmds!("a core env: Bit's runtime (@teambit/react) isn't installed ({BIT} install)").into());
@@ -617,7 +617,7 @@ pub(crate) fn env_job_base(ws: &Workspace, nm: &std::path::Path, bitmap: &crate:
         Ok(m) => m,
         Err(why) if why.starts_with("an aspect-based env") => {
             let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(&env_id).0);
-            match (crate::compile::find_package_version(&nm, &pkg, &ver), crate::compile::find_package_version(&nm, "@teambit/react", "").or_else(react_from_runtime)) {
+            match (crate::node_resolve::find_package_version(&nm, &pkg, &ver), crate::node_resolve::find_package_version(&nm, "@teambit/react", "").or_else(react_from_runtime)) {
                 (Some(dir), Some(react)) => {
                     aspect_env = Some(dir);
                     core_react = Some(react);

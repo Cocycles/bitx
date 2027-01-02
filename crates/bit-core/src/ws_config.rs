@@ -143,8 +143,8 @@ fn load(ws: &Workspace) -> Result<Context> {
             continue;
         }
         let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(env_id).0);
-        let dir = crate::compile::find_package_version(&nm, &pkg, ver).or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
-        let Some(main) = dir.as_deref().and_then(crate::compile::env_main_file) else {
+        let dir = crate::node_resolve::find_package_version(&nm, &pkg, ver).or_else(|| crate::node_resolve::find_package_version(&nm, &pkg, ""));
+        let Some(main) = dir.as_deref().and_then(crate::node_resolve::env_main_file) else {
             // installed and built with no env file: an older aspect-based env (no command helps); installed without its
             // build: a workspace env not compiled yet
             let why = match dir.as_deref() {

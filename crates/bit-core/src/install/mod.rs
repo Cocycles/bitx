@@ -6340,7 +6340,7 @@ fn env_peer_policy(ws: &Workspace, nm: &Path, env: &str, ver: &str, integrity: &
             return Some(p);
         }
     }
-    let dir = crate::compile::find_package_version(nm, &pkg, ver)?;
+    let dir = crate::node_resolve::find_package_version(nm, &pkg, ver)?;
     crate::env_policy::env_jsonc_policy(&dir)
 }
 
@@ -6354,7 +6354,7 @@ fn env_package_present(ws: &Workspace, nm: &Path, env: &str, ver: &str, integrit
     }
     let pkg = component_package_name(&id);
     integrity.get(&format!("{pkg}@{ver}")).and_then(|i| Store::open().ok()?.path_for(i).ok()).is_some_and(|d| d.join(".complete").exists())
-        || crate::compile::find_package_version(nm, &pkg, ver).is_some()
+        || crate::node_resolve::find_package_version(nm, &pkg, ver).is_some()
 }
 
 /// bit.lock's recorded integrities (`name@version` → integrity).
@@ -6701,7 +6701,7 @@ fn store_package_dir(regs: &Registries, downloader: &Downloader, store: &Store, 
 /// fetched from the workspace's registries.
 pub fn package_dir_before_install(ws: &Workspace, name: &str, version: &str) -> Option<PathBuf> {
     let at = if crate::hash::is_hash(version) { format!("0.0.0-{version}") } else { version.to_string() };
-    if let Some(d) = crate::compile::find_package_version(&ws.root.join("node_modules"), name, &at) {
+    if let Some(d) = crate::node_resolve::find_package_version(&ws.root.join("node_modules"), name, &at) {
         return Some(d);
     }
     let regs = Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
@@ -7480,7 +7480,7 @@ pub(crate) fn env_unknown(ws: &Workspace, st: &crate::status::ComponentStatus, i
             let bare = id.to_string();
             !crate::deps::core_aspects::is_core_env(&bare)
                 && !is_ws_component(&bare)
-                && crate::compile::find_package_version(&ws.root.join("node_modules"), &crate::deps::detect::component_package_name(&id), ver.as_deref().unwrap_or("")).is_none()
+                && crate::node_resolve::find_package_version(&ws.root.join("node_modules"), &crate::deps::detect::component_package_name(&id), ver.as_deref().unwrap_or("")).is_none()
         })
 }
 
@@ -8599,7 +8599,7 @@ pub fn link_peers(ws: &Workspace, patterns: &[String], target: &Path) -> Result<
     for name in peers {
         // the workspace's root link, else pnpm's hidden hoist (node_modules/.pnpm/node_modules), where an env's
         // peers land when nothing at the root asks for them
-        let Some(real) = ws_nm.join(name).canonical().ok().or_else(|| crate::compile::resolve_package(&ws_nm.join(".pnpm"), name)) else { continue };
+        let Some(real) = ws_nm.join(name).canonical().ok().or_else(|| crate::node_resolve::resolve_package(&ws_nm.join(".pnpm"), name)) else { continue };
         crate::platform::link_dir_absolute(&real, &nm.join(name))?;
         out.push((name.to_string(), real));
     }

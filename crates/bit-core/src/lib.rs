@@ -85,6 +85,7 @@ pub mod platform;
 pub mod net;
 pub mod global_config;
 pub mod cloud_gate;
+pub mod node_resolve;
 pub mod audit;
 pub mod export;
 pub mod show;

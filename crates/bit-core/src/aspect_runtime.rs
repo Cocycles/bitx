@@ -49,7 +49,7 @@ fn configured(ws: &Workspace) -> Result<Vec<Value>> {
         }
         let (id, version) = ComponentId::parse_scoped(key);
         let pkg = crate::deps::detect::component_package_name(&id);
-        let dir = crate::compile::find_package_version(&nm, &pkg, version.as_deref().unwrap_or_default()).or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
+        let dir = crate::node_resolve::find_package_version(&nm, &pkg, version.as_deref().unwrap_or_default()).or_else(|| crate::node_resolve::find_package_version(&nm, &pkg, ""));
         let Some(dir) = dir else { continue };
         let has_runtime = std::fs::read_dir(dir.join("dist")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".main.runtime.js"));
         if has_runtime {

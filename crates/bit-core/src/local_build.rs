@@ -1144,14 +1144,14 @@ fn env_compiler_package(env_dir: &Path) -> Option<PathBuf> {
     const PKGS: [&str; 2] = ["@teambit/typescript.typescript-compiler", "@teambit/typescript"];
     let mut level = vec![env_dir.to_path_buf()];
     for _ in 0..3 {
-        if let Some(found) = level.iter().find_map(|d| PKGS.iter().find_map(|p| crate::compile::resolve_package(d, p))) {
+        if let Some(found) = level.iter().find_map(|d| PKGS.iter().find_map(|p| crate::node_resolve::resolve_package(d, p))) {
             return Some(found);
         }
         let mut next = Vec::new();
         for d in &level {
             let manifest: Value = std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
             for name in manifest["dependencies"].as_object().into_iter().flatten().map(|(k, _)| k).filter(|k| k.starts_with("@teambit/")) {
-                if let Some(dep) = crate::compile::resolve_package(d, name) {
+                if let Some(dep) = crate::node_resolve::resolve_package(d, name) {
                     next.push(dep);
                 }
             }

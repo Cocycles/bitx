@@ -326,7 +326,7 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
 /// `@teambit/ts-server` in Bit's runtime: at its root, else in its virtual store (pnpm hoists only Bit's direct
 /// dependencies; the TypeScript aspect's own aren't), the newest when there are several.
 fn ts_server_dir(nm: &std::path::Path) -> Option<std::path::PathBuf> {
-    if let Some(d) = crate::compile::find_package_version(nm, "@teambit/ts-server", "") {
+    if let Some(d) = crate::node_resolve::find_package_version(nm, "@teambit/ts-server", "") {
         return Some(d);
     }
     let mut found: Vec<(Vec<u64>, std::path::PathBuf)> = std::fs::read_dir(nm.join(".pnpm"))

@@ -727,7 +727,7 @@ fn workspace_env_packages(root: &Path) -> std::collections::HashSet<String> {
     crate::workspace::Workspace::find(root)
         .ok()
         .and_then(|ws| ws.bitmap().ok())
-        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).filter(|p| crate::compile::env_main_file(&nm.join(p)).is_some()).collect())
+        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).filter(|p| crate::node_resolve::env_main_file(&nm.join(p)).is_some()).collect())
         .unwrap_or_default()
 }
 
