@@ -1458,9 +1458,35 @@ fn gradle_tasks(root: &Path, dirs: &[String], task: &str) -> Vec<String> {
     dirs.iter().map(|d| format!("{}:{task}", path_of(d))).map(|t| t.trim_start_matches(':').to_string()).map(|t| if t.contains(':') { format!(":{t}") } else { t }).collect()
 }
 
-/// Maven's `-pl` list
-fn maven_projects(dirs: &[String]) -> String {
-    dirs.iter().map(|d| if d == "." { ".".to_string() } else { d.clone() }).collect::<Vec<_>>().join(",")
+/// Maven's `-pl` list: each module (`dirs`, from the build's root) by its coordinates ([`maven_selector`]).
+fn maven_projects(root: &Path, dirs: &[String]) -> String {
+    dirs.iter().map(|d| maven_selector(root, d)).collect::<Vec<_>>().join(",")
+}
+
+/// A module's `-pl` selector: `groupId:artifactId` from its pom (the parent's groupId when it has none) - not its
+/// path. Maven matches a path selector against the modules' paths as it resolved them, and on Windows it
+/// canonicalizes a module's path (a short `RUNNER~1` folder name expanded) but not the reactor's folder the selector
+/// is read from: a relative path there selects nothing ("Could not find the selected project in the reactor"). The
+/// path (with forward slashes) only when the pom's coordinates can't be read as they are.
+pub fn maven_selector(root: &Path, dir: &str) -> String {
+    let src = std::fs::read_to_string(root.join(dir).join(POM)).ok();
+    maven_selector_of(src.as_deref(), dir)
+}
+
+fn maven_selector_of(pom: Option<&str>, dir: &str) -> String {
+    let path = || {
+        let d = dir.replace('\\', "/");
+        let d = d.trim_start_matches("./").trim_end_matches('/');
+        if d.is_empty() { ".".to_string() } else { d.to_string() }
+    };
+    let Some(doc) = pom.and_then(|s| roxmltree::Document::parse(s).ok()) else { return path() };
+    let project = doc.root_element();
+    let plain = |v: Option<String>| v.filter(|v| !v.contains("${"));
+    let Some(artifact) = plain(text_of(child(project, "artifactId"))) else { return path() };
+    match plain(text_of(child(project, "groupId")).or_else(|| child(project, "parent").and_then(|p| text_of(child(p, "groupId"))))) {
+        Some(group) => format!("{group}:{artifact}"),
+        None => format!(":{artifact}"),
+    }
 }
 
 /// Run, its output on the terminal (stderr: bitx's stdout stays its own) and kept: (succeeded, output).
@@ -1564,7 +1590,7 @@ pub fn compile(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
     let Some(t) = root_tool(root) else { anyhow::bail!("no pom.xml or Gradle build at the workspace root") };
     let mut cmd = tool(root, t)?;
     match t {
-        BuildTool::Maven => cmd.args(["-DskipTests", "compile", "-am", "-pl"]).arg(maven_projects(dirs)),
+        BuildTool::Maven => cmd.args(["-DskipTests", "compile", "-am", "-pl"]).arg(maven_projects(root, dirs)),
         BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "classes")),
     };
     let (ok, out) = run_kept(&mut cmd, "the build tool")?;
@@ -1579,7 +1605,7 @@ pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {
     let Some(t) = root_tool(root) else { anyhow::bail!("no pom.xml or Gradle build at the workspace root") };
     let mut cmd = tool(root, t)?;
     match t {
-        BuildTool::Maven => cmd.args(["test", "-Dsurefire.failIfNoSpecifiedTests=false", "-am", "-pl"]).arg(maven_projects(dirs)),
+        BuildTool::Maven => cmd.args(["test", "-Dsurefire.failIfNoSpecifiedTests=false", "-am", "-pl"]).arg(maven_projects(root, dirs)),
         BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "test")),
     };
     // (its output streamed: test reports are long)
@@ -1592,7 +1618,7 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
     let mut cmd = tool(root, t)?;
     let built = match t {
         BuildTool::Maven => {
-            cmd.args(["-DskipTests", "package", "-am", "-pl"]).arg(maven_projects(&[dir.to_string()]));
+            cmd.args(["-DskipTests", "package", "-am", "-pl"]).arg(maven_projects(root, &[dir.to_string()]));
             "target"
         }
         BuildTool::Gradle => {
@@ -3222,6 +3248,36 @@ fn with_relative_path(src: &str, relative: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_maven_module_is_selected_by_its_coordinates_not_its_path() {
+        let parent = "<project><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1</version></parent><artifactId>billing</artifactId></project>";
+        assert_eq!(maven_selector_of(Some(parent), "billing"), "com.acme:billing");
+        assert_eq!(maven_selector_of(Some(parent), "services\\billing"), "com.acme:billing");
+        let own = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><groupId>org.x</groupId><artifactId>shop</artifactId><version>1</version></project>";
+        assert_eq!(maven_selector_of(Some(own), "."), "org.x:shop");
+        assert_eq!(maven_selector_of(Some("<project><artifactId>lone</artifactId></project>"), "lone"), ":lone");
+        assert_eq!(maven_selector_of(Some("<project><groupId>${g}</groupId><artifactId>a</artifactId></project>"), "a"), ":a");
+        // unreadable coordinates: the path, with forward slashes (Windows-style paths too)
+        assert_eq!(maven_selector_of(Some("<project><artifactId>${name}</artifactId></project>"), "services\\billing\\"), "services/billing");
+        assert_eq!(maven_selector_of(None, ".\\billing"), "billing");
+        assert_eq!(maven_selector_of(Some("not xml"), "."), ".");
+    }
+
+    /// compile, test, jar, `bit run` and `bit lint` select a module through [`maven_selector`]: its pom's coordinates
+    #[test]
+    fn run_and_lint_select_a_maven_module_by_its_poms_coordinates() {
+        let d = std::env::temp_dir().join(format!("bitx-java-selector-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("my-scope/pricing-cli")).unwrap();
+        std::fs::write(d.join(POM), "<project><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1</version><packaging>pom</packaging></project>").unwrap();
+        std::fs::write(d.join("my-scope/pricing-cli").join(POM), "<project><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1</version></parent><artifactId>pricing-cli</artifactId></project>").unwrap();
+        assert_eq!(maven_selector(&d, "my-scope/pricing-cli"), "com.acme:pricing-cli");
+        assert_eq!(maven_selector(&d, "."), "com.acme:shop");
+        assert_eq!(maven_projects(&d, &["my-scope/pricing-cli".into(), ".".into()]), "com.acme:pricing-cli,com.acme:shop");
+        // no pom there: the path, forward slashes
+        assert_eq!(maven_selector(&d, "my-scope\\none"), "my-scope/none");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_modules_description_from_its_pom_or_gradle_build() {
