@@ -132,7 +132,7 @@ fn inputs(ws: &Workspace) -> Result<(PathBuf, Option<String>, BTreeMap<String, (
 fn load(ws: &Workspace) -> Result<Context> {
     let (configs_root, components_root, by_env, fingerprint) = inputs(ws)?;
     let nm = ws.root.join("node_modules");
-    let host = EnvHost::new();
+    let host = EnvHost::for_workspace(ws);
     let mut envs: Vec<EnvEntry> = Vec::new();
     let mut kinds: Vec<WriterKind> = Vec::new();
     let mut envs_failed = Vec::new();

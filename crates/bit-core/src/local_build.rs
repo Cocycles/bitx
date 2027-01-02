@@ -1026,7 +1026,7 @@ fn snippet_formatter(ws: &Workspace, v: &Version, cache: &mut std::collections::
         let bitmap = ws.bitmap().ok()?;
         let mut job = crate::defender::env_job_base(ws, &ws.root.join("node_modules"), &bitmap, &env_id, &ver).ok()?;
         job["type"] = "snippet-formatter".into();
-        let r = crate::env_host::EnvHost::new().call(job).ok()?;
+        let r = crate::env_host::EnvHost::for_workspace(ws).call(job).ok()?;
         r["formatter"].is_object().then(|| r["formatter"].clone())
     })()
     .unwrap_or(Value::Null);

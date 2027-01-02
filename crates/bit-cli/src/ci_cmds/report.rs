@@ -450,7 +450,7 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     };
     let mut b = Build { build, simulation: None, comment: None, check: None };
     if let (Ok(c), true) = (&client, opts.simulate) {
-        b.simulation = Some(start_simulation(st, c, sum));
+        b.simulation = Some(start_simulation(st, c, sum, started + opts.timeout));
     }
     let mut posted = Posted::default();
     let waiting = opts.wait && b.state() == BuildState::Running;
@@ -837,22 +837,23 @@ fn lane_ripple_url(client: &ripple::Client, lane: &str) -> String {
 }
 
 /// `--simulate`: a Ripple simulation of the lane's dependents in its own scope (`bitx ripple simulate`), when the run
-/// exported something - a rerun with nothing new doesn't start (and bill) another one.
-fn start_simulation(st: &Style, client: &ripple::Client, sum: &Summary) -> Job {
+/// exported something - a rerun with nothing new doesn't start (and bill) another one. Through the Ripple capability
+/// (`ripple.simulate`: the lane's own scope by default), not asked again past the run's `--wait-timeout`.
+fn start_simulation(st: &Style, client: &ripple::Client, sum: &Summary, deadline: Instant) -> Job {
     let Some(lane) = sum.lane.clone() else { return Job::none(BuildState::NoJob, "no lane") };
     if sum.exported.is_empty() {
         note(st, "--simulate: nothing exported, no simulation started");
         return Job::none(BuildState::NoJob, "nothing exported");
     }
-    let scope = lane.split('/').next().unwrap_or_default().to_string();
-    let network = ripple::SimulateNetwork { scope_ids: Some(vec![scope]), ..Default::default() };
-    match client.simulate_lane(&lane, &network) {
-        Ok(Some(job)) => {
-            let j = Job::found(client, job);
-            println!(" {} Ripple CI simulation {} of the dependents in {}  {}", st.cyan("◆"), j.slug(), network.describe(), st.dim(j.url.as_deref().unwrap_or("")));
+    let input = bitx_capabilities::cloud::SimulateInput { lane: Some(lane), deadline: Some(deadline), exported: true, ..Default::default() };
+    let started = crate::cap_cmd::app().and_then(|a| Ok(a.get::<bitx_capabilities::cloud::Ripple>()?)).and_then(|r| r.simulate(input, &harmony::Progress::silent()));
+    match started {
+        Ok(s) => {
+            let j = Job::found(client, s.job);
+            println!(" {} Ripple CI simulation {} of the dependents in {}  {}", st.cyan("◆"), j.slug(), s.network.describe(), st.dim(j.url.as_deref().unwrap_or("")));
             j
         }
-        Ok(None) => Job::none(BuildState::NoJob, "Ripple CI started no simulation"),
+        Err(e) if e.downcast_ref::<bitx_capabilities::cloud::NoSimulationStarted>().is_some() => Job::none(BuildState::NoJob, "Ripple CI started no simulation"),
         Err(e) => {
             println!(" {} couldn't start the Ripple CI simulation: {e:#}", st.yellow("⚠"));
             Job::none(BuildState::Unknown, format!("{e:#}"))
