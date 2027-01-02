@@ -502,7 +502,7 @@ impl Summary {
                                 // and the release bumps it (at least a minor). A breaking change since its last version
                                 // is what's reported instead, as the release bumps that
                                 if !p.recovered.is_empty() {
-                                    let since_last = bit_core::api::changed_components(ws, true);
+                                    let since_last = bit_core::impact::changed_components(ws, true);
                                     for id in &p.recovered {
                                         if let Some((_, c)) = since_last.iter().find(|(c, _)| c.to_string() == *id).filter(|(_, c)| bit_core::api::bump(c) == "major") {
                                             impact.api_changes.insert(id.clone(), c.clone());
@@ -536,7 +536,7 @@ impl Summary {
                 }
             }
         }
-        let (mut api, types) = bit_core::api::changed_components_with_pass(ws, true);
+        let (mut api, types) = bit_core::impact::changed_components_with_pass(ws, true);
         // said, never read as "no API change": the report says the API wasn't checked
         if let Some(why) = &types.api_error {
             println!(" ⚠ API not checked: {why}");
@@ -3156,7 +3156,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
         let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = sum.api.iter().filter(|(_, (b, _))| *b != "patch").map(|(id, _)| bit_core::models::ComponentId::parse_scoped(id).0).collect();
         if opts.auto_release.is_none() && !soft_tagged && !api_changed.is_empty() {
-            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed), None);
+            let (dependents, pass) = bit_core::impact::dependent_changes(&w, Some(&api_changed), None);
             for (id, c) in &dependents {
                 let bump = bit_core::api::bump(c);
                 // (a type TypeScript couldn't compare across the versions: nothing to show changed - a patch, said)

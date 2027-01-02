@@ -7498,73 +7498,10 @@ pub fn version_api(repo: &crate::repo::Repository, id: &str, v: &crate::models::
     api
 }
 
-/// The API changes of the workspace's components with changes of their own (new ones have no API to compare),
-/// by id - with the workspace's TypeScript judging the type changes when `typescript` and it's installed. What
-/// `bitx tag` and the CI runs read before snapping or tagging (afterwards there's nothing to compare).
-pub fn changed_components(ws: &crate::workspace::Workspace, typescript: bool) -> std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>> {
-    changed_components_with_pass(ws, typescript).0
-}
-
-/// `changed_components`, with what the TypeScript pass did (and the exports left to inference it couldn't compare)
-/// (A failure to work them out is in the pass's `api_error`, the map empty: never read as "no API change".)
-pub fn changed_components_with_pass(ws: &crate::workspace::Workspace, typescript: bool) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
-    let failed = |why: String| (Default::default(), TypesPass { api_error: Some(why), ..Default::default() });
-    let report = match crate::status::status(ws) {
-        Ok(r) => r.with_api(ws),
-        Err(e) => return failed(format!("{e:#}")),
-    };
-    let api = match (report.api, report.api_error) {
-        (Some(api), _) => api,
-        (None, why) => return failed(why.unwrap_or_else(|| "the API changes couldn't be worked out".into())),
-    };
-    let mut list: Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
-    let pass = if typescript { refine_with_typescript(ws, &mut list) } else { TypesPass::default() };
-    (list.into_iter().filter_map(|(id, c)| c.filter(|c| !c.is_empty()).map(|c| (id, c))).collect(), pass)
-}
-
-/// The API changes of the workspace components without changes of their own that depend (directly or through other
-/// workspace components) on one whose files changed: what a tag auto-tags along. Each one's exports are compared
-/// through the workspace's TypeScript between its version, reading its changed dependencies at their versions too,
-/// and now - a type it names from a dependency that narrowed narrows its own API, its text the same
-/// (`tooltip?: Omit<TooltipProps, …>` when TooltipProps narrowed). What `bitx tag` and `ci merge` bump an auto-tagged
-/// dependent by. Those whose API reads the same aren't in the map. Without TypeScript (or the workspace installed)
-/// nothing can be compared: the pass's `skipped` says why. `seeds`: the changed components to start from - those
-/// whose own API changed (None: every component whose files changed); a change that leaves a component's API as it
-/// was (a default value, an implementation) can't change its dependents' types. `own`: the changed components' own
-/// API changes as `changed_components_with_pass` read them (one whose API didn't change absent) and its pass - with
-/// them, a dependent whose changed dependencies all either only added exports (`additions_only`) or didn't change
-/// their API isn't compared (no old versions written, no TypeScript): nothing its types name changed, and an export
-/// added can't be named by a version that didn't have it - unless its code (or a package it reaches) reads a
-/// workspace package as a whole module (`import * as x`), whose type does grow; that one is compared. (A changed
-/// component the pass couldn't fully compare - uncompared, failed, read in part - keeps its dependents compared.)
-pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSet<crate::models::ComponentId>>, own: Option<(&std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, &TypesPass)>) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
-    let report = match crate::status::status(ws) {
-        Ok(r) => r,
-        Err(e) => return (Default::default(), TypesPass { api_error: Some(format!("{e:#}")), ..Default::default() }),
-    };
-    let changed: HashSet<&crate::models::ComponentId> = report.components.iter().filter(|c| c.files_modified() && !c.is_new).map(|c| &c.id).collect();
-    let starts: HashSet<&crate::models::ComponentId> = changed.iter().copied().filter(|id| seeds.is_none_or(|s| s.contains(*id))).collect();
-    if starts.is_empty() {
-        return Default::default();
-    }
-    // the dependents, transitively (what a tag takes along: versioned, unchanged themselves)
-    let mut reached: HashSet<&crate::models::ComponentId> = starts.clone();
-    loop {
-        let before = reached.len();
-        for c in &report.components {
-            if !reached.contains(&c.id) && !c.is_new && !c.local_only && !c.version.is_empty() && c.fs_component_deps.iter().any(|d| reached.contains(d)) {
-                reached.insert(&c.id);
-            }
-        }
-        if reached.len() == before {
-            break;
-        }
-    }
-    let mut list: Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)> =
-        report.components.iter().filter(|c| reached.contains(&c.id) && !changed.contains(&c.id) && !c.has_own_changes()).map(|c| (c.id.clone(), Some(Vec::new()))).collect();
-    if list.is_empty() {
-        return Default::default();
-    }
+/// The comparison of [`crate::impact::dependent_changes`] (which has the docs): `list` the dependents to compare (each
+/// with no change yet), `changed` the changed components they depend on, `own` those components' own API changes and
+/// their pass.
+pub fn compare_dependents(ws: &crate::workspace::Workspace, changed: &HashSet<&crate::models::ComponentId>, mut list: Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>, own: Option<(&std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, &TypesPass)>) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
     crate::progress::log(&format!("api types: comparing {} dependent(s) through their changed dependencies", list.len()));
     // the changed components no dependent's types can have changed through: their API the same, or only exports added
     let settled: HashSet<crate::models::ComponentId> = match own {

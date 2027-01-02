@@ -3094,7 +3094,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     // (with the workspace's TypeScript judging the type changes when it's installed: a tag decides a version)
     let (mut api, types) = match opts.persist {
         false => {
-            let (a, t) = bit_core::api::changed_components_with_pass(&ws, true);
+            let (a, t) = bit_core::impact::changed_components_with_pass(&ws, true);
             (Some(a), Some(t))
         }
         true => (None, None),
@@ -3115,7 +3115,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     // their API isn't compared - none of its types can have changed through them)
     let (dependents, dependents_pass) = match (opts.persist || opts.skip_auto_tag || api_error.is_some() || api_changed.is_empty(), api.as_ref()) {
         (false, Some(a)) => {
-            let (d, p) = bit_core::api::dependent_changes(&ws, Some(&api_changed), types.as_ref().map(|t| (a, t)));
+            let (d, p) = bit_core::impact::dependent_changes(&ws, Some(&api_changed), types.as_ref().map(|t| (a, t)));
             (d, Some(p))
         }
         _ => (Default::default(), None),

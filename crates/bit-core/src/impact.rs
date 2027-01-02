@@ -4,7 +4,7 @@
 //! every component that uses them, transitively, that you can see) and from the workspace itself, so new
 //! and unexported components count too.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::platform::Canonical;
 
 use anyhow::{anyhow, Result};
@@ -265,7 +265,7 @@ pub fn impact(ws: &Workspace, pattern: Option<&str>, offline: bool) -> Result<Im
     // the API changes of the modified ones since their own last versions (no git revision needed), worked out
     // while the dependents are: the TypeScript pass over types left to inference takes seconds
     let (impact, api) = std::thread::scope(|s| {
-        let api = s.spawn(|| crate::api::changed_components_with_pass(ws, true));
+        let api = s.spawn(|| changed_components_with_pass(ws, true));
         let impact = (|| -> Result<Impact> {
             let mut lane_error = None;
             if let Some(l) = exported_lane {
@@ -435,6 +435,78 @@ pub fn changed_since(ws: &Workspace, commit: &str) -> Result<BTreeSet<ComponentI
         }
     }
     Ok(seed_set)
+}
+
+/// The API changes of the workspace's components with changes of their own (new ones have no API to compare),
+/// by id - with the workspace's TypeScript judging the type changes when `typescript` and it's installed. What
+/// `bitx tag` and the CI runs read before snapping or tagging (afterwards there's nothing to compare).
+pub fn changed_components(ws: &Workspace, typescript: bool) -> BTreeMap<ComponentId, Vec<crate::api::ApiChange>> {
+    changed_components_with_pass(ws, typescript).0
+}
+
+/// `changed_components`, with what the TypeScript pass did (and the exports left to inference it couldn't compare)
+/// (A failure to work them out is in the pass's `api_error`, the map empty: never read as "no API change".)
+pub fn changed_components_with_pass(ws: &Workspace, typescript: bool) -> (BTreeMap<ComponentId, Vec<crate::api::ApiChange>>, crate::api::TypesPass) {
+    use crate::api::{ApiChange, TypesPass};
+    let failed = |why: String| (Default::default(), TypesPass { api_error: Some(why), ..Default::default() });
+    let report = match crate::status::status(ws) {
+        Ok(r) => r.with_api(ws),
+        Err(e) => return failed(format!("{e:#}")),
+    };
+    let api = match (report.api, report.api_error) {
+        (Some(api), _) => api,
+        (None, why) => return failed(why.unwrap_or_else(|| "the API changes couldn't be worked out".into())),
+    };
+    let mut list: Vec<(ComponentId, Option<Vec<ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
+    let pass = if typescript { crate::api::refine_with_typescript(ws, &mut list) } else { TypesPass::default() };
+    (list.into_iter().filter_map(|(id, c)| c.filter(|c| !c.is_empty()).map(|c| (id, c))).collect(), pass)
+}
+
+/// The API changes of the workspace components without changes of their own that depend (directly or through other
+/// workspace components) on one whose files changed: what a tag auto-tags along. Each one's exports are compared
+/// through the workspace's TypeScript between its version, reading its changed dependencies at their versions too,
+/// and now - a type it names from a dependency that narrowed narrows its own API, its text the same
+/// (`tooltip?: Omit<TooltipProps, …>` when TooltipProps narrowed). What `bitx tag` and `ci merge` bump an auto-tagged
+/// dependent by. Those whose API reads the same aren't in the map. Without TypeScript (or the workspace installed)
+/// nothing can be compared: the pass's `skipped` says why. `seeds`: the changed components to start from - those
+/// whose own API changed (None: every component whose files changed); a change that leaves a component's API as it
+/// was (a default value, an implementation) can't change its dependents' types. `own`: the changed components' own
+/// API changes as `changed_components_with_pass` read them (one whose API didn't change absent) and its pass - with
+/// them, a dependent whose changed dependencies all either only added exports (`additions_only`) or didn't change
+/// their API isn't compared (no old versions written, no TypeScript): nothing its types name changed, and an export
+/// added can't be named by a version that didn't have it - unless its code (or a package it reaches) reads a
+/// workspace package as a whole module (`import * as x`), whose type does grow; that one is compared. (A changed
+/// component the pass couldn't fully compare - uncompared, failed, read in part - keeps its dependents compared.)
+pub fn dependent_changes(ws: &Workspace, seeds: Option<&HashSet<ComponentId>>, own: Option<(&BTreeMap<ComponentId, Vec<crate::api::ApiChange>>, &crate::api::TypesPass)>) -> (BTreeMap<ComponentId, Vec<crate::api::ApiChange>>, crate::api::TypesPass) {
+    use crate::api::{ApiChange, TypesPass};
+    let report = match crate::status::status(ws) {
+        Ok(r) => r,
+        Err(e) => return (Default::default(), TypesPass { api_error: Some(format!("{e:#}")), ..Default::default() }),
+    };
+    let changed: HashSet<&ComponentId> = report.components.iter().filter(|c| c.files_modified() && !c.is_new).map(|c| &c.id).collect();
+    let starts: HashSet<&ComponentId> = changed.iter().copied().filter(|id| seeds.is_none_or(|s| s.contains(*id))).collect();
+    if starts.is_empty() {
+        return Default::default();
+    }
+    // the dependents, transitively (what a tag takes along: versioned, unchanged themselves)
+    let mut reached: HashSet<&ComponentId> = starts.clone();
+    loop {
+        let before = reached.len();
+        for c in &report.components {
+            if !reached.contains(&c.id) && !c.is_new && !c.local_only && !c.version.is_empty() && c.fs_component_deps.iter().any(|d| reached.contains(d)) {
+                reached.insert(&c.id);
+            }
+        }
+        if reached.len() == before {
+            break;
+        }
+    }
+    let list: Vec<(ComponentId, Option<Vec<ApiChange>>)> =
+        report.components.iter().filter(|c| reached.contains(&c.id) && !changed.contains(&c.id) && !c.has_own_changes()).map(|c| (c.id.clone(), Some(Vec::new()))).collect();
+    if list.is_empty() {
+        return Default::default();
+    }
+    crate::api::compare_dependents(ws, &changed, list, own)
 }
 
 /// `bitx impact --base <rev>`: what a branch (or a PR) changes compared with a git revision - no snap, no export.
