@@ -86,9 +86,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the one writing last dropped the other's snap or component. Every write of those now takes the scope's write lock
   (`.bitx-scope.lock`, held for milliseconds, released by the system if its process dies) and merges what another
   process wrote meanwhile: versions, index entries, a lane's components, lane tracking, `.bitmap` entries and staged
-  snaps from both are kept. Two processes moving the same component's head apart are refused ("another bitx command
-  moved its head ..."), with nothing written. An export keeps a snap staged meanwhile staged. A write waits up to 5
-  minutes for the lock (`BITX_SCOPE_LOCK_TIMEOUT`, in seconds), then fails naming the holder's pid.
+  snaps from both are kept, and what one removed (an entry, or a whole file such as `staged-snaps` after an export)
+  stays removed. Two processes moving the same component's head apart are refused ("another bitx command moved its
+  head ..."); a remote ref both wrote keeps the newer head. An export keeps a snap staged meanwhile staged. A process
+  serving many calls (`bitx start`'s API, MCP) merges each write call against what that call read. A write waits up
+  to 5 minutes for the lock (`BITX_SCOPE_LOCK_TIMEOUT`, in seconds), then fails naming the holder's pid.
   `BITX_NO_SCOPE_MERGE=1` turns the merge off.
 - Java (Maven) builds on Windows: compile, test, jar, `bitx run` and `bitx lint` select a module by its pom's
   `groupId:artifactId`, not its path. Maven there expands a short folder name (`RUNNER~1`) in its modules' paths but

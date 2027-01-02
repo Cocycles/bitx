@@ -503,7 +503,7 @@ pub fn alias(ws: &Workspace, lane_name: &str, alias: &str) -> Result<LaneId> {
             None => t.push(json!({ "localLane": alias, "remoteLane": id.name, "remoteScope": id.scope })),
         }
     }
-    crate::platform::write_replacing(&path, crate::json::stringify_indent(&sj, 4)?.as_bytes())?;
+    repo.write_pointer_file(&path, crate::json::stringify_indent(&sj, 4)?.as_bytes())?;
     Ok(id)
 }
 

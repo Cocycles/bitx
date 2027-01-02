@@ -241,10 +241,12 @@ impl Workspace {
             return Ok(());
         }
         // (under the scope's write lock, merged with what another bitx command wrote since this one read it, as a
-        // transaction's commit does: crate::scope_write)
+        // transaction's commit does: crate::scope_write. The files are worked out before the lock is taken: nothing
+        // that may run in parallel happens under it)
+        let files = self.bitmap_files(bitmap)?;
         crate::scope_write::test_barrier();
         let _writing = crate::scope_write::lock(&self.scope_path)?;
-        for (path, content) in self.bitmap_files(bitmap)? {
+        for (path, content) in files {
             if crate::scope_write::enabled() {
                 crate::scope_write::write_pointer_file(&self.scope_path, &path, content.as_bytes())?;
                 continue;

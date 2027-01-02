@@ -78,6 +78,9 @@ impl WriteGuard for WorkspaceWriteLock {
             return Err(Error::conflict(format!("{method}: another write has held this workspace for over {} s", WRITE_WAIT.as_secs()))
                 .hint("retry when it finishes"));
         }
+        // a new write: what this process read for earlier ones (a server's earlier calls) is no base for this one's
+        // merges (bit_core::scope_write::begin)
+        bit_core::scope_write::begin(&ws.ws.scope_path, &ws.ws.root.join(bit_core::workspace::BITMAP));
         let passed_down = !SHARED_PROCESS.load(std::sync::atomic::Ordering::Relaxed);
         if passed_down {
             std::env::set_var(HELD_ENV, &held);

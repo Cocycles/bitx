@@ -329,30 +329,45 @@ impl Transaction {
         // wrote there since (crate::scope_write), then staged next to its target
         crate::scope_write::test_barrier();
         let _writing = crate::scope_write::lock(&repo.path)?;
+        use crate::scope_write::Reconciled;
         let mut pointers: Vec<(PathBuf, std::borrow::Cow<[u8]>)> = Vec::new();
         // (what this process wrote, the base of its next commit)
         let mut written: Vec<usize> = Vec::new();
+        // (pointers another process deleted meanwhile that stay deleted: nothing staged, no base left)
+        let mut gone: Vec<PathBuf> = Vec::new();
         for (target, o, mine) in objects {
-            let merged = crate::scope_write::reconcile(&target, &mine, false, |base, _, theirs| merge_object(repo, o, base, theirs, &mine))?;
-            written.push(pointers.len());
-            pointers.push((target, merged.map_or(std::borrow::Cow::Owned(mine), std::borrow::Cow::Owned)));
+            match crate::scope_write::reconcile(&target, &mine, false, |base, _, theirs| merge_object(repo, o, base, theirs, &mine))? {
+                Reconciled::Deleted => gone.push(target),
+                r => {
+                    written.push(pointers.len());
+                    let bytes = match r {
+                        Reconciled::Write(b) => b,
+                        _ => mine,
+                    };
+                    pointers.push((target, std::borrow::Cow::Owned(bytes)));
+                }
+            }
         }
+        let ancestor = |a: &str, b: &str| is_ancestor(repo, a, b);
         for (path, mine) in files {
             let merged = match crate::scope_write::file_kind(&repo.path, &path) {
                 Some(kind) => {
-                    written.push(pointers.len());
                     let what = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     // (`.bitmap`'s base is recorded when it's read; the scope's files' when the scope is opened)
                     let snapshotted = kind != crate::scope_write::FileKind::Bitmap;
-                    crate::scope_write::reconcile(&path, mine, snapshotted, |b, m, t| match kind {
-                        crate::scope_write::FileKind::Json => crate::scope_write::merge_json_file(b, m, t, &what),
-                        crate::scope_write::FileKind::Bitmap => crate::scope_write::merge_bitmap(b, m, t),
-                        crate::scope_write::FileKind::Lines => Ok(crate::scope_write::merge_lines(b, m, t)),
-                    })?
+                    let r = crate::scope_write::reconcile(&path, mine, snapshotted, |b, m, t| crate::scope_write::merge_file(kind, &what, b, m, t, &ancestor))?;
+                    if r != Reconciled::Deleted {
+                        written.push(pointers.len());
+                    }
+                    r
                 }
-                None => None,
+                None => Reconciled::Mine,
             };
-            pointers.push((path, merged.map_or(std::borrow::Cow::Borrowed(mine), std::borrow::Cow::Owned)));
+            match merged {
+                Reconciled::Deleted => gone.push(path),
+                Reconciled::Write(b) => pointers.push((path, std::borrow::Cow::Owned(b))),
+                Reconciled::Mine => pointers.push((path, std::borrow::Cow::Borrowed(mine))),
+            }
         }
         let tag = format!("{}.{}", std::process::id(), uuid::Uuid::new_v4().simple());
         let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -397,6 +412,9 @@ impl Transaction {
         for i in written {
             crate::scope_write::set(&pointers[i].0, Some(&pointers[i].1));
         }
+        for p in &gone {
+            crate::scope_write::set(p, None);
+        }
         Ok(())
     }
 }
@@ -413,25 +431,52 @@ fn merge_object(repo: &Repository, o: &RawObject, base: &[u8], theirs: &[u8], mi
         }
         k => format!("{} {}", k.as_str(), o.hash),
     };
-    let is_ancestor = |a: &str, b: &str| -> bool {
-        let mut seen = std::collections::HashSet::new();
-        let mut queue = vec![b.to_string()];
-        while let Some(h) = queue.pop() {
-            if h == a {
-                return true;
-            }
-            if !seen.insert(h.clone()) || seen.len() > 100_000 {
-                continue;
-            }
-            if let Ok(Some((ObjectType::Version, v))) = repo.load_json(&h) {
-                queue.extend(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
-            }
-        }
-        false
-    };
-    let merged = crate::scope_write::merge(Some(&b), &m, &t, &crate::scope_write::Ctx::new(&what, &is_ancestor))?;
+    let ancestor = |a: &str, b: &str| is_ancestor(repo, a, b);
+    let merged = crate::scope_write::merge(Some(&b), &m, &t, &crate::scope_write::Ctx::new(&what, &ancestor))?;
     let merged = if o.kind == ObjectType::Component { crate::snap::component_order(merged) } else { merged };
     RawObject::json_unchecked(o.kind, o.hash.clone(), &merged)?.compress()
+}
+
+/// Whether Version `a` is in `b`'s history, as far as this scope has it (walking the Versions' parents).
+fn is_ancestor(repo: &Repository, a: &str, b: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = vec![b.to_string()];
+    while let Some(h) = queue.pop() {
+        if h == a {
+            return true;
+        }
+        if !seen.insert(h.clone()) || seen.len() > 100_000 {
+            continue;
+        }
+        if let Ok(Some((ObjectType::Version, v))) = repo.load_json(&h) {
+            queue.extend(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
+        }
+    }
+    false
+}
+
+impl Repository {
+    /// Write a mutable object (Component, Lane, LaneHistory, VersionHistory) outside a transaction - the caller holds
+    /// the scope's write lock and built `compressed` from what it read under it - and make it this process' base for
+    /// that object (crate::scope_write): a later commit of this process merges against what it wrote, not against
+    /// an older read, which would read its own write as another process' and undo a change made since.
+    pub fn write_pointer_object(&self, hash: &str, compressed: &[u8]) -> Result<()> {
+        self.write_compressed(hash, compressed)?;
+        crate::scope_write::set(&self.object_path(hash), Some(compressed));
+        Ok(())
+    }
+
+    /// A scope pointer file (index.json, refs/remotes, scope.json) written outside a transaction, under the scope's
+    /// write lock, from what was read under it: renamed into place, and this process' base for it (as
+    /// [`Repository::write_pointer_object`]).
+    pub fn write_pointer_file(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        crate::platform::write_replacing(path, bytes)?;
+        crate::scope_write::set(path, Some(bytes));
+        Ok(())
+    }
 }
 
 impl Repository {
