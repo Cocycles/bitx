@@ -168,6 +168,7 @@ mod install_declared_range;
 mod install_dependency_links;
 mod install_dist_tarball;
 mod install_global_virtual_store;
+mod install_graph_foreign_overrides;
 mod install_graph_integrity;
 mod install_graph_only_links;
 mod install_head_refresh;

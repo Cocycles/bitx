@@ -290,6 +290,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
   of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
   stalls until the timeout with its output cut short: its output is always read and kept in full.
+- An install no longer takes another workspace's `overrides` for the packages' own. A component's stored dependency graph
+  records them as every package's peer ranges and as versions their dependents never asked for (`react: 18.3.1` for a
+  package declaring `>=16.8.0`), so in a workspace on another React some packages were built against a second copy of it
+  ("Invalid hook call"), and `@testing-library/user-event` got another `@testing-library/dom` than
+  `@testing-library/react`'s (its events never reached the rendered tree). The packages' published manifests decide
+  now, as in Bit; this workspace's own overrides still apply, and so does an env peer marked `"override": true`. With
+  no registry to ask for a version (offline), and in `install --frozen` with a bit.lock that hasn't it, the recorded
+  one is installed, with a warning - said by `lane merge`, `switch --json`, `export --eject --json` and `create` too.
+  `install --lockfile-only` writes the same bit.lock on a fresh machine: it reads what the packages declare from the
+  registry's metadata, without downloading them, and asks nothing about the ones bit.lock has. (#242)
 - A Maven parent pom imported with its modules builds: the modules go under the parent component's folder, where
   they were under it in their repository, so their `../pom.xml` is the parent component's own pom. They were placed
   beside it with a copy of the parent from their graphs, which a build at the components' versions didn't rewrite:

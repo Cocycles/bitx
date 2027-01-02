@@ -238,6 +238,28 @@ fn templates_installs_a_missing_generator_env_and_skips_one_that_cant_load() {
     assert!(err.contains("Bit received an error loading \"ci.envs/not-a-package\""), "{err}");
 }
 
+/// Bit Cloud takes anything on stderr from `templates --json` as a failure and shows no templates: a warning of the
+/// install of a missing generator env goes to bitx.log there. `templates` says it.
+#[test]
+fn templates_json_logs_the_generator_env_installs_warnings() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&["@ci"]);
+    publish_gen_env(&reg, &h);
+    let dir = h.root.join("gen-warned");
+    let (ok, _, out, err) = bit_in(&h, &dir, &["init", "--default-scope=acme.demo", "--generator=ci.envs/gen-env"]);
+    assert!(ok, "{out}{err}");
+    // (a file the install can't parse: it warns, and goes on)
+    fs::write(dir.join("pnpm-workspace.yaml"), "shamefullyHoist: [\n").unwrap();
+    let (ok, _, out, err) = bit_in(&h, &dir, &["templates", "--json"]);
+    assert!(ok && out.contains("\"ci-module\""), "{out}{err}");
+    assert!(!err.contains("pnpm-workspace.yaml"), "{err}");
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap();
+    assert!(log.lines().any(|l| l.contains("templates: installing the generator envs: ") && l.contains("pnpm-workspace.yaml")), "{log}");
+    fs::remove_dir_all(dir.join("node_modules")).unwrap();
+    let (ok, _, out, err) = bit_in(&h, &dir, &["templates"]);
+    assert!(ok && err.contains("pnpm-workspace.yaml"), "{out}{err}");
+}
+
 /// A generator env as the real ones are (bitdev.react/react-env): its `*.bit-env.js` requires its tester, an ES module
 /// importing one of Bit's core aspects it doesn't declare (`import … from '@teambit/workspace'`, as
 /// @teambit/vite.vitest-tester does). `@ci/envs.esm-env`, the package of `ci.envs/esm-env`, with a template

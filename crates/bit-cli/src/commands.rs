@@ -3604,6 +3604,7 @@ impl Cli {
                     }
                     if lockfile_only {
                         let r = app.get::<bitx_capabilities::deps::Install>()?.lockfile_only()?;
+                        crate::remote_cmds::install_warnings_to_stderr(&r);
                         println!(" ✓ resolved {} packages · bit.lock {}", r.packages, if r.lock_written { "written" } else { "up to date" });
                         return Ok(());
                     }
