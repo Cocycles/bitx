@@ -353,7 +353,7 @@ impl RemoteScopes {
     pub fn rename(&self, input: ScopeRenameInput, p: &Progress) -> anyhow::Result<Vec<Renamed>> {
         let ws = workspace_at(&self.host.cwd)?;
         p.step("renaming the scope")?;
-        let opts = bit_core::rename::RenameOptions { scope: None, refactor: input.refactor, preserve: input.preserve, deprecate: input.deprecate, path: None };
+        let opts = bit_core::rename::RenameOptions { scope: None, refactor: input.refactor, preserve: input.preserve, deprecate: input.deprecate, path: None, dry_run: false };
         Ok(renamed(bit_core::rename::rename_scope(&ws, &input.from, &input.to, &opts)?))
     }
 

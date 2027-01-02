@@ -1347,9 +1347,9 @@ fn verify_issues(report: &bit_core::status::StatusReport, strict: bool) -> Vec<S
         .components
         .iter()
         .filter_map(|s| {
-            let mut what: Vec<String> = s.issue_list().iter().map(|(t, d)| if d.is_empty() { crate::pretty::issue_name(t).to_string() } else { format!("{}: {}", crate::pretty::issue_name(t), d.join(", ")) }).collect();
+            let mut what: Vec<String> = s.issue_list().iter().map(|(t, d)| crate::pretty::issue_line(t, d)).collect();
             if strict {
-                what.extend(s.warnings.iter().map(|w| crate::pretty::issue_name(w).to_string()));
+                what.extend(s.warning_list().iter().map(|(t, d)| crate::pretty::issue_line(t, d)));
             }
             (!what.is_empty()).then(|| format!("{}: {}", s.id, what.join(" · ")))
         })

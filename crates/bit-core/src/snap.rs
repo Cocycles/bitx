@@ -1110,16 +1110,22 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // each language's lock brought up to the workspace's packages (a crate created since the last cargo command isn't
     // in Cargo.lock): each version's graph is read from it below. After --soft, which records no versions: a soft tag
     // never touches the lock. (A tag that fails after this keeps the added entries, as a `cargo build` would add them.)
-    let mut refreshed = std::collections::HashSet::new();
+    // (per lock, in the order first met: its env and the snapped components' directories it resolves)
+    type LockDirs = (crate::toolchain::Toolchain, std::path::PathBuf, &'static dyn crate::core_envs::CoreEnv, Vec<std::path::PathBuf>);
+    let mut locks: Vec<LockDirs> = Vec::new();
     for c in order.iter().filter(|c| !c.pending_delete) {
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
         let dir = ws.root.join(e.root_dir());
         if let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) {
             let lock_root = env.lock_root(&ws.root, &dir);
-            if refreshed.insert((env.toolchain(), lock_root.clone())) {
-                env.refresh_lock(&lock_root);
+            match locks.iter_mut().find(|(t, r, _, _)| *t == env.toolchain() && *r == lock_root) {
+                Some(l) => l.3.push(dir),
+                None => locks.push((env.toolchain(), lock_root, env, vec![dir])),
             }
         }
+    }
+    for (_, lock_root, env, dirs) in &locks {
+        env.refresh_lock(lock_root, dirs);
     }
 
     // each snapped component's .bitmap entry before the snap (staged-config keeps it for reset)

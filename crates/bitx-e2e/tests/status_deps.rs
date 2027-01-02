@@ -380,6 +380,14 @@ fn importing_the_index_directory_is_an_issue() {
     h.bit("add comp1");
     let status = h.status();
     assert!(issues_of(&status, "my-scope/comp1").contains(&"ImportFromDirectory".into()), "{status}");
+    // the warning says what it is and where: by name and detail, in the default view, the classic one and --json
+    let out = h.bit("status --warnings --all");
+    assert!(out.contains("relative import from a directory: bar.ts -> ."), "{out}");
+    let classic = h.bit("status --warnings --classic");
+    assert!(classic.contains("relative import from a directory") && classic.contains("bar.ts -> ."), "{classic}");
+    let issue = status["componentsWithIssues"].as_array().unwrap().iter().flat_map(|c| c["issues"].as_array().unwrap().iter()).find(|i| i["type"] == "ImportFromDirectory").unwrap().clone();
+    assert_eq!(issue["description"], "relative import from a directory", "{issue}");
+    assert_eq!(issue["data"]["bar.ts"], json!(["."]), "{issue}");
 }
 
 /// A tracked component whose directory was deleted: status doesn't throw; the dependency is reported, the dependent modified.
