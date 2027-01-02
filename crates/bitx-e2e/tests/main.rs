@@ -172,6 +172,7 @@ mod install_graph_foreign_overrides;
 mod install_graph_integrity;
 mod install_graph_only_links;
 mod install_head_refresh;
+mod install_hidden_hoist;
 mod install_idempotent;
 mod install_lane_snap_workspace_aspect;
 mod install_own_context_dangling_target;
