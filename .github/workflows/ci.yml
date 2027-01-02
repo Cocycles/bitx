@@ -202,9 +202,6 @@ jobs:
       # a case missing a tool fails in CI (common::require), unless its runner lacks it on purpose: no legacy Bit
       # anywhere; no uv on macOS (see the toolchains step); no C++ toolchain node-gyp knows on Windows
       BITX_E2E_SKIP_TOOLS: ${{ matrix.os == 'macos-latest' && 'uv,legacy-bit' || (matrix.os == 'windows-latest' && 'legacy-bit,node-gyp-toolchain' || 'legacy-bit') }}
-      # two cases at once share the runner's ~/.m2: Maven's file locks keep their resolutions apart (unlocked, Windows
-      # refuses one a *.lastUpdated the other holds open - AccessDeniedException)
-      MAVEN_ARGS: -Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav
     steps:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)
