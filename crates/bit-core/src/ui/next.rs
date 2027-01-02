@@ -920,11 +920,19 @@ fn impact(ui: &Ui, snap: &Snapshot) -> Value {
     let sig_of = |d: &Comp| format!("{changed_sig}|{}", d.hashes.values().cloned().collect::<Vec<_>>().join(","));
     // the users whose verdict isn't kept read at once, a few TypeScript workers at a time (each ~1s and a Node
     // process of its own: a unit with 63 users took two minutes one after another)
-    let cached = |d: &Comp| cache.lock().unwrap().get(&d.key()).filter(|(s, _)| *s == sig_of(d)).map(|(_, v)| v.clone());
-    let missing: Vec<&Arc<Comp>> = users.iter().filter(|d| cached(d).is_none()).collect();
+    // (this request's verdicts are its own: another request with other changes may replace the kept ones meanwhile)
+    let mut mine: HashMap<String, Value> = HashMap::new();
+    let mut missing: Vec<&Arc<Comp>> = Vec::new();
+    for d in &users {
+        match cache.lock().unwrap().get(&d.key()).filter(|(s, _)| *s == sig_of(d)) {
+            Some((_, v)) => drop(mine.insert(d.key(), v.clone())),
+            None => missing.push(d),
+        }
+    }
     if !missing.is_empty() {
         let t = crate::consumers::targets(&ui.model.ws, &api_changes);
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let read = std::sync::Mutex::new(Vec::new());
         let workers = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, IMPACT_WORKERS);
         std::thread::scope(|s| {
             for _ in 0..workers.min(missing.len()) {
@@ -932,14 +940,16 @@ fn impact(ui: &Ui, snap: &Snapshot) -> Value {
                     let Some(d) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
                     let r = crate::consumers::check_dir(&ui.model.ws.root.join(d.root_dir.as_ref().unwrap()), &d.key(), &t);
                     let v = json!({ "id": d.key(), "verdict": r.verdict(), "uses": r.uses, "filesUsing": r.files_using });
-                    cache.lock().unwrap().insert(d.key(), (sig_of(d), v));
+                    cache.lock().unwrap().insert(d.key(), (sig_of(d), v.clone()));
+                    read.lock().unwrap().push((d.key(), v));
                 });
             }
         });
+        mine.extend(read.into_inner().unwrap());
     }
     let mut out: Vec<Value> = users
         .iter()
-        .map(|d| cached(d).unwrap_or_else(|| json!({ "id": d.key(), "verdict": crate::consumers::NOT_CHECKED })))
+        .map(|d| mine.remove(&d.key()).unwrap_or_else(|| json!({ "id": d.key(), "verdict": crate::consumers::NOT_CHECKED, "uses": [], "filesUsing": 0 })))
         .collect();
     let rank = |v: &Value| match v["verdict"].as_str() {
         Some("breaks") => 0,
