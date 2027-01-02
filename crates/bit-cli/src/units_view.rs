@@ -8,7 +8,7 @@ use bit_core::status::{ComponentStatus, StatusReport};
 use bit_core::units::{Unit, UnitsView};
 use serde_json::{json, Value};
 
-use crate::pretty::{issue_name, truncate, vlen, Options, Style};
+use crate::pretty::{issue_line, issue_name, truncate, vlen, Options, Style};
 
 /// The units for `--json`, per unit: id, path, kind (null when not detected), kindReason, manifestType, version,
 /// exports, dependents, modified.
@@ -117,7 +117,7 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
     // the same issue on many units (an env nothing installed): one row naming them
     let mut by_issue: Vec<(String, Vec<String>)> = Vec::new();
     for s in &issues {
-        let what: Vec<String> = s.issue_list().iter().map(|(t, d)| if d.is_empty() { issue_name(t).into() } else { format!("{}: {}", issue_name(t), d.join(", ")) }).collect();
+        let what: Vec<String> = s.issue_list().iter().map(|(t, d)| issue_line(t, d)).collect();
         let what = what.join(" · ");
         match by_issue.iter_mut().find(|(w, _)| *w == what) {
             Some((_, ids)) => ids.push(s.id.to_string()),
@@ -158,7 +158,7 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
         if opts.warnings {
             out.push_str(&format!("\n {} {}\n", st.bold("WARNINGS"), st.dim(&warned.len().to_string())));
             for s in &warned {
-                out.push_str(&format!("   {} {}  {}\n", st.yellow("⚠"), s.id, st.dim(&s.warnings.iter().map(|w| issue_name(w)).collect::<Vec<_>>().join(" · "))));
+                out.push_str(&format!("   {} {}  {}\n", st.yellow("⚠"), s.id, st.dim(&s.warning_list().iter().map(|(t, d)| issue_line(t, d)).collect::<Vec<_>>().join(" · "))));
             }
         } else {
             let mut kinds: Vec<(&str, usize)> = Vec::new();

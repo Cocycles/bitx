@@ -8,6 +8,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
+- In a Bit Cloud cloud workspace (`_WORKSPACE_ID` set), bitx tells Bit Cloud when the workspace changed, as legacy
+  Bit's `@teambit/workspaces.workspace-events` plugin did: Bit Cloud's lane badge, component list and status no longer
+  stay stale after `lane create`, `snap`, `export`, `switch` and the like. A command that changed `.bitmap`,
+  `workspace.jsonc`, `bit.lock` or its last export sends one `POST <BIT_CLOUD_API>/cloud-workspaces/api/on-change`
+  when it ends; read-only commands send nothing. `bitx watch`, `start` and `run -w` send one after component changes
+  stop for 5 s. The bit.cloud token goes only to bit.cloud's API (`https://*.bit.cloud`) or a loopback one. The
+  command's output and exit code never change: a failure is logged only, and the command's end waits for it 2 s at
+  most. Outside a cloud workspace nothing is sent.
 - `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
   (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
   pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or
@@ -64,9 +72,179 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - The line `bitx install` (or a first build, test or lint) shows while it sets up Bit's runtime says
   `setting up Bit's runtime (first time only)`, without a size: most of it is linked from bitx's package store rather
   than downloaded, and it happens once per machine. The docs still give its size on disk (~1 GB).
+- `rename --preserve --path <dir>` moves a new component's directory while keeping its file names and identifiers;
+  `--path` used to be ignored with `--preserve`, so keeping the files meant a separate `move`. `--preserve` alone
+  still keeps the directory, as in Bit. `rename --dry-run` (new) lists every file it would rename and the directory
+  the component would move to, and changes nothing. A rename that moves the directory says so (`moved a → b`).
 
 ### Fixed
 
+- Java (Maven) builds on Windows: compile, test, jar, `bitx run` and `bitx lint` select a module by its pom's
+  `groupId:artifactId`, not its path. Maven there expands a short folder name (`RUNNER~1`) in its modules' paths but
+  not in the folder it reads a path selector from, so a workspace under one failed with "Could not find the selected
+  project in the reactor".
+- When an install bitx runs for itself (Bit's runtime, the core templates, the default preview) stops on packages
+  it couldn't fetch, the error counts the ones the registry rate-limited (HTTP 429) apart from the ones it didn't
+  answer: `(2 rate-limited (HTTP 429), 1 not answered, or answered with an error)`, and when every one was
+  rate-limited it says the registry is rate-limiting this machine. Before, a 429 was counted as not answered.
+- `rename` no longer overwrites files. Renaming a component after a name one of its files already has
+  (`card` → `tile` with a `tile.tsx` next to `card.tsx`) replaced that file; two files renamed onto one name kept
+  one of them; and `--path` inside the component's own directory deleted the component's files with the old
+  directory. The rename is now refused before anything changes, listing each collision
+  (`card.tsx → tile.tsx (tile.tsx already exists)`): a file renamed onto another file of the
+  component, onto an untracked file, or onto a name another file gets too (also differing only in case), and a
+  destination that is a file, a non-empty directory, inside another component or inside the component itself -
+  compared on the file system, so another case on a case-insensitive file system or a path through a symlink is
+  caught too. An empty destination directory is accepted, as in Bit, and so is a deleted component's directory (a
+  tracked component's missing directory is still its own). `scope rename` checks every component, and the components against one another, before renaming any (one
+  going inside where another goes, as `{scope}/{name}` lays out namespaces, still works). A move still removes the
+  old directory with what's left in it, as in Bit: `--dry-run` lists the untracked files that would go with it, and
+  the rename says how many did. An exported component's rename no longer deletes a component nested in the
+  original's directory, and the directories its files leave empty are removed (never one still holding anything).
+- `status` names every issue: a warning whose type had no short name (a relative import of a directory,
+  `ImportFromDirectory`) showed as just `issue`. It now reads `relative import from a directory: bar.ts -> .`, and
+  every warning in `status --warnings` (and `--classic`, and `ci`'s strict verification) shows its detail - the
+  files and imports, the pinned or deprecated dependencies - as blocking issues already did. An issue type without a
+  short name falls back to its description, never a bare `issue`. `status --json` gives DeprecatedDependencies' data
+  as the deprecated dependencies and a soft MissingPackagesDependenciesOnFs' as the missing packages per file, as
+  Bit does, instead of `true`.
+- `import` adds the imported Python projects' test tooling to a uv workspace root's `[dependency-groups]` as TOML
+  reads the file. Before, a `#` inside a string in a group's last item (a URL's `#egg=` fragment) was taken for a
+  comment, an item in another group that starts like the group's name (`"dev==1.0"`) was taken for the group's key,
+  and a CRLF file got LF-only lines. Each edit is now checked against the whole document; one that would read as
+  anything but the groups added isn't made, and `import` says what to add instead.
+
+- `lane merge-abort` now puts back the Versions the merge squashed. A merge into main rewrites the lane head's
+  Version in place (its parents, `squashed`, and a `modified` entry), and the abort left that rewrite behind: a
+  second merge then recorded the first squash's parents as the lane's history, and the lane's export could send the
+  squashed copy. The merge now keeps a copy of every object it rewrites, and the abort restores them: the squashed
+  Version and its VersionHistory, and the lane's history, which loses the merge's "merge from" entry. A history the
+  merge created (one the scope didn't have before) is deleted.
+- A crate's version records the crates of its workspace it depends on as component dependencies, as Python
+  projects' and Java modules' versions do: a path dependency (directly, through `workspace = true` or a `[patch]`
+  path) on another crate tracked as a component is recorded at the version the same tag gives it, a
+  dev-dependency as a dev dependency; registry crates stay packages in its dependency graph. A crate's tag moves the
+  crates depending on it to its new version, Bit Cloud shows the dependency graph, and importing a crate brings the
+  crates it depends on at their exported versions. Versions recorded none before (`dependencies: []`); a crate's
+  version now says it recorded them (`manifestDependencies` in its dependency-resolver data). A crate whose version
+  doesn't say so isn't marked modified by the new recording alone while its files are the ones it recorded; its next
+  tag records them, also an auto-tag its dependency's tag takes it along in. A `[patch]` path redirect counts only
+  for the dependencies from the source it patches, as in Cargo: `[patch.crates-io]` for crates.io dependencies (not
+  git, path or other registries' ones), `[patch."<git url>"]` for dependencies from that repository (URLs compared as
+  Cargo does: without a trailing `/` or `.git`, and case-insensitively only on github.com), a renamed entry (`util-fork
+  = { package = "util", path = … }`) for the crate its `package` names. Importing a crate whose repository patched its
+  dependency onto a crate of the workspace (Tokio's `[patch.crates-io]`, or a git repository's) writes that patch to
+  the importing workspace's root Cargo.toml, pointed at the dependency's folder there - added as text, the file's
+  comments and order kept, or left to you with a note when it can't be: Cargo builds it with the imported crate, as
+  its repository did, rather than crates.io's, and status reads it as recorded.
+- Importing a crate whose version has no dependency graph (cargo couldn't resolve its workspace at the tag: offline,
+  an unreachable git dependency, a timeout) brings along the crates it depends on, from the component dependencies its
+  version records, placed where its path dependencies have them, and what those need in turn (from their own graph,
+  else their recorded dependencies). Before, only the crate came: status showed a dependency update on every run,
+  importing it again was refused for local changes, and Cargo failed on the missing path. A recorded dependency that
+  can't be fetched (a lane's snap, a version never exported) is named in a note, and the rest is imported. A tag in a
+  Cargo workspace without a Cargo.lock now warns when cargo can't resolve one, naming the crates tagged and with
+  cargo's error, as it does when a committed lock can't be brought up to date.
+- The `[patch]` an import adds to the root Cargo.toml uses the file's line endings (a CRLF file stays CRLF), and a
+  `[patch.…]` line inside a multi-line string is no longer taken for the table's header.
+- `import` adds Python and Rust components to a uv workspace's or Cargo workspace's `members` where the root's author
+  wrote them. A multi-line `members` array keeps its layout, with each new member on its own line, and the comments
+  and line endings (CRLF too) stay. Before, the array was joined onto one line: a comment after its last item then
+  swallowed the added members, the file no longer parsed, and `install` failed. A `#` or `]` inside a string, or a
+  key's name inside another value, is no longer taken for syntax. A root `import` can't edit as text (an inline
+  table) is left as it was, and the import says what to add.
+- Exporting main after a `lane merge` no longer replaces a signed lane snap on the remote with the workspace's
+  unbuilt copy. When a lane snap was built after its export (`sign --push`, as Ripple does) and then merged into main,
+  main's export sent the workspace's old Version, and the remote lost the build status and test results, on main
+  and on the lane. As in Bit, `lane merge` now takes the remote's copy of a lane head that isn't built successfully
+  locally (pending, failed or never built), so a fast-forward or a squash starts from the signed Version. main's
+  export, `--all-versions` too, also checks the remote's copies of the versions a lane brought: when the remote's
+  build is newer (the workspace's copy has none, or the remote's last sign is later - a squash doesn't count), a
+  copy that differs only in its build isn't sent again, and a squashed one goes with the remote's build. A scope
+  directory or `bitx scope serve` that gets a squashed Version over a copy with a newer build keeps that build too.
+- `bitx run`, `bitx build` and `bitx env get` no longer fail with "failed loading file … The Source object is missing
+  from the local scope" for an env or aspect whose Version is in the local scope without its files. The self-heal
+  added in 0.1.0-beta.6 never ran: it looked up `@teambit/scope/package.json`, which that package's `exports` don't
+  allow, so the hook was never installed. Before it starts Bit's runtime, bitx now fetches the missing files of the
+  envs and aspects that workspace.jsonc, .bitmap and component.json name, and of the env each workspace component's
+  version records. The check is cached in the local scope, so it costs a few milliseconds when nothing changed. A
+  version whose scope doesn't return its files is reported once and not asked again for a day. With `BITX_BIT_CLOUD=off`,
+  scopes on a server aren't asked. As a fallback, Bit's runtime fetches any files it still finds missing, at the point
+  every scope load goes through (`ModelComponent.toConsumerComponent`), from the component's scope and then the lane's.
+  `env get` shows what it fetched. `BITX_VERSION_SOURCES=off` turns off bitx's own check, and `=check` only reports.
+- A main head whose Version was already in the local scope without its files (for example, fetched as history by
+  `bitx log` or a merge) is fetched with its files before the component moves to it. If the scope no longer has those
+  files, `show --remote` and other head fetches no longer fail; the problem is logged to bitx.log. A lane's hidden
+  `updateDependents` versions now come with their files too. If those files can't be fetched, the lane fetch no longer
+  fails; the problem is logged to bitx.log.
+- When fetching objects by hash, the batches that arrive are kept even when another batch fails.
+- `bitx start` (and `start --next`) listens on localhost by default; `--host <addr>` or `BITX_START_HOST` to listen
+  elsewhere (e.g. `0.0.0.0` in a container), which it notes when it starts. `BITX_START_BEHIND_PROXY=1` is for a UI
+  served behind a proxy, and sets both the names it answers to and where it takes changes from: it answers to any Host
+  name (the proxy's) and takes changes from its own page through the proxy. Use it only where the port is reachable
+  through an authenticating proxy alone. The previews' dev servers listen on localhost too: `bitx start` serves them.
+- uv workspace members (`[tool.uv.sources] x = { workspace = true }`) now build outside their repository. `sign` of
+  members from a bare scope installs them without uv reading their sources (the recorded graph is installed as it
+  is), so each member installs, its tests import the others, and the results are recorded. Before, uv refused to
+  build them ("references a workspace in `tool.uv.sources` … but is not a workspace member") and every test failed
+  with `ModuleNotFoundError`. `import` of such members into a workspace without a uv workspace writes one at its
+  root (`pyproject.toml` with `[tool.uv.workspace] members`), as it writes a Cargo workspace or a root pom; an
+  imported repository root that is a uv workspace itself isn't made a member (uv can't nest workspaces). A member's
+  tag records the workspace root's default dependency groups (`dev`, or `[tool.uv] default-groups`, plus `test` /
+  `tests`), what `uv sync` installs for it, as its own dev dependencies, so a member signed on its own (as Ripple
+  and `ci` sign only what changed) installs its test tooling. Import adds the members' test tooling to the
+  workspace's uv root, new or existing: an imported root's dependency groups (without the workspace members they
+  name), else what the members' versions recorded (per package, the pins of the most recently tagged member). A
+  package any of the root's groups already names isn't added, and the root's text is appended to, never rewritten:
+  its comments and order stay.
+- `build` and `sign` skip the wheel of a uv workspace's virtual root (`[tool.uv] package = false` beside
+  `[tool.uv.workspace]`): it has nothing to package. A project on its own with `package = false` is installed and
+  built as before. Before, setuptools built it from the workspace folder and failed on the members' and `node_modules`
+  folders ("Multiple top-level packages discovered in a flat-layout"). Its API schema is no longer read from its
+  `pyproject.toml` as if it were Python ("cannot assign to expression here").
+- A component deleted on a lane by a Bit client (its lane entry marked `isDeleted`, as Bit marks every deletion
+  snapped on a lane) is no longer left out when bitx fetches the lane. bitx used to skip such entries, so `checkout
+  head` and `lane merge` never applied the deletion (the workspace kept the component), and a lane forked from it
+  exported the component again. The deletion is now applied as it is for a lane bitx wrote.
+- `compile` of a component on an env that extends another env without a `compiler()` of its own uses the parent's
+  compiler with the parent's tsconfig, as legacy Bit does. Before, the env's own `config/tsconfig.json` (often there
+  only for its build task) was used instead. For example, `"target": "es6"` lowered `async` and `?.`. The env's own
+  tsconfig is used only when the env overrides the property that the inherited compiler reads (`tsconfigPath`, or
+  whichever property the first `compiler()` up the env chain reads). A `compiler()` that names its tsconfig by path
+  ignores any such property, as in legacy (#246).
+- `check-types` no longer reports TS1259 ("can only be default-imported using the 'esModuleInterop' flag") on the
+  files of a component on a core env that the root tsconfig.json doesn't include. With workspace config writing on
+  (`init`'s default), legacy's install writes the tsconfig each core env's workspace config writer names over its
+  components, and its check-types uses those options. bitx's check now does the same: the aspect env's tsconfig for
+  `teambit.harmony/aspect` and `teambit.envs/env`; the React env's `tsconfig.cjs.json` (`module: CommonJS`) for
+  `teambit.react/react` and the envs built on it, `teambit.harmony/node`, `teambit.mdx/mdx` and `teambit.mdx/readme`.
+  With writing off, these files are still checked with TypeScript's defaults (#245).
+- `snap` and `tag` no longer accept a component whose JS/TS file still holds merge conflict markers (`<<<<<<<`,
+  `=======`, `>>>>>>>`, as `lane merge` or `merge --manual` leaves them), which `export` and a merge to main then
+  shipped. As in classic Bit, such a file is a ParseErrors issue: `status` lists it (file and line) and it blocks
+  `snap` and `tag` until the conflict is resolved, or `--ignore-issues ParseErrors`. A file with a line that looks
+  like a marker is parsed to confirm it, so only code counts, as for Bit's parser: not a marker in a string, template
+  literal, comment (a test fixture) or JSX text, nor markdown (a setext `=======` underline), stylesheets or files
+  `@bit-no-check` opts out.
+- `impact --repo`: a type error the consumer already had with the old version no longer hides a new one. Since
+  beta.7 an old error with the same code and message anywhere in the file, or any old error in the same statement,
+  absorbed the new error ("Expected 1 arguments, but got 0." from another call, as with rxjs 7.8.1 → 7.8.2; "Cannot
+  find name 'jest'" swallowing a newly missing required member). An error is now the old version's only when one old
+  error matches it one-to-one: at the same position with the same code (its message may print the library's types
+  differently - a union widened), a wrong argument count on the same call passing as many arguments, the same
+  message on another node of the same statement (no more of them than before), or the same failed assignment
+  (one's node holding the other's), which TypeScript names by another of TS2322 / TS2375 / TS2412 / TS2719 after.
+  When which error is new isn't clear, it's reported.
+- An env whose config requires a file from another workspace component (an ESLint config extending
+  `require.resolve('@org/scope.lint-config/eslintrc.js')`) no longer fails to load it as an ES module ("module is
+  not defined in ES module scope") in a workspace with `"type": "module"`, which `init` writes. As legacy Bit's
+  install injects workspace components into their dependents, `install` now gives each workspace env a real copy of
+  the workspace components it runs with (dependencies and peers, not dev dependencies), in its linked package's
+  `node_modules`, with the component's own package.json. Before, the env resolved a link to the component's source,
+  whose nearest package.json is the workspace's. A copy's `dist` links the component's, so the env (its preview
+  mounter, say, with a context provider from that component) and the components it previews load one instance of
+  it, as with legacy's. `install` removes a copy of a component that was removed, ejected or renamed, and lays a copy
+  out again when a source file was replaced (an editor's atomic save) or added since (#243).
 - `tag --build` and `snap --build` no longer install Bit's runtime for a Maven or Gradle build's root component
   (the root pom or Gradle settings). It has nothing of its own to build, as `sign` and `build` already knew. `build`
   also skips such a root once it's imported into another workspace. If a `--build` can't run at all (its tools or
@@ -95,6 +273,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `teambit.envs/envs` in bit.lock, so it's read with that version alone, not with this bitx's beside it. `env set` to
   the env then moves it back, where it said "nothing to change: already on it" and kept the other version; a bit.lock
   an older bitx wrote that way moves back too.
+- A crate's test results recorded by `sign` and `build` sometimes listed its tests under no file, or another
+  binary's (the Tests tab showing them unplaced): cargo's announcement of each test binary (on its stderr) and the
+  binary's results (on its stdout) were read from two pipes, in either order. A crate's tests run binary by binary
+  now - cargo lists them with their source files first, the doc tests last - each one's results its own, and every
+  binary runs though one fails.
 - A crate's first tag records its dependency graph (and so builds, and signs) when the committed Cargo.lock doesn't
   list it yet (a crate created since the last cargo command): the lock gets the workspace's new crates first, as a
   `cargo build` would add them, offline when it can. A repository that commits no Cargo.lock, or whose crates sit in
@@ -107,6 +290,25 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A `BITX_BUILD_TOOL_TIMEOUT` or `BITX_ENV_PROBE_TIMEOUT` too big for bitx to hold (`1e18`) means no limit, instead
   of a crash. A Java build tool run whose output bitx can't write to its stderr (a pipe nobody reads) no longer
   stalls until the timeout with its output cut short: its output is always read and kept in full.
+- A Maven parent pom imported with its modules builds: the modules go under the parent component's folder, where
+  they were under it in their repository, so their `../pom.xml` is the parent component's own pom. They were placed
+  beside it with a copy of the parent from their graphs, which a build at the components' versions didn't rewrite:
+  Maven failed on a non-resolvable parent POM at the parent component's version. A module imported without its parent
+  brings it along the same way, and one under an intermediate aggregator that isn't a component goes under the
+  nearest component up its parent chain, the aggregator's pom laid out with that component. A module that can't go
+  there (its folder taken) stays beside it, and the import says why.
+- The first tag of a manifest-mode workspace's root component (a Maven parent pom, a Gradle root project) records
+  only its own files. It recorded its modules' and projects' files too, before bit.lock listed them. A version tagged
+  so by an earlier bitx imports without them (they're the modules' own), and status doesn't read them as the root's:
+  the files under a root version's declared modules that are components (an intermediate aggregator pom stays the
+  root's), Gradle projects and Cargo member crates (not those its workspace excludes).
+- A root crate's (or any manifest-mode package at the workspace root's) first tag no longer records workspace.jsonc,
+  which its later tags and status leave out: status read it as modified right after that tag.
+- A Java build's root component beside a package.json without a version (the workspace's) is versioned from its pom
+  or Gradle build, and tags write it there, as its modules. It started from 0.0.1, a version apart from the one its
+  repository releases. A package.json with a version, and JS roots, are unchanged. A Maven parent tagged with the
+  modules taking their version from it gets one version with them, the highest of theirs, so the pom is written: a
+  root tagged on its own line before (0.0.x) rejoins its modules, said once, instead of never converging.
 - An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
   overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
   read as gone.

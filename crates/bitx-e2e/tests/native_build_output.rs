@@ -102,7 +102,7 @@ fn output_log(h: &Helper) -> String {
 }
 
 fn node() -> bool {
-    Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+    common::require("node", common::has("node"))
 }
 
 /// A sign in CI streams the natively run tester's console line under its task's line, in order, then the task's

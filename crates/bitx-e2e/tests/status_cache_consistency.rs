@@ -137,3 +137,73 @@ fn cached_status_and_api_diff_match_a_full_recomputation_after_every_kind_of_edi
     h.remove("comps/card/util.ts");
     assert_consistent(&h, "a deleted file");
 }
+
+/// A component moved into a sub-folder of another (.bitmap mode): the outer one's stored file there is gone from it -
+/// `status` reports it modified, as `diff` shows the file deleted and a tag records, and the moved one gained it.
+#[test]
+fn a_file_now_under_a_component_moved_inside_another_reads_as_gone_from_the_outer_one() {
+    let h = Helper::new();
+    h.write("comps/ui/index.ts", "export const ui = 1;\n");
+    h.write("comps/ui/sub/a.ts", "export const a = 2;\n");
+    h.bit("add comps/ui");
+    h.bit("tag -m first --skip-build --ignore-issues *");
+    h.write("comps/other/index.ts", "export const other = 4;\n");
+    h.bit("add comps/other");
+    h.bit("tag -m two --skip-build --ignore-issues *");
+    fs::rename(h.ws.join("comps/other/index.ts"), h.ws.join("comps/ui/sub/index.ts")).unwrap();
+    fs::remove_dir(h.ws.join("comps/other")).unwrap();
+    edit_bitmap_entry(&h, "comps/other", |e| e["rootDir"] = Value::from("comps/ui/sub"));
+    let status: Value = serde_json::from_str(&out(&h, "status --json", &[]).1).unwrap();
+    let modified: Vec<String> = status["modifiedComponents"].as_array().unwrap().iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+    assert!(modified.iter().any(|m| m.ends_with("/ui")), "{status}");
+    assert!(modified.iter().any(|m| m.ends_with("/other")), "{status}");
+}
+
+/// The same, the moved component with a file at the path the outer one recorded there: still gone from the outer
+/// one - `status` reports it modified and it can be tagged (only a Maven, Gradle or Cargo build root's version leaves
+/// its modules' folders to them).
+#[test]
+fn a_file_the_moved_component_has_too_still_reads_as_gone_from_the_outer_one() {
+    let h = Helper::new();
+    h.write("comps/ui/index.ts", "export const ui = 1;\n");
+    h.write("comps/ui/sub/a.ts", "export const a = 2;\n");
+    h.bit("add comps/ui");
+    h.bit("tag -m first --skip-build --ignore-issues *");
+    h.write("comps/inner/a.ts", "export const a = 2;\n");
+    h.bit("add comps/inner");
+    h.bit("tag -m two --skip-build --ignore-issues *");
+    fs::remove_file(h.ws.join("comps/ui/sub/a.ts")).unwrap();
+    fs::rename(h.ws.join("comps/inner/a.ts"), h.ws.join("comps/ui/sub/a.ts")).unwrap();
+    fs::remove_dir(h.ws.join("comps/inner")).unwrap();
+    edit_bitmap_entry(&h, "comps/inner", |e| e["rootDir"] = Value::from("comps/ui/sub"));
+    let status: Value = serde_json::from_str(&out(&h, "status --json", &[]).1).unwrap();
+    let modified: Vec<String> = status["modifiedComponents"].as_array().unwrap().iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+    assert!(modified.iter().any(|m| m.ends_with("/ui")), "{status}");
+    let (ok, tagged) = out(&h, "tag -m three --skip-build --ignore-issues *", &[]);
+    assert!(ok && !tagged.contains("nothing to tag"), "{tagged}");
+}
+
+/// A component with a Cargo.toml or a pom.xml at its top that declares no module there (a JS wrapper of a native
+/// library): a stale file under a component moved inside it still reads as gone from it - only a folder its
+/// manifests declare a module is left to the component there.
+#[test]
+fn a_manifest_that_declares_no_module_there_leaves_the_outer_ones_stale_file_its_own() {
+    for (manifest, text) in [("Cargo.toml", "[package]\nname = \"ui\"\nversion = \"0.1.0\"\n"), ("pom.xml", "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>ui</artifactId><version>1</version></project>\n")] {
+        let h = Helper::new();
+        h.write("comps/ui/index.ts", "export const ui = 1;\n");
+        h.write(&format!("comps/ui/{manifest}"), text);
+        h.write("comps/ui/sub/old.ts", "export const old = 2;\n");
+        h.bit("add comps/ui");
+        h.bit("tag -m first --skip-build --ignore-issues *");
+        h.write("comps/inner/a.ts", "export const a = 2;\n");
+        h.bit("add comps/inner");
+        h.bit("tag -m two --skip-build --ignore-issues *");
+        fs::remove_file(h.ws.join("comps/ui/sub/old.ts")).unwrap();
+        fs::rename(h.ws.join("comps/inner/a.ts"), h.ws.join("comps/ui/sub/a.ts")).unwrap();
+        fs::remove_dir(h.ws.join("comps/inner")).unwrap();
+        edit_bitmap_entry(&h, "comps/inner", |e| e["rootDir"] = Value::from("comps/ui/sub"));
+        let status: Value = serde_json::from_str(&out(&h, "status --json", &[]).1).unwrap();
+        let modified: Vec<String> = status["modifiedComponents"].as_array().unwrap().iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+        assert!(modified.iter().any(|m| m.ends_with("/ui")), "{manifest}: {status}");
+    }
+}

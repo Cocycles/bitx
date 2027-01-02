@@ -1458,9 +1458,35 @@ fn gradle_tasks(root: &Path, dirs: &[String], task: &str) -> Vec<String> {
     dirs.iter().map(|d| format!("{}:{task}", path_of(d))).map(|t| t.trim_start_matches(':').to_string()).map(|t| if t.contains(':') { format!(":{t}") } else { t }).collect()
 }
 
-/// Maven's `-pl` list
-fn maven_projects(dirs: &[String]) -> String {
-    dirs.iter().map(|d| if d == "." { ".".to_string() } else { d.clone() }).collect::<Vec<_>>().join(",")
+/// Maven's `-pl` list: each module (`dirs`, from the build's root) by its coordinates ([`maven_selector`]).
+fn maven_projects(root: &Path, dirs: &[String]) -> String {
+    dirs.iter().map(|d| maven_selector(root, d)).collect::<Vec<_>>().join(",")
+}
+
+/// A module's `-pl` selector: `groupId:artifactId` from its pom (the parent's groupId when it has none) - not its
+/// path. Maven matches a path selector against the modules' paths as it resolved them, and on Windows it
+/// canonicalizes a module's path (a short `RUNNER~1` folder name expanded) but not the reactor's folder the selector
+/// is read from: a relative path there selects nothing ("Could not find the selected project in the reactor"). The
+/// path (with forward slashes) only when the pom's coordinates can't be read as they are.
+pub fn maven_selector(root: &Path, dir: &str) -> String {
+    let src = std::fs::read_to_string(root.join(dir).join(POM)).ok();
+    maven_selector_of(src.as_deref(), dir)
+}
+
+fn maven_selector_of(pom: Option<&str>, dir: &str) -> String {
+    let path = || {
+        let d = dir.replace('\\', "/");
+        let d = d.trim_start_matches("./").trim_end_matches('/');
+        if d.is_empty() { ".".to_string() } else { d.to_string() }
+    };
+    let Some(doc) = pom.and_then(|s| roxmltree::Document::parse(s).ok()) else { return path() };
+    let project = doc.root_element();
+    let plain = |v: Option<String>| v.filter(|v| !v.contains("${"));
+    let Some(artifact) = plain(text_of(child(project, "artifactId"))) else { return path() };
+    match plain(text_of(child(project, "groupId")).or_else(|| child(project, "parent").and_then(|p| text_of(child(p, "groupId"))))) {
+        Some(group) => format!("{group}:{artifact}"),
+        None => format!(":{artifact}"),
+    }
 }
 
 /// Run, its output on the terminal (stderr: bitx's stdout stays its own) and kept: (succeeded, output).
@@ -1564,7 +1590,7 @@ pub fn compile(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
     let Some(t) = root_tool(root) else { anyhow::bail!("no pom.xml or Gradle build at the workspace root") };
     let mut cmd = tool(root, t)?;
     match t {
-        BuildTool::Maven => cmd.args(["-DskipTests", "compile", "-am", "-pl"]).arg(maven_projects(dirs)),
+        BuildTool::Maven => cmd.args(["-DskipTests", "compile", "-am", "-pl"]).arg(maven_projects(root, dirs)),
         BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "classes")),
     };
     let (ok, out) = run_kept(&mut cmd, "the build tool")?;
@@ -1579,7 +1605,7 @@ pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {
     let Some(t) = root_tool(root) else { anyhow::bail!("no pom.xml or Gradle build at the workspace root") };
     let mut cmd = tool(root, t)?;
     match t {
-        BuildTool::Maven => cmd.args(["test", "-Dsurefire.failIfNoSpecifiedTests=false", "-am", "-pl"]).arg(maven_projects(dirs)),
+        BuildTool::Maven => cmd.args(["test", "-Dsurefire.failIfNoSpecifiedTests=false", "-am", "-pl"]).arg(maven_projects(root, dirs)),
         BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "test")),
     };
     // (its output streamed: test reports are long)
@@ -1592,7 +1618,7 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
     let mut cmd = tool(root, t)?;
     let built = match t {
         BuildTool::Maven => {
-            cmd.args(["-DskipTests", "package", "-am", "-pl"]).arg(maven_projects(&[dir.to_string()]));
+            cmd.args(["-DskipTests", "package", "-am", "-pl"]).arg(maven_projects(root, &[dir.to_string()]));
             "target"
         }
         BuildTool::Gradle => {
@@ -3159,6 +3185,52 @@ pub fn bring_parent(root: &Path, dir: &str, original: &str, files: &[(String, St
     Ok(written)
 }
 
+/// Where an imported Maven module goes when a pom it inherits from is a component of this workspace too
+/// (`components`: the workspace's component folders) - its parent, else the nearest one up its parent chain (an
+/// intermediate aggregator that isn't a component in between, its pom then that component's, laid out with it):
+/// under that component's folder, where it was under it in its own repository (jackson's `datatypes`, its parent the
+/// root pom: `<parent's folder here>/datatypes`) - so its `<relativePath>` (Maven's default `../pom.xml`) reaches the
+/// poms the workspace edits, tags and builds at its components' versions, and not copies of them from the module's
+/// graph (`files`, by their paths in the module's repository, where it was at `original`). None: no such component (by
+/// groupId and artifactId), a parent the recorded build doesn't have, or the module wasn't under its folder.
+/// (the component's folder, the module's)
+pub fn place_under_parent_component(root: &Path, dir: &str, original: &str, files: &[(String, String)], components: &[String]) -> Option<(String, String)> {
+    let coords = |p: &Pom| Some((p.group_id.clone().or_else(|| p.parent_group_id.clone())?, p.artifact_id.clone()?));
+    let dir_n = normalize(dir);
+    let original = normalize(original);
+    let mut src = std::fs::read_to_string(root.join(dir).join(POM)).ok()?;
+    let mut at = original.clone();
+    for _ in 0..16 {
+        let rp = parent_relative_path(&src)?;
+        let mut key = normalize(&format!("{at}/{rp}"));
+        if !key.ends_with(POM) {
+            key = normalize(&format!("{key}/{POM}"));
+        }
+        let (_, parent_src) = files.iter().find(|(k, _)| *k == key)?;
+        let parent = coords(&parse_pom(parent_src)?)?;
+        let own = parse_pom(&src)?;
+        if (own.parent_group_id.clone()?, own.parent_artifact_id.clone()?) != parent {
+            return None;
+        }
+        let parent_original = key.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+        let here = components.iter().map(|c| normalize(c)).find(|c| !c.is_empty() && *c != dir_n && read_pom(&root.join(c)).as_ref().and_then(coords).as_ref() == Some(&parent));
+        if let Some(here) = here {
+            // (the module's folder from that pom's, in its repository: only one under it)
+            let under = if parent_original.is_empty() { Some(original.as_str()) } else { original.strip_prefix(&format!("{parent_original}/")) }?;
+            let under = contained_path(under).filter(|u| u != ".")?;
+            let placed = contained_path(&format!("{here}/{under}"))?;
+            return Some((here, placed));
+        }
+        // (that parent isn't a component: its own parent in turn)
+        if parent_original == at {
+            return None;
+        }
+        src = parent_src.clone();
+        at = parent_original;
+    }
+    None
+}
+
 /// A pom whose `<parent>` has `<relativePath>` set to `relative`.
 fn with_relative_path(src: &str, relative: &str) -> String {
     let (Some(start), Some(end)) = (src.find("<parent>"), src.find("</parent>")) else { return src.to_string() };
@@ -3176,6 +3248,36 @@ fn with_relative_path(src: &str, relative: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_maven_module_is_selected_by_its_coordinates_not_its_path() {
+        let parent = "<project><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1</version></parent><artifactId>billing</artifactId></project>";
+        assert_eq!(maven_selector_of(Some(parent), "billing"), "com.acme:billing");
+        assert_eq!(maven_selector_of(Some(parent), "services\\billing"), "com.acme:billing");
+        let own = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><groupId>org.x</groupId><artifactId>shop</artifactId><version>1</version></project>";
+        assert_eq!(maven_selector_of(Some(own), "."), "org.x:shop");
+        assert_eq!(maven_selector_of(Some("<project><artifactId>lone</artifactId></project>"), "lone"), ":lone");
+        assert_eq!(maven_selector_of(Some("<project><groupId>${g}</groupId><artifactId>a</artifactId></project>"), "a"), ":a");
+        // unreadable coordinates: the path, with forward slashes (Windows-style paths too)
+        assert_eq!(maven_selector_of(Some("<project><artifactId>${name}</artifactId></project>"), "services\\billing\\"), "services/billing");
+        assert_eq!(maven_selector_of(None, ".\\billing"), "billing");
+        assert_eq!(maven_selector_of(Some("not xml"), "."), ".");
+    }
+
+    /// compile, test, jar, `bit run` and `bit lint` select a module through [`maven_selector`]: its pom's coordinates
+    #[test]
+    fn run_and_lint_select_a_maven_module_by_its_poms_coordinates() {
+        let d = std::env::temp_dir().join(format!("bitx-java-selector-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("my-scope/pricing-cli")).unwrap();
+        std::fs::write(d.join(POM), "<project><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1</version><packaging>pom</packaging></project>").unwrap();
+        std::fs::write(d.join("my-scope/pricing-cli").join(POM), "<project><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1</version></parent><artifactId>pricing-cli</artifactId></project>").unwrap();
+        assert_eq!(maven_selector(&d, "my-scope/pricing-cli"), "com.acme:pricing-cli");
+        assert_eq!(maven_selector(&d, "."), "com.acme:shop");
+        assert_eq!(maven_projects(&d, &["my-scope/pricing-cli".into(), ".".into()]), "com.acme:pricing-cli,com.acme:shop");
+        // no pom there: the path, forward slashes
+        assert_eq!(maven_selector(&d, "my-scope\\none"), "my-scope/none");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_modules_description_from_its_pom_or_gradle_build() {
@@ -3737,6 +3839,36 @@ include 'groovy',
         let files = vec![("pom.xml".to_string(), pom("m/pom.xml")), ("m/pom.xml".to_string(), pom("../pom.xml"))];
         let written = bring_parent_in_place(&d, "r/m", "m", &files, &["r/m".into()]).unwrap();
         assert_eq!(written, ["r/pom.xml"]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_module_goes_under_its_parent_component_as_it_was_under_its_parent() {
+        let d = std::env::temp_dir().join(format!("bitx-java-under-parent-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("r/parent")).unwrap();
+        std::fs::create_dir_all(d.join("r/dt")).unwrap();
+        std::fs::create_dir_all(d.join("r/other")).unwrap();
+        let parent = "<project><groupId>g</groupId><artifactId>p</artifactId><version>1</version><packaging>pom</packaging><modules><module>libs/dt</module></modules></project>";
+        let module = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version><relativePath>../../pom.xml</relativePath></parent><artifactId>dt</artifactId></project>";
+        std::fs::write(d.join("r/parent/pom.xml"), parent).unwrap();
+        std::fs::write(d.join("r/dt/pom.xml"), module).unwrap();
+        std::fs::write(d.join("r/other/pom.xml"), "<project><groupId>g</groupId><artifactId>other</artifactId><version>1</version></project>").unwrap();
+        let files = vec![("pom.xml".to_string(), parent.to_string())];
+        let components = vec!["r/other".to_string(), "r/parent".to_string(), "r/dt".to_string()];
+        assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &files, &components), Some(("r/parent".into(), "r/parent/libs/dt".into())));
+        // the parent not a component here: as before (its pom from the graph)
+        assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &files, &components[..1]), None);
+        // through an intermediate aggregator that isn't a component: under the nearest component up the chain
+        let services = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent><artifactId>services</artifactId><packaging>pom</packaging><modules><module>billing</module></modules></project>";
+        let billing = "<project><parent><groupId>g</groupId><artifactId>services</artifactId><version>1</version></parent><artifactId>billing</artifactId></project>";
+        std::fs::create_dir_all(d.join("r/billing")).unwrap();
+        std::fs::write(d.join("r/billing/pom.xml"), billing).unwrap();
+        let chain = vec![("pom.xml".to_string(), parent.to_string()), ("services/pom.xml".to_string(), services.to_string())];
+        let with_billing = vec!["r/parent".to_string(), "r/billing".to_string()];
+        assert_eq!(place_under_parent_component(&d, "r/billing", "services/billing", &chain, &with_billing), Some(("r/parent".into(), "r/parent/services/billing".into())));
+        // a parent of other coordinates: not it
+        let other = vec![("pom.xml".to_string(), parent.replace("<artifactId>p</artifactId>", "<artifactId>q</artifactId>"))];
+        assert_eq!(place_under_parent_component(&d, "r/dt", "libs/dt", &other, &components), None);
         std::fs::remove_dir_all(&d).ok();
     }
 

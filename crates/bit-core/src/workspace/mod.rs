@@ -24,6 +24,10 @@ pub const WORKSPACE_JSONC: &str = "workspace.jsonc";
 pub struct Workspace {
     pub root: PathBuf,
     pub scope_path: PathBuf,
+    /// The directory the caller works in when it isn't the process's current directory (a server serving this
+    /// workspace, several workspaces in one process): what the remotes and the caller's relative paths resolve
+    /// against. `None`: the process's current directory, as the CLI always had it. See [`Workspace::for_caller_in`].
+    pub(crate) caller_dir: Option<PathBuf>,
 }
 
 /// What [`Workspace::peek`] finds.
@@ -50,11 +54,33 @@ impl Workspace {
                 if scope_path.join("scope.json").is_file() && !scope_path.join("objects").is_dir() {
                     bail!("scope not found at {}\nplease run \"{BIT} init\" to re-initialize the local-scope", d.display());
                 }
-                return Ok(Self { root: d.to_path_buf(), scope_path });
+                return Ok(Self { root: d.to_path_buf(), scope_path, caller_dir: None });
             }
             dir = d.parent();
         }
         bail!("{}", not_a_workspace(start))
+    }
+
+    /// This workspace, served for a caller working in `dir` (the capabilities' host directory): the remotes and the
+    /// caller's relative paths resolve against `dir`, never the process's current directory.
+    pub fn for_caller_in(mut self, dir: &Path) -> Self {
+        self.caller_dir = Some(dir.to_path_buf());
+        self
+    }
+
+    /// The directory the caller works in: the one [`Workspace::for_caller_in`] set, else the process's current
+    /// directory (the CLI).
+    pub fn caller_dir(&self) -> Option<PathBuf> {
+        self.caller_dir.clone().or_else(|| std::env::current_dir().ok())
+    }
+
+    /// The remotes as they apply to this workspace's caller: [`crate::remote::Remote::new_at`] the caller's directory
+    /// (else the process's current directory, as [`crate::remote::Remote::new`]).
+    pub fn remote(&self) -> crate::remote::Remote {
+        match &self.caller_dir {
+            Some(d) => crate::remote::Remote::new_at(d),
+            None => crate::remote::Remote::new(),
+        }
     }
 
     /// The workspace around `start`, found as [`Workspace::find`] does but read-only and cheap (for `bitx --help`):
@@ -78,7 +104,7 @@ impl Workspace {
     pub fn unmanaged(start: &Path, scope_dir: &Path) -> Result<Option<Self>> {
         let Some(root) = Self::unmanaged_root(start) else { return Ok(None) };
         init::ensure_scope(&root, scope_dir)?;
-        Ok(Some(Self { root, scope_path: scope_dir.to_path_buf() }))
+        Ok(Some(Self { root, scope_path: scope_dir.to_path_buf(), caller_dir: None }))
     }
 
     /// Where [`Workspace::unmanaged`] roots: see there. `None` outside a repository with packages.
@@ -252,9 +278,24 @@ impl Workspace {
     /// token needs): the workspace's defaultScope when the user set one; when it's missing or `bitx init`'s
     /// placeholder, the one scope every component in `.bitmap` is in. None when neither says (no defaultScope and no
     /// component with a scope); an error when the components are in several scopes and no defaultScope picks one.
+    /// (The remotes that name a scope are the caller's directory's: see [`Workspace::for_caller_in`].)
     pub fn work_scope(&self) -> Result<Option<WorkScope>> {
+        if let Some(d) = &self.caller_dir {
+            return self.work_scope_at(d);
+        }
+        let remotes = (crate::file_remote::remotes(), crate::file_remote::http_remotes());
+        self.work_scope_with(&remotes)
+    }
+
+    /// [`Workspace::work_scope`], with the remotes that apply at `dir` (the directory the caller works in).
+    pub fn work_scope_at(&self, dir: &Path) -> Result<Option<WorkScope>> {
+        let remotes = (crate::file_remote::remotes_at(dir), crate::file_remote::http_remotes_at(dir));
+        self.work_scope_with(&remotes)
+    }
+
+    fn work_scope_with(&self, (files, servers): &(std::collections::HashMap<String, PathBuf>, std::collections::HashMap<String, String>)) -> Result<Option<WorkScope>> {
         let configured = self.default_scope()?;
-        let remote = |s: &str| crate::file_remote::remotes().contains_key(s) || crate::file_remote::http_remotes().contains_key(s);
+        let remote = |s: &str| files.contains_key(s) || servers.contains_key(s);
         let bitmap = self.bitmap()?;
         let scopes = bitmap.entries.iter().filter(|e| !e.is_workspace_root()).map(|e| if e.scope().is_empty() { e.default_scope() } else { e.scope() });
         resolve_work_scope(configured.as_deref(), scopes, &remote)
