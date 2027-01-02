@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::error::{conflict, invalid_input, not_found, precondition_failed};
-use crate::models::{ComponentId, ModelComponent, Version};
+use crate::models::{drop_orphans_that_are_versions, has_orphans_that_are_versions, head_is_deleted, is_deleted, ComponentId, ModelComponent, Version};
 use crate::object::ObjectType;
 use crate::remote::{RawFetched, Remote};
 use crate::repo::Repository;
@@ -664,17 +664,6 @@ fn update_policy_after_import(ws: &Workspace, written: &[Version]) -> Result<()>
     Ok(())
 }
 
-/// Whether the Version `hash` records its component's deletion (false when the scope doesn't have it).
-pub(crate) fn head_is_deleted(repo: &Repository, hash: &str) -> bool {
-    Version::load(repo, hash).ok().flatten().is_some_and(|v| is_deleted(&v))
-}
-
-/// Whether the Version `hash` records its component's deletion: None when the local scope can't say (the Version
-/// isn't here, or can't be read) - for a guard that must not let an unknown through.
-pub fn deleted_state(repo: &Repository, hash: &str) -> Option<bool> {
-    Version::load(repo, hash).ok().flatten().map(|v| is_deleted(&v))
-}
-
 /// Whether the imported version is deleted: it records the deletion, or the head's deletion covers it (`delete
 /// --range` / `--snaps`, legacy getRemoveInfo). The head's Version is fetched when the local scope lacks it.
 fn version_deleted(repo: &Repository, remote: &Remote, model: &ModelComponent, ver: &Version) -> bool {
@@ -695,11 +684,6 @@ fn version_deleted(repo: &Repository, remote: &Remote, model: &ModelComponent, v
         Some(t) => cfg["range"].as_str().and_then(crate::install::range::Range::parse).zip(crate::semver::Semver::parse(&t)).is_some_and(|(r, t)| r.satisfies(&t)),
         None => cfg["snaps"].as_array().is_some_and(|s| s.iter().any(|x| x.as_str() == Some(ver.hash.as_str()))),
     }
-}
-
-/// Whether a Version records its component's deletion (`teambit.component/remove` removed: true).
-pub(crate) fn is_deleted(v: &Version) -> bool {
-    v.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true)
 }
 
 /// Write fetched objects as received. A Component that already exists locally is merged:
@@ -955,21 +939,6 @@ fn merge_component(local: &Value, remote: &Value, authoritative: bool) -> Value 
     let mut out = merge_component_maps(local, remote, authoritative);
     drop_orphans_that_are_versions(&mut out);
     out
-}
-
-/// A tag is either a version or an orphaned version, never both (legacy's model-component validation refuses to
-/// persist such an object: "exists in orphanedVersions but it exists also in versions"). A version wins.
-pub(crate) fn drop_orphans_that_are_versions(component: &mut Value) {
-    let versions: std::collections::HashSet<String> = component["versions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-    if let Some(orphaned) = component.get_mut("orphanedVersions").and_then(|o| o.as_object_mut()) {
-        orphaned.retain(|k, _| !versions.contains(k));
-    }
-}
-
-/// Whether a Component has a tag in both `versions` and `orphanedVersions`.
-pub(crate) fn has_orphans_that_are_versions(component: &Value) -> bool {
-    let Some(orphaned) = component["orphanedVersions"].as_object() else { return false };
-    component["versions"].as_object().is_some_and(|versions| orphaned.keys().any(|k| versions.contains_key(k)))
 }
 
 /// Marks the scope's index as scanned by `repair_orphaned_version_overlaps`: its mtime and size when it was clean.

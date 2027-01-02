@@ -1247,7 +1247,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .collect::<Result<_>>()?;
     let mut pj = package_json(id, &name, &version, &v, &ws.root)?;
     // (the env's own `types`: what decides whether legacy's RemoveTypesProp runs)
-    let env_types = crate::snap::env_of(&v.value).map_or(crate::env_aspects::EnvPackageTypes::Unknown, |env| crate::env_aspects::env_package_types(&ws.root, &env, v.value["mainFile"].as_str().unwrap_or("index.ts")));
+    let env_types = crate::models::env_of(&v.value).map_or(crate::env_aspects::EnvPackageTypes::Unknown, |env| crate::env_aspects::env_package_types(&ws.root, &env, v.value["mainFile"].as_str().unwrap_or("index.ts")));
     remove_types_prop(&mut pj, &env_types);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for f in v.files() {
@@ -1949,7 +1949,7 @@ pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Vers
     // one that failed to load): said, once per env - most envs set none, and refusing broke builds legacy runs; one
     // that does (`type: module`, `exports`) shows up as this build's own failure, under this warning
     if !crate::env_aspects::records_package_json(&v.value) && crate::env_aspects::version_env_package_json(ws_root, &v.value).is_none() {
-        let env = crate::snap::env_of(&v.value).unwrap_or_else(|| "its env".into());
+        let env = crate::models::env_of(&v.value).unwrap_or_else(|| "its env".into());
         if !crate::env_policy::is_core_env(env.split('@').next().unwrap_or(&env)) && warn_once(&env) {
             eprintln!(" ⚠ {env}'s package.json props couldn't be read (see ~/.bitx/logs/bitx.log): {id} and the other components on it build without them (`type`, `exports`)");
         }
@@ -2515,7 +2515,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
         let mut errors: std::collections::HashMap<&str, Vec<(String, String)>> = std::collections::HashMap::new();
         // the env the versions record (`cocycles.envs/rust@1.0.0`; a crate tagged before core envs had versions, an
         // env's own crate: its Node env) - none when they don't record the same one
-        let recorded: std::collections::BTreeSet<Option<String>> = list.iter().map(|(_, h, _)| Version::load(&repo, h).ok().flatten().and_then(|v| crate::snap::env_of(&v.value))).collect();
+        let recorded: std::collections::BTreeSet<Option<String>> = list.iter().map(|(_, h, _)| Version::load(&repo, h).ok().flatten().and_then(|v| crate::models::env_of(&v.value))).collect();
         let task_env = match recorded.iter().next() {
             Some(Some(e)) if recorded.len() == 1 => Some(e.clone()),
             _ => None,

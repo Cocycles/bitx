@@ -235,7 +235,7 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
         bitmap.lane = Some(json!({ "id": { "name": id.name, "scope": id.scope }, "exported": true }));
         ws.write_bitmap(&bitmap)?;
         // a component deleted on the lane isn't cloned into the workspace (legacy, as `lane import` and `switch`)
-        let (deleted, live): (Vec<_>, Vec<_>) = fetched.components.into_iter().partition(|(_, h)| crate::import::head_is_deleted(&repo, h));
+        let (deleted, live): (Vec<_>, Vec<_>) = fetched.components.into_iter().partition(|(_, h)| crate::models::head_is_deleted(&repo, h));
         lane_comps = live.into_iter().map(|(c, _)| c).collect();
         lane_deleted = deleted.into_iter().map(|(c, _)| c.to_string()).collect();
         result.lane = Some(id);

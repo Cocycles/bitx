@@ -30,7 +30,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
 use crate::heads::{Lane, LaneId, VersionGraph};
-use crate::models::{ext_id, ComponentId, ModelComponent, Version};
+use crate::models::{ext_id, flattened_deps, ComponentId, ModelComponent, Version};
 use crate::object::{ObjectType, RawObject};
 use crate::program::BIT;
 use crate::remote::Remote;
@@ -287,27 +287,6 @@ fn divergence(repo: &Repository, id: &ComponentId, source: Option<&str>, target:
     let Some(common) = graph.common(source, target)? else { return Ok(Err(no_common_snap(id))) };
     let d = crate::heads::diverge(&graph, Some(source), Some(target))?;
     Ok(Ok((Some(common), d.source_only, d.target_only)))
-}
-
-/// The flattened dependencies of a Version (legacy loadFlattenedDependencies): `flattenedDependencies`, else the
-/// object `flattenedDependenciesRef` points to.
-pub(crate) fn flattened_deps(repo: &Repository, v: &Version) -> Result<Vec<(ComponentId, Option<String>)>> {
-    let mut vals: Vec<Value> = v.value["flattenedDependencies"].as_array().cloned().unwrap_or_default();
-    if let Some(r) = v.value["flattenedDependenciesRef"].as_str() {
-        if let Some(o) = repo.load(r)? {
-            vals = serde_json::from_slice(&o.body)?;
-        }
-    }
-    Ok(vals
-        .iter()
-        .filter_map(|d| match d.as_str() {
-            Some(s) => {
-                let (id, ver) = ComponentId::parse_scoped(s);
-                Some((id, ver))
-            }
-            None => Some((ComponentId::new(d["scope"].as_str()?, d["name"].as_str()?), d["version"].as_str().map(String::from))),
-        })
-        .collect())
 }
 
 /// legacy filterIdsFromPoolIdsByPattern (`crate::pattern`, without a workspace): comma-separated patterns (a version
@@ -578,8 +557,8 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
                 None => None,
             };
             if let Some(obj) = crate::lane_merge::squash_version(&repo, &c.id, &c.other_head, common.as_deref(), target_only.len(), !to_main, &other_lane_json, &who, &date, replace.as_deref())? {
-                let (vh_hash, mut vh) = crate::export::load_version_history(&repo, &c.id)?;
-                crate::export::add_to_version_history(&mut vh, &c.other_head, &obj.json_value()?)?;
+                let (vh_hash, mut vh) = crate::models::load_version_history(&repo, &c.id)?;
+                crate::models::add_to_version_history(&mut vh, &c.other_head, &obj.json_value()?)?;
                 txn.replace_object(RawObject::json(ObjectType::VersionHistory, vh_hash, &vh)?);
                 txn.replace_object(obj);
             }

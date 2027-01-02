@@ -185,7 +185,7 @@ pub fn env_package_types(root: &Path, env: &str, main_file: &str) -> EnvPackageT
 /// The package.json props of a Version's env, for a Version that recorded none (an older bitx's, whose env data
 /// came without them): what legacy recomputes when it loads the component (the pkg aspect's onCompAspectReCalc).
 pub fn version_env_package_json(root: &Path, v: &Value) -> Option<Value> {
-    let env = crate::snap::env_of(v)?;
+    let env = crate::models::env_of(v)?;
     env_package_json(root, &env, false, v["mainFile"].as_str().unwrap_or("index.ts"))
 }
 
@@ -951,7 +951,7 @@ pub fn envs_to_warm(root: &Path) -> Vec<(String, bool, String)> {
         }
         let Some(model) = crate::models::ModelComponent::load(&repo, &id).ok().flatten() else { continue };
         let Some(v) = model.resolve(e.version()).and_then(|h| Version::load(&repo, &h).ok().flatten()) else { continue };
-        let Some(env) = crate::snap::env_of(&v.value) else { continue };
+        let Some(env) = crate::models::env_of(&v.value) else { continue };
         let bare = env.split('@').next().unwrap_or(&env).to_string();
         let workspace = in_ws.contains(&bare);
         // (a workspace env: asked as installed, whatever version its components recorded)
@@ -1746,7 +1746,7 @@ fn siblings(repo: &Repository, components: &std::collections::HashMap<ComponentI
         let Some(hash) = model.resolve(version) else { continue };
         let Ok(Some(v)) = Version::load(repo, &hash) else { continue };
         // a version an older Bit made (schema "1.0.0") records what that Bit did, not what the env records now
-        if v.value["schema"].as_str().is_some_and(|s| s != crate::snap::CURRENT_VERSION_SCHEMA) {
+        if v.value["schema"].as_str().is_some_and(|s| s != crate::models::CURRENT_VERSION_SCHEMA) {
             continue;
         }
         let exts = v.value["extensions"].as_array().cloned().unwrap_or_default();

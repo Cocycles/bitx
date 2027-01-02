@@ -21,7 +21,7 @@ use crate::hash::{random_hash, sha1_hex};
 use crate::heads::{Lane, LaneId};
 use bitx_time::now_ms;
 use crate::lane::Identity;
-use crate::models::{ext_id, ComponentId, ModelComponent, Version};
+use crate::models::{env_of, env_of_extensions, ext_id, ComponentId, ModelComponent, Version, CURRENT_VERSION_SCHEMA};
 use crate::object::{ObjectType, RawObject};
 use crate::repo::{Repository, Transaction};
 use crate::semver::Semver;
@@ -353,8 +353,8 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
             return false;
         }
         let Some(model) = ModelComponent::load(repo, &e.id()).ok().flatten() else { return false };
-        let at_version = !e.is_new() && e.next_version().is_none() && model.resolve(e.version()).is_some_and(|h| crate::import::head_is_deleted(repo, &h));
-        at_version || model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).is_some_and(|h| crate::import::head_is_deleted(repo, &h))
+        let at_version = !e.is_new() && e.next_version().is_none() && model.resolve(e.version()).is_some_and(|h| crate::models::head_is_deleted(repo, &h));
+        at_version || model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).is_some_and(|h| crate::models::head_is_deleted(repo, &h))
     };
     let dropped: Vec<ComponentId> = bitmap.entries.iter().filter(|e| recorded(e)).map(|e| e.id()).collect();
     // (bit.lock keeps where it was, and its deletion: a recovery puts it back there)
@@ -389,7 +389,7 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
             // what lies between: the first-parent history from the head back to the version the entry is on - None
             // when it doesn't reach it (unsure: left as it is)
             let live_between = live_between(repo, &e.id(), h, &at);
-            match (crate::import::deleted_state(repo, h), live_between) {
+            match (crate::models::deleted_state(repo, h), live_between) {
                 // a recovery behind the head that records the deletion, nothing live in between (an older recover
                 // left it on the last version before it): onto that head, where a recovery belongs - else every tag
                 // fails, the scope having a newer version than the one it's on - still pending
@@ -403,7 +403,7 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
                 // entry follows it (a recovery put on a deleted head with a stale scope, its release fetched since -
                 // else every tag fails on the newer version)
                 (Some(true), Some(true)) | (Some(false), Some(_)) => {
-                    if crate::import::deleted_state(repo, h) == Some(false) && crate::import::deleted_state(repo, &at) == Some(true) {
+                    if crate::models::deleted_state(repo, h) == Some(false) && crate::models::deleted_state(repo, &at) == Some(true) {
                         e.value["version"] = model.display_version(h).into();
                     }
                     if let Some(c) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
@@ -418,10 +418,10 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
                 _ => {}
             }
         }
-        if crate::import::deleted_state(repo, &at) != Some(false) {
+        if crate::models::deleted_state(repo, &at) != Some(false) {
             continue;
         }
-        if !released_now && !head.as_ref().is_some_and(|h| *h == at || crate::import::deleted_state(repo, h) == Some(false)) {
+        if !released_now && !head.as_ref().is_some_and(|h| *h == at || crate::models::deleted_state(repo, h) == Some(false)) {
             continue;
         }
         if let Some(c) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
@@ -440,7 +440,7 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
         let Some(model) = ModelComponent::load(repo, &id).ok().flatten() else { return true };
         let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
         let soft = l["nextVersion"]["version"].as_str().and_then(|n| model.resolve(n));
-        ![head, soft].into_iter().flatten().any(|h| crate::import::deleted_state(repo, &h) == Some(true))
+        ![head, soft].into_iter().flatten().any(|h| crate::models::deleted_state(repo, &h) == Some(true))
     });
     cleared |= bitmap.displaced.len() != before;
     (settled, dropped, cleared)
@@ -487,7 +487,7 @@ fn live_between(repo: &Repository, id: &ComponentId, head: &str, at: &str) -> Op
             return Some(live);
         }
         // (a Version the local scope doesn't have: unsure)
-        live |= !crate::import::deleted_state(repo, &h)?;
+        live |= !crate::models::deleted_state(repo, &h)?;
         h = graph.parents_of(&h).ok()?.into_iter().next()?;
     }
     None
@@ -792,11 +792,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // component - main's head may not even be in the local scope)
     let already_deleted = |id: &ComponentId| -> Option<bool> {
         if let Some(h) = lane.as_ref().and_then(|l| l.head_of(id)) {
-            return crate::import::deleted_state(&repo, h);
+            return crate::models::deleted_state(&repo, h);
         }
         let Some(model) = ModelComponent::load(&repo, id).ok().flatten() else { return if id.scope.is_empty() { Some(false) } else { None } };
         match model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) {
-            Some(h) => crate::import::deleted_state(&repo, &h),
+            Some(h) => crate::models::deleted_state(&repo, &h),
             None => Some(false),
         }
     };
@@ -3553,26 +3553,9 @@ fn is_env_component(v: &Value) -> bool {
     v["extensions"].as_array().into_iter().flatten().any(|e| ext_id(e).as_deref() == Some("teambit.envs/envs") && e["data"].get("self").is_some())
 }
 
-/// A Version's env as `id@version` (the envs aspect's id, the version its extension entry pins).
 /// Whether a Version was made by an older major of Bit (0.x, 1.x): what it recorded about its env is that Bit's view.
 fn older_bit_major(v: &Value) -> bool {
     v["bitVersion"].as_str().is_some_and(|b| b.starts_with("0.") || b.starts_with("1."))
-}
-
-pub(crate) fn env_of(v: &Value) -> Option<String> {
-    env_of_extensions(v["extensions"].as_array()?)
-}
-
-fn env_of_extensions(exts: &[Value]) -> Option<String> {
-    let id = exts.iter().find(|e| ext_id(e).as_deref() == Some("teambit.envs/envs"))?["data"]["id"].as_str()?.to_string();
-    let ver = exts.iter().find_map(|e| {
-        let x = &e["extensionId"];
-        (x.is_object() && format!("{}/{}", x["scope"].as_str().unwrap_or_default(), x["name"].as_str().unwrap_or_default()) == id).then(|| x["version"].as_str().map(String::from)).flatten()
-    });
-    Some(match ver {
-        Some(v) => format!("{id}@{v}"),
-        None => id,
-    })
 }
 
 /// The builder's `plannedTasks`: reuse the parent's when it had planned tasks; otherwise rebuild the plan
@@ -3846,7 +3829,6 @@ pub(crate) fn flatten_scope_versions(repo: &Repository, items: &mut [ScopeVersio
     Ok(sources)
 }
 
-pub(crate) const CURRENT_VERSION_SCHEMA: &str = "2.0.0";
 
 pub(crate) fn version_bit_version() -> String {
     format!("{}+bitx.{}", crate::install::bit_runtime_version(), crate::program::CLIENT_VERSION.replace('+', "."))

@@ -1481,7 +1481,7 @@ fn package_at(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, p
     let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
     let soft = l["nextVersion"]["version"].as_str().and_then(|n| model.resolve(n));
     for h in [head, soft].into_iter().flatten() {
-        match crate::import::deleted_state(&repo, &h) {
+        match crate::models::deleted_state(&repo, &h) {
             Some(true) => return PackageAt::Another,
             None => return PackageAt::Unsure,
             Some(false) => {}
@@ -1586,7 +1586,7 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<
             let v = l["version"].as_str().filter(|v| !v.is_empty() && marked)?;
             crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
         });
-        if at.is_some_and(|h| crate::import::head_is_deleted(&repo, &h)) {
+        if at.is_some_and(|h| crate::models::head_is_deleted(&repo, &h)) {
             out.insert(path.clone());
         }
     }

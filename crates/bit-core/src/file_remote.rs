@@ -265,7 +265,7 @@ pub fn fetch(dir: &Path, scope: &str, ids: &[String], options: &Value) -> Result
 /// The component's VersionHistory with `head` and its ancestors added from their Version objects, when the stored one
 /// (or none) doesn't list `head` - None when it does (it's sent as stored). Not saved.
 fn populated_history(repo: &Repository, id: &ComponentId, head: &str) -> Result<Option<RawObject>> {
-    let (hash, mut vh) = crate::export::load_version_history(repo, id)?;
+    let (hash, mut vh) = crate::models::load_version_history(repo, id)?;
     let listed = |vh: &Value, h: &str| vh["versions"].as_array().is_some_and(|a| a.iter().any(|i| i["hash"] == h));
     if listed(&vh, head) {
         return Ok(None);
@@ -277,7 +277,7 @@ fn populated_history(repo: &Repository, id: &ComponentId, head: &str) -> Result<
             continue;
         }
         let Some((_, v)) = repo.load_json(&h)? else { continue };
-        crate::export::add_to_version_history(&mut vh, &h, &v)?;
+        crate::models::add_to_version_history(&mut vh, &h, &v)?;
         stack.extend(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
     }
     Ok(Some(RawObject::json(crate::object::ObjectType::VersionHistory, hash, &vh)?))

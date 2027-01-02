@@ -280,7 +280,7 @@ pub fn create_with_hash(ws: &Workspace, name: &str, scope: Option<&str>, hash: O
                     let mut v: Vec<Value> = l
                         .components
                         .iter()
-                        .filter(|(_, head)| !crate::import::head_is_deleted(&repo, head))
+                        .filter(|(_, head)| !crate::models::head_is_deleted(&repo, head))
                         .map(|(cid, head)| json!({ "id": { "scope": cid.scope, "name": cid.name }, "head": ws_snap(cid).unwrap_or_else(|| head.clone()) }))
                         .collect();
                     v.sort_by(|a, b| a["id"]["name"].as_str().cmp(&b["id"]["name"].as_str()));

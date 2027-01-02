@@ -268,7 +268,7 @@ pub struct StatusReport {
     pub pending_update_dependents: Vec<ComponentId>,
     pub lane: Option<LaneId>,
     /// `--updates`: main's snaps the lane doesn't have (None: not asked, it fetches main)
-    pub updates_from_main: Option<Vec<crate::lane_merge::PendingUpdate>>,
+    pub updates_from_main: Option<Vec<crate::models::PendingUpdate>>,
     /// the API changes of the components with changes of their own, by id (None: not asked)
     pub api: Option<std::collections::BTreeMap<ComponentId, Vec<crate::api::ApiChange>>>,
     /// why the API changes couldn't be worked out, when asked for and they couldn't (`api` stays None)
@@ -394,7 +394,7 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
             let new = e.is_new();
             // manifest mode: a package added back after its deletion was released - its scope's head records the
             // deletion: recovered by the next tag (legacy `bit recover`), not left deleted with unchanged files
-            let recovering = new && ws.is_manifest_mode() && crate::import::head_is_deleted(r, &head);
+            let recovering = new && ws.is_manifest_mode() && crate::models::head_is_deleted(r, &head);
             if let Some(o) = e.value.as_object_mut() {
                 if new {
                     o.insert("version".into(), model.display_version(&head).into());
@@ -1212,7 +1212,7 @@ fn component_status(
     let own_toolchain = crate::toolchain::Toolchain::of(&ws.root, &dir).is_some();
     if own_toolchain || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
         // a version recorded with a core env newer than this bitx's: built with this one's (sign says so too)
-        if crate::snap::env_of(&version.value).is_some_and(|e| crate::core_envs::newer_than_this_bitx(&e).is_some()) {
+        if crate::models::env_of(&version.value).is_some_and(|e| crate::core_envs::newer_than_this_bitx(&e).is_some()) {
             st.warnings.push("NewerCoreEnv");
         }
     } else {

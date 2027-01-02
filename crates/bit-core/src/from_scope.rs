@@ -344,7 +344,7 @@ pub(crate) fn new_version_fields(v: &mut Value, id: &ComponentId, log: Map<Strin
     o.insert("log".into(), Value::Object(log));
     o.insert("parents".into(), json!([parent]));
     o.insert("bitVersion".into(), crate::snap::version_bit_version().into());
-    o.insert("schema".into(), crate::snap::CURRENT_VERSION_SCHEMA.into());
+    o.insert("schema".into(), crate::models::CURRENT_VERSION_SCHEMA.into());
     o.insert("buildStatus".into(), "pending".into());
     let mut origin = Map::new();
     origin.insert("id".into(), json!({ "scope": id.scope, "name": id.name }));

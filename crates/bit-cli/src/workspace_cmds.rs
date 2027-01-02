@@ -75,7 +75,7 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     let ws = ws_cap.core();
     let started = std::time::Instant::now();
     let mut report = ws_cap.status(Default::default(), &harmony::Progress::silent())?.report;
-    let mut forked_updates: Option<Vec<bit_core::lane_merge::PendingUpdate>> = None;
+    let mut forked_updates: Option<Vec<bit_core::models::PendingUpdate>> = None;
     // --updates (legacy --lanes): what main has that the lane doesn't (fetches main)
     if updates {
         let prog = crate::progress_view::Progress::start("status");

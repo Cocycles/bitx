@@ -14,11 +14,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::hash::sha1_hex;
 use crate::heads::{diverge, Heads, Lane, LaneId, RemoteRefs, VersionGraph};
-use crate::models::{ComponentId, ModelComponent};
+use crate::models::{add_to_version_history, load_version_history, ComponentId, ModelComponent};
 use crate::object::{ObjectType, RawObject};
 use crate::repo::{read_json_opt, Repository, Transaction};
 use crate::workspace::Workspace;
@@ -256,7 +256,7 @@ fn throw_for_missing_in_scope_dir(dir: &Path, repo: &Repository, scope: &str, co
     let target = Repository::open(dir).ok();
     for p in comps.iter().filter(|p| p.versions.contains(&p.head)) {
         let Some(v) = crate::models::Version::load(repo, &p.head)? else { continue };
-        for (dep, ver) in crate::merge_lane_scope::flattened_deps(repo, &v)? {
+        for (dep, ver) in crate::models::flattened_deps(repo, &v)? {
             if dep.scope != scope {
                 continue;
             }
@@ -360,7 +360,7 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
     let mut needed: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for p in plans {
         for h in &p.versions {
-            let Some(env) = crate::models::Version::load(repo, h).ok().flatten().and_then(|v| crate::snap::env_of(&v.value)).filter(|e| crate::env_policy::is_bitx_env(e)) else { continue };
+            let Some(env) = crate::models::Version::load(repo, h).ok().flatten().and_then(|v| crate::models::env_of(&v.value)).filter(|e| crate::env_policy::is_bitx_env(e)) else { continue };
             let (id, ver) = match env.split_once('@') {
                 Some((i, v)) => (i.to_string(), Some(v.to_string())),
                 None => (env.clone(), None),
@@ -446,7 +446,7 @@ fn remote_tags(remote: &crate::remote::Remote, env: &str) -> Result<Option<Vec<S
         .and_then(|h| versions.get(&h))
         .and_then(|v| v.value["extensions"].as_array()?.iter().find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove")).map(|e| e["config"]["range"].clone()))
         .and_then(|r| r.as_str().and_then(crate::install::range::Range::parse));
-    let deleted = |t: &str, h: &str| versions.get(h).is_some_and(crate::import::is_deleted) || range.as_ref().zip(crate::semver::Semver::parse(t)).is_some_and(|(r, t)| r.satisfies(&t));
+    let deleted = |t: &str, h: &str| versions.get(h).is_some_and(crate::models::is_deleted) || range.as_ref().zip(crate::semver::Semver::parse(t)).is_some_and(|(r, t)| r.satisfies(&t));
     Ok(Some(tags.into_iter().filter(|(t, h)| !deleted(t, h)).map(|(t, _)| t).collect()))
 }
 
@@ -1479,36 +1479,6 @@ pub(crate) fn updated_version_history(repo: &Repository, id: &ComponentId, versi
         add_to_version_history(&mut vh, v, &obj.json_value()?)?;
     }
     RawObject::json(ObjectType::VersionHistory, hash, &vh)
-}
-
-/// The component's VersionHistory object (hash, value), a new empty one when missing.
-pub(crate) fn load_version_history(repo: &Repository, id: &ComponentId) -> Result<(String, Value)> {
-    let hash = sha1_hex(format!("{id}:VersionHistory").as_bytes());
-    let vh = match repo.load(&hash)? {
-        Some(o) => o.json_value()?,
-        None => json!({ "name": id.name, "scope": id.scope, "versions": [], "graphCompleteRefs": [] }),
-    };
-    Ok((hash, vh))
-}
-
-/// A Version into a VersionHistory (legacy addFromVersionsObjects): `{hash, parents, unrelated?, squashed?}`,
-/// an existing item's parents refreshed (a squash or merge rewrites them).
-pub(crate) fn add_to_version_history(vh: &mut Value, hash: &str, version: &Value) -> Result<()> {
-    let list = vh["versions"].as_array_mut().ok_or_else(|| anyhow!("malformed VersionHistory of {hash}"))?;
-    let mut item = Map::new();
-    item.insert("hash".into(), json!(hash));
-    item.insert("parents".into(), version["parents"].clone());
-    if let Some(h) = version["unrelated"].get("head").filter(|x| !x.is_null()) {
-        item.insert("unrelated".into(), h.clone());
-    }
-    if let Some(p) = version["squashed"].get("previousParents").filter(|x| !x.is_null()) {
-        item.insert("squashed".into(), p.clone());
-    }
-    match list.iter_mut().find(|x| x["hash"] == hash) {
-        Some(x) => *x = Value::Object(item),
-        None => list.push(Value::Object(item)),
-    }
-    Ok(())
 }
 
 /// The remote's side of an export into a scope directory (legacy saveObjects): plain objects stored as

@@ -166,7 +166,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         crate::progress::phase(format!("importing the lane {lane} (the seeders of the sign)"), 0);
         let fetched = crate::import::fetch_lane(repo, remote, lane, true, true).with_context(|| format!("importing the lane {lane}"))?;
         // (a component deleted on the lane has nothing to build or sign: left out, as before isDeleted entries were kept)
-        lane_heads = fetched.components.iter().filter(|(_, head)| !crate::import::head_is_deleted(repo, head)).map(|(id, head)| format!("{id}@{head}")).collect();
+        lane_heads = fetched.components.iter().filter(|(_, head)| !crate::models::head_is_deleted(repo, head)).map(|(id, head)| format!("{id}@{head}")).collect();
         // seeders the lane doesn't point at (earlier snaps of it): their objects from the lane's scope
         let missing: Vec<String> = ids.iter().filter_map(|s| s.rsplit_once('@').map(|(_, h)| h.to_string())).filter(|h| crate::hash::is_hash(h) && !repo.has(h)).collect();
         if !missing.is_empty() {
@@ -342,7 +342,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         versions.iter().cloned().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
     // a version recorded with a core env newer than this bitx's: built with this one's, and said
     for (id, _, hash) in &core_versions {
-        if let Some(why) = Version::load(repo, hash)?.and_then(|v| crate::snap::env_of(&v.value)).and_then(|e| crate::core_envs::newer_than_this_bitx(&e)) {
+        if let Some(why) = Version::load(repo, hash)?.and_then(|v| crate::models::env_of(&v.value)).and_then(|e| crate::core_envs::newer_than_this_bitx(&e)) {
             crate::ui::console::get().line(&format!(" ⚠ {id}: {why}"));
         }
     }
