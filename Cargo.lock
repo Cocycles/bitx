@@ -567,6 +567,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitx-cap-worktree"
+version = "0.1.0-beta.7"
+dependencies = [
+ "anyhow",
+ "bit-core",
+ "bitx-cap-kernel",
+ "diffy",
+ "harmony",
+ "ignore",
+ "libc",
+ "rayon",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "bitx-capabilities"
 version = "0.1.0-beta.7"
 dependencies = [
@@ -574,6 +593,7 @@ dependencies = [
  "bit-core",
  "bitx-cap-kernel",
  "bitx-cap-ripple",
+ "bitx-cap-worktree",
  "bitx-time",
  "harmony",
  "schemars",
@@ -586,6 +606,7 @@ dependencies = [
 name = "bitx-e2e"
 version = "0.1.0-beta.7"
 dependencies = [
+ "bitx-e2e-support",
  "flate2",
  "libc",
  "rustls",
@@ -593,8 +614,32 @@ dependencies = [
  "sha1_smol",
  "sha2 0.10.9",
  "toml",
- "ureq",
  "yaml-rust2",
+]
+
+[[package]]
+name = "bitx-e2e-ripple"
+version = "0.1.0-beta.7"
+dependencies = [
+ "bitx-e2e-support",
+ "serde_json",
+]
+
+[[package]]
+name = "bitx-e2e-support"
+version = "0.1.0-beta.7"
+dependencies = [
+ "serde_json",
+ "sha1_smol",
+ "ureq",
+]
+
+[[package]]
+name = "bitx-e2e-worktree"
+version = "0.1.0-beta.7"
+dependencies = [
+ "bitx-e2e-support",
+ "serde_json",
 ]
 
 [[package]]

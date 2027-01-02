@@ -1,0 +1,24 @@
+[package]
+name = "bitx-cap-worktree"
+description = "cocycles.workspace/worktree: child worktrees of a workspace (subagent mode) - base snapshots, the three-way merge back into the parent, and their capability"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+harmony = { path = "../../harmony" }
+bit-core = { path = "../../bit-core" }
+bitx-cap-kernel = { path = "../kernel" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+ignore.workspace = true
+uuid.workspace = true
+libc.workspace = true
+schemars = "1"
+diffy = "0.5.2"
+
+[dev-dependencies]
+tempfile = "3"

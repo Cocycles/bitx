@@ -45,6 +45,7 @@ mod doctor_view;
 mod script_view;
 mod debug_load_view;
 mod sign_view;
+mod worktree_cmd;
 #[cfg(feature = "dev-tools")]
 mod importer_cmds;
 
@@ -238,6 +239,14 @@ fn run() -> Result<()> {
     if let Some(req) = help_view::request(args.get(1..).unwrap_or_default()) {
         help_view::print(&req, bit_core::program::name());
         return Ok(());
+    }
+    // a child worktree refuses what would move heads, before any work (bit_core::worktree)
+    worktree_cmd::refuse_in_child(&args);
+    // `bitx worktree …`: child worktrees with BITX_WORKTREES=1, else git's (the passthrough)
+    if let Some(at) = args.iter().skip(1).position(|a| !a.to_string_lossy().starts_with('-')).map(|i| i + 1) {
+        if worktree_cmd::handles(&args[at].to_string_lossy()) {
+            return worktree_cmd::run(args[at..].to_vec());
+        }
     }
     // (clap's own exits - help, version, a usage error - logged with their code)
     let matches = commands::command().try_get_matches_from(default_subcommands(args)).unwrap_or_else(|e| clap_exit(e));

@@ -1,0 +1,20 @@
+[package]
+name = "bitx-e2e-worktree"
+description = "bitx worktree's end-to-end cases (child worktrees, subagent mode; run against a built bitx, BITX_E2E_BIN)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+
+# bitx: its tests drive a built bitx binary (BITX_E2E_BIN) - the repository's CI runs them (scripts/e2e.sh)
+[package.metadata.bit]
+test = false
+
+[[test]]
+name = "worktree"
+path = "tests/worktree.rs"
+
+[dev-dependencies]
+bitx-e2e-support = { path = "../support" }
+serde_json.workspace = true

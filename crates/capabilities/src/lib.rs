@@ -26,12 +26,19 @@ pub mod impact;
 pub mod scope;
 pub mod units;
 
+/// Child worktrees (`cocycles.workspace/worktree`, in `crates/caps/worktree`): in the app with `BITX_WORKTREES=1`.
+pub mod worktree {
+    pub use bitx_cap_worktree::*;
+}
+
 use harmony::App;
 use std::path::PathBuf;
 
 /// The app these capabilities make, for a host running in `cwd`.
 pub fn app(cwd: PathBuf) -> harmony::Result<App> {
-    App::builder()
+    let builder = App::builder();
+    let builder = if bit_core::worktree::enabled() { builder.with::<worktree::Worktrees>() } else { builder };
+    builder
         .provide(scope::Host { cwd })
         .with::<scope::Store>()
         .with::<units::Workspace>()

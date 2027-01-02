@@ -57,6 +57,15 @@ impl Drop for HeldWriteLock {
 impl WriteGuard for WorkspaceWriteLock {
     fn acquire(&self, method: &str, progress: &Progress) -> Result<Box<dyn Any + Send>> {
         let Some(ws) = &self.0 else { return Ok(Box::new(())) };
+        // a child worktree never moves heads: the writes that would are refused before any work
+        // (bit_core::worktree; the commit guard is the second layer)
+        if bit_core::worktree::refused_method(method) {
+            if let Some(r) = bit_core::worktree::refusal(&ws.ws.root, Some(method.to_string())) {
+                return Err(Error::precondition_failed(r.to_string())
+                    .hint(format!("run it in the parent {}", r.parent.display()))
+                    .details(serde_json::json!({ "reason": bit_core::worktree::CHILD_WORKTREE, "parent": r.parent })));
+            }
+        }
         let path = ws.ws.scope_path.join("bitx-write.lock");
         let io = |e: std::io::Error| Error::internal(format!("locking {}: {e}", path.display()));
         // a local scope that isn't there (yet) or can't be written (read-only, shared): nothing to take, and the
