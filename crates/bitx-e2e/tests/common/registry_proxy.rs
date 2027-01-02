@@ -95,6 +95,11 @@ impl Proxy {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut line = String::new();
         reader.read_line(&mut line)?;
+        // (a connection that sent no request - a reachability check connecting and closing: dropped, no answer and
+        // nothing in errors.log)
+        if line.trim().is_empty() {
+            return Ok(());
+        }
         let mut accept = String::new();
         loop {
             let mut h = String::new();

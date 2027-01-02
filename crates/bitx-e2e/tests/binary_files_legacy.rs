@@ -172,3 +172,51 @@ fn an_old_hashing_stat_cache_is_dropped_so_the_damaged_version_shows_modified() 
 
 /// The stat cache's current header (bit-core's `stat_cache::HEADER`).
 const STAT_CACHE_HEADER: &str = "nbit-stat-cache v3";
+
+/// Issue #238's two PDFs: `sample.pdf` has lone CR bytes and no NUL; `nul.pdf` is the same with three NULs after
+/// `stream`. Both are binary to isbinaryfile (`%PDF-`), so neither has its CRs made LF.
+fn issue_238_pdfs() -> (Vec<u8>, Vec<u8>) {
+    let mut sample = b"%PDF-1.3\n%\xc4\xe5\xf2\xe5\n1 0 obj\n<< /Length 512 >>\nstream\n".to_vec();
+    sample.extend((0..512u32).map(|i| match ((i * 37 + 11) % 256) as u8 {
+        0 => 1,
+        b => b,
+    }));
+    sample.extend_from_slice(b"\rA\rB\nendstream\nendobj\n%%EOF\n");
+    let at = sample.windows(7).position(|w| w == b"stream\n").unwrap() + 7;
+    let mut nul = sample.clone();
+    nul.splice(at..at, [0u8, 0, 0]);
+    assert!(!sample.contains(&0) && sample.contains(&b'\r'));
+    (sample, nul)
+}
+
+/// Issue #238: snap and tag store a PDF without a NUL byte as is (its lone CRs kept), as the one with NULs; the stored
+/// Source hashes to the raw bytes, and an export plus a fresh import brings both back byte for byte, unmodified.
+#[test]
+fn a_pdf_with_lone_crs_and_no_nul_is_stored_byte_for_byte_on_snap_and_tag() {
+    let (sample, nul) = issue_238_pdfs();
+    let h = Helper::with_remote(R);
+    h.write("bar/index.js", FOO_FIXTURE);
+    fs::write(h.path("bar/sample.pdf"), &sample).unwrap();
+    fs::write(h.path("bar/nul.pdf"), &nul).unwrap();
+    h.bit("add bar -m index.js -i bar/foo");
+    let stored = |h: &Helper, at: &str| {
+        let cat = h.json(&format!("cat-component bar/foo@{at}"));
+        let hash = |name: &str| cat["files"].as_array().unwrap().iter().find(|f| f["relativePath"] == name).and_then(|f| f["file"].as_str()).map(str::to_string).unwrap_or_else(|| panic!("{cat}"));
+        (hash("sample.pdf"), hash("nul.pdf"))
+    };
+    let want = (sha1_bytes(&sample), sha1_bytes(&nul));
+    h.bit("snap");
+    assert_eq!(stored(&h, "latest"), want, "snap");
+    h.write("bar/index.js", &format!("{FOO_FIXTURE}\n// tag\n"));
+    h.bit("tag");
+    assert_eq!(stored(&h, "latest"), want, "tag");
+    assert_eq!(fs::read(h.path("bar/sample.pdf")).unwrap(), sample, "the workspace file is untouched");
+    h.bit("export");
+    let b = h.another_workspace("ws2", R);
+    b.bit(&format!("import {R}/bar/foo -x"));
+    let dir = b.bitmap()["bar/foo"]["rootDir"].as_str().unwrap().to_string();
+    assert_eq!(fs::read(b.path(&format!("{dir}/sample.pdf"))).unwrap(), sample);
+    assert_eq!(fs::read(b.path(&format!("{dir}/nul.pdf"))).unwrap(), nul);
+    let st = b.status();
+    assert!(st["modifiedComponents"].as_array().is_none_or(|a| a.is_empty()), "{st}");
+}

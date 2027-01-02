@@ -136,7 +136,7 @@ fn add_version_edges(g: &mut Graph, from: &str, v: &Version) {
 /// `bit dependents <id>`.
 pub fn dependents(ws: &Workspace, pattern: &str) -> Result<DependentsReport> {
     let repo = Repository::open(&ws.scope_path)?;
-    let remote = crate::remote::Remote::new();
+    let remote = ws.remote();
     let bitmap = ws.bitmap()?;
     let entry = crate::show::find_entry(ws, &bitmap.entries, pattern);
     // a component that was never exported (no scope in .bitmap) has nothing in the scope: the workspace graph's only

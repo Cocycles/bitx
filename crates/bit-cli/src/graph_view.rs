@@ -18,7 +18,10 @@ fn workspace() -> Result<Workspace> {
 
 /// `bit dependents <id> [--json]`: the dependents from the workspace's graph and from the scope's.
 pub fn dependents(id: &str, json_out: bool) -> Result<()> {
-    let r = bit_core::dependents::dependents(&workspace()?, id)?;
+    // through the graph capability (docs/harmony-2.md), a read
+    let app = crate::cap_cmd::app()?;
+    let input = bitx_capabilities::impact::DependentsInput { id: id.to_string() };
+    let r = app.get::<bitx_capabilities::impact::Graph>()?.dependents(input, &harmony::Progress::silent())?.core;
     if json_out {
         // legacy's DependenciesInfo: `dependencyType` is only set for runtime and dev edges
         let info = |d: &DependentInfo| {
@@ -136,8 +139,11 @@ pub fn graph(id: Option<&str>, remote: Option<&str>, opts: &GraphOpts) -> Result
         let in_workspace = remote.is_none() && workspace().is_ok();
         return remote_graph(&target, opts).map_err(|e| if in_workspace { anyhow::anyhow!("no workspace component matches \"{}\", and reading it as {}: {e:#}", id.unwrap_or_default(), target.what()) } else { e });
     }
-    let ws = workspace()?;
-    let (mut m, seeds) = selected(&ws, id, opts)?;
+    // through the graph capability (docs/harmony-2.md), a read
+    let app = crate::cap_cmd::app()?;
+    let graph = app.get::<bitx_capabilities::impact::Graph>()?;
+    let ws = graph.workspace();
+    let (mut m, seeds) = selected(ws, id, opts)?;
     if opts.cycles {
         let keep: BTreeSet<String> = m.cycles().into_iter().flatten().collect();
         m.retain(&keep);
@@ -300,19 +306,9 @@ fn model(ws: &Workspace, include_dependencies: bool) -> Result<Model> {
 }
 
 /// The workspace graph's nodes and edges (sorted by id, `source->target`), only the workspace's components unless
-/// `include_dependencies`.
+/// `include_dependencies`: the graph capability's `graph.units` (docs/harmony-2.md).
 fn nodes_and_edges(ws: &Workspace, include_dependencies: bool) -> Result<(Vec<String>, Vec<(String, String, String)>)> {
-    let remote = bit_core::remote::Remote::new();
-    // the workspace components only: what's outside it isn't walked (its recorded graphs fetched and read), as
-    // none of it is shown
-    let g = if include_dependencies { bit_core::comp_graph::DepsGraph::build_workspace(ws, &remote)? } else { bit_core::comp_graph::DepsGraph::build_workspace_local(ws, &remote)? };
-    let local: Option<HashSet<String>> = (!include_dependencies).then(|| ws.bitmap().map(|b| b.entries.iter().map(|e| e.id_with_version()).collect())).transpose()?;
-    let keep = |n: &str| local.as_ref().is_none_or(|l| l.contains(n));
-    let nodes: Vec<String> = g.nodes.iter().filter(|n| keep(n)).cloned().collect();
-    let mut edges: Vec<(String, String, String)> =
-        g.edges.iter().flat_map(|(s, ts)| ts.iter().map(move |(t, k)| (s.clone(), t.clone(), k.clone()))).filter(|(s, t, _)| keep(s) && keep(t)).collect();
-    edges.sort_by(|a, b| format!("{}->{}", a.0, a.1).cmp(&format!("{}->{}", b.0, b.1)));
-    Ok((nodes, edges))
+    bitx_capabilities::impact::units_graph(ws, include_dependencies)
 }
 
 /// The graph as an SVG image (`id` highlighted, and what it uses); `cycles`: only the cycles, one cluster each. (The

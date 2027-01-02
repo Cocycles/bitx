@@ -589,8 +589,7 @@ fn exported_unbuilt_python_files(source: &str, lock: Option<&str>, files: &[(&st
 
 #[test]
 fn sign_builds_a_python_project_with_its_own_toolchain() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let (h, id) = exported_unbuilt_python();
@@ -628,8 +627,7 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
 /// the scope serves as its preview - with the `teambit.preview/preview` data that points the overview at it.
 #[test]
 fn sign_writes_a_python_projects_readme_as_its_overview() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let readme = "# acme-money\n\nMoney, **formatted**.\n\n![logo](docs/logo.png)\n\n## Usage\n\n```python\nfrom acme_money import fmt\nprint(fmt(5))\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<p onclick=\"x()\">hi<script>alert(1)</script></p>\n";
@@ -677,8 +675,7 @@ fn a_js_components_version_records_no_language_overview_data() {
 /// `tag --build` writes the same overview as the sign: the README page and the preview data.
 #[test]
 fn tag_build_writes_a_python_projects_readme_as_its_overview() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -704,8 +701,7 @@ fn tag_build_writes_a_python_projects_readme_as_its_overview() {
 /// A Python project with no README still gets a page: the overview says there's none.
 #[test]
 fn sign_writes_an_overview_without_a_readme() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let (h, id) = exported_unbuilt_python();
@@ -722,8 +718,7 @@ fn sign_writes_an_overview_without_a_readme() {
 /// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
 #[test]
 fn sign_runs_only_the_tasks_asked_for() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     // (a failing test: run, it would fail the build)
@@ -750,8 +745,7 @@ fn sign_runs_only_the_tasks_asked_for() {
 
 #[test]
 fn a_python_project_that_doesnt_compile_records_a_failed_build() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let (h, id) = exported_unbuilt_python_with("def fmt(amount: int) -> str\n    return 1\n");
@@ -773,8 +767,7 @@ const SIX_WHEEL_SHA256: &str = "8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b011117
 
 #[test]
 fn sign_installs_exactly_what_the_python_projects_version_recorded() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let src = "import six\n\ndef fmt(amount: int) -> str:\n    return six.text_type(amount)\n";
@@ -790,8 +783,7 @@ fn sign_installs_exactly_what_the_python_projects_version_recorded() {
 
 #[test]
 fn sign_refuses_a_python_dependency_whose_hash_isnt_the_recorded_one() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     // the recorded hash isn't six's: pip's --require-hashes refuses the download
@@ -802,10 +794,6 @@ fn sign_refuses_a_python_dependency_whose_hash_isnt_the_recorded_one() {
     assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
     let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap();
     assert!(!install["errors"].as_array().unwrap().is_empty(), "{install}");
-}
-
-fn cargo_available() -> bool {
-    std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 /// Two crates in a Cargo workspace (`cli` uses `core` through `[workspace.dependencies]`, and inherits its edition),
@@ -829,8 +817,7 @@ fn exported_unbuilt_crates() -> (Helper, String) {
 
 #[test]
 fn sign_builds_a_crate_from_its_version_without_the_repository() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let (h, id) = exported_unbuilt_crates();
@@ -878,8 +865,7 @@ fn round_trip_crates(h: &Helper) -> Vec<String> {
 /// in), every crate built and tested.
 #[test]
 fn sign_builds_a_workspace_whose_root_is_a_crate_from_a_bare_scope() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = crate::language_round_trip::cargo_workspace();
@@ -896,12 +882,82 @@ fn sign_builds_a_workspace_whose_root_is_a_crate_from_a_bare_scope() {
     }
 }
 
+/// A uv workspace's members signed from a bare scope with its virtual root (whose dev group has their pytest), as
+/// Ripple signs them: there's no uv workspace around them in the build, yet their `[tool.uv.sources] … = { workspace =
+/// true }` don't stop the install - each installs, builds and tests, and its test results are recorded; the root
+/// builds no wheel and has no API read from its pyproject.toml.
+#[test]
+fn sign_builds_and_tests_uv_workspace_members_from_a_bare_scope() {
+    let Some(h) = crate::language_round_trip::uv_workspace() else { return };
+    let remote = crate::language_round_trip::R;
+    let ids: Vec<String> = ["acme-money", "acme-tax", "acme-invoice", "acme-workspace"]
+        .iter()
+        .map(|n| {
+            let comp = cat(&h, &h.ws, &format!("cat-component {remote}/{n}"));
+            format!("{remote}/{n}@{}", comp["head"].as_str().unwrap_or_else(|| panic!("{comp}")))
+        })
+        .collect();
+    let scope = signer_of_round_trip(&h);
+    let (ok, out) = bitx(&h, &scope, &format!("sign {} --save-locally", ids.join(" ")));
+    assert!(ok && !out.contains("not a workspace member") && !out.contains("ModuleNotFoundError"), "{out}");
+    assert!(!out.contains("cannot assign to expression") && !out.contains("Multiple top-level packages"), "{out}");
+    let root = version(&h, &scope, &ids[3]);
+    assert_eq!(root["buildStatus"], "succeed", "{out}");
+    assert!(!builder_data(&root)["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "wheel"), "the virtual root has no wheel:\n{out}");
+    for id in &ids[..3] {
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "succeed", "{id}\n{out}");
+        let data = builder_data(&v);
+        let tests = recorded_tests(&data);
+        assert_eq!(tests["success"], true, "{id}: {tests}");
+        let files = tests["testFiles"].as_array().unwrap();
+        assert!(files.len() == 1 && files[0]["pass"].as_u64() == Some(1), "{id}: {tests}");
+    }
+}
+
+/// A uv workspace member signed on its own, as Ripple and `ci` sign only what changed: acme-money alone, then acme-tax
+/// alone with acme-money from its build in the scope. pytest is only in the workspace root's dev group - each member's
+/// tag recorded it as its own (what `uv sync` gives it), so each installs it, tests, and records the results. The tag
+/// left the workspace clean, and a tag of the unchanged workspace records the same graph.
+#[test]
+fn sign_builds_a_lone_uv_workspace_member_with_the_roots_test_tooling() {
+    let Some(h) = crate::language_round_trip::uv_workspace() else { return };
+    let remote = crate::language_round_trip::R;
+    let status = h.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    let head = |n: &str| {
+        let comp = cat(&h, &h.ws, &format!("cat-component {remote}/{n}"));
+        format!("{remote}/{n}@{}", comp["head"].as_str().unwrap_or_else(|| panic!("{comp}")))
+    };
+    let graph_ref = |id: &str| cat(&h, &h.ws, &format!("cat-component {id}"))["dependenciesGraphRef"].as_str().unwrap_or_else(|| panic!("no graph: {id}")).to_string();
+    let (money, tax) = (head("acme-money"), head("acme-tax"));
+    let graph = cat(&h, &h.ws, &format!("cat-object {}", graph_ref(&tax)));
+    let root = graph["root"].as_str().unwrap();
+    assert!(graph["packages"][root]["dependencies"].as_array().unwrap().iter().any(|e| e["id"].as_str().is_some_and(|i| i.starts_with("pkg:pypi/pytest@")) && e["kind"] == "dev"), "{graph}");
+    let out = h.bit("tag --unmodified -m second --skip-build");
+    assert_ne!(head("acme-tax"), tax, "{out}");
+    // (acme-money's graph the same object; acme-tax's the same but for acme-money's version in it)
+    assert_eq!(graph_ref(&head("acme-money")), graph_ref(&money), "{out}");
+    let again = cat(&h, &h.ws, &format!("cat-object {}", graph_ref(&head("acme-tax"))));
+    assert_eq!(again.to_string().replace("@1.0.2", "@1.0.1"), graph.to_string(), "{out}");
+    let status = h.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    let scope = signer_of_round_trip(&h);
+    for id in [&money, &tax] {
+        let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+        assert!(ok && !out.contains("pytest isn't installed") && !out.contains("not a workspace member"), "{out}");
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "succeed", "{id}\n{out}");
+        let tests = recorded_tests(&builder_data(&v));
+        assert!(tests["success"] == true && tests["testFiles"][0]["pass"].as_u64() == Some(1), "{id}: {tests}\n{out}");
+    }
+}
+
 /// A cargo step every crate shares failing (here cargo can't read its configuration): its error recorded on every
 /// crate, each failed - none failed without one.
 #[test]
 fn a_shared_cargo_failure_is_recorded_on_every_crate() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = crate::language_round_trip::cargo_workspace();
@@ -924,8 +980,7 @@ fn a_shared_cargo_failure_is_recorded_on_every_crate() {
 /// `0.0.0-<hash>`, in its Cargo.toml and the Cargo.lock its graph lays out - never the hash, which Cargo refuses.
 #[test]
 fn sign_builds_a_crate_snapped_on_a_lane() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -955,8 +1010,7 @@ fn sign_builds_a_crate_snapped_on_a_lane() {
 
 #[test]
 fn an_imported_crate_builds_in_the_importing_workspace() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let (h, _) = exported_unbuilt_crates();
@@ -998,6 +1052,26 @@ fn an_imported_python_project_joins_the_importing_uv_workspace() {
     assert!(out.contains("imported what they build with"), "{out}");
     let root = b.read("pyproject.toml");
     assert!(root.contains(&format!("\"{R}/billing\"")) && root.contains(&format!("\"{R}/money\"")), "{root}");
+}
+
+/// The importing workspace's uv root as its author wrote it - a multi-line `members` with a comment after its last
+/// item, CRLF line endings: the imported projects are added on lines of their own, the comment and line endings kept
+/// (they were joined onto the comment's line: the file no longer parsed, and install failed).
+#[test]
+fn an_imported_python_project_joins_a_commented_uv_workspace() {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(a):\n    return a\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("tag --skip-build -m first");
+    export_without_envs(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# our projects\r\n[tool.uv.workspace]\r\nmembers = [\r\n    \"libs/*\",  # globbed\r\n]\r\n\r\n[tool.ruff]\r\nline-length = 100\r\n";
+    b.write("pyproject.toml", root);
+    let out = b.bit(&format!("import {R}/money -x"));
+    assert_eq!(b.read("pyproject.toml"), root.replace("  # globbed\r\n", &format!("  # globbed\r\n    \"{R}/money\",\r\n")), "{out}");
 }
 
 /// my-env: an env component (`teambit.envs/env`) whose env.jsonc names a peer, `@ci/env-peer`, that the components on
@@ -1156,8 +1230,7 @@ fn a_getter_api_aspect_envs_pipeline_is_read_and_the_refusal_printed_once() {
 /// both with the exit code `--save-exit-code-file` writes.
 #[test]
 fn report_dir_writes_a_report_per_component() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1241,10 +1314,6 @@ fn ripples_config_keys_place_the_build_and_the_store() {
     assert_eq!(g["bitx Package Store"], store.display().to_string(), "{g}");
 }
 
-fn tool_available(tool: &str) -> bool {
-    std::process::Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
 /// A Maven build of two modules (`billing` uses `money`), under a parent pom; tagged and exported unbuilt.
 fn exported_unbuilt_maven() -> (Helper, String) {
     let h = Helper::with_remote(R);
@@ -1296,8 +1365,7 @@ fn jar_files(v: &Value) -> Vec<String> {
 /// `--build`, tagged with its sibling or apart from it - its poms rewritten only in the build's copy.
 #[test]
 fn maven_jars_carry_the_tagged_version_of_a_module_inheriting_its_parents() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = exported_inheriting_maven();
@@ -1326,8 +1394,7 @@ fn maven_jars_carry_the_tagged_version_of_a_module_inheriting_its_parents() {
 /// main version, and Maven's reactor builds them together.
 #[test]
 fn sign_builds_a_maven_module_on_a_lane_with_a_sibling_from_main() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = exported_inheriting_maven();
@@ -1350,8 +1417,7 @@ fn sign_builds_a_maven_module_on_a_lane_with_a_sibling_from_main() {
 
 #[test]
 fn sign_builds_a_maven_module_from_its_version_without_the_repository() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let (h, id) = exported_unbuilt_maven();
@@ -1388,8 +1454,7 @@ fn exported_unbuilt_gradle() -> (Helper, String) {
 
 #[test]
 fn sign_builds_a_gradle_project_from_its_version_without_the_repository() {
-    if !tool_available("gradle") {
-        eprintln!("skipped: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     let (h, id) = exported_unbuilt_gradle();
@@ -1407,8 +1472,7 @@ fn sign_builds_a_gradle_project_from_its_version_without_the_repository() {
 /// so Gradle finds `:money` and `:tax`.
 #[test]
 fn sign_builds_a_gradle_project_on_a_lane_with_a_dependency_from_main() {
-    if !tool_available("gradle") {
-        eprintln!("skipped: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     let (h, _) = exported_unbuilt_gradle();
@@ -1440,8 +1504,7 @@ fn sign_builds_a_gradle_project_on_a_lane_with_a_dependency_from_main() {
 /// A local `--build` collects the jars its build makes, not one an earlier build left in build/libs.
 #[test]
 fn a_local_build_stores_only_the_jars_it_built() {
-    if !tool_available("gradle") {
-        eprintln!("skipped: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     let (h, _) = exported_unbuilt_gradle();
@@ -1458,8 +1521,7 @@ fn a_local_build_stores_only_the_jars_it_built() {
 
 #[test]
 fn an_imported_maven_module_joins_the_importing_build() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let (h, _) = exported_unbuilt_maven();
@@ -1471,7 +1533,7 @@ fn an_imported_maven_module_joins_the_importing_build() {
     assert!(b.path("pom.xml").exists(), "no aggregator pom:\n{out}");
     let root = b.read("pom.xml");
     assert!(root.contains(&format!("<module>{R}/billing</module>")) && root.contains(&format!("<module>{R}/money</module>")), "{root}\n{out}");
-    let built = std::process::Command::new("mvn").args(["-q", "-B", "test"]).current_dir(&b.ws).output().unwrap();
+    let built = common::tool("mvn").args(["-q", "-B", "test"]).current_dir(&b.ws).output().unwrap();
     assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
 }
 
@@ -1480,8 +1542,7 @@ fn an_imported_maven_module_joins_the_importing_build() {
 /// component, a module's version records it, and sign lays it out under the module.
 #[test]
 fn sign_lays_out_the_workspace_root_component_a_maven_module_builds_with() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1528,8 +1589,7 @@ fn junit_artifact(h: &Helper, scope: &Path, data: &Value) -> String {
 
 #[test]
 fn sign_records_a_python_projects_test_results() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1571,8 +1631,7 @@ fn sign_records_a_python_projects_test_results() {
 
 #[test]
 fn sign_records_a_crates_test_results() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let (h, id) = exported_unbuilt_crates();
@@ -1594,8 +1653,7 @@ fn sign_records_a_crates_test_results() {
 
 #[test]
 fn sign_records_a_maven_modules_test_results() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let (h, id) = exported_unbuilt_maven();
@@ -1619,8 +1677,7 @@ fn sign_records_a_maven_modules_test_results() {
 /// conftest imports their own package): its build runs and records only what its own pytest runs.
 #[test]
 fn sign_records_only_the_tests_the_projects_own_pytest_runs() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1657,7 +1714,7 @@ fn sign_records_only_the_tests_the_projects_own_pytest_runs() {
 #[test]
 fn sign_builds_a_python_project_on_the_python_it_requires() {
     let Some((other, _)) = other_python() else {
-        eprintln!("skipped: only one Python on this machine");
+        common::require("second-python", false);
         return;
     };
     let (major, minor) = other.split_once('.').unwrap();
@@ -1682,4 +1739,168 @@ fn sign_builds_a_python_project_on_the_python_it_requires() {
     let tests = recorded_tests(&builder_data(&v));
     assert_eq!(tests["success"], true, "{tests}");
     assert_eq!(tests["testFiles"][0]["pass"], 1, "{tests}");
+}
+
+/// `sign --lane <lane>` without ids signs the lane's components: one deleted on the lane (its entry `isDeleted`, its
+/// head the deletion) has nothing to build and isn't among them.
+#[test]
+fn sign_lane_without_ids_leaves_out_a_component_deleted_on_the_lane() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: number = 42;\n");
+    h.write("comp2/index.ts", "export const other: number = 7;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "export const answer: number = 43;\n");
+    h.write("comp2/index.ts", "export const other: number = 8;\n");
+    h.bit("snap --skip-build -m lane");
+    export_without_envs(&h);
+    h.bit("delete comp2 --silent --lane");
+    h.bit("snap --skip-build -m deleted");
+    export_without_envs(&h);
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign --lane {R}/dev --partial --always-succeed --legacy-output"));
+    assert!(ok, "{out}");
+    assert!(out.contains("comp1"), "comp1 is signed: {out}");
+    assert!(!out.contains("comp2"), "the deleted comp2 isn't signed: {out}");
+}
+
+/// A component on main and a lane `dev` with `snaps` snaps of it, exported: (the case, main's head, the lane head).
+fn lane_snaps(snaps: usize) -> (Helper, String, String) {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: number = 1;\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let main_head = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
+    h.bit("lane create dev");
+    for i in 0..snaps {
+        h.write("comp1/index.ts", &format!("export const answer: number = {};\n", i + 2));
+        h.bit(&format!("snap --skip-build -m lane-{i}"));
+    }
+    export_without_envs(&h);
+    let lane_head = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
+    (h, main_head, lane_head)
+}
+
+/// [`lane_snaps`] with the lane head signed and pushed (as Ripple builds a lane snap): (the case, the bare signer
+/// scope, main's head, the lane head).
+fn signed_lane_snaps(snaps: usize) -> (Helper, PathBuf, String, String) {
+    let (h, main_head, lane_head) = lane_snaps(snaps);
+    let scope = signer(&h, "signer");
+    sign_lane_head(&h, &scope, &lane_head);
+    (h, scope, main_head, lane_head)
+}
+
+fn sign_lane_head(h: &Helper, scope: &Path, lane_head: &str) {
+    let (ok, out) = bitx(h, scope, &format!("sign {R}/comp1@{lane_head} --lane {R}/dev --push --partial --always-succeed"));
+    assert!(ok, "{out}");
+    assert_eq!(version(h, &h.root.join(R), &format!("{R}/comp1@{lane_head}"))["buildStatus"], "failed");
+}
+
+/// The remote's Version of `hash` still has the sign's build: its status, the builder's pipeline, the sign's log.
+fn assert_remote_keeps_build(h: &Helper, hash: &str) -> Value {
+    let v = version(h, &h.root.join(R), &format!("{R}/comp1@{hash}"));
+    assert_eq!(v["buildStatus"], "failed", "the remote lost the build: {v}");
+    assert!(builder_data(&v)["pipeline"].as_array().is_some_and(|p| !p.is_empty()), "the remote lost the builder data: {v}");
+    assert!(v["modified"].as_array().into_iter().flatten().any(|m| m["message"] == "sign. buildStatus: failed"), "{v}");
+    v
+}
+
+/// A lane snap signed on the remote, then fast-forwarded into main and main exported: the merge takes the remote's
+/// signed Version (legacy re-fetches an unbuilt Version on import), and main's export never replaces the remote's
+/// build with the workspace's unbuilt copy.
+#[test]
+fn a_fast_forward_merge_of_a_signed_lane_snap_keeps_its_build_on_export() {
+    let (h, _, _, lane_head) = signed_lane_snaps(1);
+    h.bit("switch main -x");
+    h.bit(&format!("lane merge {R}/dev -x"));
+    assert_eq!(h.json(&format!("cat-component {R}/comp1@{lane_head}"))["buildStatus"], "failed", "the merge kept the unbuilt local Version");
+    export_without_envs(&h);
+    assert_remote_keeps_build(&h, &lane_head);
+    // a fresh import gets the build
+    let other = h.another_workspace("ws2", R);
+    other.bit(&format!("import {R}/comp1"));
+    assert_eq!(other.json(&format!("cat-component {R}/comp1@{lane_head}"))["buildStatus"], "failed");
+}
+
+/// The same with a squash (two lane snaps): the squashed head goes to main with its new parents and the sign's build.
+#[test]
+fn a_squashed_merge_of_a_signed_lane_snap_keeps_its_build_on_export() {
+    let (h, _, main_head, lane_head) = signed_lane_snaps(2);
+    h.bit("switch main -x");
+    h.bit(&format!("lane merge {R}/dev -x"));
+    export_without_envs(&h);
+    let v = assert_remote_keeps_build(&h, &lane_head);
+    assert_eq!(v["parents"], json!([main_head]), "the squash didn't land: {v}");
+    assert!(v["squashed"].is_object(), "{v}");
+}
+
+/// Signed after the merge, before main's export (the workspace squashed the unbuilt copy): the export takes the
+/// remote's build into the squashed Version instead of replacing it.
+#[test]
+fn a_lane_snap_signed_after_the_merge_keeps_its_build_on_main_export() {
+    let (h, main_head, lane_head) = lane_snaps(2);
+    h.bit("switch main -x");
+    h.bit(&format!("lane merge {R}/dev -x"));
+    let scope = signer(&h, "signer");
+    sign_lane_head(&h, &scope, &lane_head);
+    export_without_envs(&h);
+    let v = assert_remote_keeps_build(&h, &lane_head);
+    assert_eq!(v["parents"], json!([main_head]), "the squash didn't land: {v}");
+    // the workspace has the remote's build too
+    assert_eq!(h.json(&format!("cat-component {R}/comp1@{lane_head}"))["buildStatus"], "failed");
+}
+
+/// A diverged merge (main moved on since the lane forked): main's merge snap keeps the signed lane snap as a parent,
+/// and main's export leaves the remote's build of it as it was.
+#[test]
+fn a_diverged_merge_of_a_signed_lane_snap_keeps_its_build_on_export() {
+    let (h, _, _, lane_head) = signed_lane_snaps(1);
+    h.bit("switch main -x");
+    h.write("comp1/other.ts", "export const other = 1;\n");
+    h.bit("snap --skip-build -m main-moved");
+    export_without_envs(&h);
+    h.bit(&format!("lane merge {R}/dev -x"));
+    export_without_envs(&h);
+    assert_remote_keeps_build(&h, &lane_head);
+    assert_eq!(h.json(&format!("cat-component {R}/comp1@{lane_head}"))["buildStatus"], "failed", "the workspace kept the unbuilt Version");
+}
+
+/// Signed, merged (the workspace's copy now has that build, then the squash), then signed again before main's export:
+/// the export doesn't replace the newer build with the workspace's older one (the last `modified` entry decides, as
+/// import does).
+#[test]
+fn a_lane_snap_signed_again_after_the_merge_keeps_its_newer_build_on_main_export() {
+    let (h, _, main_head, lane_head) = signed_lane_snaps(2);
+    h.bit("switch main -x");
+    h.bit(&format!("lane merge {R}/dev -x"));
+    let local = h.json(&format!("cat-component {R}/comp1@{lane_head}"));
+    assert_eq!(local["buildStatus"], "failed", "{local}");
+    let again = signer(&h, "signer2");
+    sign_lane_head(&h, &again, &lane_head);
+    let signs = |v: &Value| v["modified"].as_array().into_iter().flatten().filter(|m| m["message"].as_str().is_some_and(|x| x.starts_with("sign."))).count();
+    let before = signs(&version(&h, &h.root.join(R), &format!("{R}/comp1@{lane_head}")));
+    assert_eq!(before, 2, "the second sign wasn't recorded");
+    export_without_envs(&h);
+    let v = assert_remote_keeps_build(&h, &lane_head);
+    assert_eq!(signs(&v), 2, "the remote lost the newer sign: {v}");
+    assert_eq!(v["parents"], json!([main_head]), "the squash didn't land: {v}");
+}
+
+/// `export --all-versions` on main sends every version, but a lane snap the remote signed after the merge goes as the
+/// remote has it (the workspace takes its build first), never as the workspace's unbuilt copy.
+#[test]
+fn export_all_versions_after_a_merge_keeps_a_signed_lane_snaps_build() {
+    let (h, _, lane_head) = lane_snaps(1);
+    h.bit("switch main -x");
+    h.bit(&format!("lane merge {R}/dev -x"));
+    let scope = signer(&h, "signer");
+    sign_lane_head(&h, &scope, &lane_head);
+    let r = h.run_with("export --all-versions", &[("BITX_EXPORT_BITX_ENVS", "1")]);
+    assert!(r.ok, "bit export --all-versions failed:\n{}", r.out);
+    assert_remote_keeps_build(&h, &lane_head);
+    assert_eq!(h.json(&format!("cat-component {R}/comp1@{lane_head}"))["buildStatus"], "failed", "the export sent the workspace's unbuilt copy");
 }

@@ -87,8 +87,11 @@ pub fn script(name: Option<&str>, list: bool) -> Result<()> {
 /// (its id as a cyan bold underlined title, a blank line, what it rendered), as the installed Bit runtime renders them.
 pub fn env_get(pattern: &str, services: Option<&str>) -> Result<()> {
     let st = Style::detect();
-    let ws = workspace()?;
-    let info = bit_core::env_get::env_get(&ws, pattern, services, st.color)?;
+    // through the env capability (docs/harmony-2.md): the same bit-core call
+    let app = crate::cap_cmd::app()?;
+    app.get::<bitx_capabilities::units::Workspace>()?;
+    let input = bitx_capabilities::envs::GetInput { component: pattern.to_string(), services: services.map(String::from), color: st.color };
+    let info = app.get::<bitx_capabilities::envs::Env>()?.get(input, &harmony::Progress::silent())?;
     let sections: Vec<String> = info.services.iter().map(|s| format!("{}\n\n{}", st.paint("1;4;36", &s.id), s.content)).collect();
     println!("{}\n{}", st.bold(&format!("Environment: {}", info.env)), sections.join("\n\n"));
     Ok(())

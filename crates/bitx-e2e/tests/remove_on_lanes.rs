@@ -172,6 +172,36 @@ fn has_comp(h: &Helper, name: &str) -> bool {
     ids(h).iter().any(|i| i.contains(name))
 }
 
+/// The remote lane `name` as a classic Bit client leaves it: every entry whose head records the component's deletion
+/// marked `isDeleted` (legacy Lane.addComponent's `isDeleted: version.isRemoved()`, on every snap). The Lane object is
+/// rewritten in place (its hash is its id's).
+fn mark_deletions_as_classic(h: &Helper, name: &str) {
+    use std::io::Write;
+    let dir = h.root.join(R);
+    let idx: Value = serde_json::from_str(&fs::read_to_string(dir.join("index.json")).unwrap()).unwrap();
+    let hash = idx["lanes"].as_array().into_iter().flatten().find(|l| l["id"]["name"] == name).unwrap_or_else(|| panic!("no lane {name} on the remote: {idx}"))["hash"].as_str().unwrap().to_string();
+    let scope = dir.display().to_string();
+    let mut lane: Value = serde_json::from_str(&h.bit(&format!("cat-object {hash} --scope {scope} --raw"))).unwrap();
+    let mut marked = 0;
+    for c in lane["components"].as_array_mut().unwrap() {
+        let head = c["head"].as_str().unwrap().to_string();
+        let v: Value = serde_json::from_str(&h.bit(&format!("cat-object {head} --scope {scope} --raw"))).unwrap();
+        let removed = v["extensions"].as_array().into_iter().flatten().any(|e| (e["name"] == "teambit.component/remove" || e["extensionId"]["name"] == "component/remove") && e["config"]["removed"] == true);
+        if removed {
+            c["isDeleted"] = Value::Bool(true);
+            marked += 1;
+        }
+    }
+    assert!(marked > 0, "no deleted component on {name}: {lane}");
+    let body = serde_json::to_string(&lane).unwrap();
+    let mut plain = format!("Lane {hash} {}\0", body.encode_utf16().count()).into_bytes();
+    plain.extend_from_slice(body.as_bytes());
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&plain).unwrap();
+    fs::write(dir.join("objects").join(&hash[..2]).join(&hash[2..]), z.finish().unwrap()).unwrap();
+    assert_eq!(remote_lane(h, name)["components"].as_array().unwrap().iter().filter(|c| c["isDeleted"] == true).count(), marked);
+}
+
 // ------------------------------------------------------------------------------------------------------------------
 // remove components when on a lane
 
@@ -211,6 +241,11 @@ fn removing_a_component_with_no_dependents_on_a_lane() {
 /// soft remove on lane: 2 components snapped and exported on lane dev, then comp2 deleted from the lane and comp1
 /// changed, snapped and exported.
 fn soft_removed_on_dev() -> Helper {
+    soft_removed_on_dev_as(false)
+}
+
+/// `soft_removed_on_dev`, the removal written as a classic Bit client writes it (`classic`): its entry `isDeleted`.
+fn soft_removed_on_dev_as(classic: bool) -> Helper {
     let h = Helper::with_remote(R);
     h.populate_in(R, 2);
     h.bit("lane create dev");
@@ -220,6 +255,9 @@ fn soft_removed_on_dev() -> Helper {
     h.write("comp1/index.js", "");
     h.bit("snap");
     h.bit("export");
+    if classic {
+        mark_deletions_as_classic(&h, "dev");
+    }
     h
 }
 
@@ -321,6 +359,12 @@ fn deleting_a_main_only_component_on_a_lane_with_update_main() {
 /// lane-a (comp1, comp2) exported; lane-b forked from it with bar/foo, exported. Then on lane-a comp2 is deleted and
 /// comp1 changed, snapped and exported. The workspace is back on lane-b (before that removal).
 fn forked_lane_b_and_removal_on_lane_a(diverge: bool) -> Helper {
+    forked_lane_b_and_removal_on_lane_a_as(diverge, false)
+}
+
+/// `forked_lane_b_and_removal_on_lane_a`, lane-a's removal written as a classic Bit client writes it (`classic`): its
+/// entry `isDeleted`.
+fn forked_lane_b_and_removal_on_lane_a_as(diverge: bool, classic: bool) -> Helper {
     let h = Helper::with_remote(R);
     h.populate_in(R, 2);
     h.bit("lane create lane-a");
@@ -336,6 +380,9 @@ fn forked_lane_b_and_removal_on_lane_a(diverge: bool) -> Helper {
     h.write("comp1/index.js", "");
     h.bit("snap");
     h.bit("export");
+    if classic {
+        mark_deletions_as_classic(&h, "lane-a");
+    }
     restore(&h, &before);
     if diverge {
         snap_unmodified(&h, &["comp2"]);
@@ -653,4 +700,208 @@ fn recovering_a_deleted_component_then_merging_main() {
     h.bit(&format!("recover {R}/comp1"));
     h.bit("lane merge main -x --ignore-config-changes");
     assert!(comp1_has_v3(&h), "comp1 merged from main after recover: {}", h.bitmap());
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// the same, on lanes a classic Bit client wrote: its deletion snaps mark their lane entries `isDeleted` (legacy
+// Lane.addComponent). The entry is part of the lane (Lane.toComponentIds keeps it): its head records the deletion,
+// which checkout, import, fork and merge apply as they do for a lane bitx wrote.
+
+/// soft remove on lane, written by classic › merge the lane to main › the removed component isn't merged
+#[test]
+fn classic_lane_merged_to_main_leaves_out_its_soft_removed_component() {
+    let h = soft_removed_on_dev_as(true);
+    sw(&h, "switch main");
+    h.bit(&format!("lane merge {R}/dev"));
+    let list = ids(&h);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert!(!list[0].contains("comp2"), "{list:?}");
+}
+
+/// soft remove on lane, written by classic › importing the lane to a new workspace › the removed component isn't
+/// brought, and the lane's other component is
+#[test]
+fn classic_lane_import_skips_its_soft_removed_component() {
+    let h = soft_removed_on_dev_as(true);
+    let b = h.another_workspace("ws2", R);
+    sw(&b, &format!("lane import {R}/dev"));
+    let list = ids(&b);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert!(!list[0].contains("comp2"), "{list:?}");
+    assert!(b.status()["stagedComponents"].as_array().unwrap().is_empty(), "{}", b.status());
+}
+
+/// soft remove on lane, written by classic › forking the lane and exporting › the removed component isn't exported
+#[test]
+fn classic_lane_fork_does_not_export_its_soft_removed_component() {
+    let h = soft_removed_on_dev_as(true);
+    let b = h.another_workspace("ws2", R);
+    sw(&b, &format!("lane import {R}/dev"));
+    b.bit("lane create dev2");
+    snap_unmodified(&b, &[]);
+    b.bit("export");
+    let names = lane_comp_names(&remote_lane(&h, "dev2"));
+    assert!(names.contains(&"comp1".to_string()), "{names:?}");
+    assert!(!names.contains(&"comp2".to_string()), "{names:?}");
+}
+
+/// soft remove on lane, written by classic, while another user of the lane has the component › checkout head removes
+/// it from the workspace, and the user's status and export are clean
+#[test]
+fn classic_lane_checkout_head_removes_its_soft_removed_component() {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 2);
+    h.bit("lane create dev");
+    h.bit("snap");
+    h.bit("export");
+    let before = snapshot(&h, "before-remove");
+    h.bit("delete comp2 --silent --lane");
+    h.write("comp1/index.js", "");
+    h.bit("snap");
+    h.bit("export");
+    mark_deletions_as_classic(&h, "dev");
+    restore(&h, &before);
+    h.bit("lane fetch");
+    h.bit("checkout head -x");
+    assert!(!has_comp(&h, "comp2"), "{:?}", ids(&h));
+    assert!(h.bitmap().get("comp2").is_none(), "{}", h.bitmap());
+    assert!(!h.path("comp2").exists());
+    assert_clean(&h);
+    h.bit("export");
+}
+
+/// soft remove on lane-a, written by classic, while lane-b forked from it › merging lane-a removes the component
+#[test]
+fn classic_lane_merging_the_forked_from_lane_removes_its_soft_removed_component() {
+    let h = forked_lane_b_and_removal_on_lane_a_as(false, true);
+    h.bit("lane fetch --all");
+    h.bit(&format!("lane merge {R}/lane-a -x"));
+    assert_comp2_removed_by_the_merge(&h);
+}
+
+/// … written by classic › merge the original lane › abort the lane-merge › the removed component is back
+#[test]
+fn classic_lane_merge_abort_brings_back_the_soft_removed_component() {
+    let h = forked_lane_b_and_removal_on_lane_a_as(false, true);
+    h.bit("lane fetch --all");
+    h.bit(&format!("lane merge {R}/lane-a -x"));
+    assert!(!h.path("comp2").exists());
+    h.bit("lane merge-abort");
+    assert!(h.path("comp2").is_dir());
+    assert!(h.bitmap().get("comp2").is_some(), "{}", h.bitmap());
+}
+
+/// … written by classic, lane-b changed the component since (diverged) › merging lane-a removes it (auto-snap)
+#[test]
+fn classic_lane_soft_removal_merged_into_a_diverged_component() {
+    let h = forked_lane_b_and_removal_on_lane_a_as(true, true);
+    h.bit(&format!("lane merge {R}/lane-a -x"));
+    assert_comp2_removed_by_the_merge(&h);
+}
+
+/// … written by classic, diverged › merging lane-a with --no-snap, then snapping, removes it
+#[test]
+fn classic_lane_soft_removal_merged_without_snapping_then_snapped() {
+    let h = forked_lane_b_and_removal_on_lane_a_as(true, true);
+    h.bit(&format!("lane merge {R}/lane-a -x --no-snap"));
+    h.bit("snap");
+    assert_comp2_removed_by_the_merge(&h);
+}
+
+/// remove on lane with --update-main, written by classic, then merged to another lane › the component comes in,
+/// marked removed on main
+#[test]
+fn classic_lane_update_main_removal_merged_to_another_lane() {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 2);
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create lane-a");
+    snap_unmodified(&h, &[]);
+    h.bit("delete comp1 --silent --lane --update-main");
+    h.bit("snap");
+    h.bit("export");
+    mark_deletions_as_classic(&h, "lane-a");
+    let b = h.another_workspace("ws2", R);
+    b.bit("lane create lane-b");
+    b.bit(&format!("lane merge {R}/lane-a -x"));
+    let names = lane_comp_names(&cat_lane(&b, "lane-b"));
+    assert!(names.contains(&"comp1".to_string()), "{names:?}");
+    assert_eq!(remove_aspect(&b, &format!("{R}/comp1"))["config"]["removeOnMain"], true);
+}
+
+/// soft remove on lane, written by classic › another user imports the lane, changes comp1, snaps and exports it › the
+/// remote keeps comp2's entry deleted (same head, isDeleted)
+#[test]
+fn classic_lane_import_snap_export_keeps_the_deleted_entry() {
+    let h = soft_removed_on_dev_as(true);
+    let before = remote_lane(&h, "dev");
+    let b = h.another_workspace("ws2", R);
+    sw(&b, &format!("lane import {R}/dev"));
+    b.write(&format!("{R}/comp1/index.js"), "module.exports = 'q1';\n");
+    b.bit("snap -m q1");
+    let st = b.status();
+    eprintln!("Q1 status: staged={}", st["stagedComponents"]);
+    let out = b.bit("export");
+    eprintln!("Q1 export: {out}");
+    let after = remote_lane(&h, "dev");
+    let c2 = |l: &Value| l["components"].as_array().unwrap().iter().find(|c| c["id"]["name"] == "comp2").cloned();
+    eprintln!("Q1 comp2 before {:?} after {:?}", c2(&before), c2(&after));
+    assert_eq!(c2(&before), c2(&after));
+}
+
+/// soft remove on lane, written by classic › `clone <scope> --lane <lane>` › the deleted comp2 isn't brought into the
+/// workspace
+#[test]
+fn classic_lane_clone_scope_with_lane_skips_the_soft_removed_component() {
+    let h = soft_removed_on_dev_as(true);
+    let (ok, out) = {
+        let o = Command::new(bin()).current_dir(&h.root).args(["remote", "add", &format!("file://{}", h.root.join(R).display()), "-g"])
+            .env("HOME", h.root.join("home")).env("CI", "1").output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let dir = h.root.join("cloned");
+        let o = Command::new(bin()).current_dir(&h.root).args(["clone", R, dir.to_str().unwrap(), "--lane", &format!("{R}/dev"), "-x"])
+            .env("HOME", h.root.join("home")).env("CI", "1").env("BITX_RUNTIME", "lazy").stdin(std::process::Stdio::null()).output().unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    };
+    eprintln!("Q2 clone: ok={ok} {out}");
+    let bm = fs::read_to_string(h.root.join("cloned").join(".bitmap")).unwrap_or_default();
+    eprintln!("Q2 bitmap: {bm}");
+    assert!(!bm.contains("\"comp2\""), "Q2: deleted comp2 cloned into the workspace");
+}
+
+/// soft remove on lane, written by classic › `lane import`, `switch main`, `switch` back (the lane is local) › comp2
+/// stays out, and `checkout head` keeps it out with nothing staged
+#[test]
+fn classic_lane_switch_back_keeps_the_soft_removed_component_out() {
+    let h = soft_removed_on_dev_as(true);
+    let b = h.another_workspace("ws2", R);
+    sw(&b, &format!("lane import {R}/dev"));
+    sw(&b, "switch main");
+    sw(&b, &format!("switch {R}/dev"));
+    let list = ids(&b);
+    eprintln!("Q3 ids {list:?}");
+    assert!(!list.iter().any(|i| i.contains("comp2")), "{list:?}");
+    b.bit("lane fetch");
+    b.bit("checkout head -x");
+    assert!(!ids(&b).iter().any(|i| i.contains("comp2")));
+    assert!(b.status()["stagedComponents"].as_array().unwrap().is_empty(), "{}", b.status());
+}
+
+/// soft remove on lane, written by classic, the remote not serving comp2's deletion snap (an object it lost, or
+/// doesn't send) › `lane import` still works: comp2 (deleted) is left out, comp1 imported
+#[test]
+fn classic_lane_import_tolerates_an_unserved_deleted_head() {
+    let h = soft_removed_on_dev_as(true);
+    let lane = remote_lane(&h, "dev");
+    let entry = lane["components"].as_array().unwrap().iter().find(|c| c["id"]["name"] == "comp2").cloned().unwrap();
+    assert_eq!(entry["isDeleted"], true, "{lane}");
+    let head = entry["head"].as_str().unwrap().to_string();
+    let obj = h.root.join(R).join("objects").join(&head[..2]).join(&head[2..]);
+    assert!(obj.is_file(), "{}", obj.display());
+    fs::remove_file(&obj).unwrap();
+    let b = h.another_workspace("ws2", R);
+    sw(&b, &format!("lane import {R}/dev"));
+    let list = ids(&b);
+    assert!(list.iter().any(|i| i.contains("comp1")) && !list.iter().any(|i| i.contains("comp2")), "{list:?}");
 }

@@ -165,7 +165,7 @@ module.exports.default = new CfgEnv();
 /// config under node_modules, never a user's own file it left alone; init keeps them.
 #[test]
 fn ws_config_write_adds_only_the_paths_it_wrote() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();

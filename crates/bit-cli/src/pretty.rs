@@ -350,8 +350,7 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
     let mut issue_rows: Vec<String> = issues
         .iter()
         .map(|s| {
-            let what: Vec<String> =
-                s.issue_list().iter().map(|(t, d)| if d.is_empty() { issue_name(t).into() } else { format!("{}: {}", issue_name(t), d.join(", ")) }).collect();
+            let what: Vec<String> = s.issue_list().iter().map(|(t, d)| issue_line(t, d)).collect();
             row(st.red("✖"), &s.id, what.join(" · "))
         })
         .collect();
@@ -431,7 +430,8 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
     if !warned.is_empty() {
         if opts.warnings {
             section(&mut out, "WARNINGS", warned.len(), "", warned.iter().map(|s| {
-                row(st.yellow("⚠"), &s.id, st.dim(&s.warnings.iter().map(|w| issue_name(w)).collect::<Vec<_>>().join(" · ")))
+                let names: Vec<String> = s.warning_list().iter().map(|(t, d)| issue_line(t, d)).collect();
+                row(st.yellow("⚠"), &s.id, st.dim(&names.join(" · ")))
             }).collect());
         } else {
             let mut kinds: Vec<(&str, usize)> = Vec::new();
@@ -633,8 +633,19 @@ pub(crate) fn dependency_summary(s: &ComponentStatus) -> String {
     if shown.is_empty() { "policy/overrides".into() } else { format!("{}{more}", shown.join(" · ")) }
 }
 
-pub(crate) fn issue_name(t: &str) -> &'static str {
+/// An issue as a status line shows it: its name, then its detail (`relative import from a directory: bar.ts -> .`).
+pub(crate) fn issue_line(t: &str, detail: &[String]) -> String {
+    if detail.is_empty() { issue_name(t).to_string() } else { format!("{}: {}", issue_name(t), detail.join(", ")) }
+}
+
+/// An issue type's short name for status lines; one without its own short name gets its description, else its type -
+/// never a bare "issue".
+pub(crate) fn issue_name(t: &str) -> &str {
     match t {
+        "ImportFromDirectory" => "relative import from a directory",
+        "ExternalEnvWithoutVersion" => "external env without a version",
+        "ResolveErrors" => "a file's dependencies couldn't be resolved",
+        "MultipleEnvs" => "multiple envs",
         "MissingPackagesDependenciesOnFs" => "missing packages",
         "MissingManuallyConfiguredPackages" => "configured packages not installed",
         "NewerCoreEnv" => "recorded with a newer env than this bitx's (upgrade bitx)",
@@ -642,6 +653,7 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "UndeclaredDependencies" => "imports undeclared in its manifest",
         "SelfReference" => "imports itself",
         "MergeConfigHasConflict" => "config conflicts in merge-conflict",
+        "ParseErrors" => "a file doesn't parse (conflict markers?)",
         "PinnedDependencies" => "workspace dependency pinned by config",
         "DeprecatedDependencies" => "uses a deprecated component",
         "NonLoadedEnv" => "env not installed",
@@ -656,7 +668,10 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "UntrackedDependencies" => "imports untracked files",
         "MainFileRemoved" => "main file removed",
         "ImportedCrateRewriteUnmarked" => "Cargo.toml as an import rewrites it, its import mark lost (bitx import <id> --override)",
-        _ => "issue",
+        _ => match bit_core::status::issue_text(t).0 {
+            "issue" | "" => t,
+            description => description,
+        },
     }
 }
 
@@ -718,5 +733,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(dependency_summary(&s), "react-env 6.0.35 → 6.0.36");
+    }
+
+    /// Every issue type status reports - blockers (`issue_list`) and warnings - has a name of its own: a status line
+    /// never says just "issue". (The types are read from status.rs itself, so a new one is covered as it's added.)
+    #[test]
+    fn every_issue_type_status_reports_has_a_name() {
+        let src = include_str!("../../bit-core/src/status.rs");
+        let mut types: Vec<&str> = Vec::new();
+        for marker in ["out.push((\"", "warnings.push(\""] {
+            for part in src.split(marker).skip(1) {
+                types.push(part.split('"').next().unwrap());
+            }
+        }
+        assert!(types.contains(&"ImportFromDirectory") && types.contains(&"ExternalEnvWithoutVersion") && types.len() > 20, "{types:?}");
+        for t in types {
+            let name = issue_name(t);
+            assert!(name != "issue" && name != t && !name.is_empty(), "{t}: {name}");
+        }
+        // an unknown type is named by its type, never "issue"
+        assert_eq!(issue_name("SomeFutureIssue"), "SomeFutureIssue");
+    }
+
+    /// A warning's line has its detail: the user sees what it's about (the file and the import here).
+    #[test]
+    fn a_warning_line_names_it_and_its_detail() {
+        let mut s = ComponentStatus { warnings: vec!["ImportFromDirectory", "MissingDists"], ..Default::default() };
+        s.issues.import_from_directory.insert("bar.ts".into(), vec![".".into()]);
+        let lines: Vec<String> = s.warning_list().iter().map(|(t, d)| issue_line(t, d)).collect();
+        assert_eq!(lines, vec!["relative import from a directory: bar.ts -> .".to_string(), "not compiled".to_string()]);
     }
 }

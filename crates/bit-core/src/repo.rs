@@ -287,6 +287,10 @@ impl Transaction {
         self.files.push((path.into(), content.into()));
         self
     }
+    /// The objects this transaction replaces (Component, VersionHistory, Lane, a rewritten Version)
+    pub fn replacing(&self) -> impl Iterator<Item = &RawObject> {
+        self.replace.iter()
+    }
     pub fn remove_object(&mut self, hash: impl Into<String>) -> &mut Self {
         self.remove.push(hash.into());
         self

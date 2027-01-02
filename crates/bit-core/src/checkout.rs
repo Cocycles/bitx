@@ -15,9 +15,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::program::BIT;
 use std::fs;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
+use crate::error::{conflict, invalid_input, not_found, precondition_failed};
 use crate::heads::{diverge, Lane, LaneId, VersionGraph};
 use crate::models::{ComponentId, ModelComponent, Version};
 use crate::object::{ObjectType, RawObject};
@@ -44,7 +45,7 @@ impl To {
             "latest" => To::Latest,
             "reset" => To::Reset,
             _ => match s.strip_prefix("head~") {
-                Some(n) => To::HeadBack(n.parse().map_err(|_| anyhow!("\"{s}\": expected head~<number>"))?),
+                Some(n) => To::HeadBack(n.parse().map_err(|_| invalid_input(format!("\"{s}\": expected head~<number>")))?),
                 None => To::Version(s.to_string()),
             },
         })
@@ -98,7 +99,7 @@ impl Strategy {
             "manual" => Strategy::Manual,
             "ours" => Strategy::Ours,
             "theirs" => Strategy::Theirs,
-            _ => bail!("merge strategy is one of: manual, ours, theirs (got \"{s}\")"),
+            _ => return Err(invalid_input(format!("merge strategy is one of: manual, ours, theirs (got \"{s}\")"))),
         })
     }
 }
@@ -217,10 +218,10 @@ pub fn checkout_merging_local_config(ws: &Workspace, remote: &Remote, opts: &Opt
 
 fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option<&[String]>, merge_local_config: bool) -> Result<CheckoutReport> {
     if matches!(opts.to, To::Version(_) | To::HeadBack(_)) && opts.patterns.is_empty() && !opts.all {
-        bail!("specify the components to check out (ids, names or patterns), or --all");
+        return Err(invalid_input("specify the components to check out (ids, names or patterns), or --all"));
     }
     if opts.workspace_only && opts.to != To::Head {
-        bail!("--workspace-only only applies to \"{BIT} checkout head\"");
+        return Err(invalid_input(format!("--workspace-only only applies to \"{BIT} checkout head\"")));
     }
     ensure_workspace_config_resolved(ws)?;
     let repo = Repository::open(&ws.scope_path)?;
@@ -440,18 +441,18 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
         return Err(merge_pending_failure(&report.merge_pending));
     }
     if !opts.patterns.is_empty() && plans.is_empty() && removals.is_empty() && moved_to.is_empty() && report.skipped.is_empty() && report.up_to_date == 0 {
-        bail!("no workspace component matches {}", opts.patterns.join(", "));
+        return Err(not_found(format!("no workspace component matches {}", opts.patterns.join(", "))));
     }
     let config_conflicts = if merge_local_config { local_config_conflicts(&repo, &bitmap, &plans, opts) } else { Vec::new() };
     ensure_resolved(&plans, opts.strategy)?;
     if !config_conflicts.is_empty() && opts.strategy == Strategy::None {
         let list: Vec<String> = config_conflicts.iter().map(|r| format!("{} (config: {})", r.comp_id, r.conflicted_aspects().join(", "))).collect();
-        bail!(
+        return Err(conflict(format!(
             "automatic merge failed for {} component{}:\n  {}\nnothing was written. rerun with --auto-merge-resolve <manual|ours|theirs>",
             list.len(),
             if list.len() == 1 { "" } else { "s" },
             list.join("\n  ")
-        );
+        )));
     }
 
     // 3. apply: files, then .bitmap / lane in one transaction
@@ -610,7 +611,7 @@ fn apply_local_config_conflicts(ws: &Workspace, bitmap: &mut crate::workspace::b
 /// legacy throwForFailures over merge-pending components: the checkout doesn't proceed.
 fn merge_pending_failure(ids: &[ComponentId]) -> anyhow::Error {
     let failures: Vec<String> = ids.iter().map(|id| format!("{id} - component is merge-pending and cannot be checked out, run \"bit status\" for more info")).collect();
-    anyhow!("unable to proceed due to the following failures:\n{}", failures.join("\n"))
+    precondition_failed(format!("unable to proceed due to the following failures:\n{}", failures.join("\n")))
 }
 
 /// Fetch the main heads of the workspace's exported components (matching `matches`) from their scopes.
@@ -892,7 +893,7 @@ pub(crate) fn plan_new_components(
 /// workspace.jsonc with conflict markers (a merge's dependency conflicts) stops a checkout or switch, like legacy.
 pub(crate) fn ensure_workspace_config_resolved(ws: &Workspace) -> Result<()> {
     if fs::read(ws.root.join(crate::workspace::WORKSPACE_JSONC)).is_ok_and(|b| has_conflict_markers(&b)) {
-        bail!("please fix the conflicts in workspace.jsonc to continue");
+        return Err(conflict("please fix the conflicts in workspace.jsonc to continue"));
     }
     Ok(())
 }
@@ -900,17 +901,17 @@ pub(crate) fn ensure_workspace_config_resolved(ws: &Workspace) -> Result<()> {
 pub(crate) fn ensure_resolved(plans: &[Plan], strategy: Strategy) -> Result<()> {
     let leftover: Vec<String> = plans.iter().filter(|p| !p.unresolved.is_empty()).map(|p| format!("{} ({})", p.id, p.unresolved.join(", "))).collect();
     if !leftover.is_empty() {
-        bail!(
+        return Err(conflict(format!(
             "unresolved conflicts from an earlier merge in {} component{}:\n  {}\nnothing was written. resolve them first (or rerun with --force-ours to keep the files, --force-theirs to drop them)",
             leftover.len(),
             if leftover.len() == 1 { "" } else { "s" },
             leftover.join("\n  ")
-        );
+        )));
     }
     let unresolved: Vec<String> = plans.iter().filter(|p| !p.conflicts.is_empty()).map(|p| format!("{} ({})", p.id, p.conflicts.join(", "))).collect();
     // (only a component behind its target was merged: never released with its older files, nor a guess between them)
     if !unresolved.is_empty() && strategy == Strategy::ForceOursUnlessBehind {
-        bail!(
+        return Err(conflict(format!(
             "{} component{} behind {} target version, and the workspace's files conflict with it:\n  {}\nnothing was written. \
              the target has changes their .bitmap version doesn't: kept as they are, the files would drop them. \
              check them out to it and resolve the conflicts ({BIT} checkout head), then commit .bitmap and the files; \
@@ -919,15 +920,15 @@ pub(crate) fn ensure_resolved(plans: &[Plan], strategy: Strategy) -> Result<()> 
             if unresolved.len() == 1 { " is" } else { "s are" },
             if unresolved.len() == 1 { "its" } else { "their" },
             unresolved.join("\n  ")
-        );
+        )));
     }
     if !unresolved.is_empty() && strategy == Strategy::None {
-        bail!(
+        return Err(conflict(format!(
             "automatic merge failed for {} component{}:\n  {}\nnothing was written. rerun with --auto-merge-resolve <manual|ours|theirs>, --force-ours or --force-theirs",
             unresolved.len(),
             if unresolved.len() == 1 { "" } else { "s" },
             unresolved.join("\n  ")
-        );
+        )));
     }
     Ok(())
 }
