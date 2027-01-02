@@ -12,7 +12,11 @@ inside `#[cfg(test)]` items or test files. Counts drift as main moves: re-derive
 it.
 
 Done so far: `crates/caps/kernel`, `crates/caps/ripple` (ripple + change-requests), `crates/libs/ansi`,
-`crates/libs/time`.
+`crates/libs/time`, and the first item-moves PR (harmony-2/split-helpers, §4.3): 32 of the 69 `move` pairs are gone,
+and libs/sys no longer calls up. The back-edge table (§4.4), the SCC sizes (§4.1) and the move list (§4.3) are
+re-measured after it; the area table (§3) and the module table (appendix) are still the `173ee258` counts, which
+moved by a few refs only. New modules from that PR: `global_config`, `cloud_gate` (both libs/sys), `node_resolve`
+(env) and `workspace::variants`.
 
 ## 0. Headline findings
 
@@ -23,6 +27,10 @@ Done so far: `crates/caps/kernel`, `crates/caps/ripple` (ripple + change-request
 - **After moving those helpers** (69 of the 107 back-edge module pairs, listed as `move` in §4.3) there is still one SCC of 14 areas
   (`workspace deps env api units lanes install compile graph quality generator impact test apps`). These edges keep it
   closed:
+  *Status after the first item-moves PR:* 75 back-edge pairs left (37 `move`, 38 `struct`); as-is one SCC of 18 areas
+  (libs/sys, libs/npmrc, store, sign and ci-sync are out of it), and 13 once the remaining moves are done (lanes
+  drops out too, because `lane::Identity` and `now_ms` moved). The 38 structural pairs are unchanged and fall in the 9
+  clusters S1–S9 below: the ~8 expected, plus S9 (`install → generator::configured_envs`, one ref).
   1. **workspace → env (106 refs).** Manifest-mode workspace loading (`workspace::manifest`, `manifest_version`,
      `workspace/files.rs`) reads POM, Gradle and pyproject files through `java`, `python`, `cargo`, `toolchain` and
      `core_envs`.
@@ -45,7 +53,8 @@ Done so far: `crates/caps/kernel`, `crates/caps/ripple` (ripple + change-request
   `workspace/deps/env/api` and below `install/compile/...`.
 - **Some "leaves" are called by lower layers.** apps (units, install), sign (`file_remote::is_bare_scope`,
   `export → merge_lane_scope::flattened_deps`), ci-sync (`git_context → ci_event::azure_repo`), account (`ui → account::me`)
-  and impact (`impact::symphony`, used by import, search and account). All except apps are one-item moves.
+  and impact (`impact::symphony`, used by import, search and account). All except apps are one-item moves (all done
+  in the first item-moves PR, except `ui → account::me`, which is a downward edge once ui sits above account).
 
 ## 1. How this was derived
 
@@ -76,7 +85,7 @@ Every node is in the module table (appendix), with its area. One-line reasons fo
 | node(s) | → area | why |
 |---|---|---|
 | program, error, hash, json+collate, semver+`install::range`, pep440, highlight, keychain, `ui::console`, read_only | libs/* | Zero outgoing bit-core refs. `install::range` (npm ranges) only uses semver. keychain has no bit-core refs: remote and account both use it. `ui::console` has no refs (used by snap, sign, env via `console::get`). |
-| platform, net, progress, children, diag (minus `diag::report`) | libs/sys | OS, HTTP and logging plumbing. They call each other (`platform ↔ net`, `progress ↔ diag`), so they go in one lib. Outgoing refs besides their own: `remote::GlobalConfig`, `remote::CLIENT_VERSION`, `remote::CloudGate`, `cloud_workspace::finish` (see §4.3). |
+| platform, net, progress, children, diag (minus `diag::report`) | libs/sys | OS, HTTP and logging plumbing. They call each other (`platform ↔ net`, `progress ↔ diag`), so they go in one lib. With them: `global_config` (GlobalConfig, the token) and `cloud_gate` (CloudGate, `BIT_REGISTRY`), which moved out of remote and install::registry. No outgoing refs above libs/* left (`diag` calls `cloud_workspace::finish` through an `on_end` hook). |
 | `install::npm_config` | libs/npmrc | .npmrc parsing. Used by remote (`credential_origin`, `under`), net (`redact`) and `package_naming`, all below install. |
 | keychain vs device | libs/keychain vs remote | `device` (machine-bound token) is used by remote itself (3 refs), so it can't live in account. |
 | git_context, search, scope_create, scope_update | remote | bit.cloud/HTTP clients. search's only higher ref is `impact::symphony`. |
@@ -150,6 +159,8 @@ sorted by reference weight.
 |---|---|
 | as-is (ripple and change_request removed) | **one SCC, 23 areas:** account api apps ci-sync compile deps env graph impact install lanes libs/npmrc libs/sys misc/generator pipeline quality remote sign store test ui units workspace |
 | after the 69 `move` cuts of §4.3 | **one SCC, 14 areas:** api apps compile deps env graph impact install lanes misc/generator quality test units workspace |
+| after the first item-moves PR (32 of the 69 moves done; 75 back-edge pairs left: 37 `move`, 38 `struct`) | **one SCC, 18 areas:** account api apps compile deps env graph impact install lanes misc/generator pipeline quality remote test ui units workspace |
+| after the 37 remaining `move` cuts | **one SCC, 13 areas:** api apps compile deps env graph impact install misc/generator quality test units workspace |
 | after the `struct` cuts of §4.2 as well | none. The recommended order below has no back-edges left, by construction (`cuts.py --remaining` lists exactly the structural ones). |
 
 Recommended order, bottom → top. The heuristic search (`order.py`) finds a close variant; it puts env below
@@ -176,7 +187,8 @@ In `import → install → compile → import`, every edge is an item move:
 - `import → snap::WORKSPACE_ROOT_ASPECT` goes to workspace (aspect-id constants).
 - `import → install::range` goes to libs/semver.
 - `install → compile::{find_package_version, resolve_package}` go to env (package resolution for an env). They are
-  also used by scripts, aspect_runtime, test_runner and ws_config.
+  also used by scripts, aspect_runtime, test_runner and ws_config. (Done: `node_resolve`, along with
+  `WORKSPACE_ROOT_ASPECT` → `deps::core_aspects`, so this cycle is gone.)
 - `compile → install::{link, recorded_package_name, env_with_version, roots::refresh_dists}` is then a normal
   downward edge (compile > install).
 - `install → import::{fetch_objects_into, repair_orphaned_version_overlaps}` is downward too (install > units), and
@@ -184,33 +196,44 @@ In `import → install → compile → import`, every edge is an item move:
 
 ### 4.3 Item moves (the `move` rows below), grouped by destination
 
-- **libs/time:** `lane::now_ms` (12 caller modules: remote, export, snap, stash, install, build_pipeline, preview_build,
-  local_build, sign, from_scope, merge_lane_scope, lane_merge) and `local_build::now` (core_envs), plus ripple's date helpers (in progress).
+**Done** (harmony-2/split-helpers, and the base PR for libs/ansi):
+- **libs/time:** `lane::now_ms` (12 caller modules) and `local_build::now` (core_envs) → `bitx_time::{now_ms, now}`.
 - **libs/ansi:** `test_runner::strip_ansi`, `ui/next.rs::strip_ansi`, `ripple::strip_ansi`.
-- **libs/program:** `remote::CLIENT_VERSION`.
+- **libs/program:** `remote::CLIENT_VERSION` → `program::CLIENT_VERSION`.
 - **libs/sys:**
-  - `remote::GlobalConfig` (used by platform, net, `diag::report`, `ui::runtime`) and `remote::CloudGate`.
-  - `install::npm_config::redact`, used by net; move it to `diag::redact`.
-  - `diag → cloud_workspace::finish`: invert as an on-exit hook that cloud_workspace registers.
-  - `preview_build::copy_deref`, `package_script::output_within`, `test_runner::exec`, `build_output::{log, output}`.
-- **libs/npmrc:** `install::registry::{npm_registry, BIT_REGISTRY}`.
-- **libs/json:** `version_builder::js_falsy`.
-- **store:**
-  - `import::{has_orphans_that_are_versions, drop_orphans_that_are_versions, deleted_state, head_is_deleted}`
-  - `export::{load_version_history, add_to_version_history, staged}`
-  - `sign::is_bare_scope`, `merge_lane_scope::flattened_deps`
-  - `deprecation::{matching, matching_any, filter_ids}` and `check_types::select` / `defender::select`: component
-    selection by pattern, next to `pattern`
-  - `snap::{env_of, CURRENT_VERSION_SCHEMA}`, `lane::Identity`, `lane_merge::PendingUpdate`
-- **remote:** `impact::symphony` (import, search, account, ui); `import::{fetch_objects_into, fetch_main_heads}`,
-  `checkout::fetch_version` (14 and 12 caller modules across units, lanes, graph, env, sign and ci-sync);
-  `package_naming::PackageHint`; `ci_event::azure_repo`, which moves into git_context.
+  - `remote::GlobalConfig`, the token helpers (`env_token`, `TokenSource`, `TOKEN_ENV`, `init_token_env`, ...) and
+    `lane::Identity` → new `global_config`.
+  - `remote::{CloudGate, bit_cloud_off, cloud_url_allowed, is_loopback, is_cloud_registry_url}` and
+    `install::registry::BIT_REGISTRY` → new `cloud_gate`.
+  - `install::npm_config::redact` → `diag::redact` (net uses it).
+  - `diag → cloud_workspace::finish` inverted: `diag::on_end(f)`, registered by `cloud_workspace::begin`.
+- **libs/npmrc:** `install::registry::{npm_registry, NPM_REGISTRY, url_override}` → `install::npm_config`.
+- **store** (`models`): `import::{has_orphans_that_are_versions, drop_orphans_that_are_versions, deleted_state,
+  head_is_deleted, is_deleted}`, `export::{load_version_history, add_to_version_history}`,
+  `merge_lane_scope::flattened_deps`, `snap::{env_of, env_of_extensions, CURRENT_VERSION_SCHEMA}`,
+  `lane_merge::PendingUpdate`.
+- **remote:** `impact::symphony` → `remote::symphony`; `sign::is_bare_scope` → `file_remote`;
+  `package_naming::PackageHint` → `scope_create`; `ci_event::{azure_repo, AzureRepo}` → `git_context`.
 - **workspace:**
-  - aspect ids and variants: `fs_version::{ENVS_ASPECT, DEV_FILES_ASPECT, DEP_RESOLVER_ASPECT, variant_aspect_config,
-    variant_sets_env, is_core_aspect_id, OrderedPackageDep}`, `snap::WORKSPACE_ROOT_ASPECT`,
-    `add::WORKSPACE_ROOT_ENV`
-  - env and package naming: `env_policy::{EMPTY_ENV, is_core_env, is_bitx_env}`,
-    `deps::detect::{component_package_name, configured_package_name, default_package_name,
+  - `deps::core_aspects` gained `fs_version::{ENVS_ASPECT, DEV_FILES_ASPECT, DEP_RESOLVER_ASPECT}`,
+    `snap::WORKSPACE_ROOT_ASPECT`, `add::WORKSPACE_ROOT_ENV` and `env_policy::{CORE_ENVS, EMPTY_ENV, is_core_env,
+    BITX_ENVS_SCOPE, is_bitx_env}`; the `fs_version::is_core_aspect_id` wrapper is gone (callers use
+    `core_aspects::is_core_aspect_id`).
+  - `fs_version::{variant_aspect_config, variant_sets_env, variant_specificity}` → new `workspace::variants`.
+  - `fs_version::OrderedPackageDep` → `workspace::manifest_deps`.
+- **env:** `compile::{find_package_version, package_version, resolve_package, env_main_file}` → new `node_resolve`.
+
+**Remaining** (37 pairs in §4.4; each needs more than moving an item, so it was left out of the first PR):
+- **libs/sys:** `preview_build::copy_deref`, `test_runner::exec`, `build_output::{log, output}` (they carry
+  build_output's sink statics with them).
+- **libs/json:** `version_builder::js_falsy`.
+- **store:** `export::staged` (pulls `staged_with`, the export planning); `deprecation::{matching, matching_any,
+  filter_ids}` and `check_types::select` / `defender::select`: component selection by pattern, next to `pattern`.
+- **remote:** `import::{fetch_objects_into, fetch_main_heads}`, `checkout::fetch_version` (14 and 12 caller modules
+  across units, lanes, graph, env, sign and ci-sync; they drag import's write path, so they need splitting first);
+  `file_remote → Workspace::{peek, scope_path_for}`.
+- **workspace:**
+  - `deps::detect::{component_package_name, configured_package_name, default_package_name,
     set_configured_package_names}` (split detect.rs: naming goes down, scanning stays)
   - `units::{APP, SERVICE, KindInfo, python_kind, java_kind, cargo_kind, detect_kind}`, `show::find_entry`
   - `workspace::manifest → install::pnpm_lock::{read_packages, enabled}`: the lockfile reader goes down (or into
@@ -219,7 +242,7 @@ In `import → install → compile → import`, every edge is an item move:
   - `watch::publish_event` (from export and install): a workspace-changed hook that watch registers
   - `install::{recorded_package_name, add_to_policy}` (eject, move_component), `package_script::builds_itself`
     (status); `install::registry::Store::open` (fs_version) goes to libs/npmrc or is passed in
-- **env:** `compile::{find_package_version, resolve_package, env_main_file, component_envs, env_has_compiler}`,
+- **env:** `compile::{component_envs, env_has_compiler}` (they sit on compile's target selection),
   `defender::{env_main, env_job_base}`, `import_native::{path_deps, join_relative, relative, register_members}`.
 - **install:** `local_build::{stored_tarball, tarball_manifest}` go into `install::scope_registry`;
   `pack::WORKSPACE_LINK_ONLY`; `test_runner::script_path` goes into package_script.
@@ -232,23 +255,8 @@ In `import → install → compile → import`, every edge is an item move:
 
 | lower → higher | module → module (refs) | items used | kind |
 |---|---|---|---|
-| libs/sys → libs/npmrc | net → install::npm_config (1) | redact | move |
-| libs/sys → remote | diag → remote (3) | CLIENT_VERSION, CloudGate | move |
-| libs/sys → remote | net → remote (2) | GlobalConfig::load, GlobalConfig::config_dir | move |
-| libs/sys → remote | platform → remote (1) | GlobalConfig::load | move |
-| libs/sys → workspace | diag → cloud_workspace (1) | finish | move |
-| libs/npmrc → install | install::npm_config → install::registry (1) | npm_registry | move |
-| store → units | object → import (2) | has_orphans_that_are_versions, drop_orphans_that_are_versions | move |
 | remote → workspace | file_remote → workspace (2) | Workspace::peek, scope_path_for | move |
-| remote → workspace | scope_create → package_naming (2) | PackageHint | move |
-| remote → units | file_remote → export (2) | load_version_history, add_to_version_history | move |
-| remote → lanes | remote → lane (1) | now_ms | move |
-| remote → install | remote → install::registry (1) | BIT_REGISTRY | move |
-| remote → impact | search → impact (1) | symphony | move |
-| remote → sign | file_remote → sign (1) | is_bare_scope | move |
-| remote → ci-sync | git_context → ci_event (1) | azure_repo | move |
 | workspace → deps | package_naming → deps::detect (4) | component_package_name, configured_package_name, default_package_name | move |
-| workspace → deps | workspace::manifest → env_policy (3) | EMPTY_ENV, is_core_env | move |
 | workspace → deps | workspace → deps::detect (2) | configured_package_name, set_configured_package_names | move |
 | workspace → deps | workspace::manifest → deps::detect (1) | default_package_name | move |
 | workspace → env | workspace::manifest_version → java (25) | POM, gradle_build_file, parse_pom, Pom, gradle_version, is_aggregator_root, read_pom … | struct |
@@ -263,10 +271,7 @@ In `import → install → compile → import`, every edge is an item move:
 | workspace → env | workspace::manifest → python (5) | PYPROJECT, project_name, bit_settings, normalize_name, main_file | struct |
 | workspace → env | workspace → toolchain (2) | INIT_LANGUAGES, root_manifest | struct |
 | workspace → env | workspace::manifest_version → cargo (1) | vendored_dirs | struct |
-| workspace → units | workspace → fs_version (3) | OrderedPackageDep, ENVS_ASPECT, variant_aspect_config | move |
 | workspace → units | workspace → export (2) | staged | move |
-| workspace → units | workspace::manifest → add (2) | WORKSPACE_ROOT_ENV | move |
-| workspace → units | workspace::manifest → import (2) | deleted_state, head_is_deleted | move |
 | workspace → units | workspace::manifest → snap (2) | main_file_matches_version, released_files_match | struct |
 | workspace → units | component_json → version_builder (2) | js_falsy | move |
 | workspace → units | workspace → snap (1) | settle_in | struct |
@@ -279,39 +284,28 @@ In `import → install → compile → import`, every edge is an item move:
 | env → api | core_envs → api_kotlin (1) | module_api | struct |
 | env → api | core_envs → api_rust (1) | crate_api | struct |
 | env → units | java → units (7) | SERVICE, APP | move |
-| env → units | core_envs → fs_version (5) | ENVS_ASPECT, variant_sets_env | move |
 | env → units | core_envs → units (4) | KindInfo, python_kind, java_kind, cargo_kind | move |
-| env → units | env_aspects → snap (3) | env_of, CURRENT_VERSION_SCHEMA | move |
 | env → units | cargo → import_native (3) | path_deps, join_relative, relative | move |
-| env → units | env_aspects → fs_version (2) | DEV_FILES_ASPECT, ENVS_ASPECT | move |
 | env → units | core_templates → import_native (2) | register_members | move |
 | env → units | version_sources → import (2) | fetch_objects_into | move |
 | env → units | env_get → show (1) | find_entry | move |
-| env → units | aspect_runtime → fs_version (1) | is_core_aspect_id | move |
 | env → install | env_aspects → install (7) | BIT_RUNTIME, link_missing_core_aspects, heal_runtime_links | struct |
 | env → install | env_aspects → ui::runtime (6) | installed_bit_core, CORE_ASPECTS_PENDING, bit_core, registry_unreachable | struct |
 | env → install | env_get → install (3) | BIT_RUNTIME, heal_runtime_links | struct |
+| env → install | cargo → package_script (2) | output_within | struct |
 | env → install | env_host → install (1) | heal_runtime_links | struct |
 | env → install | env_host → ui::runtime (1) | bit_core_if_installed | struct |
-| env → install | cargo → package_script (1) | output_within | struct |
 | env → install | env_get → ui::runtime (1) | bit_core | struct |
-| env → compile | scripts → compile (4) | find_package_version, component_envs, env_main_file | move |
-| env → compile | aspect_runtime → compile (2) | find_package_version | move |
-| env → compile | env_aspects → compile (1) | env_main_file | move |
+| env → compile | scripts → compile (1) | component_envs | move |
 | env → quality | env_aspects → defender (2) | env_main, env_job_base | move |
 | env → test | core_envs → tests_result (16) | TestsResult::new, TestsResult, pytest_collects, nested_tests_note, TestsFile, pytest_config, pytest_report … | struct |
 | env → test | core_envs → test_runner (3) | exec | struct |
-| env → pipeline | core_envs → local_build (3) | now | move |
 | env → pipeline | java → build_output (2) | log | move |
 | env → pipeline | python → build_output (1) | log | move |
 | api → units | lang_overview → previews (2) | README_DOCS, without_title | move |
 | api → units | api → status (2) | status | struct |
 | api → install | api_python → package_script (1) | output_within | move |
 | api → quality | api → check_types (1) | select | move |
-| units → lanes | export → lane (3) | now_ms | move |
-| units → lanes | snap → lane (2) | now_ms, Identity | move |
-| units → lanes | stash → lane (2) | Identity::load, now_ms | move |
-| units → lanes | status → lane_merge (1) | PendingUpdate | move |
 | units → lanes | merge → lane_merge (1) | prefetch_for_compare | move |
 | units → install | snap → install (5) | env_with_version, env_peers, BIT_RUNTIME, link, bit_runtime_version | struct |
 | units → install | snap → deps_graph (3) | InstalledGraph::load, Manifest::from_version, graph_version | struct |
@@ -325,11 +319,8 @@ In `import → install → compile → import`, every edge is an item move:
 | units → install | clone → install (1) | link | struct |
 | units → compile | status → compile (1) | env_has_compiler | move |
 | units → compile | export → watch (1) | publish_event | move |
-| units → impact | import → impact (1) | symphony | move |
-| units → sign | export → merge_lane_scope (1) | flattened_deps | move |
 | units → apps | snap → apps (3) | App, list, legacy_registers | struct |
 | lanes → install | switch → install (1) | swap_lock_for_lane | move |
-| install → compile | install → compile (5) | find_package_version, resolve_package | move |
 | install → compile | install → watch (1) | publish_event | move |
 | install → misc/generator | install → generator (1) | configured_envs | struct |
 | install → test | package_script → test_runner (1) | script_path | move |
@@ -355,24 +346,24 @@ What blocks each area (`peel.py --all`). "Callers" means callers still in bit-co
 
 | step | area | callers to cut first (refs) | notes |
 |---|---|---|---|
-| 0a | libs (parallel): ansi, time (in progress), hash, json, semver (+`install::range`), pep440, program, error, highlight, keychain, console (`ui::console`), read-only, npmrc (`install::npm_config`) | none | Pure. npmrc needs `npm_registry`/`BIT_REGISTRY` moved in first (1 ref back into registry). |
-| 0b | libs/sys (platform, net, progress, children, diag) | `GlobalConfig`, `CLIENT_VERSION`, `CloudGate` out of remote; `diag → cloud_workspace::finish` as a hook; `npm_config::redact` → `diag::redact` | 4,064 lines. `diag::report` stays behind (cli-glue). |
-| 0c | **one shared "item moves" PR** (§4.3) | — | These edits touch caller files in many areas (`now_ms` has 12 caller modules, `fetch_objects_into` 14, `fetch_main_heads` 12, `symphony` 4). Doing them once, before fanning out, avoids conflicts between parallel area PRs. |
+| 0a | libs (parallel): ansi, time (in progress), hash, json, semver (+`install::range`), pep440, program, error, highlight, keychain, console (`ui::console`), read-only, npmrc (`install::npm_config`) | none | Pure. (npmrc's ref back into registry is gone: `npm_registry` moved into `npm_config`.) |
+| 0b | libs/sys (platform, net, progress, children, diag, global_config, cloud_gate) | none (done: `GlobalConfig`, `CloudGate`, `CLIENT_VERSION` out of remote; `diag::on_end` hook; `diag::redact`) | About 4,500 lines. `diag::report` stays behind (cli-glue). |
+| 0c | **one shared "item moves" PR** (§4.3) | — | These edits touch caller files in many areas (`now_ms` has 12 caller modules, `fetch_objects_into` 14, `fetch_main_heads` 12, `symphony` 4). Doing them once, before fanning out, avoids conflicts between parallel area PRs. First PR done (32 of 69 pairs); the rest of §4.3 "Remaining" can go with the area that owns each item. |
 | 1 | cli-glue → bit-cli | none | doctor, debug_load, importer_check, globals, `diag::report`. |
-| 1 | ci-sync | `git_context → ci_event::azure_repo` (1) | |
-| 1 | sign | `file_remote → sign::is_bare_scope` (1), `export → merge_lane_scope::flattened_deps` (1) | |
+| 1 | ci-sync | none (`azure_repo` moved into git_context) | |
+| 1 | sign | none (`is_bare_scope` and `flattened_deps` moved down) | |
 | 1 | apps | **struct S5:** `snap → apps::{App, list, legacy_registers}` (3), `install → apps::legacy_apps` (3) | Not a leaf. Move apps.rs discovery into units first; then run.rs plus the capability leave. |
-| 1 | account | `ui → account::me` (1) | account itself calls `impact::symphony` (3); fine, once symphony is in remote. |
-| 2 | pipeline | sign (24, gone after step 1); `core_envs → local_build::now` (3); `java/python → build_output::log` (3); `install → local_build::{stored_tarball, tarball_manifest}` (3); `defender → task_cache` (4); `test_runner → build_output::output` (1); `install → pack` (1); `build_store → preview_build::copy_deref` (1) | All item moves. |
+| 1 | account | `ui → account::me` (1) | account's calls to symphony now go to `remote::symphony`. |
+| 2 | pipeline | sign (24, gone after step 1); `java/python → build_output::log` (3); `install → local_build::{stored_tarball, tarball_manifest}` (3); `defender → task_cache` (4); `test_runner → build_output::output` (1); `install → pack` (1); `build_store → preview_build::copy_deref` (1) | All item moves. |
 | 3 | ui | pipeline (5: `ui::artifacts::SchemaExtractor`, `ui::preview::SCRIPT`), gone after step 2 | ui is not in the target list; proposed as its own crate (http capability). |
 | 4 | test | **struct S3:** `core_envs → tests_result` (16), `core_envs → test_runner::exec` (3); `package_script → test_runner::script_path` (1) | |
-| 4 | impact | `import`/`search → impact::symphony` (move); test, ui, account (above) | |
+| 4 | impact | test, ui, account (above); `symphony` is in remote now | |
 | 4 | misc/generator | **S9:** `install → generator::configured_envs` (1) | |
 | 5 | quality | `env_aspects → defender::{env_main, env_job_base}` (2), `api → check_types::select` (1) | |
 | 5 | graph | none from below | Callers are only ui and impact. |
-| 6 | compile | `install → compile::{find_package_version, resolve_package}` (5), `scripts`/`aspect_runtime`/`env_aspects → compile` (7), `status → env_has_compiler` (1), `export`/`install → watch::publish_event` (2) | All move to env, or become a workspace hook. |
+| 6 | compile | `scripts → compile::component_envs` (1), `status → env_has_compiler` (1), `export`/`install → watch::publish_event` (2) | All move to env, or become a workspace hook. |
 | 7 | install | **struct S2** (env → Bit runtime, 19) and **S4** (units → linker and snap deps, 13), plus item moves (switch, remote, workspace::manifest pnpm_lock, eject, move_component, status, fs_version, api_python, cargo) | The biggest crate (27.6k lines), the main blocker, and the most work. |
-| 8 | lanes | `now_ms`/`Identity` (units, remote, pipeline, install), `workspace::init → lane::create`, `status → lane_merge::PendingUpdate`, `merge → prefetch_for_compare` | All moves. |
+| 8 | lanes | `workspace::init → lane::create`, `merge → prefetch_for_compare` (`now_ms`, `Identity` and `PendingUpdate` are done) | All moves. |
 | 9 | units | ~22 small moves from env, workspace, remote, store, api (§4.3) and **S7**/**S8** | |
 | 10 | api | **S6** (core_envs → api_* slot) | |
 | 11 | env | **S1** (workspace → language manifests, 106) | Do S1 early, since it's independent: it only edits workspace/ and java/python/cargo/toolchain/core_envs. |
