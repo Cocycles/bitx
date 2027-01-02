@@ -1,0 +1,129 @@
+//! The units capability against a real workspace: everything goes through `App::call`, as HTTP and MCP will.
+
+use bit_core::workspace::init::{init, InitOptions};
+use harmony::{Code, Kind, Progress};
+use serde_json::json;
+
+/// A workspace with one new component, `acme.web/comp1` (its env's packages aren't installed: snaps pass `ignore_issues`).
+fn workspace_with_component() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path(), &InitOptions { default_scope: Some("acme.web".into()), ..Default::default() }).unwrap();
+    let comp = dir.path().join("comp1");
+    std::fs::create_dir_all(&comp).unwrap();
+    std::fs::write(comp.join("index.js"), "module.exports = () => 1;\n").unwrap();
+    let ws = bit_core::workspace::Workspace::find(dir.path()).unwrap();
+    let opts = bit_core::add::AddOptions { paths: vec!["comp1".into()], cwd: dir.path().to_path_buf(), id: None, main: None, namespace: None, scope: None, env: None, root: false };
+    bit_core::add::add(&ws, &opts).unwrap();
+    dir
+}
+
+fn app(dir: &tempfile::TempDir) -> harmony::App {
+    bitx_capabilities::app(dir.path().to_path_buf()).unwrap()
+}
+
+#[test]
+fn status_shows_a_new_component() {
+    let dir = workspace_with_component();
+    let status = app(&dir).call("workspace.status", json!({}), &Progress::silent()).unwrap();
+    let comps = status["components"].as_array().unwrap();
+    assert_eq!(comps.len(), 1, "{status}");
+    assert_eq!(comps[0]["id"], "acme.web/comp1");
+    assert_eq!(comps[0]["new"], true);
+    assert_eq!(status["lane"], json!(null));
+    // bit-core's report stays in-process
+    assert!(status.get("report").is_none());
+}
+
+#[test]
+fn snap_then_reset() {
+    let dir = workspace_with_component();
+    let app = app(&dir);
+    let p = Progress::silent();
+
+    let snapped = app.call("units.snap", json!({ "message": "first", "ignore_issues": "*" }), &p).unwrap();
+    let versions = snapped["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1, "{snapped}");
+    assert_eq!(versions[0]["id"], "acme.web/comp1");
+    assert_eq!(versions[0]["previous"], "");
+    let staged = app.call("workspace.status", json!({}), &p).unwrap();
+    assert_eq!(staged["staged"][0]["id"], "acme.web/comp1", "{staged}");
+
+    // nothing changed since: nothing to snap
+    let again = app.call("units.snap", json!({ "message": "again", "ignore_issues": "*" }), &p).unwrap();
+    assert_eq!(again["versions"], json!([]));
+
+    let reset = app.call("units.reset", json!({ "ids": ["comp1"] }), &p).unwrap();
+    assert_eq!(reset["reset"][0]["id"], "acme.web/comp1", "{reset}");
+    assert_eq!(reset["reset"][0]["to"], json!(null));
+    let after = app.call("workspace.status", json!({}), &p).unwrap();
+    assert_eq!(after["components"][0]["new"], true);
+}
+
+#[test]
+fn snap_on_a_lane_then_switch_back_to_main() {
+    let dir = workspace_with_component();
+    let app = app(&dir);
+    let p = Progress::silent();
+    app.call("lanes.create", json!({ "name": "feat" }), &p).unwrap();
+    let snapped = app.call("units.snap", json!({ "message": "on the lane", "ignore_issues": "*" }), &p).unwrap();
+    assert_eq!(snapped["lane"], "acme.web/feat", "{snapped}");
+
+    let renamed = app.call("lanes.rename", json!({ "new_name": "feat2" }), &p).unwrap();
+    assert_eq!(renamed["new"], "feat2");
+
+    let switched = app.call("lanes.switch", json!({ "lane": "main", "skip_fetch": true }), &p).unwrap();
+    assert_eq!(switched["lane"], json!(null), "{switched}");
+    assert!(switched.get("report").is_none());
+}
+
+#[test]
+fn remove_stops_tracking() {
+    let dir = workspace_with_component();
+    let removed = app(&dir).call("units.remove", json!({ "patterns": ["comp1"], "keep_files": true }), &Progress::silent()).unwrap();
+    assert_eq!(removed["removed"], json!(["acme.web/comp1"]));
+    assert!(dir.path().join("comp1/index.js").is_file(), "keep_files");
+}
+
+#[test]
+fn bit_cores_errors_come_through_their_text_unchanged() {
+    let dir = workspace_with_component();
+    let app = app(&dir);
+    let p = Progress::silent();
+    // a new component isn't deleted: bit-core says so, in its own words
+    let err = app.call("units.delete", json!({ "patterns": ["comp1"] }), &p).unwrap_err();
+    assert!(err.message.contains("new components aren't deleted"), "{}", err.message);
+    assert_eq!(app.call("units.delete", json!({ "patterns": [] }), &p).unwrap_err().code, Code::InvalidInput);
+    // in-process-only fields aren't input
+    assert_eq!(app.call("units.remove", json!({ "patterns": ["comp1"], "plan": {} }), &p).unwrap_err().code, Code::InvalidInput);
+    assert_eq!(app.call("units.checkout", json!({ "to": "head~x" }), &p).unwrap_err().code, Code::Internal);
+}
+
+#[test]
+fn units_methods_are_classified() {
+    let app = bitx_capabilities::app(std::env::temp_dir()).unwrap();
+    let kinds: std::collections::BTreeMap<_, _> = app.methods().into_iter().map(|m| (m.name, m.kind)).collect();
+    let expect = [
+        ("workspace.status", Kind::Read),
+        ("units.snap", Kind::Write),
+        ("units.tag", Kind::SensitiveWrite),
+        ("units.export", Kind::SensitiveWrite),
+        ("units.import", Kind::Write),
+        ("units.checkout", Kind::Write),
+        ("units.reset", Kind::SensitiveWrite),
+        ("units.remove", Kind::SensitiveWrite),
+        ("units.delete", Kind::SensitiveWrite),
+        ("units.eject", Kind::Write),
+        ("units.fork", Kind::Write),
+        ("units.rename", Kind::Write),
+        ("units.merge", Kind::Write),
+        ("lanes.switch", Kind::Write),
+        ("lanes.merge", Kind::Write),
+        ("lanes.rename", Kind::Write),
+        ("lanes.remove", Kind::SensitiveWrite),
+    ];
+    for (name, kind) in expect {
+        assert_eq!(kinds.get(name), Some(&kind), "{name}");
+    }
+    // a CLI-only action isn't exposed
+    assert!(!kinds.contains_key("lanes.alias"));
+}

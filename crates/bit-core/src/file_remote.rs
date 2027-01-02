@@ -35,11 +35,16 @@ pub fn remotes_at(dir: &Path) -> HashMap<String, PathBuf> {
 
 /// The scope.json whose remotes apply at `dir`: the workspace's local scope's, else - in a bare scope (`bitx sign`,
 /// a scope server's directory) - the scope's own.
+/// Read-only: a workspace whose local scope is missing has no remotes of its own (nothing is created here, whatever
+/// directory bitx runs in), and a scope.json without its objects isn't a scope (as `Workspace::find` judges it).
 fn local_scope_json(dir: &Path) -> Option<Value> {
-    let path = match crate::workspace::Workspace::find(dir) {
-        Ok(ws) => ws.scope_path.join("scope.json"),
-        Err(_) if crate::sign::is_bare_scope(dir) => dir.join("scope.json"),
-        Err(_) => return None,
+    let scope = crate::workspace::Workspace::peek(dir)
+        .map(|p| crate::workspace::scope_path_for(&p.root))
+        .filter(|s| !(s.join("scope.json").is_file() && !s.join("objects").is_dir()));
+    let path = match scope {
+        Some(s) => s.join("scope.json"),
+        None if crate::sign::is_bare_scope(dir) => dir.join("scope.json"),
+        None => return None,
     };
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }

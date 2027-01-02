@@ -6,7 +6,7 @@
 
 use anyhow::{bail, Result};
 use bit_core::program::BIT;
-use bit_core::ripple::{self, Client, CiGraphNode, JobFilters, JobLookup, JobSource, LastExport, RippleJob, SimulateFlags, WorkspaceContext};
+use bit_core::ripple::{self, Client, CiGraphNode, ComponentBuildSummary, JobSource, LastExport, RippleJob, SimulateFlags, WorkspaceContext};
 use serde_json::{json, Map, Value};
 
 use crate::pretty::Style;
@@ -102,39 +102,15 @@ pub struct ListFlags {
     pub json: bool,
 }
 
-/// The jobs `list` shows, and the owner it filtered by (the workspace's unless --all, --lane or --scope)
-fn filtered_jobs(client: &Client, ctx: &WorkspaceContext, f: &ListFlags) -> Result<(Vec<RippleJob>, Option<String>)> {
-    let limit = match &f.limit {
-        None => 20,
-        Some(l) => match leading_int(l) {
-            Some(n) if n >= 1 => n as usize,
-            _ => bail!("Invalid --limit value \"{l}\". Expected a positive integer."),
-        },
-    };
-    let owner = if !f.all && f.lane.is_none() && f.scope.is_none() { f.owner.clone().or_else(|| ctx.default_owner()) } else { f.owner.clone() };
-    let filters = JobFilters { lanes: f.lane.clone().map(|l| vec![l]), owners: owner.clone().map(|o| vec![o]), scopes: f.scope.clone().map(|s| vec![s]), status: f.status.as_ref().map(|s| s.to_uppercase()) };
-    // the user filter isn't server-side: overfetch, then filter
-    let fetch = if f.user.is_some() { (limit * 5).max(100) } else { limit };
-    let mut jobs = client.list_jobs(&filters, fetch, None)?;
-    if let Some(user) = &f.user {
-        let user = user.to_lowercase();
-        jobs.retain(|j| j.user.as_ref().and_then(|u| u.username.as_ref()).is_some_and(|u| u.to_lowercase().contains(&user)));
-    }
-    jobs.truncate(limit);
-    Ok((jobs, owner))
-}
-
-/// JS parseInt: the leading integer of a string
-fn leading_int(s: &str) -> Option<i64> {
-    let t = s.trim_start();
-    let end = t.char_indices().find(|(i, c)| !(c.is_ascii_digit() || (*i == 0 && (*c == '-' || *c == '+')))).map_or(t.len(), |(i, _)| i);
-    t[..end].parse().ok()
+/// The Ripple capability (docs/harmony-2.md): list, log and errors go through it (the same bit-core calls); retry, stop
+/// and simulate act on bit.cloud and aren't moved yet.
+fn ripple() -> Result<std::sync::Arc<bitx_capabilities::cloud::Ripple>> {
+    Ok(crate::cap_cmd::app()?.get::<bitx_capabilities::cloud::Ripple>()?)
 }
 
 pub fn list(f: ListFlags) -> Result<()> {
-    let client = Client::new()?;
-    let ctx = context();
-    let (jobs, owner) = filtered_jobs(&client, &ctx, &f)?;
+    let input = bitx_capabilities::cloud::JobListInput { all: f.all, owner: f.owner.clone(), scope: f.scope.clone(), lane: f.lane.clone(), user: f.user.clone(), status: f.status.clone(), limit: f.limit.clone() };
+    let bitx_capabilities::cloud::JobList { jobs, owner } = ripple()?.list(input, &harmony::Progress::silent())?;
     if f.json {
         return print_json(&json!({ "jobs": jobs }));
     }
@@ -176,14 +152,10 @@ pub fn list(f: ListFlags) -> Result<()> {
 }
 
 pub fn log(job_id: Option<&str>, lane: Option<&str>, component: Option<&str>, json_out: bool) -> Result<()> {
-    let client = Client::new()?;
-    let ctx = context();
-    let found = client.resolve_full_job(&ctx, job_id, lane)?;
+    let input = bitx_capabilities::cloud::JobStatusInput { job: job_id.map(String::from), lane: lane.map(String::from), component: component.map(String::from) };
+    let found = ripple()?.status(input, &harmony::Progress::silent())?;
     if json_out {
-        let build = match (component, &found.job) {
-            (Some(c), Some(job)) => Some(serde_json::to_value(client.component_build_summary(job, c)?)?),
-            _ => None,
-        };
+        let build = found.component_build.as_ref().map(serde_json::to_value).transpose()?;
         return print_json(&object(vec![
             ("job", Some(serde_json::to_value(&found.job)?)),
             ("componentBuild", build),
@@ -223,18 +195,19 @@ pub fn log(job_id: Option<&str>, lane: Option<&str>, component: Option<&str>, js
     if let Some(s) = job.finished_at().filter(|s| !s.is_empty()) {
         lines.push(format!("  {} {}", st.cyan("Finished:"), ripple::format_local(s)));
     }
-    lines.push(format!("  {}      {}", st.cyan("URL:"), client.job_url(job)));
+    lines.push(format!("  {}      {}", st.cyan("URL:"), found.url.as_deref().unwrap_or_default()));
     match component {
-        Some(c) => component_detail(&st, &client, &mut lines, job, c)?,
+        Some(c) => component_detail(&st, found.component_build.clone().flatten(), &mut lines, job, c)?,
         None => component_list(&st, &mut lines, &ripple::ci_graph_nodes(job)),
     }
     println!("{}", lines.join("\n"));
     Ok(())
 }
 
-fn component_detail(st: &Style, client: &Client, lines: &mut Vec<String>, job: &RippleJob, component: &str) -> Result<()> {
+/// `summary`: the component's build summary in the job, as the Ripple capability fetched it
+fn component_detail(st: &Style, summary: Option<ComponentBuildSummary>, lines: &mut Vec<String>, job: &RippleJob, component: &str) -> Result<()> {
     lines.push(String::new());
-    let Some(summary) = client.component_build_summary(job, component)? else {
+    let Some(summary) = summary else {
         lines.push(st.yellow(&format!("No build summary found for component \"{component}\" in this job.")));
         // (its container's state, and where its log is: a component that failed before its tasks ran has none)
         let bare = component.split('@').next().unwrap_or(component);
@@ -305,11 +278,11 @@ fn component_list(st: &Style, lines: &mut Vec<String>, nodes: &[CiGraphNode]) {
 }
 
 pub fn errors(job_id: Option<&str>, lane: Option<&str>, full_log: bool, json_out: bool) -> Result<()> {
-    let client = Client::new()?;
-    let ctx = context();
-    let found: JobLookup = client.errors_job(&ctx, job_id, lane)?;
+    let input = bitx_capabilities::cloud::JobErrorsInput { job: job_id.map(String::from), lane: lane.map(String::from), full_log };
+    let found = ripple()?.errors(input, &harmony::Progress::silent())?;
     let st = Style::detect();
-    let Some(job) = &found.job else {
+    // (a found job always comes with its build report)
+    let Some((job, report)) = found.job.as_ref().zip(found.report.as_ref()) else {
         if json_out {
             return print_json(&object(vec![
                 ("error", Some(json!(found.error.clone().unwrap_or_else(|| "No job found".into())))),
@@ -322,7 +295,7 @@ pub fn errors(job_id: Option<&str>, lane: Option<&str>, full_log: bool, json_out
         }
         let msg = if let Some(id) = job_id {
             format!("Job \"{id}\" not found.")
-        } else if let Some(l) = lane.map(String::from).or_else(|| ctx.current_lane.clone()) {
+        } else if let Some(l) = lane.map(String::from).or_else(|| found.current_lane.clone()) {
             format!("No Ripple CI job found for lane \"{l}\".")
         } else {
             found.error.clone().unwrap_or_else(|| "Could not find a Ripple CI job. Provide a job ID, use --lane, or run from a workspace with a recent export.".into())
@@ -330,21 +303,11 @@ pub fn errors(job_id: Option<&str>, lane: Option<&str>, full_log: bool, json_out
         println!("{}", st.red(&msg));
         return Ok(());
     };
-    let report = client.build_report(job);
     if json_out {
-        let logs: Map<String, Value> = report
-            .failed
-            .iter()
-            .map(|f| {
-                let log = f.log.clone().unwrap_or_default();
-                let lines = if full_log { log } else { ripple::extract_errors_from_log(&log) };
-                (f.container_name.clone(), json!(lines))
-            })
-            .collect();
         return print_json(&object(vec![
             ("job", Some(serde_json::to_value(job)?)),
-            ("ciNodes", Some(serde_json::to_value(&report.nodes)?)),
-            ("containerLogs", Some(Value::Object(logs))),
+            ("ciNodes", Some(serde_json::to_value(&found.ci_nodes)?)),
+            ("containerLogs", Some(Value::Object(found.container_logs.clone()))),
             ("source", source_json(found.source)),
             ("lastExport", last_export_json(&found.last_export)),
         ]));
@@ -361,7 +324,7 @@ pub fn errors(job_id: Option<&str>, lane: Option<&str>, full_log: bool, json_out
     if let Some(l) = job.lane_id.as_deref().filter(|l| !l.is_empty()) {
         lines.push(format!("  {}   {l}", st.cyan("Lane:")));
     }
-    lines.push(format!("  {}    {}", st.cyan("URL:"), client.job_url(job)));
+    lines.push(format!("  {}    {}", st.cyan("URL:"), found.url.as_deref().unwrap_or_default()));
     lines.push(String::new());
     if report.nodes.is_empty() {
         lines.push(st.yellow("Could not determine which components are in this job."));

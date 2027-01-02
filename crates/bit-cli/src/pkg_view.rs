@@ -8,9 +8,12 @@ use serde_json::json;
 use crate::pretty::Style;
 
 pub fn eject(pattern: &str, force: bool, keep_files: bool, skip_install: bool, as_json: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core eject. No lock here: `export --eject`
+    // calls this under its own; `eject`'s dispatch takes it
+    let app = crate::cap_cmd::app()?;
     let st = Style::detect();
-    let r = bit_core::eject::eject(&ws, pattern, force, keep_files, skip_install)?;
+    let input = bitx_capabilities::units::EjectInput { pattern: pattern.to_string(), force, keep_files, skip_install };
+    let r = app.get::<bitx_capabilities::units::Units>()?.eject(input, &harmony::Progress::silent())?.report;
     let ids = |v: &[bit_core::models::ComponentId]| v.iter().map(|i| i.to_string()).collect::<Vec<_>>();
     if as_json {
         println!(

@@ -2197,6 +2197,14 @@ enum Cmd {
         #[arg(long)]
         body: Option<String>,
     },
+    /// (preview) Harmony 2 capabilities: list their methods, or call one with JSON input (docs/harmony-2.md)
+    #[command(hide = true)]
+    Cap {
+        /// a method (`lanes.list`); absent: list every method
+        method: Option<String>,
+        /// the input, as JSON (default: `{}`)
+        input: Option<String>,
+    },
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -2975,18 +2983,22 @@ impl Cli {
                 })
             }
             Cmd::Scope(ScopeCmd::Set { scope_name, pattern }) => {
-                let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
+                // through the remote-scopes capability (docs/harmony-2.md), under the workspace's write lock
+                let app = crate::cap_cmd::app()?;
+                let progress = harmony::Progress::silent();
+                let _lock = app.lock_writes("scope.set", &progress)?;
                 let st = crate::pretty::Style::detect();
-                match pattern {
-                    Some(p) => {
-                        let ids = bit_core::scope_set::set_components_scope(&ws, &scope_name, &p)?;
+                let input = bitx_capabilities::cloud::ScopeSetInput { scope: scope_name.clone(), pattern };
+                let set = app.get::<bitx_capabilities::cloud::RemoteScopes>()?.set(input, &progress)?;
+                match (set.components, set.previous_default_scope) {
+                    (Some(ids), _) => {
                         println!(" {} set {} as the default-scope for the following component(s)", st.green("✓"), st.bold(&scope_name));
                         for id in &ids {
                             println!("   {id}");
                         }
                     }
-                    None => {
-                        let old = bit_core::scope_set::set_default_scope(&ws, &scope_name)?;
+                    (None, old) => {
+                        let old = old.unwrap_or_default();
                         println!(" {} set the workspace's default-scope to {}. (previous scope was \"{old}\")", st.green("✓"), st.bold(&scope_name));
                     }
                 }
@@ -3358,6 +3370,8 @@ impl Cli {
             Cmd::Mcp { cmd: Some(McpServerCmd::Rules { editor, print }) } => crate::agents_view::rules(&editor, print),
             // no ids (legacy's importAllComponents): every exported workspace component's latest objects, nothing written
             Cmd::Import { ids, path: None, owner: false, fetch_deps, merge, override_local, all_history, .. } if ids.is_empty() => {
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.import")?;
                 let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
                 // manifest mode: bit.lock's soft tags released since (a release pull request's, a new package's first
                 // release) settled first, as CI's import settles them - at those versions, exported, before the import
@@ -3426,6 +3440,8 @@ impl Cli {
             }
             Cmd::Import { ids, .. } if ids.is_empty() => bail!("the components to import (--path and --owner need them)"),
             Cmd::Import { ids, path, objects, include_deprecated, owner, skip_dependency_installation, override_local, fetch_deps, write_to_empty_dir, track_only, save_in_lane, dependents, dependents_via, all_history, dependencies, merge, write_deps, lane_only, .. } => {
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.import")?;
                 let merge = match merge.as_deref() {
                     None => None,
                     Some("") => Some(bit_core::checkout::Strategy::None),
@@ -3498,7 +3514,10 @@ impl Cli {
                 DepsCmd::SetPeer { id, range } => crate::component_cmds::deps_peer(&id, range.as_deref(), false),
                 DepsCmd::UnsetPeer { id } => crate::component_cmds::deps_peer(&id, None, true),
                 DepsCmd::Usage { dependency, json } => crate::component_cmds::deps_usage(&dependency, json),
-                DepsCmd::Write { target } => crate::component_cmds::deps_write(target.as_deref()),
+                DepsCmd::Write { target } => {
+                    let _lock = crate::cap_cmd::lock_writes("deps.write")?;
+                    crate::component_cmds::deps_write(target.as_deref())
+                }
                 DepsCmd::Circular { json, include_deps } => crate::cloud_cmds::deps_circular(json, include_deps),
                 DepsCmd::Other(args) => bail!("bitx doesn't have \"deps {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             },
@@ -3563,6 +3582,9 @@ impl Cli {
             Cmd::InternalWarmEnvData => crate::remote_cmds::warm_env_data(),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, ignore_scripts, .. } => {
                 bit_core::install::lifecycle::IGNORE_SCRIPTS.store(ignore_scripts, std::sync::atomic::Ordering::Relaxed);
+                // through the deps capabilities (docs/harmony-2.md), under the workspace's write lock
+                let app = crate::cap_cmd::app()?;
+                let _lock = crate::remote_cmds::install_write_lock(&app, "deps.install")?;
                 // (the heartbeat's top-level phase; the install's own steps follow it)
                 bit_core::progress::mark("install");
                 // legacy's install imports first (importCurrentObjects): the workspace components' remote heads, and
@@ -3571,15 +3593,13 @@ impl Cli {
                 let refresh = (!skip_import).then(crate::remote_cmds::import_current_objects_start);
                 let installed = (|| -> Result<()> {
                     if !allow_scripts.is_empty() || !disallow_scripts.is_empty() {
-                        let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                        bit_core::deps_cmd::set_allow_scripts(&ws, &allow_scripts, &disallow_scripts)?;
+                        app.get::<bitx_capabilities::deps::Deps>()?.set_allow_scripts(&allow_scripts, &disallow_scripts)?;
                     }
                     if !packages.is_empty() {
                         crate::remote_cmds::add_packages(&packages, lifecycle == "peer", &save_prefix)?;
                     }
                     if lockfile_only {
-                        let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                        let r = bit_core::install::install_lockfile_only(&ws, &bit_core::remote::Remote::new())?;
+                        let r = app.get::<bitx_capabilities::deps::Install>()?.lockfile_only()?;
                         println!(" ✓ resolved {} packages · bit.lock {}", r.packages, if r.lock_written { "written" } else { "up to date" });
                         return Ok(());
                     }
@@ -3592,8 +3612,11 @@ impl Cli {
                 installed
             }
             Cmd::Uninstall { packages } => {
-                let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                let removed = bit_core::deps_cmd::remove_from_root_policy(&ws, &packages)?;
+                // through the install capability (docs/harmony-2.md), under the workspace's write lock
+                let app = crate::cap_cmd::app()?;
+                let install = app.get::<bitx_capabilities::deps::Install>()?;
+                let _lock = crate::remote_cmds::install_write_lock(&app, "deps.uninstall")?;
+                let removed = install.remove_from_policy(&packages)?;
                 for name in &removed {
                     println!(" - {name}  workspace.jsonc");
                 }
@@ -3602,7 +3625,11 @@ impl Cli {
                 }
                 crate::remote_cmds::install(false, false, false, false, false, true)
             }
-            Cmd::Eject { pattern, force, skip_dependency_installation, json, keep_files } => crate::pkg_view::eject(&pattern, force, keep_files, skip_dependency_installation, json),
+            Cmd::Eject { pattern, force, skip_dependency_installation, json, keep_files } => {
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.eject")?;
+                crate::pkg_view::eject(&pattern, force, keep_files, skip_dependency_installation, json)
+            }
             Cmd::Artifacts { pattern, aspect, task, files, out_dir } => crate::pkg_view::artifacts(&pattern, aspect.as_deref(), task.as_deref(), files.as_deref(), out_dir.as_deref()),
             Cmd::Revert { pattern, to, skip_dependency_installation, .. } => crate::stash_view::revert(&pattern, &to, skip_dependency_installation),
             Cmd::Stash { cmd } => match cmd {
@@ -3623,6 +3650,9 @@ impl Cli {
                 if let Some(name) = as_name {
                     return crate::link_as::link_as(&name, remove, force, dir.as_deref(), json);
                 }
+                // the workspace's write lock (docs/harmony-2.md, D1) for the rewire and the link (none outside a workspace)
+                let app = crate::cap_cmd::app()?;
+                let _lock = app.lock_writes("deps.link", &harmony::Progress::silent())?;
                 if rewire {
                     crate::link_view::rewire(&names, json)?;
                 }
@@ -3651,6 +3681,8 @@ impl Cli {
             Cmd::Tag { editor: Some(_), .. } => bail!("{BIT} tag --editor isn't in bitx yet: use -m, or --soft then --persist"),
             Cmd::Tag { unmerged: true, .. } => bail!("{BIT} tag --unmerged isn't in bitx yet: complete the merge with {BIT} merge --resolve, then tag"),
             Cmd::Tag { ids, message, ver, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, from_api, unmodified, snapped, skip_auto_tag, ignore_issues, soft, persist, versions_file, ignore_newest_version, detach_head, rebuild_deps_graph, build, skip_build, skip_tests, skip_tasks, loose, ignore_build_errors, .. } => {
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.tag")?;
                 if rebuild_deps_graph {
                     crate::remote_cmds::rebuild_deps(&ids)?;
                 }
@@ -3698,17 +3730,20 @@ impl Cli {
             }
             Cmd::Reset { never_exported: true, force, .. } => crate::remote_cmds::reset_never_exported(force),
             Cmd::Reset { ids, soft: true, .. } => {
-                let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                let (dropped, manifests) = bit_core::reset::reset_soft(&ws, &ids)?;
+                // through the units capability (docs/harmony-2.md), under the workspace's write lock
+                let app = crate::cap_cmd::app()?;
+                let progress = harmony::Progress::silent();
+                let _lock = app.lock_writes("units.reset", &progress)?;
+                let r = app.get::<bitx_capabilities::units::Units>()?.reset(bitx_capabilities::units::ResetInput { ids, soft: true, ..Default::default() }, &progress)?;
                 let st = crate::pretty::Style::detect();
-                if dropped.is_empty() {
+                if r.reset.is_empty() {
                     println!(" {} no soft-tags to reset", st.dim("·"));
                 } else {
-                    println!(" {} {}", st.green("✓"), st.bold(&format!("dropped the soft-tag of {} component{}", dropped.len(), if dropped.len() == 1 { "" } else { "s" })));
-                    for id in &dropped {
-                        println!("   {} {id}", st.dim("·"));
+                    println!(" {} {}", st.green("✓"), st.bold(&format!("dropped the soft-tag of {} component{}", r.reset.len(), if r.reset.len() == 1 { "" } else { "s" })));
+                    for u in &r.reset {
+                        println!("   {} {}", st.dim("·"), u.id);
                     }
-                    crate::remote_cmds::print_reset_files(&st, &manifests);
+                    crate::remote_cmds::print_reset_files(&st, &r.manifests);
                 }
                 Ok(())
             }
@@ -3724,6 +3759,8 @@ impl Cli {
                     _ => bit_core::checkout::Strategy::None,
                 };
                 let opts = bit_core::checkout::Options { to: bit_core::checkout::To::parse(&to)?, patterns, all, strategy, workspace_only };
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("units.checkout")?;
                 crate::remote_cmds::checkout(&opts, verbose, skip_dependency_installation)?;
                 if include_new_from_scope {
                     crate::remote_cmds::import_new_from_default_scope(skip_dependency_installation)?;
@@ -3761,6 +3798,8 @@ impl Cli {
                     _ => bit_core::checkout::Strategy::None,
                 };
                 let opts = bit_core::switch::SwitchOptions { lane, skip_fetch, fetch, strategy, workspace_only, pattern, alias, scopes: None };
+                // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
+                let _lock = crate::cap_cmd::lock_writes("lanes.switch")?;
                 crate::switch_view::switch(&opts, verbose, skip_dependency_installation, json, branch)
             }
             Cmd::CheckTypes { pattern, unmodified, strict, json, .. } => crate::component_cmds::check_types(pattern.as_deref(), unmodified, strict, json),
@@ -3810,6 +3849,7 @@ impl Cli {
                 }
             }
             Cmd::Ide { endpoint, body } => crate::ide::run(&endpoint, body),
+            Cmd::Cap { method, input } => crate::cap_cmd::run(method.as_deref(), input.as_deref()),
             Cmd::External(args) => passthrough(args),
         }
     }

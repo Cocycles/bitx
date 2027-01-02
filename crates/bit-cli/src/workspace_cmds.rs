@@ -4,7 +4,7 @@ use bit_core::program::BIT;
 use anyhow::{Context, Result};
 use bit_core::models::{ComponentId, ModelComponent, Version};
 use bit_core::repo::Repository;
-use bit_core::status::{status as compute_status, ComponentStatus, FileChange};
+use bit_core::status::{ComponentStatus, FileChange};
 use bit_core::workspace::Workspace;
 use serde_json::json;
 
@@ -70,9 +70,12 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     if quick {
         return quick_status(as_json, classic);
     }
-    let ws = workspace()?;
+    // through the workspace capability (docs/harmony-2.md): the same bit-core status (a read: no write lock)
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let started = std::time::Instant::now();
-    let mut report = compute_status(&ws)?;
+    let mut report = ws_cap.status(Default::default(), &harmony::Progress::silent())?.report;
     let mut forked_updates: Option<Vec<bit_core::lane_merge::PendingUpdate>> = None;
     // --updates (legacy --lanes): what main has that the lane doesn't (fetches main)
     if updates {
@@ -1117,6 +1120,10 @@ pub fn start_native(host: Option<std::net::IpAddr>, port: Option<u16>, no_browse
             eprintln!(" {} {id} failed to compile: {}", st.red("✗"), err.lines().next().unwrap_or(err));
         }
     };
+    // the Harmony capabilities at /api/v1 (docs/harmony-2.md)
+    if let Ok(app) = bitx_capabilities::app(ws.root.clone()) {
+        bit_core::ui::set_api_handler(move |req| bitx_capabilities::http::handle(&app, req));
+    }
     bit_core::ui::start(ws, host, port, next, ready, |url| {
         if !no_browser {
             crate::account_cmds::open_browser(url);
