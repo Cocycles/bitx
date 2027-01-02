@@ -2,7 +2,11 @@
 //! writes to its builder data (`aspectsData` entry `teambit.defender/tester`, `data.tests`), which Bit Cloud's Tests
 //! tab and the workspace UI read - plus the readers of the language tools' own reports (pytest's and Surefire's /
 //! Gradle's JUnit XML, libtest's console output) and the JUnit XML legacy's TesterTask writes as an artifact.
+//!
+//! A lib (crates/caps/README.md): no bit-core, no capability. It reads the files a tool wrote (its reports, the pytest
+//! config naming them) and nothing else; running the tools is the envs'.
 
+use bitx_ansi::strip_csi;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -105,8 +109,8 @@ impl TestsResult {
     /// As JUnit XML, legacy's testsResultsToJUnitFormat (junit-report-builder): a suite named after the component, a
     /// case per test (classname = the test file), a file that couldn't run as a case with an error.
     pub fn junit_xml(&self, component: &str) -> String {
-        let attr = crate::test_runner::xml_attr;
-        let strip = crate::test_runner::strip_ansi;
+        let attr = xml_attr;
+        let strip = strip_csi;
         let mut cases = String::new();
         let (mut tests, mut failures, mut errors, mut skipped) = (0, 0, 0, 0);
         for f in &self.test_files {
@@ -160,6 +164,11 @@ fn chrono_iso(ms: u64) -> Option<String> {
 }
 
 // ---- JUnit XML -------------------------------------------------------------------------------------------------
+
+/// An XML attribute value, escaped as xmlbuilder escapes it.
+pub fn xml_attr(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\t', "&#x9;").replace('\n', "&#xA;").replace('\r', "&#xD;")
+}
 
 /// A `<testcase>` of a JUnit XML report.
 #[derive(Debug, Clone, PartialEq)]
@@ -224,7 +233,7 @@ fn sanitize_xml(xml: &str) -> String {
 /// Text read from sanitized XML: its control characters back, then terminal colours stripped.
 fn restore(s: &str) -> String {
     let back: String = s.chars().map(|c| if ('\u{E000}'..'\u{E020}').contains(&c) { char::from_u32(c as u32 - 0xE000).unwrap_or(c) } else { c }).collect();
-    crate::test_runner::strip_ansi(&back)
+    strip_csi(&back)
 }
 
 /// The test cases of a JUnit XML report (`<testsuites>` or a `<testsuite>`, suites nested or not), or why it can't be
@@ -901,7 +910,7 @@ fn cargo_target(line: &str) -> Option<(String, bool)> {
 /// failures - what a test printed never ends it. A binary with no libtest run (`harness = false`) just has no tests.
 /// No durations (libtest reports none).
 pub fn libtest_results(output: &str) -> Vec<TestsFile> {
-    let output = crate::test_runner::strip_ansi(output);
+    let output = strip_csi(output);
     parse_libtest(&output.lines().map(|l| (Stream::Either, l)).collect::<Vec<_>>())
 }
 
@@ -918,7 +927,7 @@ pub enum Stream {
 /// came): only a stderr line is cargo's announcement, only stdout lines libtest's - a test printing a line like
 /// cargo's can't be taken for it.
 pub fn libtest_lines(output: &[(Stream, String)]) -> Vec<TestsFile> {
-    let stripped: Vec<(Stream, String)> = output.iter().map(|(s, l)| (*s, crate::test_runner::strip_ansi(l))).collect();
+    let stripped: Vec<(Stream, String)> = output.iter().map(|(s, l)| (*s, strip_csi(l))).collect();
     parse_libtest(&stripped.iter().map(|(s, l)| (*s, l.as_str())).collect::<Vec<_>>())
 }
 

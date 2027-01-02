@@ -69,14 +69,14 @@ pub fn toml_strings(v: Option<&toml::Value>) -> Vec<String> {
 #[derive(Debug, Default)]
 pub struct TestRun {
     pub passed: bool,
-    pub results: Vec<(String, crate::tests_result::TestsResult)>,
+    pub results: Vec<(String, bitx_tests_result::TestsResult)>,
 }
 
 impl TestRun {
     /// A run that says only whether it passed (the repository's own test command): each component with no test files
     /// reported, its success the run's.
     fn unreported(passed: bool, components: &[(String, Vec<String>)], start: u64) -> Self {
-        TestRun { passed, results: components.iter().map(|(d, _)| (d.clone(), crate::tests_result::TestsResult::new(Vec::new(), passed, Some(start)))).collect() }
+        TestRun { passed, results: components.iter().map(|(d, _)| (d.clone(), bitx_tests_result::TestsResult::new(Vec::new(), passed, Some(start)))).collect() }
     }
 }
 
@@ -542,8 +542,8 @@ impl CoreEnv for Python {
         Some(crate::python::TEST_PATTERNS)
     }
     fn select_tests(&self, dir: &Path, files: Vec<String>, component: &str) -> (Vec<String>, Option<String>) {
-        let (files, skipped) = crate::tests_result::pytest_collects(dir, files);
-        (files, crate::tests_result::nested_tests_note(component, &skipped))
+        let (files, skipped) = bitx_tests_result::pytest_collects(dir, files);
+        (files, bitx_tests_result::nested_tests_note(component, &skipped))
     }
     fn tests_off(&self, dir: &Path) -> bool {
         crate::python::read_pyproject(dir).and_then(|v| v.get("tool")?.get("bit")?.get("test")?.as_bool()) == Some(false)
@@ -566,7 +566,7 @@ impl CoreEnv for Python {
         // (a build's run: pytest's JUnit report too, the project's results - written where its pytest options say,
         // relative to its folder, else in the scope's tmp: this run's own file, there while pytest names it)
         let mut codes = Vec::new();
-        let mut reported: Vec<(String, Option<i32>, Vec<crate::tests_result::TestsFile>)> = Vec::new();
+        let mut reported: Vec<(String, Option<i32>, Vec<bitx_tests_result::TestsFile>)> = Vec::new();
         let mut unplaced: Vec<String> = Vec::new();
         for (dir, specs) in components {
             let prefix = format!("{}/", dir.trim_end_matches('/'));
@@ -574,27 +574,27 @@ impl CoreEnv for Python {
             let cwd = ws.root.join(dir);
             let mut cmd = std::process::Command::new(&python);
             cmd.args(["-m", "pytest"]).args(&specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&cwd);
-            let config = record.then(|| crate::tests_result::pytest_config(&cwd, &specs));
+            let config = record.then(|| bitx_tests_result::pytest_config(&cwd, &specs));
             let ours = ws.scope_path.join("tmp").join("tests").join(format!("pytest-junit-{}-{}.xml", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
-            let read_from = match config.as_ref().map(|c| crate::tests_result::pytest_report(c, &cwd, ours.clone())) {
-                Some(crate::tests_result::PytestReport::Ours(p)) => {
+            let read_from = match config.as_ref().map(|c| bitx_tests_result::pytest_report(c, &cwd, ours.clone())) {
+                Some(bitx_tests_result::PytestReport::Ours(p)) => {
                     if let Some(parent) = p.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
                     cmd.arg(format!("--junitxml={}", p.display()));
                     Some(p)
                 }
-                Some(crate::tests_result::PytestReport::Theirs(p)) => Some(p),
-                Some(crate::tests_result::PytestReport::Off) | None => None,
+                Some(bitx_tests_result::PytestReport::Theirs(p)) => Some(p),
+                Some(bitx_tests_result::PytestReport::Off) | None => None,
             };
             let since = std::time::SystemTime::now();
             let status = crate::test_runner::exec(&mut cmd)?;
             codes.push(status.code());
             // (theirs only as this run wrote it)
-            let xml = read_from.filter(|p| crate::tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
+            let xml = read_from.filter(|p| bitx_tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
             let _ = std::fs::remove_file(&ours);
             if let (Some(xml), Some(config)) = (xml, config) {
-                let split = crate::tests_result::pytest_results(&xml, &cwd, &config.rootdir, &[(".".to_string(), specs.clone())]);
+                let split = bitx_tests_result::pytest_results(&xml, &cwd, &config.rootdir, &[(".".to_string(), specs.clone())]);
                 unplaced.extend(split.unplaced);
                 reported.push((dir.clone(), status.code(), split.components.into_iter().flat_map(|(_, f)| f).collect()));
             }
@@ -604,7 +604,7 @@ impl CoreEnv for Python {
         }
         let passed = pytest_runs_passed(&codes);
         // (a project whose files collected no test passes as the whole run does)
-        let results = reported.into_iter().map(|(d, code, files)| (d, crate::tests_result::TestsResult::new(files, code == Some(0) || (code == Some(5) && passed), Some(start)))).collect();
+        let results = reported.into_iter().map(|(d, code, files)| (d, bitx_tests_result::TestsResult::new(files, code == Some(0) || (code == Some(5) && passed), Some(start)))).collect();
         Ok(TestRun { passed, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
@@ -815,7 +815,7 @@ impl CoreEnv for Java {
         };
         if record {
             for d in dirs.iter().filter(|d| !gradle_module(d)) {
-                crate::tests_result::clear_surefire_reports(&ws.root.join(d));
+                bitx_tests_result::clear_surefire_reports(&ws.root.join(d));
             }
         }
         let since = std::time::SystemTime::now();
@@ -838,7 +838,7 @@ impl CoreEnv for Java {
             dirs.iter()
                 .map(|d| {
                     let p = passed_of(d);
-                    (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d), since, p), p, Some(start)))
+                    (d.clone(), bitx_tests_result::TestsResult::new(bitx_tests_result::jvm_results(&ws.root.join(d), gradle_module(d), since, p), p, Some(start)))
                 })
                 .collect()
         };

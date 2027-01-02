@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Result};
+use bitx_ansi::strip_csi;
+use bitx_tests_result::xml_attr;
 use serde_json::Value;
 
 use crate::compile::{method_body, parent_env_package};
@@ -548,10 +550,10 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
             let time = time.map(|t| format!(" time=\"{t}\"")).unwrap_or_default();
             let mut children = Vec::new();
             if let Some(f) = failure {
-                children.push(format!("<failure message=\"{}\"/>", xml_attr(&strip_ansi(f))));
+                children.push(format!("<failure message=\"{}\"/>", xml_attr(&strip_csi(f))));
             }
             if let Some(e) = error {
-                children.push(format!("<error message=\"{}\"/>", xml_attr(&strip_ansi(e))));
+                children.push(format!("<error message=\"{}\"/>", xml_attr(&strip_csi(e))));
             }
             if *skipped {
                 children.push("<skipped/>".to_string());
@@ -567,29 +569,6 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
     }
     xml.push_str("</testsuites>");
     xml
-}
-
-/// An XML attribute value, escaped as xmlbuilder escapes it.
-pub(crate) fn xml_attr(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\t', "&#x9;").replace('\n', "&#xA;").replace('\r', "&#xD;")
-}
-
-/// Text without terminal colour codes (`ESC[…m`).
-pub(crate) fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            for n in chars.by_ref() {
-                if n.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// The tester patterns a stored version recorded (`teambit.component/dev-files`).

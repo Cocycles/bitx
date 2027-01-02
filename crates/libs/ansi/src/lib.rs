@@ -34,9 +34,35 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Text without terminal colour codes (`ESC[…m`): only `ESC [` sequences, anything else kept as it is - what a
+/// tester's report text is stripped of (its JUnit messages, libtest's lines).
+pub fn strip_csi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            for n in chars.by_ref() {
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_only_csi_sequences() {
+        assert_eq!(strip_csi("\x1b[31mError: bad\x1b[0m"), "Error: bad");
+        assert_eq!(strip_csi("\x1b]8;;x\x07link"), "\x1b]8;;x\x07link");
+        assert_eq!(strip_csi("no escapes"), "no escapes");
+    }
 
     #[test]
     fn strips_csi_and_osc_sequences() {

@@ -433,6 +433,7 @@ dependencies = [
  "bitx-env-java",
  "bitx-env-python",
  "bitx-env-rust",
+ "bitx-tests-result",
  "bitx-time",
  "diffy",
  "flate2",
@@ -638,6 +639,19 @@ name = "bitx-env-rust"
 version = "1.0.0"
 dependencies = [
  "bitx-env",
+]
+
+[[package]]
+name = "bitx-tests-result"
+version = "0.1.0-beta.7"
+dependencies = [
+ "bitx-ansi",
+ "globset",
+ "roxmltree 0.21.2",
+ "serde",
+ "serde_json",
+ "toml",
+ "uuid",
 ]
 
 [[package]]
