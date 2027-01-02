@@ -117,8 +117,6 @@ module.exports = GenEnv;
 /// writes a README, its docs page.
 #[test]
 fn the_app_templates_run_with_bitx_run() {
-    // (both create and run a Java app, resolving its dependencies into ~/.m2)
-    let _maven = common::maven_lock();
     let h = Helper::new();
     git(&h, &["init", "-q"]);
     h.remove(".bitmap");
@@ -148,8 +146,6 @@ fn the_app_templates_run_with_bitx_run() {
 /// parent pom they inherit from, the crate's Cargo.toml stays as recorded (not modified) - and each runs there.
 #[test]
 fn imported_apps_land_where_they_were_and_run() {
-    // (both create and run a Java app, resolving its dependencies into ~/.m2)
-    let _maven = common::maven_lock();
     let h = Helper::with_remote("my-scope");
     git(&h, &["init", "-q"]);
     h.remove(".bitmap");
