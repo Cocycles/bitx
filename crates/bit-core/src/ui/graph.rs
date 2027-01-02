@@ -18,7 +18,7 @@ pub fn graph(ui: &Arc<Ui>, snap: &Snapshot, args: &Args) -> Result<Out> {
         Some(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         None => snap.comps.iter().map(|c| c.key()).collect(),
     };
-    let remote = crate::remote::Remote::new();
+    let remote = ui.model.ws.remote();
     // every seed's graph, merged: source → {(target, type)}
     let mut edges: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut roots = Vec::new();

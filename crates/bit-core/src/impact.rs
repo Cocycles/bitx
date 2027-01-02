@@ -669,7 +669,7 @@ pub fn impact_base(ws: &Workspace, base: &str, pattern: Option<&str>, offline: b
 pub fn paths(ws: &Workspace, impact: &mut Impact) -> Result<()> {
     use rayon::prelude::*;
     let repo = crate::repo::Repository::open(&ws.scope_path)?;
-    let remote = crate::remote::Remote::new();
+    let remote = ws.remote();
     let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
     let seeds: BTreeSet<String> = impact.seeds.iter().map(|s| bare(s)).collect();
     let mut dependents: BTreeSet<String> = impact.components.iter().map(|c| bare(c)).collect();

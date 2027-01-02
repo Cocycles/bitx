@@ -15,7 +15,8 @@ use crate::object::RawObject;
 use crate::remote::RawFetched;
 use crate::repo::Repository;
 
-/// The current workspace's file remotes: scope → directory.
+/// The current workspace's file remotes: scope → directory. (The process's current directory: CLI entry points.
+/// Code serving a given workspace calls [`remotes_at`].)
 pub fn remotes() -> HashMap<String, PathBuf> {
     match std::env::current_dir() {
         Ok(d) => remotes_at(&d),
@@ -35,11 +36,16 @@ pub fn remotes_at(dir: &Path) -> HashMap<String, PathBuf> {
 
 /// The scope.json whose remotes apply at `dir`: the workspace's local scope's, else - in a bare scope (`bitx sign`,
 /// a scope server's directory) - the scope's own.
+/// Read-only: a workspace whose local scope is missing has no remotes of its own (nothing is created here, whatever
+/// directory bitx runs in), and a scope.json without its objects isn't a scope (as `Workspace::find` judges it).
 fn local_scope_json(dir: &Path) -> Option<Value> {
-    let path = match crate::workspace::Workspace::find(dir) {
-        Ok(ws) => ws.scope_path.join("scope.json"),
-        Err(_) if crate::sign::is_bare_scope(dir) => dir.join("scope.json"),
-        Err(_) => return None,
+    let scope = crate::workspace::Workspace::peek(dir)
+        .map(|p| crate::workspace::scope_path_for(&p.root))
+        .filter(|s| !(s.join("scope.json").is_file() && !s.join("objects").is_dir()));
+    let path = match scope {
+        Some(s) => s.join("scope.json"),
+        None if crate::sign::is_bare_scope(dir) => dir.join("scope.json"),
+        None => return None,
     };
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
@@ -58,11 +64,20 @@ pub fn global_remotes() -> Value {
 }
 
 /// The current workspace's scope servers (`http://` / `https://` remotes, a self-hosted scope or `bitx scope
-/// serve`): scope → URL. Over the global ones, like `remotes`.
+/// serve`): scope → URL. Over the global ones, like `remotes`. (The process's current directory: CLI entry points.
+/// Code serving a given workspace calls [`http_remotes_at`].)
 pub fn http_remotes() -> HashMap<String, String> {
+    match std::env::current_dir() {
+        Ok(d) => http_remotes_at(&d),
+        Err(_) => http_urls(&global_remotes()),
+    }
+}
+
+/// The scope servers of the workspace at (or above) `dir` - or of the bare scope at `dir` - over the global ones:
+/// scope → URL.
+pub fn http_remotes_at(dir: &Path) -> HashMap<String, String> {
     let mut out = http_urls(&global_remotes());
-    let Ok(cwd) = std::env::current_dir() else { return out };
-    if let Some(v) = local_scope_json(&cwd) {
+    if let Some(v) = local_scope_json(dir) {
         out.extend(http_urls(&v["remotes"]));
     }
     out
@@ -344,10 +359,10 @@ pub fn delete_lane(dir: &Path, lane: &crate::heads::LaneId, force: bool) -> Resu
     let mut v: Value = serde_json::from_str(&src)?;
     let has = |l: &Value| l["id"]["name"].as_str() == Some(lane.name.as_str());
     if !v["lanes"].as_array().is_some_and(|ls| ls.iter().any(has)) {
-        anyhow::bail!("lane \"{lane}\" was not found in scope \"{}\"", lane.scope);
+        return Err(crate::error::not_found(format!("lane \"{lane}\" was not found in scope \"{}\"", lane.scope)));
     }
     if !force && !is_fully_merged(&Repository::open(dir)?, lane)? {
-        anyhow::bail!("unable to remove {} lane, it is not fully merged. to disregard this error, please use --force flag", lane.name);
+        return Err(crate::error::precondition_failed(format!("unable to remove {} lane, it is not fully merged. to disregard this error, please use --force flag", lane.name)));
     }
     let hashes: Vec<String> = v["lanes"].as_array().into_iter().flatten().filter(|l| has(l)).filter_map(|l| l["hash"].as_str().map(String::from)).collect();
     if let Some(lanes) = v["lanes"].as_array_mut() {

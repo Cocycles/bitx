@@ -9,6 +9,7 @@ use std::fs;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
+use crate::error::{conflict, invalid_input, not_found, precondition_failed};
 use crate::models::{ComponentId, ModelComponent, Version};
 use crate::object::ObjectType;
 use crate::remote::{RawFetched, Remote};
@@ -73,7 +74,7 @@ pub fn expand_patterns(remote: &Remote, ids: &[String], include_deprecated: bool
             continue;
         }
         let Some((scope, rest)) = raw.split_once('/') else {
-            bail!("a pattern needs the scope before the wildcards, like owner.scope/**, got \"{raw}\"");
+            return Err(invalid_input(format!("a pattern needs the scope before the wildcards, like owner.scope/**, got \"{raw}\"")));
         };
         let listed = remote.list(scope, Some(rest))?;
         // every `*` crosses `/` (a lone one becomes `**`)
@@ -129,7 +130,7 @@ pub fn owner_scopes(owner: &str) -> Result<Vec<String>> {
 pub fn owner_ids(remote: &Remote, owner: &str, include_deprecated: bool) -> Result<(Vec<String>, usize, Vec<(String, String)>)> {
     let scopes = owner_scopes(owner)?;
     if scopes.is_empty() {
-        bail!("no scopes found for owner \"{owner}\"");
+        return Err(not_found(format!("no scopes found for owner \"{owner}\"")));
     }
     let mut ids = Vec::new();
     let mut failed = Vec::new();
@@ -217,7 +218,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             }
         }
         if id.scope.is_empty() {
-            bail!("\"{raw}\" has no scope; use the full id, e.g. owner.scope/{}", id.name);
+            return Err(invalid_input(format!("\"{raw}\" has no scope; use the full id, e.g. owner.scope/{}", id.name)));
         }
         by_scope.entry(id.scope.clone()).or_default().push((id, version));
     }
@@ -237,13 +238,13 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                         && m.value["state"]["versions"].as_object().is_some_and(|v| !v.is_empty() && v.values().all(|s| s["local"] == true))
                 });
                 if in_workspace[id] {
-                    bail!("unable to import {id}: the workspace has a new component with this id (not exported). use --override to replace it");
+                    return Err(conflict(format!("unable to import {id}: the workspace has a new component with this id (not exported). use --override to replace it")));
                 }
                 if never_exported {
-                    bail!("unable to import {id}: the workspace has its own, never exported component with this id. use --override to replace it");
+                    return Err(conflict(format!("unable to import {id}: the workspace has its own, never exported component with this id. use --override to replace it")));
                 }
                 if changed.contains(id) && opts.merge.is_none() {
-                    bail!("unable to import {id}: it has local changes. snap or tag them first, or use --override to discard them");
+                    return Err(precondition_failed(format!("unable to import {id}: it has local changes. snap or tag them first, or use --override to discard them")));
                 }
             }
         }
@@ -453,7 +454,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             }
 
             let version_str = version.clone().unwrap_or_else(|| model.display_version(&head));
-            let version_hash = model.resolve(&version_str).ok_or_else(|| anyhow!("{id} has no version {version_str}"))?;
+            let version_hash = model.resolve(&version_str).ok_or_else(|| not_found(format!("{id} has no version {version_str}")))?;
             let latest = version_hash == head;
             // on a lane that has the component, a snap asked by hash must be in the lane's history (legacy): another
             // lane's snap is refused, and one the remote doesn't have is reported missing - nothing written either way
@@ -1642,7 +1643,7 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
     let lane_obj = lane_objs
         .iter()
         .find(|o| o.object.kind == ObjectType::Lane)
-        .ok_or_else(|| anyhow!("lane {lane} was not found on {}", lane.scope))?;
+        .ok_or_else(|| not_found(format!("lane {lane} was not found on {}", lane.scope)))?;
     let lane_hash = lane_obj.hash.clone();
     let lane_value = lane_obj.object.json_value()?;
     // legacy keeps the Lane but not its LaneHistory
@@ -2537,6 +2538,39 @@ pub fn fetch_objects_into(repo: &Repository, remote: &Remote, scope: &str, lane:
     match first_err {
         Some(e) => Err(e),
         None => Ok(n),
+    }
+}
+
+/// A Version without a recorded build: no `buildStatus`, or `pending` (legacy BuildStatus.Pending).
+pub(crate) fn version_unbuilt(v: &Value) -> bool {
+    v["buildStatus"].as_str().is_none_or(|s| s == "pending")
+}
+
+/// A Version the remote may have built (again) since it was fetched: anything but `succeed` or `skipped` - pending,
+/// failed, or none at all (legacy Sources.get with `versionShouldBeBuilt`).
+pub(crate) fn version_not_built_ok(v: &Value) -> bool {
+    !matches!(v["buildStatus"].as_str(), Some("succeed" | "skipped"))
+}
+
+/// The Versions among `hashes` the local scope has without a successful build (pending, failed, none), asked again
+/// from `scope` (legacy's importer with `reFetchUnBuiltVersion`: such a Version may have been built on the remote
+/// since - Ripple's sign). The remote's copy replaces the local one when it's newer by its `modified` log
+/// ([`write_version`]), so a merge, a squash or an export afterwards starts from the signed Version, never from the
+/// stale local copy. Only for versions the remote has (exported ones); a failure to ask leaves the local copies as
+/// they are.
+pub(crate) fn refetch_unbuilt(repo: &Repository, remote: &Remote, scope: &str, lane: Option<&str>, hashes: &[String]) -> usize {
+    let mut unbuilt: Vec<String> = hashes.iter().filter(|h| Version::load(repo, h).ok().flatten().is_some_and(|v| version_not_built_ok(&v.value))).cloned().collect();
+    unbuilt.sort();
+    unbuilt.dedup();
+    if unbuilt.is_empty() {
+        return 0;
+    }
+    match fetch_objects_into(repo, remote, scope, lane, &unbuilt) {
+        Ok(n) => n,
+        Err(e) => {
+            crate::progress::log(&format!("re-fetching {} unbuilt versions from {scope}: {e:#}", unbuilt.len()));
+            0
+        }
     }
 }
 

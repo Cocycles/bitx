@@ -1,5 +1,6 @@
 pub mod program;
 pub mod device;
+pub mod error;
 pub mod node_env;
 pub mod hash;
 pub mod json;
@@ -69,6 +70,7 @@ pub mod globals;
 pub mod importer_check;
 pub mod cargo;
 pub mod python;
+pub mod toml_text;
 pub mod java;
 pub mod tools;
 pub mod lint_native;

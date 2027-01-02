@@ -137,14 +137,14 @@ fn release(st: &Style, opts: &super::RunOptions, sum: &mut Summary, guard: &mut 
         sum.status = "dry-run";
         return Ok(Default::default());
     }
-    let w = ws()?;
     let tag_opts = bit_core::snap::TagOpts { persist: true, ..bit_core::snap::TagOpts::default() };
     sum.phase("tag");
     let t = Instant::now();
     let prog = crate::progress_view::Progress::start("tag");
-    let tagged = bit_core::snap::tag(&w, &message, &[], &tag_opts);
+    let input = bitx_capabilities::units::TagInput::from_opts(&[], &message, &tag_opts);
+    let tagged = super::units().and_then(|u| u.tag(input, &harmony::Progress::silent()));
     prog.finish();
-    let tagged = tagged?;
+    let tagged = tagged?.report;
     guard.snapped.extend(tagged.snapped.iter().map(|s| s.id.clone()));
     sum.record_released(&tagged.snapped);
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {} component{}", tagged.snapped.len(), if tagged.snapped.len() == 1 { "" } else { "s" })), st.dim(&crate::progress_view::duration(t.elapsed())));

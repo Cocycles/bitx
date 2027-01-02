@@ -140,7 +140,7 @@ impl Model {
         let model = ModelComponent::load(&repo, &cid).ok().flatten()?;
         let hash = model.resolve(version)?;
         // (its files too: the code tab reads them)
-        if crate::checkout::ensure_version(&repo, &crate::remote::Remote::new(), &cid, &hash).is_err() && crate::models::Version::load(&repo, &hash).ok().flatten().is_none() {
+        if crate::checkout::ensure_version(&repo, &self.ws.remote(), &cid, &hash).is_err() && crate::models::Version::load(&repo, &hash).ok().flatten().is_none() {
             return None;
         }
         let v = crate::models::Version::load(&repo, &hash).ok().flatten()?;

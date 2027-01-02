@@ -796,7 +796,7 @@ pub(crate) fn build_workspace(scope_dir: &Path, dir: &Path) -> Result<Workspace>
     }
     std::fs::write(dir.join("workspace.jsonc"), serde_json::to_string_pretty(&config)?)?;
     std::fs::write(dir.join(".bitmap"), "/* THIS IS A BIT-AUTO-GENERATED FILE. DO NOT EDIT. */\n\n{\n    \"$schema-version\": \"17.0.0\"\n}\n")?;
-    Ok(Workspace { root: dir.canonical()?, scope_path: scope_real })
+    Ok(Workspace { root: dir.canonical()?, scope_path: scope_real, caller_dir: None })
 }
 
 /// The bare scope's `scope.jsonc` (comments allowed), when it has one.

@@ -6,7 +6,6 @@
 use crate::common;
 
 use common::*;
-use std::process::Command;
 
 const ENV: &str = r#"// (bitx reads the tester from the source: the env isn't loaded to run it)
 const VitestTester = { from: (options) => options };
@@ -21,7 +20,7 @@ module.exports.default = new VitestEnv();
 
 #[test]
 fn a_workspace_dependency_linked_to_its_source_folder_resolves_to_its_linked_package() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();
