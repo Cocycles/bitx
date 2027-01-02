@@ -315,7 +315,7 @@ fn remote_main_file(repo: &Repository, id: &ComponentId, version: &str) -> Optio
 fn save_deps(ws: &Workspace, extensions: &[Value]) -> Result<usize> {
     let deps: Vec<Value> = extensions
         .iter()
-        .find(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT))
+        .find(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT))
         .and_then(|e| e["data"]["dependencies"].as_array().cloned())
         .unwrap_or_default();
     let path = ws.root.join(crate::workspace::WORKSPACE_JSONC);

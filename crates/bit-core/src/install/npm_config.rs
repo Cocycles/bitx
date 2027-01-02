@@ -25,6 +25,18 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 
+pub const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+
+/// npm's registry: `BITX_NPM_REGISTRY_URL` when set (for tests: a local registry standing in for npm, so what bitx
+/// does when npm lacks a package runs offline), else registry.npmjs.org.
+pub fn npm_registry() -> String {
+    url_override("BITX_NPM_REGISTRY_URL").unwrap_or_else(|| NPM_REGISTRY.to_string())
+}
+
+pub(crate) fn url_override(var: &str) -> Option<String> {
+    std::env::var(var).ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| !v.is_empty())
+}
+
 /// One source's settings.
 #[derive(Debug, Clone, Default)]
 pub struct Layer {
@@ -314,7 +326,7 @@ impl NpmConfig {
     /// registry when the install falls back to it, without the routing file). The marker alone decides: whatever
     /// registry the route names, an unscoped credential never follows it.
     fn rescope_unscoped_credentials(&mut self) {
-        let default = self.registry().map(|(r, _)| r).unwrap_or_else(super::registry::npm_registry);
+        let default = self.registry().map(|(r, _)| r).unwrap_or_else(npm_registry);
         let routed = self.layers.iter().find(|l| l.get("registry").is_some_and(is_url)).is_some_and(|l| l.get(BIT_CLOUD_ROUTE_KEY).is_some());
         for l in &mut self.layers {
             let unscoped: Vec<&str> = AUTH_KEYS.iter().copied().filter(|k| l.values.contains_key(*k)).collect();
@@ -823,7 +835,7 @@ mod tests {
     fn unscoped_credentials_never_go_to_bit_cloud_through_bitxs_route() {
         let root = scratch();
         let ws = root.join("ws");
-        let bit = super::super::registry::BIT_REGISTRY;
+        let bit = crate::cloud_gate::BIT_REGISTRY;
         let art = "https://art.example.com/api/npm/npm";
         write(&root.join("global/npmrc"), &format!("registry={art}/\n"));
         write(&root.join("home/.npmrc"), "_authToken=company-secret\n");

@@ -9,7 +9,8 @@ use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 
 use crate::component_json::ComponentJson;
-use crate::fs_version::{from_filesystem, WorkspaceContext, ENVS_ASPECT};
+use crate::deps::core_aspects::ENVS_ASPECT;
+use crate::fs_version::{from_filesystem, WorkspaceContext};
 use crate::models::{ComponentId, Version};
 use crate::repo::Repository;
 use crate::workspace::{BitMapEntry, Workspace};

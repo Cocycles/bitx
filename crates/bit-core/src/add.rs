@@ -6,6 +6,7 @@ use crate::program::BIT;
 use crate::platform::Canonical;
 use serde_json::{json, Map, Value};
 
+use crate::deps::core_aspects::WORKSPACE_ROOT_ENV;
 use crate::models::ComponentId;
 use crate::workspace::bitmap::BitMapEntry;
 use crate::workspace::files::{component_files, WorkspaceIgnore};
@@ -26,8 +27,6 @@ pub struct AddOptions {
     pub root: bool,
 }
 
-/// The env of a workspace-root component no env was configured for (legacy WORKSPACE_ROOT_ENV).
-pub const WORKSPACE_ROOT_ENV: &str = "teambit.harmony/empty-env";
 
 pub struct Added {
     /// `<defaultScope>/<name>`
@@ -126,7 +125,7 @@ pub fn add(ws: &Workspace, opts: &AddOptions) -> Result<Vec<Added>> {
         };
         // (a workspace variant's `defaultScope` for the directory, unless --scope says otherwise - legacy)
         let variant_scope = opts.scope.is_none().then(|| ws.config().ok().flatten()).flatten().and_then(|cfg| {
-            crate::fs_version::variant_aspect_config(&cfg, &ComponentId::new("", &name), &root_dir, "defaultScope").and_then(|v| v.as_str().map(String::from))
+            crate::workspace::variants::variant_aspect_config(&cfg, &ComponentId::new("", &name), &root_dir, "defaultScope").and_then(|v| v.as_str().map(String::from))
         });
         let scope = existing
             .as_ref()

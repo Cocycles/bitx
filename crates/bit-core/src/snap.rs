@@ -15,12 +15,14 @@ use crate::program::BIT;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
+use crate::deps::core_aspects::WORKSPACE_ROOT_ASPECT;
 use crate::error::{conflict, invalid_input, not_found};
 
 use crate::hash::{random_hash, sha1_hex};
 use crate::heads::{Lane, LaneId};
-use crate::lane::{now_ms, Identity};
-use crate::models::{ext_id, ComponentId, ModelComponent, Version};
+use bitx_time::now_ms;
+use crate::global_config::Identity;
+use crate::models::{env_of, env_of_extensions, ext_id, ComponentId, ModelComponent, Version, CURRENT_VERSION_SCHEMA};
 use crate::object::{ObjectType, RawObject};
 use crate::repo::{Repository, Transaction};
 use crate::semver::Semver;
@@ -352,8 +354,8 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
             return false;
         }
         let Some(model) = ModelComponent::load(repo, &e.id()).ok().flatten() else { return false };
-        let at_version = !e.is_new() && e.next_version().is_none() && model.resolve(e.version()).is_some_and(|h| crate::import::head_is_deleted(repo, &h));
-        at_version || model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).is_some_and(|h| crate::import::head_is_deleted(repo, &h))
+        let at_version = !e.is_new() && e.next_version().is_none() && model.resolve(e.version()).is_some_and(|h| crate::models::head_is_deleted(repo, &h));
+        at_version || model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).is_some_and(|h| crate::models::head_is_deleted(repo, &h))
     };
     let dropped: Vec<ComponentId> = bitmap.entries.iter().filter(|e| recorded(e)).map(|e| e.id()).collect();
     // (bit.lock keeps where it was, and its deletion: a recovery puts it back there)
@@ -388,7 +390,7 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
             // what lies between: the first-parent history from the head back to the version the entry is on - None
             // when it doesn't reach it (unsure: left as it is)
             let live_between = live_between(repo, &e.id(), h, &at);
-            match (crate::import::deleted_state(repo, h), live_between) {
+            match (crate::models::deleted_state(repo, h), live_between) {
                 // a recovery behind the head that records the deletion, nothing live in between (an older recover
                 // left it on the last version before it): onto that head, where a recovery belongs - else every tag
                 // fails, the scope having a newer version than the one it's on - still pending
@@ -402,7 +404,7 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
                 // entry follows it (a recovery put on a deleted head with a stale scope, its release fetched since -
                 // else every tag fails on the newer version)
                 (Some(true), Some(true)) | (Some(false), Some(_)) => {
-                    if crate::import::deleted_state(repo, h) == Some(false) && crate::import::deleted_state(repo, &at) == Some(true) {
+                    if crate::models::deleted_state(repo, h) == Some(false) && crate::models::deleted_state(repo, &at) == Some(true) {
                         e.value["version"] = model.display_version(h).into();
                     }
                     if let Some(c) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
@@ -417,10 +419,10 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
                 _ => {}
             }
         }
-        if crate::import::deleted_state(repo, &at) != Some(false) {
+        if crate::models::deleted_state(repo, &at) != Some(false) {
             continue;
         }
-        if !released_now && !head.as_ref().is_some_and(|h| *h == at || crate::import::deleted_state(repo, h) == Some(false)) {
+        if !released_now && !head.as_ref().is_some_and(|h| *h == at || crate::models::deleted_state(repo, h) == Some(false)) {
             continue;
         }
         if let Some(c) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
@@ -439,7 +441,7 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
         let Some(model) = ModelComponent::load(repo, &id).ok().flatten() else { return true };
         let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
         let soft = l["nextVersion"]["version"].as_str().and_then(|n| model.resolve(n));
-        ![head, soft].into_iter().flatten().any(|h| crate::import::deleted_state(repo, &h) == Some(true))
+        ![head, soft].into_iter().flatten().any(|h| crate::models::deleted_state(repo, &h) == Some(true))
     });
     cleared |= bitmap.displaced.len() != before;
     (settled, dropped, cleared)
@@ -486,7 +488,7 @@ fn live_between(repo: &Repository, id: &ComponentId, head: &str, at: &str) -> Op
             return Some(live);
         }
         // (a Version the local scope doesn't have: unsure)
-        live |= !crate::import::deleted_state(repo, &h)?;
+        live |= !crate::models::deleted_state(repo, &h)?;
         h = graph.parents_of(&h).ok()?.into_iter().next()?;
     }
     None
@@ -721,7 +723,6 @@ fn java_closure(v: &Value, snapped: &HashMap<(ComponentId, String), Vec<(Compone
     out
 }
 
-pub(crate) const WORKSPACE_ROOT_ASPECT: &str = "teambit.workspace/workspace-root";
 
 fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option<&TagOpts>, ignore_issues: Option<&str>, snap_unmodified: bool) -> Result<SnapReport> {
     let ignore_issues = ignore_issues.or(tagging.and_then(|t| t.ignore_issues.as_deref()));
@@ -791,11 +792,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // component - main's head may not even be in the local scope)
     let already_deleted = |id: &ComponentId| -> Option<bool> {
         if let Some(h) = lane.as_ref().and_then(|l| l.head_of(id)) {
-            return crate::import::deleted_state(&repo, h);
+            return crate::models::deleted_state(&repo, h);
         }
         let Some(model) = ModelComponent::load(&repo, id).ok().flatten() else { return if id.scope.is_empty() { Some(false) } else { None } };
         match model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) {
-            Some(h) => crate::import::deleted_state(&repo, &h),
+            Some(h) => crate::models::deleted_state(&repo, &h),
             None => Some(false),
         }
     };
@@ -925,7 +926,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 let load = || -> Option<Value> {
                     let m = ModelComponent::load(&repo, &c.id).ok().flatten()?;
                     let v = Version::load(&repo, &m.resolve(&c.version)?).ok().flatten()?;
-                    v.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).map(|e| e["config"].clone())
+                    v.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT)).map(|e| e["config"].clone())
                 };
                 stored_cfgs.borrow_mut().entry(c.id.clone()).or_insert_with(load).clone()
             };
@@ -937,7 +938,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         v.as_str().or(v["version"].as_str()).is_some_and(|v| v != "-" && v != "+")
                     })
                 };
-                bitmap.entries.iter().find(|e| e.id() == c.id).and_then(|e| e.config()).and_then(|cfg| cfg.get(crate::fs_version::DEP_RESOLVER_ASPECT)).is_some_and(pins)
+                bitmap.entries.iter().find(|e| e.id() == c.id).and_then(|e| e.config()).and_then(|cfg| cfg.get(crate::deps::core_aspects::DEP_RESOLVER_ASPECT)).is_some_and(pins)
                     || stored_cfg().is_some_and(|dr| pins(&dr))
             };
             if c.fs_component_deps.iter().any(|d| in_set.contains(d) && !pinned(d)) {
@@ -1426,7 +1427,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         // (an entry pinned to a tarball on a private host is recorded with its integrity only while the workspace's
         // configured registry publishes that integrity for its name and version - see deps_graph::portable_resolution)
         {
-            let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+            let regs = crate::install::registry::Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
             let downloader = crate::install::registry::Downloader::new();
             g.check_integrity_with(Box::new(move |name, version| downloader.dist_integrity(&regs, name, version).ok()));
         }
@@ -1470,7 +1471,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|x| ext_id(x).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT))
+                .find(|x| ext_id(x).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT))
                 .and_then(|x| x["data"]["packageName"].as_str().map(String::from))
                 .unwrap_or_else(|| crate::deps::detect::component_package_name(&id));
             let mut m = crate::deps_graph::Manifest::from_version(&v, id, crate::deps_graph::graph_version(&version), pkg, e.root_dir().to_string());
@@ -1485,7 +1486,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         Vec::new()
                     });
                     let env_id = ComponentId::parse_scoped(&env).0;
-                    if !crate::env_policy::is_core_env(&env) && !ctx.components.contains_key(&env_id) {
+                    if !crate::deps::core_aspects::is_core_env(&env) && !ctx.components.contains_key(&env_id) {
                         root.insert(0, (crate::deps::detect::component_package_name(&env_id), ver.clone()));
                     }
                     root
@@ -2184,7 +2185,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         // has nothing cached); left out when it isn't known for the env's build as installed
         let env_stored = env_component
             .then(|| {
-                let envs = so_far["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT)));
+                let envs = so_far["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::ENVS_ASPECT)));
                 let parent = envs.map(|e| e["data"][crate::env_aspects::STORED_ENV_DATA].clone()).unwrap_or(Value::Null);
                 crate::env_aspects::env_data_to_store(&ws.root, &p.s.id.to_string(), &parent)
             })
@@ -2299,7 +2300,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         e["data"]["resolvedEnvJsonc"] = j.clone();
                     }
                 }
-                if ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT) {
+                if ext_id(e).as_deref() == Some(crate::deps::core_aspects::ENVS_ASPECT) {
                     if let Some(d) = e["data"].as_object_mut() {
                         // (last: what legacy records keeps its place; a base's entry not for this build goes)
                         d.shift_remove(crate::env_aspects::STORED_ENV_DATA);
@@ -2313,7 +2314,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         // never silently: a version of a component on a non-core env without the env's package.json props (`type:
         // module`, `exports`) - the env couldn't be asked - is reported, and a build from it refuses to guess them
         // (local_build::package_json)
-        if let Some(env) = env_name.as_deref().filter(|e| !crate::env_policy::is_core_env(e.split('@').next().unwrap_or(e))) {
+        if let Some(env) = env_name.as_deref().filter(|e| !crate::deps::core_aspects::is_core_env(e.split('@').next().unwrap_or(e))) {
             let has_pkg = v["extensions"].as_array().is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some(crate::env_aspects::PKG_ASPECT) && e["data"]["packageJsonModification"].is_object()));
             if !has_pkg && unrecorded_pkg_envs.insert(env.to_string()) {
                 crate::ui::console::get().line(&format!(
@@ -2404,7 +2405,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     }
                 }
                 for e in val["extensions"].as_array_mut().into_iter().flatten() {
-                    if ext_id(e).as_deref() != Some(crate::fs_version::DEP_RESOLVER_ASPECT) {
+                    if ext_id(e).as_deref() != Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT) {
                         continue;
                     }
                     for d in e["data"]["dependencies"].as_array_mut().into_iter().flatten() {
@@ -3433,7 +3434,7 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
     use crate::env_aspects::PREVIEW_ASPECT;
     let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
     let Some(exts) = v["extensions"].as_array() else { return };
-    let Some(envs) = exts.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT)) else { return };
+    let Some(envs) = exts.iter().find(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::ENVS_ASPECT)) else { return };
     let configured = envs["config"]["env"].as_str().map(bare).or_else(|| calculated.map(bare));
     let (Some(configured), Some(recorded)) = (configured, envs["data"]["id"].as_str().map(bare)) else { return };
     if configured == recorded {
@@ -3453,7 +3454,7 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
         .unwrap_or_else(|| configured.clone());
     // an exported env is asked the way the snap asks envs (the batch probe, which loads it as the workspace does) before
     // its data is read; one at a time, so components realigned to the same env share one answer
-    if env.contains('@') && !crate::env_policy::is_core_env(&env) && !ctx.components.contains_key(&ctx.parse_id(&configured).0) {
+    if env.contains('@') && !crate::deps::core_aspects::is_core_env(&env) && !ctx.components.contains_key(&ctx.parse_id(&configured).0) {
         static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
         let _ = crate::env_aspects::prewarm(&ctx.root, &[(env.clone(), false, main_file.to_string())]);
@@ -3462,14 +3463,14 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
     // an env that couldn't be asked (not installed: its NonLoadedEnv issue ignored) tells nothing of itself - the envs
     // data still names it, not the env the component was on before (a custom env set over a core one recorded under
     // the core env's id, which Bit Cloud and legacy then read as the component's env)
-    if !wanted.iter().any(|(n, _)| *n == crate::fs_version::ENVS_ASPECT) {
-        wanted.push((crate::fs_version::ENVS_ASPECT, json!({ "id": configured })));
+    if !wanted.iter().any(|(n, _)| *n == crate::deps::core_aspects::ENVS_ASPECT) {
+        wanted.push((crate::deps::core_aspects::ENVS_ASPECT, json!({ "id": configured })));
     }
     let rel_paths: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["relativePath"].as_str().map(String::from)).collect();
     let Some(exts) = v["extensions"].as_array_mut() else { return };
     for (name, data) in wanted {
         // the dev-file patterns are the env's (keyed by aspect and env), and the files they match
-        if name == crate::fs_version::DEV_FILES_ASPECT {
+        if name == crate::deps::core_aspects::DEV_FILES_ASPECT {
             let Some(e) = exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(name)) else { continue };
             let mut pat_map = Map::new();
             let mut files_map = Map::new();
@@ -3482,7 +3483,7 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
             e["data"] = json!({ "devPatterns": Value::Object(pat_map), "devFiles": Value::Object(files_map) });
             continue;
         }
-        if name != crate::fs_version::ENVS_ASPECT && name != PREVIEW_ASPECT {
+        if name != crate::deps::core_aspects::ENVS_ASPECT && name != PREVIEW_ASPECT {
             continue;
         }
         if let Some(e) = exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(name)) {
@@ -3552,26 +3553,9 @@ fn is_env_component(v: &Value) -> bool {
     v["extensions"].as_array().into_iter().flatten().any(|e| ext_id(e).as_deref() == Some("teambit.envs/envs") && e["data"].get("self").is_some())
 }
 
-/// A Version's env as `id@version` (the envs aspect's id, the version its extension entry pins).
 /// Whether a Version was made by an older major of Bit (0.x, 1.x): what it recorded about its env is that Bit's view.
 fn older_bit_major(v: &Value) -> bool {
     v["bitVersion"].as_str().is_some_and(|b| b.starts_with("0.") || b.starts_with("1."))
-}
-
-pub(crate) fn env_of(v: &Value) -> Option<String> {
-    env_of_extensions(v["extensions"].as_array()?)
-}
-
-fn env_of_extensions(exts: &[Value]) -> Option<String> {
-    let id = exts.iter().find(|e| ext_id(e).as_deref() == Some("teambit.envs/envs"))?["data"]["id"].as_str()?.to_string();
-    let ver = exts.iter().find_map(|e| {
-        let x = &e["extensionId"];
-        (x.is_object() && format!("{}/{}", x["scope"].as_str().unwrap_or_default(), x["name"].as_str().unwrap_or_default()) == id).then(|| x["version"].as_str().map(String::from)).flatten()
-    });
-    Some(match ver {
-        Some(v) => format!("{id}@{v}"),
-        None => id,
-    })
 }
 
 /// The builder's `plannedTasks`: reuse the parent's when it had planned tasks; otherwise rebuild the plan
@@ -3632,30 +3616,30 @@ pub(crate) fn new_component_base(repo: &Repository, ctx: &crate::fs_version::Wor
     let mut has_envs = false;
     for (name, cfg, ver) in &issues.extensions {
         let cfg = if cfg.is_object() { cfg.clone() } else { json!({}) };
-        if name == crate::fs_version::ENVS_ASPECT {
+        if name == crate::deps::core_aspects::ENVS_ASPECT {
             has_envs = true;
         }
-        let mut e = if crate::fs_version::is_core_aspect_id(name) {
+        let mut e = if crate::deps::core_aspects::is_core_aspect_id(name) {
             json!({ "name": name, "config": cfg, "data": {} })
         } else {
             let (cid, _) = ctx.parse_id(name);
             json!({ "extensionId": { "scope": cid.scope, "name": cid.name, "version": ver }, "config": cfg, "data": {} })
         };
-        if name == crate::fs_version::ENVS_ASPECT {
+        if name == crate::deps::core_aspects::ENVS_ASPECT {
             e["data"] = json!({ "id": env_bare });
         }
         exts.push(e);
     }
     if !has_envs {
-        exts.push(json!({ "name": crate::fs_version::ENVS_ASPECT, "config": {}, "data": { "id": env_bare } }));
+        exts.push(json!({ "name": crate::deps::core_aspects::ENVS_ASPECT, "config": {}, "data": { "id": env_bare } }));
     }
-    if !issues.extensions.iter().any(|(n, _, _)| n == crate::fs_version::DEP_RESOLVER_ASPECT) {
-        exts.push(json!({ "name": crate::fs_version::DEP_RESOLVER_ASPECT, "config": {}, "data": { "packageName": crate::deps::detect::component_package_name(&id) } }));
+    if !issues.extensions.iter().any(|(n, _, _)| n == crate::deps::core_aspects::DEP_RESOLVER_ASPECT) {
+        exts.push(json!({ "name": crate::deps::core_aspects::DEP_RESOLVER_ASPECT, "config": {}, "data": { "packageName": crate::deps::detect::component_package_name(&id) } }));
     }
     // what the env contributes (type, dev patterns, pkg, planned build tasks), unless configured explicitly
     for (name, data) in crate::env_aspects::for_new_component(&ctx.root, repo, &ctx.components, &id, &env, entry.main_file()) {
         match exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(name)) {
-            Some(e) if name == crate::fs_version::ENVS_ASPECT => e["data"] = data,
+            Some(e) if name == crate::deps::core_aspects::ENVS_ASPECT => e["data"] = data,
             Some(e) if e["data"].as_object().is_some_and(|d| d.is_empty()) => e["data"] = data,
             Some(_) => {}
             None => exts.push(json!({ "name": name, "config": {}, "data": data })),
@@ -3845,10 +3829,9 @@ pub(crate) fn flatten_scope_versions(repo: &Repository, items: &mut [ScopeVersio
     Ok(sources)
 }
 
-pub(crate) const CURRENT_VERSION_SCHEMA: &str = "2.0.0";
 
 pub(crate) fn version_bit_version() -> String {
-    format!("{}+bitx.{}", crate::install::bit_runtime_version(), crate::remote::CLIENT_VERSION.replace('+', "."))
+    format!("{}+bitx.{}", crate::install::bit_runtime_version(), crate::program::CLIENT_VERSION.replace('+', "."))
 }
 
 /// A Version as legacy's toObject writes it: its keys, in its order, falsy values dropped like pickBy, and what a

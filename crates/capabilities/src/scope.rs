@@ -165,7 +165,7 @@ impl Remote {
 
     /// Whether there's a bit.cloud token to send.
     pub fn logged_in(&self) -> bool {
-        bit_core::remote::GlobalConfig::load().token().is_some()
+        bit_core::global_config::GlobalConfig::load().token().is_some()
     }
 
     /// Starts a login: the local callback and the URL to open in a browser (`PendingLogin::finish` saves the token).
@@ -210,7 +210,7 @@ impl Remote {
         if let Some(v) = bit_core::account::config_get_layered(&input.key, self.config_workspace().as_ref())? {
             return Ok(Some(v));
         }
-        Ok(if input.key == "user.token" { bit_core::remote::GlobalConfig::load().token() } else { None })
+        Ok(if input.key == "user.token" { bit_core::global_config::GlobalConfig::load().token() } else { None })
     }
 
     /// Saves a config globally, or in the local scope's scope.json (`local`), or in workspace.jsonc (`local_track`).

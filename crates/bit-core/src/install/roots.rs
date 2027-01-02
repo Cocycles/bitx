@@ -170,7 +170,7 @@ impl Layout<'_> {
             let (env_id, _) = ComponentId::parse_scoped(&env);
             let pkg = component_package_name(&env_id);
             // core envs and workspace envs: no version in the directory (legacy keeps the lockfile stable across tags)
-            let external = !crate::env_policy::is_core_env(&env) && !ws.contains_key(pkg.as_str());
+            let external = !crate::deps::core_aspects::is_core_env(&env) && !ws.contains_key(pkg.as_str());
             let dir = match (&ver, external) {
                 (Some(v), true) => format!("{}@{v}", env.replace('/', "_")),
                 _ => env.replace('/', "_"),
@@ -272,7 +272,7 @@ fn env_roots_wanted<'a>(comps: &'a [WsComponent], status: &StatusReport) -> BTre
         let st = status.components.iter().find(|st| st.id == c.id);
         let Some((env, Some(ver))) = configured_env(c, st) else { continue };
         let pkg = component_package_name(&ComponentId::parse_scoped(&env).0);
-        if ws.contains(pkg.as_str()) || crate::env_policy::is_core_env(&env) {
+        if ws.contains(pkg.as_str()) || crate::deps::core_aspects::is_core_env(&env) {
             continue;
         }
         roots.entry(format!("{}@{ver}", env.replace('/', "_"))).or_insert_with(|| (pkg, ver, Vec::new())).2.push(c);
@@ -381,7 +381,7 @@ fn env_injections_wanted(comps: &[WsComponent], status: &StatusReport) -> BTreeM
         let Some((env, _)) = configured_env(c, status_of(c)) else { continue };
         if env == "teambit.envs/env" {
             envs.insert(c.package_name.clone());
-        } else if !crate::env_policy::is_core_env(&env) {
+        } else if !crate::deps::core_aspects::is_core_env(&env) {
             envs.insert(component_package_name(&ComponentId::parse_scoped(&env).0));
         }
     }

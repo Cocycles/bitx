@@ -235,7 +235,7 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
         bitmap.lane = Some(json!({ "id": { "name": id.name, "scope": id.scope }, "exported": true }));
         ws.write_bitmap(&bitmap)?;
         // a component deleted on the lane isn't cloned into the workspace (legacy, as `lane import` and `switch`)
-        let (deleted, live): (Vec<_>, Vec<_>) = fetched.components.into_iter().partition(|(_, h)| crate::import::head_is_deleted(&repo, h));
+        let (deleted, live): (Vec<_>, Vec<_>) = fetched.components.into_iter().partition(|(_, h)| crate::models::head_is_deleted(&repo, h));
         lane_comps = live.into_iter().map(|(c, _)| c).collect();
         lane_deleted = deleted.into_iter().map(|(c, _)| c.to_string()).collect();
         result.lane = Some(id);
@@ -395,8 +395,8 @@ fn pattern_note(pattern: Option<&str>) -> String {
 /// An org's scopes, from bit.cloud (legacy listScopesByOwner, as `bitx import --owner` reads them): read only, with
 /// the user's token. `BITX_BIT_CLOUD=off` allows only a local API (loopback), for tests.
 fn org_scopes(org: &str) -> Result<Vec<String>> {
-    let api = crate::remote::GlobalConfig::load().symphony_url();
-    if crate::remote::bit_cloud_off() && !crate::remote::is_loopback(&api) {
+    let api = crate::global_config::GlobalConfig::load().symphony_url();
+    if crate::cloud_gate::bit_cloud_off() && !crate::cloud_gate::is_loopback(&api) {
         bail!("unable to clone org \"{org}\": bit.cloud is off (BITX_BIT_CLOUD=off) and an org's scopes are listed there");
     }
     let mut scopes = crate::import::owner_scopes(org).with_context(|| format!("unable to list the scopes of org \"{org}\""))?;

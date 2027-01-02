@@ -14,6 +14,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::models::ComponentId;
+use crate::scope_create::PackageHint;
 
 /// The defaultScope `bitx init` writes when none is given: a placeholder, not a choice - a workspace with it maps
 /// package names the way Bit Cloud's registry does.
@@ -134,28 +135,6 @@ pub fn custom_packages(ws_root: &Path, entries: &[crate::workspace::BitMapEntry]
             custom_package(ws_root, e.root_dir(), &id, &name, pc.as_ref()).map(|c| (id, c))
         })
         .collect()
-}
-
-/// A package going into a scope bit.cloud creates: what its generated display name, description and icon come from.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PackageHint {
-    pub package_name: String,
-    pub description: Option<String>,
-    pub keywords: Vec<String>,
-}
-
-impl PackageHint {
-    /// as provisionScope's `ProvisionScopePackageInput`
-    pub fn to_json(&self) -> Value {
-        let mut v = json!({ "packageName": self.package_name });
-        if let Some(d) = &self.description {
-            v["description"] = json!(d);
-        }
-        if !self.keywords.is_empty() {
-            v["keywords"] = json!(self.keywords);
-        }
-        v
-    }
 }
 
 /// The packages of `entries` that `wanted` takes, by their scope: each one's package name, and its package.json's

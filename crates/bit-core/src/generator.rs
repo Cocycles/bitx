@@ -94,7 +94,7 @@ pub fn missing_envs(ws: &Workspace) -> Vec<String> {
         .into_iter()
         .filter(|env| {
             let (id, _) = split_env(env);
-            !crate::env_policy::is_core_env(&id) && !own.iter().any(|o| o.to_string() == id || format!("{}/{}", o.scope, o.name) == id) && !ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&ComponentId::parse_scoped(&id).0)).exists()
+            !crate::deps::core_aspects::is_core_env(&id) && !own.iter().any(|o| o.to_string() == id || format!("{}/{}", o.scope, o.name) == id) && !ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&ComponentId::parse_scoped(&id).0)).exists()
         })
         .collect()
 }
@@ -107,7 +107,7 @@ fn sources(ws: &Workspace) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for env in configured_envs(cfg.as_ref()) {
         // (a core env's templates are the core aspects' own, below)
-        if crate::env_policy::is_core_env(&split_env(&env).0) {
+        if crate::deps::core_aspects::is_core_env(&split_env(&env).0) {
             continue;
         }
         match generator_env_main(ws, &env) {
@@ -313,7 +313,7 @@ fn component_path(ws: &Workspace, id: &ComponentId, path: Option<&str>, count: u
 /// else its version - given, configured in workspace.jsonc, or the latest on its remote
 fn env_for_config(ws: &Workspace, env: &str, remote: &crate::remote::Remote) -> Result<String> {
     let bare = env.split('@').next().unwrap_or(env).to_string();
-    if crate::deps::core_aspects::is_core_aspect_id(&bare) || crate::env_policy::is_core_env(&bare) || in_workspace(ws, &bare)? {
+    if crate::deps::core_aspects::is_core_aspect_id(&bare) || crate::deps::core_aspects::is_core_env(&bare) || in_workspace(ws, &bare)? {
         return Ok(bare);
     }
     if env.contains('@') {
@@ -745,7 +745,7 @@ pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &N
     // legacy getWorkspaceTemplate: the core aspects' starters, else, with `--aspect`/`--env`, the env's own (imported
     // into its global scope and loaded there): the env installed for it, its starters() listed
     let starter = match run_host(job.clone()) {
-        Err(e) if opts.load_from.is_none() && opts.aspect.as_deref().is_some_and(|a| !crate::env_policy::is_core_env(&split_env(a).0)) && format!("{e:#}").contains(&format!("template \"{template}\" was not found")) => {
+        Err(e) if opts.load_from.is_none() && opts.aspect.as_deref().is_some_and(|a| !crate::deps::core_aspects::is_core_env(&split_env(a).0)) && format!("{e:#}").contains(&format!("template \"{template}\" was not found")) => {
             let aspect = opts.aspect.as_deref().unwrap_or_default();
             job["source"] = remote_env_starters(aspect)?;
             run_host(job)?

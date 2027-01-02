@@ -503,7 +503,7 @@ fn published_outside(ws: &Workspace, bitmap: &crate::workspace::bitmap::BitMap, 
         }
     };
     let Ok(store) = crate::install::registry::Store::open() else { return HashMap::new() };
-    let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    let regs = crate::install::registry::Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
     let dl = crate::install::registry::Downloader::new();
     let down: std::sync::Mutex<HashSet<String>> = Default::default();
     // package name -> its published package (dir, package.json)
@@ -1759,7 +1759,7 @@ impl Fetcher {
     fn new(ws: &Workspace) -> Self {
         Fetcher {
             store: crate::install::registry::Store::open().ok(),
-            regs: crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token()),
+            regs: crate::install::registry::Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token()),
             dl: crate::install::registry::Downloader::new(),
             down: Default::default(),
         }
@@ -2466,7 +2466,7 @@ fn native_task(ws: &Workspace, msg: &Value) -> Result<Value> {
 /// ExtractSchema on one component's capsule: its schema written where legacy's task writes it, its result.
 /// `extractor`: the worker's extractor process, started on first use and again after one stopped.
 fn extract_schema(ws: &Workspace, c: &Value, extractor: &mut Option<crate::ui::artifacts::SchemaExtractor>) -> Value {
-    let start = crate::lane::now_ms().parse::<u64>().unwrap_or(0);
+    let start = bitx_time::now_ms().parse::<u64>().unwrap_or(0);
     let dir = PathBuf::from(c["dir"].as_str().unwrap_or_default());
     let id = c["id"].as_str().unwrap_or_default();
     if let Some(env) = c["noSchemaExtractor"].as_str() {
@@ -2487,7 +2487,7 @@ fn extract_schema(ws: &Workspace, c: &Value, extractor: &mut Option<crate::ui::a
         std::fs::write(&p, crate::json::stringify_indent(&s, 2)?)?;
         Ok(())
     });
-    let end = crate::lane::now_ms().parse::<u64>().unwrap_or(0);
+    let end = bitx_time::now_ms().parse::<u64>().unwrap_or(0);
     // legacy: a schema that can't be extracted is a warning, not a failure (schema.task.ts)
     match written {
         Ok(()) => json!({ "id": id, "startTime": start, "endTime": end }),
