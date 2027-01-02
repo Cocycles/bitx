@@ -15,6 +15,8 @@ use crate::program::BIT;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
+use crate::error::{conflict, invalid_input, not_found};
+
 use crate::hash::{random_hash, sha1_hex};
 use crate::heads::{Lane, LaneId};
 use crate::lane::{now_ms, Identity};
@@ -228,7 +230,7 @@ pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, r
     let exists = |v: &str| model.is_some_and(|m| m.tags().iter().any(|(t, _)| t == v));
     if let Some(v) = exact {
         if exists(v) {
-            bail!("version {v} already exists for {id}");
+            return Err(conflict(format!("version {v} already exists for {id}")));
         }
         return Ok(v.to_string());
     }
@@ -244,7 +246,7 @@ pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, r
     }
     let v = v.to_string();
     if exists(&v) {
-        bail!("version {v} already exists for {id}");
+        return Err(conflict(format!("version {v} already exists for {id}")));
     }
     Ok(v)
 }
@@ -253,7 +255,7 @@ pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, r
 pub fn validate_tag_opts(o: &TagOpts) -> Result<()> {
     for r in std::iter::once(&o.release).chain(o.auto_release.as_ref()).chain(o.releases.iter().flat_map(|m| m.values())).chain(o.exact_releases.iter().flat_map(|m| m.values())) {
         if !RELEASE_TYPES.contains(&r.as_str()) {
-            bail!("invalid increment-level \"{r}\".\nsemver allows the following options only: {}", RELEASE_TYPES.join(", "));
+            return Err(invalid_input(format!("invalid increment-level \"{r}\".\nsemver allows the following options only: {}", RELEASE_TYPES.join(", "))));
         }
     }
     if o.pre_id.is_some() && !o.release.starts_with("pre") && !o.auto_release.as_ref().is_some_and(|r| r.starts_with("pre")) {
@@ -274,7 +276,7 @@ pub fn validate_tag_opts(o: &TagOpts) -> Result<()> {
 fn validate_version(v: &str) -> Result<()> {
     let ok = Semver::parse(v).is_some_and(|s| s.to_string() == v);
     if !ok {
-        bail!("version {v} is not a valid semantic version. learn more: https://semver.org");
+        return Err(invalid_input(format!("version {v} is not a valid semantic version. learn more: https://semver.org")));
     }
     Ok(())
 }
@@ -602,7 +604,7 @@ pub fn tag(ws: &Workspace, message: &str, only: &[String], opts: &TagOpts) -> Re
     // a soft tag a release PR's CI already released (the lock isn't committed back): settled first, so it isn't
     // tagged a second time
     // (manifest mode: a release pull request's soft tags. A .bitmap workspace's soft tags are legacy's: never settled)
-    if let Ok(settled) = if ws.is_manifest_mode() { settle_soft_tags(ws, Some(&crate::remote::Remote::new())) } else { Ok(Vec::new()) } {
+    if let Ok(settled) = if ws.is_manifest_mode() { settle_soft_tags(ws, Some(&ws.remote())) } else { Ok(Vec::new()) } {
         for (id, v) in settled {
             crate::progress::log(&format!("tag: {id}@{v} is already released: its soft tag is settled"));
         }
@@ -738,7 +740,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // legacy loads every workspace component for a snap/tag: any whose .bitmap version the local scope lacks
     // (model or Version object) while its remote has it stops it (ComponentsPendingImport), not only the targets
     for s in report.components.iter().filter(|s| s.import_pending && !s.id.scope.is_empty() && !s.version.is_empty()) {
-        crate::status::ensure_not_pending_import(&s.id, &s.version)?;
+        crate::status::ensure_not_pending_import(ws, &s.id, &s.version)?;
     }
     // status may have synced .bitmap with the scope: snap from what it wrote
     let mut bitmap = ws.bitmap()?;
@@ -777,7 +779,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // a tag pattern that matches no workspace component is a mistake, not "nothing to tag" (legacy); internal snaps
     // (merges) keep "nothing to snap"
     if tagging.is_some() && !only.is_empty() && !report.components.iter().any(&wanted) {
-        bail!("no workspace component matches {}", only.join(", "));
+        return Err(not_found(format!("no workspace component matches {}", only.join(", "))));
     }
     // what legacy tags: new and modified components and, on main, those whose head is a snap
     // (--unmodified: every component; --snapped: only the snapped ones)
@@ -1108,16 +1110,22 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // each language's lock brought up to the workspace's packages (a crate created since the last cargo command isn't
     // in Cargo.lock): each version's graph is read from it below. After --soft, which records no versions: a soft tag
     // never touches the lock. (A tag that fails after this keeps the added entries, as a `cargo build` would add them.)
-    let mut refreshed = std::collections::HashSet::new();
+    // (per lock, in the order first met: its env and the snapped components' directories it resolves)
+    type LockDirs = (crate::toolchain::Toolchain, std::path::PathBuf, &'static dyn crate::core_envs::CoreEnv, Vec<std::path::PathBuf>);
+    let mut locks: Vec<LockDirs> = Vec::new();
     for c in order.iter().filter(|c| !c.pending_delete) {
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
         let dir = ws.root.join(e.root_dir());
         if let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) {
             let lock_root = env.lock_root(&ws.root, &dir);
-            if refreshed.insert((env.toolchain(), lock_root.clone())) {
-                env.refresh_lock(&lock_root);
+            match locks.iter_mut().find(|(t, r, _, _)| *t == env.toolchain() && *r == lock_root) {
+                Some(l) => l.3.push(dir),
+                None => locks.push((env.toolchain(), lock_root, env, vec![dir])),
             }
         }
+    }
+    for (_, lock_root, env, dirs) in &locks {
+        env.refresh_lock(lock_root, dirs);
     }
 
     // each snapped component's .bitmap entry before the snap (staged-config keeps it for reset)
@@ -1223,6 +1231,39 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         let name = tag.clone().unwrap_or_else(|| hash.clone());
         preps.push(Prep { s, entry, hash, model, parent, name, tag });
     }
+    // manifest mode: a Maven parent and the modules taking their version from it, tagged together, get one version -
+    // the highest of theirs (a lockstep build: the parent pom's version and theirs written together); not one given
+    // a version (`id@1.2.3`, --ver, --versions-file, a soft tag's)
+    let mut version_notes: Vec<String> = Vec::new();
+    if tagging.is_some_and(|o| !o.persist && o.versions.is_none() && o.exact.is_none()) && ws.is_manifest_mode() {
+        let pinned = |id: &ComponentId| explicit.contains(id) && only.iter().any(|x| crate::models::matches_pattern(id, x) && x.rsplit_once('@').is_some_and(|(i, _)| !i.is_empty()));
+        let tagged: Vec<ComponentId> = preps.iter().filter(|p| p.tag.is_some()).map(|p| p.s.id.clone()).collect();
+        for group in crate::workspace::manifest_version::maven_lockstep_groups(&ws.root, &bitmap, &tagged) {
+            if group.iter().any(pinned) {
+                continue;
+            }
+            let versions: Vec<Semver> = group.iter().filter_map(|id| preps.iter().find(|p| p.s.id == *id)?.tag.as_deref().and_then(Semver::parse)).collect();
+            let Some(top) = versions.iter().max().cloned().filter(|_| versions.len() == group.len()) else { continue };
+            let top_s = top.to_string();
+            // (never a version one of them has already)
+            if group.iter().any(|id| preps.iter().find(|p| p.s.id == *id).and_then(|p| p.model.as_ref()).is_some_and(|m| m.tags().iter().any(|(t, _)| *t == top_s))) {
+                continue;
+            }
+            for p in preps.iter_mut().filter(|p| group.contains(&p.s.id)) {
+                p.tag = Some(top_s.clone());
+                p.name = top_s.clone();
+            }
+        }
+        // a Java build's root whose versions so far are on another line than its build's (tagged before bitx read its
+        // pom's): said once, with the version it gets now
+        for p in preps.iter().filter(|p| crate::core_envs::normalize(p.entry.root_dir()) == "." && crate::java::is_aggregator_root(&ws.root)) {
+            let (Some(tag), Some(base), Some((prev, _))) = (p.tag.as_deref(), bases.get(&p.s.id), p.model.as_ref().and_then(|m| m.latest_tag())) else { continue };
+            let Some(prev_v) = Semver::parse(&prev) else { continue };
+            if (prev_v.major, prev_v.minor) != (base.major, base.minor) {
+                version_notes.push(format!("{}: its versions so far ({prev}) aren't its build's ({base}, {}) - tagged {tag}, from its build's version", p.s.id, crate::java::root_build_file(&ws.root)));
+            }
+        }
+    }
     for p in &preps {
         if let Some(c) = ctx.components.get_mut(&p.s.id) {
             c.0 = p.name.clone();
@@ -1249,7 +1290,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let mut manifest_before: HashMap<ComponentId, Option<String>> = HashMap::new();
     // (and what a reset can still undo, before these versions: the records of exported ones go)
     let mut staged_before: Option<std::collections::HashSet<String>> = None;
-    let manifest_edits = if tagging.is_some() && ws.is_manifest_mode() {
+    let mut manifest_edits = if tagging.is_some() && ws.is_manifest_mode() {
         staged_before = crate::workspace::tag_manifests::staged_versions(&repo, &bitmap);
         let tagged: Vec<(ComponentId, String)> = preps.iter().filter_map(|p| Some((p.s.id.clone(), p.tag.clone()?))).collect();
         for p in preps.iter().filter(|p| p.tag.is_some()) {
@@ -1259,6 +1300,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     } else {
         Default::default()
     };
+    manifest_edits.notes.extend(version_notes);
     let rel_key = |p: &std::path::Path| -> std::path::PathBuf { p.strip_prefix(&ws.root).unwrap_or(p).components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect() };
     let edited: HashMap<std::path::PathBuf, &String> = manifest_edits.files.iter().map(|(p, c)| (rel_key(p), c)).collect();
 

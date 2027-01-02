@@ -34,18 +34,27 @@ impl Drop for Start {
 impl Start {
     /// An HTTP request to the UI server: the response's body (None: not answering).
     fn request(&self, method: &str, path: &str, body: &str) -> Option<String> {
-        let mut s = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        self.request_at("127.0.0.1".parse().unwrap(), method, path, body, &[]).map(|(_, body)| body)
+    }
+
+    /// An HTTP request to the UI server at `ip` with extra `headers`: the response's status and body (None: not
+    /// answering, or no connection)
+    fn request_at(&self, ip: std::net::IpAddr, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Option<(u16, String)> {
+        let mut s = TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, self.port), Duration::from_secs(3)).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
-        let req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let host = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map_or("localhost", |(_, v)| v);
+        let extra: String = headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("host")).map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         s.write_all(req.as_bytes()).ok()?;
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out);
         let text = String::from_utf8_lossy(&out).into_owned();
         let (head, body) = text.split_once("\r\n\r\n")?;
+        let status = head.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-            return Some(dechunk(body));
+            return Some((status, dechunk(body)));
         }
-        Some(body.to_string())
+        Some((status, body.to_string()))
     }
 
     fn graphql(&self, query: &str) -> Value {
@@ -109,6 +118,11 @@ fn start(h: &Helper) -> Start {
 
 /// `bitx start` with extra flags, returning once `ready` holds.
 fn start_with(h: &Helper, extra: &[&str], ready: impl Fn(&Start) -> bool) -> Start {
+    start_with_env(h, extra, &[], ready)
+}
+
+/// `bitx start` with extra flags and environment variables, returning once `ready` holds.
+fn start_with_env(h: &Helper, extra: &[&str], envs: &[(&str, &str)], ready: impl Fn(&Start) -> bool) -> Start {
     for attempt in 1..=5 {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let log = h.root.join(format!("start-{port}.log"));
@@ -120,6 +134,9 @@ fn start_with(h: &Helper, extra: &[&str], ready: impl Fn(&Start) -> bool) -> Sta
             .env("CI", "1")
             .env("BITX_BIT_CLOUD", "off")
             .env_remove("BITX_DEBUG")
+            .env_remove("BITX_START_HOST")
+            .env_remove("BITX_START_BEHIND_PROXY")
+            .envs(envs.iter().copied())
             .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
             .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
             .spawn()
@@ -185,7 +202,7 @@ module.exports = {{
 
 /// Previews run on Node: without it on PATH there's nothing to preview.
 fn node_missing() -> bool {
-    Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true)
+    !common::require("node", common::has("node"))
 }
 
 /// `comp` (a directory with an index.js), added on `env`
@@ -256,7 +273,8 @@ fn start_next_serves_the_workspace_ui_from_the_binary() {
     let s = start_with(&h, &["--next"], |s| s.console().contains(NO_UI) || s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
     if s.console().contains(NO_UI) {
         assert!(std::env::var("BITX_REQUIRE_UI").map_or(true, |v| v.is_empty() || v == "0"), "BITX_REQUIRE_UI is set but this bitx has no workspace UI");
-        eprintln!("skipped: this bitx was built without its workspace UI (scripts/build-ui.sh)");
+        // (this bitx was built without its workspace UI: scripts/build-ui.sh)
+        common::require("workspace-ui", false);
         return;
     }
     let page = s.request("GET", "/", "").unwrap_or_default();
@@ -275,6 +293,118 @@ fn start_next_serves_the_workspace_ui_from_the_binary() {
     h.write("comp2/index.js", "module.exports = 2;\n");
     h.bit("add comp2");
     s.wait_for(30, "comp2 in the app's components", |s| ids(s).iter().any(|i| i.ends_with("comp2")));
+}
+
+/// An address of this machine other machines reach it at (the interface its default route leaves from; no packet is
+/// sent), None without one (an offline machine)
+fn non_loopback_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+/// `bitx start` listens on this machine only unless `--host` says otherwise.
+#[test]
+fn start_listens_on_this_machine_only_by_default() {
+    let h = Helper::new();
+    ui_packages(&h);
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.bit("add comp1");
+    let s = start(&h);
+    assert!(!s.console().contains("--host"), "no note on the default address:\n{}", s.console());
+    // asked as another name (a site its DNS rebinds to 127.0.0.1): nothing, reads included
+    let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    for path in ["/graphql?query=%7Bworkspace%7Bname%7D%7D", "/"] {
+        let (status, body) = s.request_at(lo, "GET", path, "", &[("Host", "evil.test")]).expect("an answer");
+        assert_eq!(status, 403, "{path} as evil.test: {body}");
+    }
+    let (status, _) = s.request_at(lo, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[("Host", "127.0.0.1")]).expect("an answer");
+    assert_eq!(status, 200);
+    let Some(ip) = non_loopback_ip() else {
+        common::require("non-loopback-address", false);
+        return;
+    };
+    assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]), None, "the UI answered on {ip}:{}", s.port);
+    drop(s);
+    // `--host 0.0.0.0`: other machines reach it, and the console says so
+    let s = start_with(&h, &["--host", "0.0.0.0"], |s| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string());
+    let (status, body) = s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]).unwrap_or_else(|| panic!("no answer on {ip}:{}\n{}", s.port, s.console()));
+    assert!(status == 200 && body.contains("\"name\""), "{status} {body}");
+    // asked by its address, as a browser on another machine does; not by another name
+    let by_ip = format!("{ip}:{}", s.port);
+    assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[("Host", by_ip.as_str())]).map(|(s, _)| s), Some(200));
+    assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[("Host", "evil.test")]).map(|(s, _)| s), Some(403));
+    assert!(s.console().contains(&format!("listening on 0.0.0.0:{} (--host", s.port)), "{}", s.console());
+    drop(s);
+    // BITX_START_HOST (a container image's setting): the same, without the flag
+    let ready = |s: &Start| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string();
+    let s = start_with_env(&h, &[], &[("BITX_START_HOST", "0.0.0.0")], ready);
+    let (status, body) = s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]).unwrap_or_else(|| panic!("no answer on {ip}:{} with BITX_START_HOST\n{}", s.port, s.console()));
+    assert!(status == 200 && body.contains("\"name\""), "{status} {body}");
+    assert!(s.console().contains(&format!("listening on 0.0.0.0:{}", s.port)), "{}", s.console());
+    drop(s);
+    // `--host` wins over it
+    let s = start_with_env(&h, &["--host", "127.0.0.1"], &[("BITX_START_HOST", "0.0.0.0")], ready);
+    assert_eq!(s.request_at(ip, "GET", "/graphql?query=%7Bworkspace%7Bname%7D%7D", "", &[]), None, "--host 127.0.0.1 answered on {ip}:{}", s.port);
+}
+
+/// `start --next --host 0.0.0.0`: other machines browse, but a change (a README, running checks) is accepted only
+/// from a connection on this machine - whatever the request's headers say.
+#[test]
+fn start_next_accepts_changes_only_from_this_machine() {
+    let Some(ip) = non_loopback_ip() else {
+        common::require("non-loopback-address", false);
+        return;
+    };
+    let h = Helper::new();
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.bit("add comp1");
+    const NO_UI: &str = "built without its workspace UI";
+    let s = start_with(&h, &["--next", "--host", "0.0.0.0"], |s| s.console().contains(NO_UI) || s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
+    if s.console().contains(NO_UI) {
+        // (CI's binary carries the app: there this case runs, never skips)
+        assert!(std::env::var("BITX_REQUIRE_UI").map_or(true, |v| v.is_empty() || v == "0"), "BITX_REQUIRE_UI is set but this bitx has no workspace UI");
+        // (this bitx was built without its workspace UI: scripts/build-ui.sh)
+        common::require("workspace-ui", false);
+        return;
+    }
+    // asked as another name: not even the reads (who's logged in, a component's files)
+    let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    for path in ["/api/next/me", "/api/next/workspace", "/api/next/file?id=my-scope/comp1&path=index.js"] {
+        let (status, body) = s.request_at(lo, "GET", path, "", &[("Host", "evil.test")]).expect("an answer");
+        assert_eq!(status, 403, "{path} as evil.test: {body}");
+    }
+    let (status, body) = s.request_at(lo, "GET", "/api/next/file?id=my-scope/comp1&path=index.js", "", &[]).expect("an answer");
+    assert!(status == 200 && body.contains("module.exports"), "{status} {body}");
+    let origin = format!("http://localhost:{}", s.port);
+    let host = format!("localhost:{}", s.port);
+    let page = [("Host", host.as_str()), ("Origin", origin.as_str()), ("Sec-Fetch-Site", "same-origin")];
+    let readme = json!({ "id": "my-scope/no-such-comp", "content": "x" }).to_string();
+    let (status, _) = s.request_at(ip, "GET", "/api/next/workspace", "", &[]).expect("an answer to a read from the network");
+    assert_eq!(status, 200);
+    for (path, body) in [("/api/next/readme", readme.as_str()), ("/api/next/check", r#"{"task":"test","ids":[]}"#)] {
+        let (status, body) = s.request_at(ip, "POST", path, body, &page).expect("an answer");
+        assert_eq!(status, 403, "{path} from {ip}: {body}");
+    }
+    // the app's page on this machine: past the check (no such component)
+    let (status, body) = s.request_at("127.0.0.1".parse().unwrap(), "POST", "/api/next/readme", &readme, &page).expect("an answer");
+    assert_eq!(status, 404, "{body}");
+    drop(s);
+    // BITX_START_BEHIND_PROXY=1 (a proxy the only way in): the page's own writes from another machine pass, under the
+    // name it was reached by - a request without the page's headers still doesn't
+    let s = start_with_env(&h, &["--next"], &[("BITX_START_HOST", "0.0.0.0"), ("BITX_START_BEHIND_PROXY", "1")], |s| s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
+    // the proxy's name: a read, and the page's writes - from another machine, or from a proxy beside it (loopback)
+    let host = "ws-1.example.test";
+    let origin = format!("https://{host}");
+    let page = [("Host", host), ("Origin", origin.as_str()), ("Sec-Fetch-Site", "same-origin")];
+    assert_eq!(s.request_at(ip, "GET", "/api/next/workspace", "", &[("Host", host)]).map(|(s, _)| s), Some(200));
+    for from in [ip, lo] {
+        let (status, body) = s.request_at(from, "POST", "/api/next/readme", &readme, &page).expect("an answer");
+        assert_eq!(status, 404, "a trusted write from {from}: {body}");
+        let (status, body) = s.request_at(from, "POST", "/api/next/readme", &readme, &[("Host", host)]).expect("an answer");
+        assert_eq!(status, 403, "a write from {from} without the page's headers: {body}");
+    }
+    assert!(s.console().contains("BITX_START_BEHIND_PROXY=1"), "{}", s.console());
 }
 
 #[test]

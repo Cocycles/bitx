@@ -4,11 +4,14 @@
 // defaults): once against the workspace as it is now, and once with the changed components' files as they were
 // (their old sources read in place of the new ones - every other file, and every module resolution, the same).
 // Only the files whose imports reach a changed component are checked, and only those with errors now are checked
-// against the old sources; an error the old sources have too (at its position, or by its code and message) isn't
-// the change's.
+// against the old sources: an error at the same position under the same code is one they had too; the old errors
+// left over come back, for the caller to drop the errors now they account for elsewhere (`consumers::new_errors`:
+// the consumer's files are the same text in both programs, so positions compare).
 // stdin: {"root", "files": [abs], "wsRoot", "outside": bool, "packages": [[name, dir, main|null]],
 //         "overlays": [{"dir": abs, "files": {rel: text}}]}
-//   → stdout: {"version", "checked": [abs], "diags": [{"file", "line", "code", "msg", "spec", "export"}], "ms": {}}
+//   → stdout: {"version", "checked": [abs], "diags": [{"file", "line", "code", "msg", "spec", "export", "start",
+//              "norm", "statement", "node"}], "had": [{"file", "start", "code", "norm", "statement", "node"}],
+//              "ms": {}}
 'use strict';
 const { createRequire } = require('module');
 const fs = require('fs');
@@ -220,7 +223,7 @@ function run(ts, req) {
 
   const sourceCache = new Map();
   const unreached = new Set();
-  const out = { version: ts.version, checked: [], diags: [], ms: {} };
+  const out = { version: ts.version, checked: [], diags: [], had: [], ms: {} };
   for (const g of groups.values()) judgeGroup(g);
   out.unreached = [...unreached].sort();
   out.ms.total = Date.now() - t0;
@@ -398,38 +401,94 @@ function run(ts, req) {
     const checker = after.getTypeChecker();
     for (const [f, ds] of now) {
       const sf = before.getSourceFile(f);
-      // an error the old sources have too isn't the change's: the same code at the same place, or the same code with
-      // the same message (its paths left out) anywhere in the file - a line that moved, an error TypeScript reports on
-      // another node of the same expression - or any error at the same place
-      const had = (sf ? before.getSemanticDiagnostics(sf) : []).filter((d) => d.start !== undefined).map((d) => ({ start: d.start, code: d.code, msg: normalMessage(d), statement: statementAt(d.file, d.start), taken: false }));
-      const take = (match) => {
-        const h = had.find((x) => !x.taken && match(x));
-        if (h) h.taken = true;
-        return !!h;
-      };
+      const file = given.get(f) || f;
+      // the old sources' errors in the file. One at an error's position under its code is that error (whatever its
+      // message: it prints the library's types, which an additive change rewords), one for one - settled here, so a
+      // file full of errors it always had (types not installed) costs no attribution and sends nothing back; which
+      // of the rest the old sources had too is the caller's to match (`consumers::new_errors`: the same rule first,
+      // then by message, statement and node)
+      const at = new Map();
+      const had = [];
+      for (const d of sf ? before.getSemanticDiagnostics(sf) : []) {
+        if (d.start === undefined || d.category !== ts.DiagnosticCategory.Error) continue;
+        const k = `${d.start}:${d.code}`;
+        at.set(k, (at.get(k) || 0) + 1);
+        had.push(d);
+      }
+      const fresh = [];
       for (const d of ds) {
-        if (take((h) => h.start === d.start && h.code === d.code)) continue;
-        const said = normalMessage(d);
-        if (take((h) => h.code === d.code && h.msg === said)) continue;
-        // (an error in the same statement, under another code or on another node of it: the statement didn't compile
-        // before either - TypeScript names one failure 2375, 2322 or 2719, on the declaration or on the property, by how
-        // it elaborates the two types)
-        const statement = statementAt(d.file, d.start);
-        if (take((h) => h.start === d.start || h.statement === statement)) continue;
+        const k = `${d.start}:${d.code}`;
+        if (at.get(k) > 0) at.set(k, at.get(k) - 1);
+        else fresh.push(d);
+      }
+      if (!fresh.length) continue;
+      // (the old errors left over: those no error now took)
+      for (const d of had) {
+        const k = `${d.start}:${d.code}`;
+        if (at.get(k) > 0) {
+          at.set(k, at.get(k) - 1);
+          out.had.push({ file, start: d.start, code: d.code, norm: normalMessage(d), statement: statementAt(d.file, d.start), node: nodeOf(d) });
+        }
+      }
+      for (const d of fresh) {
         const { spec, exp } = attribute(d.file, d.start, checker, edges, affected);
         const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
         out.diags.push({
-          file: given.get(f) || f,
+          file,
           line: d.file.getLineAndCharacterOfPosition(d.start).line + 1,
           code: d.code,
           msg: msg.slice(0, 300),
           spec,
           export: exp,
           erased: !TYPED.test(f) && erased(d.file, d.start, d.code, checker),
+          start: d.start,
+          norm: normalMessage(d),
+          statement: statementAt(d.file, d.start),
+          node: nodeOf(d),
         });
       }
     }
     out.ms.before = (out.ms.before || 0) + Date.now() - t;
+  }
+
+  // the node an error is about, as `start:end`: the call a wrong argument count is about (TypeScript reports one on
+  // the first excess argument, which moves when the callee takes another optional parameter), else the assignment
+  // holding it
+  function nodeOf(d) {
+    if (d.code !== 2554 && d.code !== 2555) return assignmentAt(d.file, d.start);
+    const got = /but got (\d+)/.exec(ts.flattenDiagnosticMessageText(d.messageText, ' '));
+    return callAt(d.file, d.start, got ? Number(got[1]) : undefined);
+  }
+
+  // the call or `new` whose argument count an error at a position is about: the innermost holding the position that
+  // passes as many arguments as the error says it got (`got`) - in `h(f(1))` an error at `f` is f's, never h's; in
+  // `f(1, g())` the excess TypeScript puts on `g()` is f's, never g's. A call spreading an argument passes a count
+  // syntax can't tell: the innermost without a spread that matches, else the innermost call.
+  function callAt(sf, pos, got) {
+    let innermost;
+    for (let n = nodeAt(sf, pos); n && n !== sf; n = n.parent) {
+      if (!ts.isCallExpression(n) && !ts.isNewExpression(n)) continue;
+      innermost = innermost || n;
+      const args = n.arguments || [];
+      if (got !== undefined && args.length === got && !args.some(ts.isSpreadElement)) return `${n.getStart(sf)}:${n.getEnd()}`;
+    }
+    return innermost ? `${innermost.getStart(sf)}:${innermost.getEnd()}` : assignmentAt(sf, pos);
+  }
+
+  // the assignment holding a position, as `start:end` - the declaration, property, attribute, parameter or JSX
+  // element whose value TypeScript failed to assign (one failure is reported on the declaration or on a property of
+  // it, by how TypeScript elaborates); the statement when none holds it
+  function assignmentAt(sf, pos) {
+    let n = nodeAt(sf, pos);
+    while (n && n !== sf) {
+      if (ts.isVariableDeclaration(n) || ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n) || ts.isSpreadAssignment(n) || ts.isJsxAttribute(n) || ts.isJsxSpreadAttribute(n) || ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n) || ts.isParameter(n) || ts.isBindingElement(n) || ts.isPropertyDeclaration(n) || (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken)) {
+        return `${n.getStart(sf)}:${n.getEnd()}`;
+      }
+      const p = n.parent;
+      if (!p || ts.isSourceFile(p) || ts.isBlock(p) || ts.isModuleBlock(p) || ts.isCaseClause(p) || ts.isDefaultClause(p) || ts.isClassElement(n) || ts.isTypeElement(n)) break;
+      n = p;
+    }
+    return n ? `${n.getStart(sf)}:${n.getEnd()}` : '';
   }
 
   // the statement holding a position (a class's or an interface's member, not the whole declaration), as
@@ -446,8 +505,13 @@ function run(ts, req) {
 
   // an error's message, for matching it against the old sources' errors: its whole chain on one line, without the
   // paths in `import("…")` types
+  // (a long one - a large type printed - as its start, length and hash: compared, never read)
   function normalMessage(d) {
-    return ts.flattenDiagnosticMessageText(d.messageText, ' ').replace(/import\("[^"]*"[^)]*\)/g, 'import(…)').replace(/\s+/g, ' ').trim();
+    const m = ts.flattenDiagnosticMessageText(d.messageText, ' ').replace(/import\("[^"]*"[^)]*\)/g, 'import(…)').replace(/\s+/g, ' ').trim();
+    if (m.length <= 300) return m;
+    let h = 0x811c9dc5;
+    for (let i = 0; i < m.length; i++) h = Math.imul(h ^ m.charCodeAt(i), 0x01000193) >>> 0;
+    return `${m.slice(0, 200)}… (${m.length}, ${h.toString(16)})`;
   }
 
   // Whether an error in plain JavaScript rests on a type JavaScript erased - a generic's type argument

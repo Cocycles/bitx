@@ -22,9 +22,44 @@ pub fn read(root: &Path, dir: &str) -> Option<String> {
     let d = root.join(dir);
     if let Ok(src) = fs::read_to_string(d.join("package.json")) {
         let pj: Value = serde_json::from_str(src.trim_start_matches('\u{feff}')).ok()?;
-        return pj["version"].as_str().filter(|v| !v.is_empty()).map(String::from);
+        let own = pj["version"].as_str().filter(|v| !v.is_empty()).map(String::from);
+        // (a Java build's root with a package.json of no version - the workspace's, not a package's: its build's)
+        if own.is_none() && java_build_root(root, dir) {
+            return crate::core_envs::of(crate::toolchain::Toolchain::Java).read_version(root, &d);
+        }
+        return own;
     }
     toolchain_of(root, dir).and_then(|t| crate::core_envs::of(t).read_version(root, &d))
+}
+
+/// The workspace root as a Java build's root component (an aggregator pom, Gradle settings including projects: its
+/// main file the root build file, as discovery makes it) beside a package.json that has no version: the package.json
+/// is the workspace's (bitx's own, a JS tool's), the component's version its build's.
+fn java_build_root(root: &Path, dir: &str) -> bool {
+    if crate::core_envs::normalize(dir) != "." || !crate::java::is_aggregator_root(root) {
+        return false;
+    }
+    fs::read_to_string(root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).is_some_and(|pj| pj["version"].as_str().is_none_or(|v| v.is_empty()))
+}
+
+/// The Maven lockstep groups among `tagged`: each component whose pom has its own version, with the components
+/// taking their version from it (no `<version>` of their own, their `<parent>` it at that version) - when every one
+/// of those is tagged too. Parent first.
+pub fn maven_lockstep_groups(root: &Path, bitmap: &BitMap, tagged: &[ComponentId]) -> Vec<Vec<ComponentId>> {
+    let poms: Vec<(ComponentId, crate::java::Pom)> = bitmap.entries.iter().filter_map(|e| Some((e.id(), crate::java::read_pom(&root.join(e.root_dir()))?))).collect();
+    let mut out = Vec::new();
+    for (id, pom) in poms.iter().filter(|(id, _)| tagged.contains(id)) {
+        let (Some(group), Some(artifact), Some(own)) = (pom.group_id.as_deref(), pom.artifact_id.as_deref(), pom.version.as_ref().filter(|v| !v.value.contains("${"))) else { continue };
+        let children: Vec<&ComponentId> = poms
+            .iter()
+            .filter(|(c, p)| c != id && p.version.is_none() && p.parent_group_id.as_deref() == Some(group) && p.parent_artifact_id.as_deref() == Some(artifact) && p.parent_version.as_deref() == Some(own.value.as_str()))
+            .map(|(c, _)| c)
+            .collect();
+        if !children.is_empty() && children.iter().all(|c| tagged.contains(c)) {
+            out.push(std::iter::once(id.clone()).chain(children.into_iter().cloned()).collect());
+        }
+    }
+    out
 }
 
 /// The core env toolchain of the package at `dir`: its own, or - a Maven aggregator (a parent pom between the root and
@@ -124,7 +159,10 @@ pub fn write_over(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)]
     for (id, version) in tagged {
         let (Some(dir), Some(v)) = (dirs.get(id), Semver::parse(version)) else { continue };
         let pj_path = root.join(dir).join("package.json");
-        if let Some(src) = edits.load(&pj_path) {
+        if java_build_root(root, dir) {
+            // (its version is its build's: the package.json stays without one)
+            by_env.entry(crate::toolchain::Toolchain::Java).or_default().push((id.clone(), dir.clone(), v, version.clone()));
+        } else if let Some(src) = edits.load(&pj_path) {
             let Ok(pj) = serde_json::from_str::<Value>(src.trim_start_matches('\u{feff}')) else { continue };
             if let Some(name) = pj["name"].as_str() {
                 npm_names.insert(name.to_string(), v.clone());
@@ -360,6 +398,8 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
     // Maven modules by their coordinates (groupId - their parent's when they have none -, artifactId)
     let mut maven_names: HashMap<(String, String), Semver> = HashMap::new();
     let mut gradle_shared: Vec<(String, String, String)> = Vec::new();
+    // (modules taking the version the root build file sets - at its top, or in allprojects / subprojects)
+    let mut gradle_root_build: Vec<String> = Vec::new();
     let mut maven_inherited: Vec<String> = Vec::new();
     // Maven poms whose own version the tag moves: (id, pom, (groupId, artifactId), old, new)
     let mut maven_moved: Vec<(String, PathBuf, (String, String), String, String)> = Vec::new();
@@ -392,6 +432,8 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                 }
             } else if fs::read_to_string(root.join("gradle.properties")).ok().as_deref().and_then(properties_version).is_some() {
                 gradle_shared.push((id.to_string(), dir.clone(), version.clone()));
+            } else if crate::java::gradle_build_file(root).and_then(|p| fs::read_to_string(p).ok()).is_some_and(|b| crate::java::gradle_version(&b).is_some() || crate::java::gradle_shared_version(&b).is_some()) {
+                gradle_root_build.push(id.to_string());
             }
         }
     }
@@ -491,6 +533,9 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
     }
     if !maven_inherited.is_empty() {
         notes.push(format!("pom.xml version not changed: {} take their parent's (give a module a <version> of its own to version it apart)", maven_inherited.join(", ")));
+    }
+    if !gradle_root_build.is_empty() {
+        notes.push(format!("Gradle version not changed: {} take the root build file's (set version in each module's build file to version them apart)", gradle_root_build.join(", ")));
     }
     if !gradle_shared.is_empty() {
         notes.push(format!(
@@ -904,6 +949,28 @@ mod tests {
             std::fs::write(f, s).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn a_java_roots_version_is_its_builds_beside_a_package_json_without_one() {
+        let pom = "<project><groupId>g</groupId><artifactId>p</artifactId><version>2.19.0</version><packaging>pom</packaging><modules><module>m</module></modules></project>";
+        let d = maven_case(&[("pom.xml", pom), ("package.json", "{\"name\": \"ws\"}"), ("m/pom.xml", "<project><artifactId>m</artifactId></project>"), ("m/package.json", "{\"name\": \"m\"}")]);
+        assert_eq!(super::read(&d, ".").as_deref(), Some("2.19.0"));
+        // (a pom beside a versionless package.json below the root: not the build's root - the package.json's, none)
+        std::fs::write(d.join("m/pom.xml"), "<project><artifactId>m</artifactId><version>3.0.0</version></project>").unwrap();
+        assert_eq!(super::read(&d, "m"), None);
+        // a package.json with a version: the package's
+        std::fs::write(d.join("package.json"), "{\"name\": \"ws\", \"version\": \"1.0.0\"}").unwrap();
+        assert_eq!(super::read(&d, ".").as_deref(), Some("1.0.0"));
+        std::fs::remove_dir_all(&d).ok();
+        // a JS root without a version and no Java build: none
+        let d = maven_case(&[("package.json", "{\"name\": \"ws\"}")]);
+        assert_eq!(super::read(&d, "."), None);
+        std::fs::remove_dir_all(&d).ok();
+        // a Gradle root: its build's version
+        let d = maven_case(&[("settings.gradle.kts", "include(\":a\")\n"), ("gradle.properties", "VERSION_NAME=1.16.0\n"), ("package.json", "{}")]);
+        assert_eq!(super::read(&d, ".").as_deref(), Some("1.16.0"));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

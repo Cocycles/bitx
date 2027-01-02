@@ -72,10 +72,6 @@ fn files(h: &Helper, id: &str) -> Vec<String> {
     files
 }
 
-fn has_python() -> bool {
-    common::python().arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
 #[test]
 fn every_language_is_a_unit_of_the_workspace() {
     let h = mixed_workspace();
@@ -139,8 +135,7 @@ fn a_pep440_pre_release_version_is_tagged_from_not_from_scratch() {
 #[cfg(unix)]
 fn a_python_api_read_past_its_time_limit_is_not_compared_as_an_empty_one() {
     use std::os::unix::fs::PermissionsExt;
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = mixed_workspace();
@@ -163,8 +158,7 @@ fn a_python_api_read_past_its_time_limit_is_not_compared_as_an_empty_one() {
 #[cfg(unix)]
 fn a_first_tag_whose_api_read_timed_out_is_not_compared_with_its_release() {
     use std::os::unix::fs::PermissionsExt;
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = mixed_workspace();
@@ -193,8 +187,7 @@ fn a_python_projects_generated_files_are_not_its_files() {
 
 #[test]
 fn compile_fails_only_the_python_project_with_a_syntax_error() {
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = mixed_workspace();
@@ -255,8 +248,9 @@ fn a_tag_writes_pom_versions_and_the_pins_on_them_follow() {
     assert!(money.contains("<version>0.3.2</version> <!-- the release -->"), "{money}");
     let billing = h.read("services/billing/pom.xml");
     assert!(billing.contains("<artifactId>money</artifactId><version>0.3.2</version>"), "{billing}");
-    // billing's version is the parent's: left to it
-    assert!(!billing.contains("<version>1.0.1</version>") && h.read("pom.xml").contains("<version>1.0.0</version>"), "{billing}");
+    // billing's version is the parent's, the root component's - versioned from its pom: moved together (a lockstep
+    // build), the parent's version and billing's <parent> version written
+    assert!(billing.contains("<version>1.0.1</version><relativePath>") && h.read("pom.xml").contains("<version>1.0.1</version>"), "{billing}");
     git(&h, &["commit", "-qam", "tagged"]);
     // a public method removed: breaking, read from the sources (below 1.0, a minor)
     h.write("libs/money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n    public static String format(int amount) { return \"$\" + amount; }\n}\n");
@@ -393,19 +387,13 @@ fn a_java_import_of_an_undeclared_workspace_module_is_an_issue() {
 
 /// rustup's and cargo's homes as the developer has them (the helper gives bitx a scratch HOME)
 fn rust_env() -> Option<Vec<(&'static str, String)>> {
-    let home = std::env::var("HOME").ok()?;
-    let rustup = std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{home}/.rustup"));
-    let cargo = std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{home}/.cargo"));
-    Command::new("cargo").arg("--version").env("RUSTUP_HOME", &rustup).env("CARGO_HOME", &cargo).output().ok().filter(|o| o.status.success())?;
-    Some(vec![("RUSTUP_HOME", rustup), ("CARGO_HOME", cargo)])
+    let env: Vec<(&'static str, String)> = common::toolchain_env().into_iter().map(|(k, v)| (k, v.display().to_string())).collect();
+    common::require("cargo", common::succeeds(Command::new("cargo").arg("--version").envs(env.iter().map(|(k, v)| (*k, v.as_str()))))).then_some(env)
 }
 
 #[test]
 fn bitx_test_runs_a_crates_tests_with_cargo() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
@@ -426,10 +414,7 @@ fn bitx_test_runs_a_crates_tests_with_cargo() {
 /// run, still run after the build - and fail the verify.
 #[test]
 fn ci_verify_runs_a_crates_tests_after_the_build() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
@@ -582,7 +567,8 @@ fn a_module_taking_its_parents_version_shows_its_tag() {
     assert_ne!(tagged, "1.0.0", "billing was tagged");
     let v = h.status();
     assert_eq!(unit(&v["units"], "my-scope/billing")["version"].as_str(), Some(tagged.as_str()), "{v}");
-    assert!(h.read("pom.xml").contains("<version>1.0.0</version>"), "the parent keeps its version");
+    // (the parent - the root component, versioned from its pom - moved with it: a lockstep build)
+    assert!(h.read("pom.xml").contains(&format!("<version>{tagged}</version>")), "the parent moves with it");
 }
 
 #[test]
@@ -727,16 +713,16 @@ fn a_crate_records_the_registries_its_manifest_publishes_to() {
     assert_eq!(dr(&t)["publish"], false, "{t}");
 }
 
+/// pytest in the Python bitx takes without a venv ([`common::bitx_python`]).
 fn has_pytest() -> bool {
-    common::python().args(["-c", "import pytest"]).output().is_ok_and(|o| o.status.success())
+    common::succeeds(common::bitx_python().args(["-c", "import pytest"]))
 }
 
 /// A single-project repository: the Python project is the workspace's root. Its files are its own (not bitx's
 /// workspace.jsonc and bit.lock), and compile byte-compiles it like any other project.
 #[test]
 fn a_root_python_project_compiles_and_bitxs_own_files_dont_modify_it() {
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -765,8 +751,7 @@ fn a_root_python_project_compiles_and_bitxs_own_files_dont_modify_it() {
 /// and a file in a folder named like a test file (`tests/test_apps/app.py`) isn't a test file.
 #[test]
 fn pytest_runs_each_project_from_its_own_folder() {
-    if !has_python() || !has_pytest() {
-        eprintln!("skipped: no Python with pytest on this machine");
+    if !common::require("python", common::has_python()) || !common::require("pytest", has_pytest()) {
         return;
     }
     let h = Helper::new();
@@ -812,6 +797,27 @@ fn a_java_builds_root_component_builds_nothing() {
     let out = h.run("build my-scope/shop");
     assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
     assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
+    // a tag with its build: the module built by Maven, the root by nothing - never Bit's runtime - and kept
+    if common::require("mvn", common::has("mvn")) {
+        let out = h.run("tag --build -m first");
+        assert!(out.ok, "{}", out.out);
+        assert!(!out.out.contains("Bit's runtime") && !out.out.contains("loading Bit"), "{}", out.out);
+        let lock = h.read("bit.lock");
+        let lock: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+        assert!(lock["components"]["."]["version"].as_str().is_some_and(|v| !v.is_empty()), "the root's version kept: {lock}");
+    }
+}
+
+/// A component that only has an aggregator pom beside its own sources (a template, a TypeScript component with no
+/// package.json) isn't a Java build's root: it builds through its env, as before.
+#[test]
+fn a_component_with_an_aggregator_pom_beside_its_sources_still_builds() {
+    let h = Helper::new();
+    h.write("comps/tmpl/index.ts", "export const a = 1;\n");
+    h.write("comps/tmpl/pom.xml", "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>tmpl</artifactId><version>1.0.0</version><packaging>pom</packaging></project>\n");
+    h.bit("add comps/tmpl");
+    let out = h.run("build my-scope/tmpl");
+    assert!(!out.out.contains("nothing to build in tmpl") && !out.out.contains("the Java build's root"), "{}", out.out);
 }
 
 /// A Gradle build's root that is only its settings (no root build file): the workspace-root component, which builds
@@ -839,8 +845,7 @@ fn a_gradle_settings_only_root_builds_nothing() {
 /// own package. `bitx test` runs what the project's own `pytest` runs - its testpaths, never an example's tests.
 #[test]
 fn bitx_test_runs_what_the_projects_own_pytest_runs() {
-    if !has_python() {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -863,8 +868,7 @@ fn bitx_test_runs_what_the_projects_own_pytest_runs() {
     assert!(venv.status.success(), "{}", String::from_utf8_lossy(&venv.stderr));
     let pip = if cfg!(windows) { h.ws.join(".venv/Scripts/python.exe") } else { h.ws.join(".venv/bin/python") };
     let installed = Command::new(&pip).args(["-m", "pip", "install", "-q", "--disable-pip-version-check", "pytest"]).current_dir(&h.ws).output().unwrap();
-    if !installed.status.success() {
-        eprintln!("skipped: pytest couldn't be installed (offline?): {}", String::from_utf8_lossy(&installed.stderr));
+    if !common::require_with("pypi", installed.status.success(), &String::from_utf8_lossy(&installed.stderr)) {
         return;
     }
     let out = h.run("test -u");
@@ -882,7 +886,7 @@ fn bitx_test_runs_what_the_projects_own_pytest_runs() {
 #[test]
 fn install_makes_the_venv_with_the_python_the_project_requires() {
     let Some((other, default)) = common::other_python() else {
-        eprintln!("skipped: only one Python on this machine");
+        common::require("second-python", false);
         return;
     };
     let h = Helper::new();
@@ -901,22 +905,16 @@ fn install_makes_the_venv_with_the_python_the_project_requires() {
     let cfg = h.read(".venv/pyvenv.cfg");
     let version = cfg.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| matches!(k.trim(), "version" | "version_info")).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     assert!(version.starts_with(&format!("{other}.")), "the venv is {version}, not {other} (default {default})\n{cfg}");
-    // nothing on PATH has it (and no uv to fetch one): failed, and why
-    if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join("uv").is_file()) {
-        return;
-    }
+    // nothing on PATH has it (and no uv to fetch one: its directory left out of PATH): failed, and why
     h.write("backend/pyproject.toml", "[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \">=9.0\"\n");
-    let out = h.run("install");
+    let out = h.run_with("install", &[("PATH", &common::path_without(&["uv"]))]);
     assert!(!out.ok && out.out.contains("Python install failed for 1 project") && out.out.contains(">=9.0 (requires-python of backend)"), "{}", out.out);
     assert!(!out.out.contains("installed into .venv"), "{}", out.out);
 }
 
 #[test]
 fn a_crate_not_in_cargo_lock_yet_records_its_graph() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
@@ -937,10 +935,7 @@ fn a_crate_not_in_cargo_lock_yet_records_its_graph() {
 
 #[test]
 fn a_soft_tag_never_touches_cargo_lock() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
@@ -960,10 +955,7 @@ fn a_soft_tag_never_touches_cargo_lock() {
 
 #[test]
 fn a_patch_crate_cargo_keeps_unused_never_resolves_the_lock_again() {
-    let Some(env) = rust_env() else {
-        eprintln!("skipped: no Rust toolchain on this machine");
-        return;
-    };
+    let Some(env) = rust_env() else { return };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");

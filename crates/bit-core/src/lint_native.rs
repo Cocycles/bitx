@@ -314,7 +314,7 @@ fn java(ws: &Workspace, comps: &[(ComponentId, String)], out: &mut NativeLint) {
             }
         };
         if maven {
-            cmd.args(["checkstyle:check", "-pl", &rel]);
+            cmd.args(["checkstyle:check", "-pl"]).arg(crate::java::maven_selector(&root, &rel));
         } else {
             let tasks: Vec<String> = linters
                 .iter()
