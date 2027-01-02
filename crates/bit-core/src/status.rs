@@ -83,8 +83,10 @@ pub struct ComponentStatus {
     /// the workspace policy (workspace.jsonc) also lists the component's own package: legacy's
     /// DuplicateComponentAndPackage, a tag/snap blocker
     pub duplicate_package: Option<String>,
-    /// non-blocking issues
+    /// non-blocking issues (each one's detail: [`ComponentStatus::warning_list`])
     pub warnings: Vec<&'static str>,
+    /// the deprecated components it depends on (`id@version`): DeprecatedDependencies' data
+    pub deprecated_deps: Vec<String>,
     /// a crate without the import's mark whose Cargo.toml is exactly its recorded one as an import rewrites it (its own
     /// `[workspace]` out, its path dependencies pointed at the crates' folders here): the import's rewrite with its mark
     /// lost - legacy Bit writes .bitmap entries back without it - or a repository's own crate changed so (moved and its
@@ -219,6 +221,26 @@ impl ComponentStatus {
         // the issues the workspace or the component's config ignores (teambit.component/issues `ignoreIssues`)
         out.retain(|(t, _)| !self.ignored_issues.iter().any(|i| i == t));
         out
+    }
+
+    /// The non-blocking issues (`warnings`), each with its detail as status lists it under the component (legacy's
+    /// dataToString): the files and imports, packages or components it's about - empty for the ones that are about
+    /// the component as a whole (not linked, not compiled).
+    pub fn warning_list(&self) -> Vec<(&'static str, Vec<String>)> {
+        self.warnings
+            .iter()
+            .map(|&t| {
+                let detail = match t {
+                    "ImportFromDirectory" => self.issues.import_from_directory.iter().map(|(f, v)| format!("{f} -> {}", v.join(", "))).collect(),
+                    "PinnedDependencies" => self.pinned_deps.clone(),
+                    "DeprecatedDependencies" => self.deprecated_deps.clone(),
+                    "MissingPackagesDependenciesOnFs" => self.issues.missing_on_fs().into_iter().collect(),
+                    "NewerCoreEnv" => self.stored_env.iter().cloned().collect(),
+                    _ => Vec::new(),
+                };
+                (t, detail)
+            })
+            .collect()
     }
 }
 
@@ -420,7 +442,7 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
             // the remote has that version: the objects are outdated, not .bitmap - left as it is, and the component
             // status says it's pending import (legacy ComponentsPendingImport: listed, not an error)
             if !e.scope().is_empty() {
-                match remote_has_tag(&e.id(), e.version()) {
+                match remote_has_tag(ws, &e.id(), e.version()) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     // the remote couldn't say (offline, auth): .bitmap is left as it is - a version pulled from git
@@ -451,8 +473,8 @@ fn dir_has_any_file(dir: &std::path::Path) -> bool {
 
 /// A .bitmap version the local scope lacks that the component's remote has: the objects are outdated (legacy
 /// ComponentsPendingImport, which asks the remote too). Unreachable, or the remote lacks it too: fine.
-pub(crate) fn ensure_not_pending_import(id: &ComponentId, version: &str) -> Result<()> {
-    if remote_has_tag(id, version).unwrap_or(false) {
+pub(crate) fn ensure_not_pending_import(ws: &Workspace, id: &ComponentId, version: &str) -> Result<()> {
+    if remote_has_tag(ws, id, version).unwrap_or(false) {
         anyhow::bail!("your workspace has outdated objects. please use \"{BIT} import\" to pull the latest objects from the remote scope\n(specifically: {id}@{version})");
     }
     Ok(())
@@ -460,9 +482,9 @@ pub(crate) fn ensure_not_pending_import(id: &ComponentId, version: &str) -> Resu
 
 /// Whether the component's remote scope has the tag `version`: a remote answering that it doesn't have the component
 /// (or the scope) is `false`; one that couldn't be asked (unreachable, refused) is the error.
-fn remote_has_tag(id: &ComponentId, version: &str) -> Result<bool> {
+fn remote_has_tag(ws: &Workspace, id: &ComponentId, version: &str) -> Result<bool> {
     let opts = serde_json::json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true });
-    let fetched = match crate::remote::Remote::new().fetch(&id.scope, &[id.object_hash()], opts) {
+    let fetched = match ws.remote().fetch(&id.scope, &[id.object_hash()], opts) {
         Ok(f) => f,
         Err(e) if !crate::remote::is_unreachable(&e) && format!("{e:#}").to_lowercase().contains("not found") => return Ok(false),
         Err(e) => return Err(e),
@@ -739,8 +761,17 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
         }
         if !deprecated.is_empty() || !outside.is_empty() {
             for c in components.iter_mut().filter(|c| !deprecated.contains(&c.id)) {
-                if c.issues.ordered.components.iter().any(|d| deprecated.contains(&d.id) || outside.contains(&(d.id.clone(), d.version.clone()))) {
+                let used: Vec<String> = c
+                    .issues
+                    .ordered
+                    .components
+                    .iter()
+                    .filter(|d| deprecated.contains(&d.id) || outside.contains(&(d.id.clone(), d.version.clone())))
+                    .map(|d| if d.version.is_empty() { d.id.to_string() } else { format!("{}@{}", d.id, d.version) })
+                    .collect();
+                if !used.is_empty() {
                     c.warnings.push("DeprecatedDependencies");
+                    c.deprecated_deps = used;
                 }
             }
         }

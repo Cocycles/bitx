@@ -26,7 +26,10 @@ pub fn rewire(names: &[String], json: bool) -> Result<()> {
 }
 
 pub fn link(names: &[String], json: bool, target: Option<&str>, comp_summary: bool, peers: bool) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the install capability (docs/harmony-2.md); the command holds the workspace's write lock
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let st = Style::detect();
     let started = Instant::now();
     let target = target.map(|t| std::env::current_dir().map(|d| d.join(t))).transpose()?;
@@ -39,23 +42,21 @@ pub fn link(names: &[String], json: bool, target: Option<&str>, comp_summary: bo
     let nm = ws.root.join("node_modules");
     if target.is_none() && bit_core::install::core_aspects_wanted(&nm) {
         if !json {
-            crate::remote_cmds::runtime_for_workspace(&st, &ws);
+            crate::remote_cmds::runtime_for_workspace(&st, ws);
         }
         // (BITX_RUNTIME=lazy, or --json: installed here, as `bitx link` always did)
         bit_core::ui::runtime::bit_core()?;
     }
-    let r = bit_core::install::link(&ws, &patterns, target.as_deref())?;
-    // the peers go with a link into another project only (legacy's includePeers with linkToDir)
-    let peer_links = match (&target, peers) {
-        (Some(t), true) => bit_core::install::link_peers(&ws, &patterns, t)?,
-        _ => Vec::new(),
-    };
+    // (the peers go with a link into another project only: legacy's includePeers with linkToDir)
+    let input = bitx_capabilities::deps::LinkInput { patterns, target: target.clone(), peers };
+    let r = app.get::<bitx_capabilities::deps::Install>()?.link(input, &harmony::Progress::silent())?;
+    let peer_links = &r.peers;
     let shown = |p: &std::path::Path| p.strip_prefix(&ws.root).map(|r| format!("./{}", r.display())).unwrap_or_else(|_| p.display().to_string());
     if json {
         let out = json!({
-            "componentsLinks": r.components.iter().map(|(id, pkg, at)| json!({ "componentId": id, "packageName": pkg, "path": at })).collect::<Vec<_>>(),
-            "coreAspectsLinks": r.core_aspects.iter().map(|(pkg, to)| json!({ "packageName": pkg, "from": to })).collect::<Vec<_>>(),
-            "peersLinks": peer_links.iter().map(|(pkg, from)| json!({ "packageName": pkg, "from": from })).collect::<Vec<_>>(),
+            "componentsLinks": r.components.iter().map(|l| json!({ "componentId": l.id, "packageName": l.package, "path": l.path })).collect::<Vec<_>>(),
+            "coreAspectsLinks": r.core_aspects.iter().map(|l| json!({ "packageName": l.package, "from": l.from })).collect::<Vec<_>>(),
+            "peersLinks": peer_links.iter().map(|l| json!({ "packageName": l.package, "from": l.from })).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
@@ -69,13 +70,13 @@ pub fn link(names: &[String], json: bool, target: Option<&str>, comp_summary: bo
         st.dim(&format!("to {} · {} ms", target.as_ref().map(|t| t.join("node_modules").display().to_string()).unwrap_or_else(|| "node_modules".into()), started.elapsed().as_millis()))
     );
     if !comp_summary {
-        let w = r.components.iter().map(|(id, _, _)| id.len()).max().unwrap_or(0);
-        for (id, _, at) in &r.components {
-            println!("   {id:<w$}  {}", st.dim(&format!("> {}", shown(at))));
+        let w = r.components.iter().map(|l| l.id.len()).max().unwrap_or(0);
+        for l in &r.components {
+            println!("   {:<w$}  {}", l.id, st.dim(&format!("> {}", shown(&l.path))));
         }
     }
     if !peer_links.is_empty() {
-        let names: Vec<&str> = peer_links.iter().map(|(p, _)| p.as_str()).collect();
+        let names: Vec<&str> = peer_links.iter().map(|l| l.package.as_str()).collect();
         println!("   {} {}", st.dim("peers:"), names.join(", "));
     }
     Ok(())

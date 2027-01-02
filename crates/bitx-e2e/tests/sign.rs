@@ -589,8 +589,7 @@ fn exported_unbuilt_python_files(source: &str, lock: Option<&str>, files: &[(&st
 
 #[test]
 fn sign_builds_a_python_project_with_its_own_toolchain() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let (h, id) = exported_unbuilt_python();
@@ -628,8 +627,7 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
 /// the scope serves as its preview - with the `teambit.preview/preview` data that points the overview at it.
 #[test]
 fn sign_writes_a_python_projects_readme_as_its_overview() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let readme = "# acme-money\n\nMoney, **formatted**.\n\n![logo](docs/logo.png)\n\n## Usage\n\n```python\nfrom acme_money import fmt\nprint(fmt(5))\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<p onclick=\"x()\">hi<script>alert(1)</script></p>\n";
@@ -677,8 +675,7 @@ fn a_js_components_version_records_no_language_overview_data() {
 /// `tag --build` writes the same overview as the sign: the README page and the preview data.
 #[test]
 fn tag_build_writes_a_python_projects_readme_as_its_overview() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -704,8 +701,7 @@ fn tag_build_writes_a_python_projects_readme_as_its_overview() {
 /// A Python project with no README still gets a page: the overview says there's none.
 #[test]
 fn sign_writes_an_overview_without_a_readme() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let (h, id) = exported_unbuilt_python();
@@ -722,8 +718,7 @@ fn sign_writes_an_overview_without_a_readme() {
 /// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
 #[test]
 fn sign_runs_only_the_tasks_asked_for() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     // (a failing test: run, it would fail the build)
@@ -750,8 +745,7 @@ fn sign_runs_only_the_tasks_asked_for() {
 
 #[test]
 fn a_python_project_that_doesnt_compile_records_a_failed_build() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let (h, id) = exported_unbuilt_python_with("def fmt(amount: int) -> str\n    return 1\n");
@@ -773,8 +767,7 @@ const SIX_WHEEL_SHA256: &str = "8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b011117
 
 #[test]
 fn sign_installs_exactly_what_the_python_projects_version_recorded() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let src = "import six\n\ndef fmt(amount: int) -> str:\n    return six.text_type(amount)\n";
@@ -790,8 +783,7 @@ fn sign_installs_exactly_what_the_python_projects_version_recorded() {
 
 #[test]
 fn sign_refuses_a_python_dependency_whose_hash_isnt_the_recorded_one() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     // the recorded hash isn't six's: pip's --require-hashes refuses the download
@@ -802,10 +794,6 @@ fn sign_refuses_a_python_dependency_whose_hash_isnt_the_recorded_one() {
     assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
     let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap();
     assert!(!install["errors"].as_array().unwrap().is_empty(), "{install}");
-}
-
-fn cargo_available() -> bool {
-    std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 /// Two crates in a Cargo workspace (`cli` uses `core` through `[workspace.dependencies]`, and inherits its edition),
@@ -829,8 +817,7 @@ fn exported_unbuilt_crates() -> (Helper, String) {
 
 #[test]
 fn sign_builds_a_crate_from_its_version_without_the_repository() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let (h, id) = exported_unbuilt_crates();
@@ -878,8 +865,7 @@ fn round_trip_crates(h: &Helper) -> Vec<String> {
 /// in), every crate built and tested.
 #[test]
 fn sign_builds_a_workspace_whose_root_is_a_crate_from_a_bare_scope() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = crate::language_round_trip::cargo_workspace();
@@ -971,8 +957,7 @@ fn sign_builds_a_lone_uv_workspace_member_with_the_roots_test_tooling() {
 /// crate, each failed - none failed without one.
 #[test]
 fn a_shared_cargo_failure_is_recorded_on_every_crate() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = crate::language_round_trip::cargo_workspace();
@@ -995,8 +980,7 @@ fn a_shared_cargo_failure_is_recorded_on_every_crate() {
 /// `0.0.0-<hash>`, in its Cargo.toml and the Cargo.lock its graph lays out - never the hash, which Cargo refuses.
 #[test]
 fn sign_builds_a_crate_snapped_on_a_lane() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1026,8 +1010,7 @@ fn sign_builds_a_crate_snapped_on_a_lane() {
 
 #[test]
 fn an_imported_crate_builds_in_the_importing_workspace() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let (h, _) = exported_unbuilt_crates();
@@ -1247,8 +1230,7 @@ fn a_getter_api_aspect_envs_pipeline_is_read_and_the_refusal_printed_once() {
 /// both with the exit code `--save-exit-code-file` writes.
 #[test]
 fn report_dir_writes_a_report_per_component() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1332,10 +1314,6 @@ fn ripples_config_keys_place_the_build_and_the_store() {
     assert_eq!(g["bitx Package Store"], store.display().to_string(), "{g}");
 }
 
-fn tool_available(tool: &str) -> bool {
-    std::process::Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
 /// A Maven build of two modules (`billing` uses `money`), under a parent pom; tagged and exported unbuilt.
 fn exported_unbuilt_maven() -> (Helper, String) {
     let h = Helper::with_remote(R);
@@ -1387,8 +1365,7 @@ fn jar_files(v: &Value) -> Vec<String> {
 /// `--build`, tagged with its sibling or apart from it - its poms rewritten only in the build's copy.
 #[test]
 fn maven_jars_carry_the_tagged_version_of_a_module_inheriting_its_parents() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = exported_inheriting_maven();
@@ -1417,8 +1394,7 @@ fn maven_jars_carry_the_tagged_version_of_a_module_inheriting_its_parents() {
 /// main version, and Maven's reactor builds them together.
 #[test]
 fn sign_builds_a_maven_module_on_a_lane_with_a_sibling_from_main() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = exported_inheriting_maven();
@@ -1441,8 +1417,7 @@ fn sign_builds_a_maven_module_on_a_lane_with_a_sibling_from_main() {
 
 #[test]
 fn sign_builds_a_maven_module_from_its_version_without_the_repository() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let (h, id) = exported_unbuilt_maven();
@@ -1479,8 +1454,7 @@ fn exported_unbuilt_gradle() -> (Helper, String) {
 
 #[test]
 fn sign_builds_a_gradle_project_from_its_version_without_the_repository() {
-    if !tool_available("gradle") {
-        eprintln!("skipped: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     let (h, id) = exported_unbuilt_gradle();
@@ -1498,8 +1472,7 @@ fn sign_builds_a_gradle_project_from_its_version_without_the_repository() {
 /// so Gradle finds `:money` and `:tax`.
 #[test]
 fn sign_builds_a_gradle_project_on_a_lane_with_a_dependency_from_main() {
-    if !tool_available("gradle") {
-        eprintln!("skipped: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     let (h, _) = exported_unbuilt_gradle();
@@ -1531,8 +1504,7 @@ fn sign_builds_a_gradle_project_on_a_lane_with_a_dependency_from_main() {
 /// A local `--build` collects the jars its build makes, not one an earlier build left in build/libs.
 #[test]
 fn a_local_build_stores_only_the_jars_it_built() {
-    if !tool_available("gradle") {
-        eprintln!("skipped: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     let (h, _) = exported_unbuilt_gradle();
@@ -1549,8 +1521,7 @@ fn a_local_build_stores_only_the_jars_it_built() {
 
 #[test]
 fn an_imported_maven_module_joins_the_importing_build() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let (h, _) = exported_unbuilt_maven();
@@ -1562,7 +1533,7 @@ fn an_imported_maven_module_joins_the_importing_build() {
     assert!(b.path("pom.xml").exists(), "no aggregator pom:\n{out}");
     let root = b.read("pom.xml");
     assert!(root.contains(&format!("<module>{R}/billing</module>")) && root.contains(&format!("<module>{R}/money</module>")), "{root}\n{out}");
-    let built = std::process::Command::new("mvn").args(["-q", "-B", "test"]).current_dir(&b.ws).output().unwrap();
+    let built = common::tool("mvn").args(["-q", "-B", "test"]).current_dir(&b.ws).output().unwrap();
     assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
 }
 
@@ -1571,8 +1542,7 @@ fn an_imported_maven_module_joins_the_importing_build() {
 /// component, a module's version records it, and sign lays it out under the module.
 #[test]
 fn sign_lays_out_the_workspace_root_component_a_maven_module_builds_with() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1619,8 +1589,7 @@ fn junit_artifact(h: &Helper, scope: &Path, data: &Value) -> String {
 
 #[test]
 fn sign_records_a_python_projects_test_results() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1662,8 +1631,7 @@ fn sign_records_a_python_projects_test_results() {
 
 #[test]
 fn sign_records_a_crates_test_results() {
-    if !cargo_available() {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let (h, id) = exported_unbuilt_crates();
@@ -1685,8 +1653,7 @@ fn sign_records_a_crates_test_results() {
 
 #[test]
 fn sign_records_a_maven_modules_test_results() {
-    if !tool_available("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let (h, id) = exported_unbuilt_maven();
@@ -1710,8 +1677,7 @@ fn sign_records_a_maven_modules_test_results() {
 /// conftest imports their own package): its build runs and records only what its own pytest runs.
 #[test]
 fn sign_records_only_the_tests_the_projects_own_pytest_runs() {
-    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no Python on this machine");
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -1748,7 +1714,7 @@ fn sign_records_only_the_tests_the_projects_own_pytest_runs() {
 #[test]
 fn sign_builds_a_python_project_on_the_python_it_requires() {
     let Some((other, _)) = other_python() else {
-        eprintln!("skipped: only one Python on this machine");
+        common::require("second-python", false);
         return;
     };
     let (major, minor) = other.split_once('.').unwrap();

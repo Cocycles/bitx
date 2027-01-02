@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use crate::program::BIT;
 use serde_json::json;
 
+use crate::error::{not_found, precondition_failed};
 use crate::checkout::{CheckoutReport, Options, Strategy, To};
 use crate::heads::{Lane, LaneId, VersionGraph};
 use crate::models::{ComponentId, ModelComponent};
@@ -64,10 +65,10 @@ pub fn switch(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<S
     if current.is_none() {
         let staged = crate::export::staged(&repo, &bitmap, None)?;
         if !staged.is_empty() {
-            bail!(
+            return Err(precondition_failed(format!(
                 "unable to switch/create a new lane, please export or reset the following components first: {}",
                 staged.iter().map(|s| s.id.to_string()).collect::<Vec<_>>().join(", ")
-            );
+            )));
         }
     }
     if opts.pattern.is_some() && bitmap.entries.iter().any(|e| e.root_dir() != ".") {
@@ -75,7 +76,7 @@ pub fn switch(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<S
     }
     if target == current {
         let name = target.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
-        bail!("already checked out to \"{name}\". to be up to date with the remote lane, run \"{BIT} checkout head\"");
+        return Err(precondition_failed(format!("already checked out to \"{name}\". to be up to date with the remote lane, run \"{BIT} checkout head\"")));
     }
     let checkout_opts = Options { to: To::Head, patterns: Vec::new(), all: true, strategy: opts.strategy, workspace_only: opts.workspace_only };
     let local = match &target {
@@ -83,7 +84,7 @@ pub fn switch(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<S
         None => None,
     };
     if let (Some(l), true, None) = (&target, opts.skip_fetch, &local) {
-        bail!("lane {l} isn't in the local scope; run without --skip-fetch to fetch it");
+        return Err(not_found(format!("lane {l} isn't in the local scope; run without --skip-fetch to fetch it")));
     }
     // offline-first: what the local scope has is switched to as it is; the network only for a lane it doesn't
     // have (or when asked) - the CLI refreshes the remote heads afterwards, in the background. Unless what the
@@ -217,7 +218,7 @@ fn plan(
             }
         }
         if lane.is_none() {
-            lane = Some(Lane::load(repo, l)?.ok_or_else(|| anyhow!("lane {l} isn't in the local scope"))?);
+            lane = Some(Lane::load(repo, l)?.ok_or_else(|| not_found(format!("lane {l} isn't in the local scope")))?);
         }
     }
 

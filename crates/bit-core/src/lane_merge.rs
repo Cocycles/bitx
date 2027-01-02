@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
+use crate::error::{invalid_input, not_found, precondition_failed};
+
 use crate::heads::{diverge, Lane, LaneId, VersionGraph};
 use crate::merge::{ComponentMerge, Outcome, Strategy};
 use crate::models::{ComponentId, ModelComponent, Version};
@@ -137,7 +139,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     };
     let other_id = resolve_lane(&repo, ws, &opts.lane)?;
     if other_id == current_id {
-        bail!("unable to merge lane \"{}\", you're already at this lane. to get updates, simply run \"{BIT} checkout head\"", opts.lane);
+        return Err(precondition_failed(format!("unable to merge lane \"{}\", you're already at this lane. to get updates, simply run \"{BIT} checkout head\"", opts.lane)));
     }
     let current_name = current_id.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
     let other_name = other_id.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
@@ -186,7 +188,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
                     }
                 }
             } else {
-                let lane = local.ok_or_else(|| anyhow!("lane {l} isn't in the local scope (drop --skip-fetch to fetch it)"))?;
+                let lane = local.ok_or_else(|| not_found(format!("lane {l} isn't in the local scope (drop --skip-fetch to fetch it)")))?;
                 lane_components(&repo, &lane)?
             }
         }
@@ -1345,8 +1347,8 @@ pub(crate) fn resolve_lane(repo: &Repository, ws: &Workspace, s: &str) -> Result
     let found: Vec<LaneId> = index.lanes.iter().filter(|l| l.name == s).filter_map(|l| Some(LaneId { scope: l.scope.clone()?, name: l.name.clone() })).collect();
     match found.as_slice() {
         [one] => Ok(Some(one.clone())),
-        [] => Ok(Some(LaneId { scope: ws.default_scope()?.ok_or_else(|| anyhow!("lane \"{s}\": use its full id (scope/{s})"))?, name: s.to_string() })),
-        _ => bail!("more than one local lane is named \"{s}\": use the full id"),
+        [] => Ok(Some(LaneId { scope: ws.default_scope()?.ok_or_else(|| invalid_input(format!("lane \"{s}\": use its full id (scope/{s})")))?, name: s.to_string() })),
+        _ => Err(invalid_input(format!("more than one local lane is named \"{s}\": use the full id"))),
     }
 }
 

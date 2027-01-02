@@ -17,10 +17,6 @@ fn git(h: &Helper, args: &[&str]) {
     assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
 }
 
-fn has(tool: &str) -> bool {
-    Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
 /// A manifest-mode repository (no .bitmap; its components are what its manifests declare) with these files,
 /// committed, its default scope the remote.
 fn repository(files: &[(&str, &str)]) -> Helper {
@@ -57,7 +53,7 @@ fn assert_clean(b: &Helper, out: &str) {
 }
 
 fn run_ok(dir: &std::path::Path, cmd: &str, args: &[&str]) {
-    let out = Command::new(cmd).args(args).current_dir(dir).envs(toolchain_env()).output().unwrap();
+    let out = common::tool(cmd).args(args).current_dir(dir).envs(toolchain_env()).output().unwrap();
     assert!(out.status.success(), "{cmd} {}:\n{}{}", args.join(" "), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
@@ -88,8 +84,7 @@ pub(crate) fn cargo_workspace() -> Helper {
 /// and Cargo builds and tests them.
 #[test]
 fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
-    if !has("cargo") {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = cargo_workspace();
@@ -186,8 +181,7 @@ fn maven_repo() -> Helper {
 /// build and test them.
 #[test]
 fn imported_maven_modules_keep_their_poms_and_build() {
-    if !has("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = maven_build();
@@ -239,8 +233,7 @@ fn imported_gradle_projects_keep_their_build_and_version() {
     assert!(settings.contains("include(\":moshi\")") && settings.contains(&format!("project(\":moshi-adapters\").projectDir = file(\"{R}/moshi-adapters\")")), "{settings}");
     assert!(!b.path("pom.xml").exists(), "a Gradle build, no Maven aggregator:\n{out}");
     assert_clean(&b, &out);
-    if !has("gradle") {
-        eprintln!("skipped the build: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     // (no daemon: on Windows one inherits this run's output pipes, and the run's output never ends)
@@ -276,8 +269,7 @@ fn imported_nested_gradle_projects_build_by_their_project_paths() {
     assert!(settings.contains(&format!("project(\":moshi\").projectDir = file(\"{R}/moshi\")")), "{settings}");
     assert_clean(&b, &out);
     assert!(b.path("gradle/wrapper/gradle-wrapper.properties").is_file(), "the wrapper's Gradle version comes along:\n{out}");
-    if !has("gradle") {
-        eprintln!("skipped the build: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     // (the machine's Gradle user home: the wrapper's distribution where a wrapper run put it, no download)
@@ -295,12 +287,16 @@ fn imported_nested_gradle_projects_build_by_their_project_paths() {
 /// distribution served from a local zip of the machine's own copy: no download.)
 #[test]
 fn the_wrapper_pinned_gradle_runs_without_writing_into_the_workspace() {
-    let home = std::path::PathBuf::from(std::env::var("GRADLE_USER_HOME").unwrap_or_else(|_| format!("{}/.gradle", std::env::var("HOME").unwrap_or_default())));
+    if !common::require("gradle", common::has("gradle")) {
+        return;
+    }
+    let user_home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("GRADLE_USER_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| user_home.join(".gradle"));
     // (only a distribution the wrapper finished unpacking - it writes the `.ok` marker last: another case's wrapper may
-    // be unpacking one right now)
+    // be unpacking one right now. CI prefetches it: `gradle wrapper --gradle-version 9.5.1 && ./gradlew --version`)
     let have = std::fs::read_dir(home.join("wrapper/dists/gradle-9.5.1-bin")).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("gradle-9.5.1-bin.zip.ok").is_file()).map(|d| d.join("gradle-9.5.1")).find(|d| d.join("bin/gradle").is_file());
-    let (Some(dist), true, true) = (have, has("gradle"), has("zip")) else {
-        eprintln!("skipped: no gradle, zip or Gradle 9.5.1 distribution on this machine");
+    let Some(dist) = have else {
+        common::require("gradle-9.5.1-dist", false);
         return;
     };
     let h = repository(&[
@@ -314,9 +310,11 @@ fn the_wrapper_pinned_gradle_runs_without_writing_into_the_workspace() {
     let zips = h.root.join("dists");
     std::fs::create_dir_all(&zips).unwrap();
     let zip = zips.join("gradle-9.5.1-bin.zip");
-    let made = Command::new("zip").args(["-qr", zip.to_str().unwrap(), "gradle-9.5.1"]).current_dir(dist.parent().unwrap()).status().unwrap();
-    assert!(made.success());
-    h.write("gradle/wrapper/gradle-wrapper.properties", &format!("distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=file\\:{}\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n", zip.display()));
+    zip_dir(&dist, &zip);
+    // (a file URL with forward slashes: a properties file reads `\` as an escape; `file:///C:/…` on Windows)
+    let url = common::shell_path(&zip);
+    let url = if url.starts_with('/') { format!("file\\:{url}") } else { format!("file\\:///{url}") };
+    h.write("gradle/wrapper/gradle-wrapper.properties", &format!("distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl={url}\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n"));
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "wrapper properties"]);
     let status = |h: &Helper| String::from_utf8_lossy(&Command::new("git").args(["status", "--porcelain", "--ignored"]).current_dir(&h.ws).output().unwrap().stdout).to_string();
@@ -330,6 +328,74 @@ fn the_wrapper_pinned_gradle_runs_without_writing_into_the_workspace() {
     let after = status(&h);
     let new: Vec<&str> = after.lines().filter(|l| !before.lines().any(|b| b == *l)).filter(|l| !l.contains("build/") && !l.contains(".gradle/")).collect();
     assert!(new.is_empty(), "the workspace changed: {new:?}\n{}", r.out);
+}
+
+/// `dir` zipped into `zip` under its own name (`gradle-9.5.1/…`), stored - no `zip` program needed (Windows has none).
+fn zip_dir(dir: &std::path::Path, zip: &std::path::Path) {
+    use std::io::Write;
+    fn walk(dir: &std::path::Path, name: &str, out: &mut Vec<(String, std::path::PathBuf, bool)>) {
+        out.push((format!("{name}/"), dir.to_path_buf(), true));
+        let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let child = format!("{name}/{}", e.file_name().to_string_lossy());
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), &child, out);
+            } else {
+                out.push((child, e.path(), false));
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    walk(dir, &dir.file_name().unwrap().to_string_lossy(), &mut entries);
+    let mut w = std::io::BufWriter::new(std::fs::File::create(zip).unwrap());
+    let (mut offset, mut central) = (0u32, Vec::new());
+    // (1980-01-01, zip's first date)
+    let (time, date) = (0u16, (1 << 5) | 1u16);
+    for (name, path, is_dir) in &entries {
+        let data = if *is_dir { Vec::new() } else { std::fs::read(path).unwrap() };
+        let mut crc = flate2::Crc::new();
+        crc.update(&data);
+        #[cfg(unix)]
+        let mode = { use std::os::unix::fs::PermissionsExt; std::fs::metadata(path).unwrap().permissions().mode() };
+        #[cfg(not(unix))]
+        let mode: u32 = if *is_dir { 0o40755 } else if name.contains("/bin/") { 0o100755 } else { 0o100644 };
+        let fields = |h: &mut Vec<u8>| {
+            for v in [20u16, 0, 0, time, date] {
+                h.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [crc.sum(), data.len() as u32, data.len() as u32] {
+                h.extend_from_slice(&v.to_le_bytes());
+            }
+            h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            h.extend_from_slice(&0u16.to_le_bytes());
+        };
+        let mut local = 0x04034b50u32.to_le_bytes().to_vec();
+        fields(&mut local);
+        local.extend_from_slice(name.as_bytes());
+        w.write_all(&local).unwrap();
+        w.write_all(&data).unwrap();
+        central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+        fields(&mut central);
+        for v in [0u16, 0, 0] {
+            central.extend_from_slice(&v.to_le_bytes());
+        }
+        central.extend_from_slice(&((mode << 16) | if *is_dir { 0x10 } else { 0 }).to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+        offset += (local.len() + data.len()) as u32;
+    }
+    w.write_all(&central).unwrap();
+    let mut end = 0x06054b50u32.to_le_bytes().to_vec();
+    for v in [0u16, 0, entries.len() as u16, entries.len() as u16] {
+        end.extend_from_slice(&v.to_le_bytes());
+    }
+    end.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    end.extend_from_slice(&offset.to_le_bytes());
+    end.extend_from_slice(&0u16.to_le_bytes());
+    w.write_all(&end).unwrap();
+    w.flush().unwrap();
 }
 
 /// A single-project Gradle library (its root is its one project): a tag writes its version where it has it - its build
@@ -413,8 +479,7 @@ fn a_crate_moved_in_its_own_repository_is_a_change() {
 /// issue ignored records the new Cargo.toml.
 #[test]
 fn a_fuzz_crate_folded_into_the_root_workspace_is_a_change() {
-    if !has("cargo") {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = Helper::with_remote(R);
@@ -445,8 +510,7 @@ fn a_fuzz_crate_folded_into_the_root_workspace_is_a_change() {
 /// tagged or snapped - the rewritten file would be exported - until imported again with bitx, which marks it.
 #[test]
 fn an_unmarked_imported_member_crate_is_never_tagged_rewritten() {
-    if !has("cargo") {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = cargo_workspace();
@@ -484,8 +548,7 @@ fn an_unmarked_imported_member_crate_is_never_tagged_rewritten() {
 /// mark is committed with bit.lock.
 #[test]
 fn an_imported_cargo_workspace_is_clean_in_a_manifest_mode_workspace() {
-    if !has("cargo") {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = cargo_workspace();
@@ -502,8 +565,7 @@ fn an_imported_cargo_workspace_is_clean_in_a_manifest_mode_workspace() {
 /// others in the core build's generated workspace (never a second workspace root), and the snap stays.
 #[test]
 fn snap_build_on_a_lane_builds_a_root_crate_with_its_members() {
-    if !has("cargo") {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = cargo_workspace();
@@ -536,7 +598,7 @@ fn a_maven_parent_and_its_modules_version_in_lockstep() {
     h.remove("package.json");
     git(&h, &["commit", "-qam", "no package.json"]);
     // (built where Maven is here: the jars carry the tagged version, the parent's written before the build)
-    let maven = has("mvn");
+    let maven = common::require("mvn", common::has("mvn"));
     let out = h.bit(if maven { "tag -m first --build" } else { "tag -m first --skip-build" });
     assert!(out.contains("acme-modules-java8") && out.contains("2.19.0"), "{out}");
     assert!(!out.contains("0.0.1"), "the root is versioned from its pom:\n{out}");
@@ -569,8 +631,7 @@ fn a_maven_parent_and_its_modules_version_in_lockstep() {
 /// components' versions doesn't rewrite. Every pom as exported, status clean, and bitx and Maven build and test them.
 #[test]
 fn an_imported_maven_parent_and_its_modules_build_together() {
-    if !has("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = maven_build();
@@ -618,8 +679,7 @@ fn an_imported_gradle_root_and_its_projects_build_together() {
     let (b, out) = import_fresh(&h, &["acme-moshi", "moshi-adapters"]);
     assert_eq!(b.read(&format!("{R}/moshi-adapters/build.gradle.kts")), h.read("moshi-adapters/build.gradle.kts"), "{out}");
     assert_clean(&b, &out);
-    if !has("gradle") {
-        eprintln!("skipped the build: no gradle on this machine");
+    if !common::require("gradle", common::has("gradle")) {
         return;
     }
     let r = b.run("build --unmodified");
@@ -633,8 +693,7 @@ fn an_imported_gradle_root_and_its_projects_build_together() {
 /// so the modules go under the parent component's folder as ever, status is clean, and bitx and Maven build them.
 #[test]
 fn a_maven_parent_exported_with_its_modules_files_imports_its_modules_in_place() {
-    if !has("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let h = maven_repo();
@@ -688,8 +747,7 @@ fn version_files(h: &Helper, id: &str) -> Vec<String> {
 /// at its path there - its parent chain resolving to the root component's poms - so bitx and Maven build and test it.
 #[test]
 fn a_module_under_an_intermediate_aggregator_imports_under_the_root() {
-    if !has("mvn") {
-        eprintln!("skipped: no mvn on this machine");
+    if !common::require("mvn", common::has("mvn")) {
         return;
     }
     let p = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>";
@@ -846,8 +904,13 @@ fn a_crates_version_records_the_workspace_crates_it_depends_on() {
 
 /// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
 fn edit_local_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+    edit_object_in(&h.ws.join(".bit").join("objects"), hash, edit)
+}
+
+/// Rewrite a JSON object of the scope whose objects are in `objects` (in place, under its hash) with `edit`.
+fn edit_object_in(objects: &std::path::Path, hash: &str, edit: impl FnOnce(&mut serde_json::Value)) {
     use std::io::{Read, Write};
-    let path = h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..]);
+    let path = objects.join(&hash[..2]).join(&hash[2..]);
     let mut raw = Vec::new();
     flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
     let nul = raw.iter().position(|b| *b == 0).unwrap();
@@ -957,8 +1020,7 @@ fn an_imported_crate_keeps_its_repositorys_patch_onto_the_crates_it_depends_on()
     assert!(root.contains(&format!("[patch.crates-io]\nutil = {{ path = \"{util_dir}\" }}")), "{root}\n{out}");
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
-    if !has("cargo") {
-        eprintln!("skipped the build: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let meta = Command::new("cargo").args(["metadata", "--format-version", "1", "--offline"]).current_dir(&b.ws).envs(toolchain_env()).output().unwrap();
@@ -1007,14 +1069,164 @@ fn an_imported_crates_git_patch_is_added_to_a_commented_root_as_text() {
     assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{again}");
 }
 
+/// A crate whose version has no dependency graph - no Cargo.lock, and cargo can't resolve one (a git dependency that
+/// can't be reached) - says so at the tag; imported elsewhere, it brings the crates its Version records as component
+/// dependencies along (placed where its path dependency has them), status is clean, and importing again changes
+/// nothing.
+#[test]
+fn an_imported_crate_without_a_graph_brings_its_recorded_dependencies() {
+    let h = app_and_util("util = { version = \"0.1\", path = \"../crates/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }", "");
+    let r = h.run("tag -m first --skip-build");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("no Cargo.lock, and cargo couldn't resolve one") && r.out.contains("record no dependency graph"), "said at the tag:\n{}", r.out);
+    let (deps, v) = version_deps(&h, &format!("{R}/app"), "dependencies");
+    assert_eq!(deps, vec![format!("{R}/util@{}", bitmap_version(&h, "util"))], "{v}");
+    assert!(v.get("dependenciesGraphRef").is_none_or(|g| g.is_null()), "no graph: {v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let parsed: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let util_dir = parsed["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("util brought along:\n{parsed}\n{out}")).to_string();
+    let app_dir = parsed["app"]["rootDir"].as_str().unwrap().to_string();
+    // (where app's `../crates/util` has it)
+    assert!(b.ws.join(&app_dir).join("../crates/util/Cargo.toml").is_file(), "util at app's path dependency ({util_dir}):\n{out}");
+    let clean = |b: &Helper, why: &str| {
+        let status = b.bit("status");
+        assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{why}:\n{status}");
+    };
+    clean(&b, &out);
+    let (root, bitmap) = (b.read("Cargo.toml"), b.read(".bitmap"));
+    let again = b.run(&format!("import {R}/app -x"));
+    assert!(again.ok, "{}", again.out);
+    assert_eq!((b.read("Cargo.toml"), b.read(".bitmap")), (root, bitmap), "importing again changes nothing:\n{}", again.out);
+    clean(&b, &again.out);
+}
+
+/// A crate imported with its repository's `[patch.crates-io]` into a workspace whose root Cargo.toml has CRLF line
+/// endings and, before its own `[patch.crates-io]`, a multi-line string with that header in it: the patch goes into the
+/// real table, the file stays CRLF throughout, and status is clean.
+#[test]
+fn an_imported_crates_patch_keeps_a_crlf_root_and_skips_strings() {
+    let h = app_and_util("util = \"0.1\"", "\n[patch.crates-io]\nutil = { path = \"crates/util\" }\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\ndependencies = [\n \"util\",\n]\n\n[[package]]\nname = \"util\"\nversion = \"0.1.0\"\n");
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's workspace\r\n[workspace]\r\nmembers = []\r\nresolver = \"2\"\r\n\r\n[workspace.metadata.notes]\r\ntext = \"\"\"\r\n[patch.crates-io]\r\nnot a table\r\n\"\"\"\r\n\r\n[patch.crates-io] # ours\r\n";
+    b.write("Cargo.toml", root);
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let util_dir = serde_json::from_str::<serde_json::Value>(&map[map.find('{').unwrap()..]).unwrap()["util"]["rootDir"].as_str().unwrap_or_else(|| panic!("{map}\n{out}")).to_string();
+    let after = b.read("Cargo.toml");
+    assert!(after.contains(&format!("[patch.crates-io] # ours\r\nutil = {{ path = \"{util_dir}\" }}\r\n")), "into the real table:\n{after:?}\n{out}");
+    assert!(after.contains("text = \"\"\"\r\n[patch.crates-io]\r\nnot a table\r\n\"\"\"\r\n"), "{after:?}");
+    assert!(!after.replace("\r\n", "").contains('\n'), "CRLF throughout:\n{after:?}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// A crate tagged without a graph (an unreachable git dependency) depending on one tagged with a graph, which depends
+/// on a third: importing the first brings both others - the second for the first's recorded dependency, the third from
+/// the second's graph - and status is clean.
+#[test]
+fn recorded_and_graph_dependencies_are_brought_together() {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n");
+    for (name, dep) in [("a", "b = { path = \"../b\" }\n"), ("b", "c = { path = \"../c\" }\n"), ("c", "")] {
+        h.write(&format!("{name}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dep}"));
+        h.write(&format!("{name}/src/lib.rs"), "pub fn f() {}\n");
+        h.bit(&format!("add {name} --main src/lib.rs"));
+    }
+    h.bit("tag -m first --skip-build");
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let head = |id: &str| parse(h.bit(&format!("cat-object {}", parse(h.bit(&format!("cat-component {R}/{id}")))["head"].as_str().unwrap())));
+    if !common::require("cargo", common::has("cargo")) {
+        return;
+    }
+    for id in ["a", "b", "c"] {
+        assert!(head(id)["dependenciesGraphRef"].is_string(), "{id} tagged with a graph: {}", head(id));
+    }
+    // a, tagged again without a graph
+    h.write("a/Cargo.toml", &h.read("a/Cargo.toml").replace("[dependencies]\n", "[dependencies]\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }\n"));
+    let r = h.run("tag -m gone --skip-build");
+    // (the warning names the crates tagged, not the workspace's others)
+    assert!(r.ok && r.out.contains("the versions of a record no dependency graph"), "{}", r.out);
+    let a = head("a");
+    assert!(a.get("dependenciesGraphRef").is_none_or(|g| g.is_null()) && a["dependencies"].to_string().contains("\"b\""), "{a}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/a -x"));
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    assert!(map["b"]["rootDir"].is_string() && map["c"]["rootDir"].is_string(), "b and c brought:\n{map}\n{out}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// Crates without graphs (the workspace unresolvable: an unreachable git dependency, no lock), a brought crate with a
+/// dev-dependency: Cargo resolves every member's dev-dependencies, so importing the first brings the dev dependency of
+/// the one it depends on too, and status is clean.
+#[test]
+fn a_brought_crates_recorded_dev_dependencies_come_too() {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/app\", \"libs/util\", \"libs/core\", \"libs/testkit\"]\nresolver = \"2\"\n");
+    let krate = |dir: &str, name: &str, deps: &str| {
+        h.write(&format!("{dir}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{deps}"));
+        h.write(&format!("{dir}/src/lib.rs"), "pub fn f() {}\n");
+        h.bit(&format!("add {dir} --main src/lib.rs"));
+    };
+    krate("crates/app", "app", "[dependencies]\nutil = { path = \"../../libs/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }\n");
+    krate("libs/util", "util", "[dependencies]\ncore = { path = \"../core\" }\n\n[dev-dependencies]\ntestkit = { path = \"../testkit\" }\n");
+    krate("libs/core", "core", "");
+    krate("libs/testkit", "testkit", "");
+    h.bit("tag -m first --skip-build");
+    let (dev, v) = version_deps(&h, &format!("{R}/util"), "devDependencies");
+    assert_eq!(dev, vec![format!("{R}/testkit@{}", bitmap_version(&h, "testkit"))], "{v}");
+    assert!(v.get("dependenciesGraphRef").is_none_or(|g| g.is_null()), "no graph: {v}");
+    export(&h);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/app -x"));
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    for id in ["app", "util", "core", "testkit"] {
+        assert!(map[id]["rootDir"].is_string(), "{id} brought:\n{map}\n{out}");
+    }
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified") && !status.contains("DEPENDENCY UPDATES") && !status.contains("issue"), "{status}\n{out}");
+}
+
+/// A recorded dependency that can't be had (here: one the scope doesn't have) is said, and the import goes on: the
+/// crate and its other dependencies come.
+#[test]
+fn a_recorded_dependency_that_cant_be_fetched_is_a_note() {
+    let h = app_and_util("util = { version = \"0.1\", path = \"../crates/util\" }\ngone = { git = \"file:///nonexistent/bitx-e2e/gone\" }", "");
+    h.bit("tag -m first --skip-build");
+    export(&h);
+    // app's version in the remote, recording a dependency the remote doesn't have
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let head = parse(h.bit(&format!("cat-component {R}/app")))["head"].as_str().unwrap().to_string();
+    let remote = h.root.join(R);
+    let objects = [remote.join("objects"), remote.join(".bit").join("objects")].into_iter().find(|d| d.join(&head[..2]).join(&head[2..]).is_file()).unwrap_or_else(|| panic!("app's version in {}", remote.display()));
+    edit_object_in(&objects, &head, |v| {
+        v["dependencies"].as_array_mut().unwrap().push(serde_json::json!({ "id": { "scope": R, "name": "ghost", "version": "0.0.1" }, "relativePaths": [] }));
+    });
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let r = b.run(&format!("import {R}/app -x"));
+    assert!(r.ok, "the import goes on:\n{}", r.out);
+    assert!(r.out.contains(&format!("couldn't import {R}/ghost@0.0.1")), "said:\n{}", r.out);
+    let map = b.read(".bitmap");
+    let map: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    assert!(map["app"]["rootDir"].is_string() && map["util"]["rootDir"].is_string() && map.get("ghost").is_none(), "{map}\n{}", r.out);
+}
+
 /// A uv workspace as uv's docs lay one out: a virtual root (`[tool.uv] package = false`, no build system) whose dev
 /// group has pytest (and a member, as a root's group may name one), a `lint` group uv doesn't install by default, and
 /// three members under `packages/`, each depending on the ones before through
 /// `[tool.uv.sources] … = { workspace = true }`, each with its tests. Locked by `uv lock` (None without uv, or when it
 /// can't lock - offline), tagged and exported.
 pub(crate) fn uv_workspace() -> Option<Helper> {
-    if !has("uv") {
-        eprintln!("skipped: no uv on this machine");
+    if !common::require("uv", common::has("uv")) {
         return None;
     }
     let member = |name: &str, deps: &[&str]| {
@@ -1043,9 +1255,9 @@ pub(crate) fn uv_workspace() -> Option<Helper> {
     if h.path("package.json").exists() {
         h.remove("package.json");
     }
+    // (uv can't lock offline: PyPI's packages)
     let locked = Command::new("uv").args(["lock", "--quiet"]).current_dir(&h.ws).output().unwrap();
-    if !locked.status.success() {
-        eprintln!("skipped: uv can't lock the workspace (offline?): {}", String::from_utf8_lossy(&locked.stderr));
+    if !common::require_with("pypi", locked.status.success(), &String::from_utf8_lossy(&locked.stderr)) {
         return None;
     }
     git(&h, &["add", "-A"]);
@@ -1129,8 +1341,7 @@ fn imported_uv_workspace_members_get_their_roots_test_tooling() {
 /// the project's dev group - those are no workspace root's.
 #[test]
 fn an_editable_path_dependency_takes_none_of_the_projects_dev_group() {
-    if !has("uv") {
-        eprintln!("skipped: no uv on this machine");
+    if !common::require("uv", common::has("uv")) {
         return;
     }
     let h = repository(&[
@@ -1143,8 +1354,7 @@ fn an_editable_path_dependency_takes_none_of_the_projects_dev_group() {
         h.remove("package.json");
     }
     let locked = Command::new("uv").args(["lock", "--quiet"]).current_dir(&h.ws).output().unwrap();
-    if !locked.status.success() {
-        eprintln!("skipped: uv can't lock (offline?): {}", String::from_utf8_lossy(&locked.stderr));
+    if !common::require_with("pypi", locked.status.success(), &String::from_utf8_lossy(&locked.stderr)) {
         return;
     }
     git(&h, &["add", "-A"]);
@@ -1168,8 +1378,7 @@ fn an_editable_path_dependency_takes_none_of_the_projects_dev_group() {
 /// to a wheel like any other - only a uv workspace's root is virtual.
 #[test]
 fn a_standalone_package_false_project_installs_and_builds() {
-    if !has("uv") {
-        eprintln!("skipped: no uv on this machine");
+    if !common::require("uv", common::has("uv")) {
         return;
     }
     let h = repository(&[
@@ -1204,6 +1413,31 @@ fn an_authors_uv_root_keeps_its_text_and_its_pytest() {
     assert!(r.ok, "bitx install failed:\n{}\n{out}", r.out);
     let r = b.run("test --unmodified");
     assert!(r.ok && r.out.contains("2 spec files"), "bitx test failed:\n{}\n{out}", r.out);
+}
+
+/// A commented CRLF root whose groups don't name pytest: one import adds the members to its multi-line `members` and
+/// the members' pytest to a `dev` group, each edit on the other's result - a `#` in a URL string and an item starting
+/// like `dev` (`"dev==1.0"`) read as TOML reads them, every added line in CRLF, the rest of the file as written.
+#[test]
+fn a_commented_crlf_root_takes_members_and_groups() {
+    let Some(h) = uv_workspace() else { return };
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let root = "# the consumer's Python projects\r\n[tool.uv.workspace]\r\nmembers = [\r\n    \"libs/*\",  # globbed\r\n]\r\n\r\n[dependency-groups]  # ours\r\nlint = [\r\n    \"dev==1.0\",\r\n    \"ruff @ https://h/x#egg=ruff\"  # pinned\r\n]\r\n\r\n[tool.ruff]\r\nline-length = 100\r\n";
+    b.write("pyproject.toml", root);
+    let out = b.bit(&format!("import {R}/acme-tax -x"));
+    let after = b.read("pyproject.toml");
+    assert!(!after.replace("\r\n", "").contains('\n'), "an LF-only line:\n{after:?}\n{out}");
+    // the added lines: each member on its own, after the glob; one `dev` group under the header
+    let added: Vec<&str> = after.split_inclusive("\r\n").filter(|l| !root.split_inclusive("\r\n").any(|r| r == *l)).collect();
+    let mut members: Vec<&str> = added.iter().copied().filter(|l| !l.starts_with("dev = [")).collect();
+    members.sort();
+    assert_eq!(members, vec![format!("    \"{R}/acme-money\",\r\n"), format!("    \"{R}/acme-tax\",\r\n")], "{after}\n{out}");
+    assert!(after.contains("  # globbed\r\n    \"") && after.contains("[dependency-groups]  # ours\r\ndev = ["), "{after}\n{out}");
+    let kept: String = after.split_inclusive("\r\n").filter(|l| !added.contains(l)).collect();
+    assert_eq!(kept, root, "{after}\n{out}");
+    let groups = dependency_groups(&b);
+    assert!(groups["dev"].as_array().unwrap().iter().all(|r| r.as_str().unwrap().starts_with("pytest")), "{after}\n{out}");
+    assert_eq!(groups["lint"].as_array().unwrap().len(), 2, "{after}\n{out}");
 }
 
 /// Members tagged at different times record different pins of the root's pytest (CI tags only what changed): acme-money

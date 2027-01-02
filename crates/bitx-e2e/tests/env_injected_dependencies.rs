@@ -36,7 +36,7 @@ fn lay_out(h: &Helper, scope: &str) {
 }
 
 fn node_missing() -> bool {
-    Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true)
+    !common::require("node", common::has("node"))
 }
 
 /// What `require` of the config the env's own config extends gives, resolved from the env's files: `ok`, or the error.

@@ -101,7 +101,7 @@ pub(crate) const CACHE: &str = ".bitx-compile.json";
 const COMPILER_REV: u32 = 10;
 
 pub fn compile(ws: &Workspace, only: &[String], force: bool) -> Result<CompileReport> {
-    compile_with(ws, only, force, &crate::env_host::EnvHost::new())
+    compile_with(ws, only, force, &crate::env_host::EnvHost::for_workspace(ws))
 }
 
 /// Load the compilers the workspace's components use into `host` (Node and the env's Babel/MDX packages; a

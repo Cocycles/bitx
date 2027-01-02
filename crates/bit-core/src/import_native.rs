@@ -66,36 +66,101 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     // (a sign checks out everything its versions build with itself)
     let along = ALONG.with(|a| a.get()) || opts.as_in_repository;
     let tracked: BTreeSet<ComponentId> = ws.bitmap()?.entries.iter().map(|e| e.id()).collect();
-    let mut missing: Vec<String> = Vec::new();
-    for (r, graph) in results.iter().zip(&graphs).filter(|_| !along) {
-        let Some((_, g)) = graph else { continue };
-        // (only those it needs here: its dependencies and its own dev ones - not every component its graph names
-        // through others' tests or optional extras: one airflow provider isn't all 137 projects)
-        let needed = crate::core_envs::for_dir(&ws.root, &ws.root.join(&r.root_dir)).and_then(|env| env.needed_packages(std::slice::from_ref(g), true));
-        for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
-            if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
-                continue;
-            }
-            let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) else { continue };
-            let (cid, _) = ComponentId::parse(c);
+    // what a component needs here that the workspace doesn't have (`id@version`), and whether its Version's recorded
+    // dependencies named it (else its graph): from its graph - only those it needs here, its dependencies and, with
+    // `with_dev`, its own dev ones, not every component its graph names through others' tests or optional extras (one
+    // airflow provider isn't all 137 projects) - or, for a crate whose version has no graph (cargo couldn't resolve it
+    // at the tag: offline, an unreachable git dependency, a timeout), the component dependencies its Version records,
+    // dev ones included
+    let wanted = |r: &Imported, graph: &Option<(Version, serde_json::Value)>, with_dev: bool, out: &mut Vec<(String, bool)>| {
+        let mut add = |c: String, recorded: bool| {
+            let (cid, _) = ComponentId::parse(&c);
             // (a scope without an owner - `remote/core` - parses as part of the name: compared whole too)
-            let bare = c.split('@').next().unwrap_or(c);
+            let bare = c.split('@').next().unwrap_or(&c).to_string();
             let here = |t: &ComponentId| (t.name == cid.name && (cid.scope.is_empty() || t.scope == cid.scope)) || t.to_string() == bare;
-            if !tracked.iter().any(here) && !missing.iter().any(|m| m == c) {
-                missing.push(c.to_string());
+            if bare != r.id.to_string() && !tracked.iter().any(here) && !out.iter().any(|(m, _)| *m == c) {
+                out.push((c, recorded));
+            }
+        };
+        match graph {
+            Some((_, g)) => {
+                let needed = crate::core_envs::for_dir(&ws.root, &ws.root.join(&r.root_dir)).and_then(|env| env.needed_packages(std::slice::from_ref(g), with_dev));
+                for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
+                    if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
+                        continue;
+                    }
+                    if let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) {
+                        add(c.to_string(), false);
+                    }
+                }
+            }
+            None if crate::toolchain::Toolchain::of_dir(&ws.root.join(&r.root_dir)) == Some(crate::toolchain::Toolchain::Cargo) => {
+                let Some(v) = ModelComponent::load(repo, &r.id).ok().flatten().and_then(|m| m.resolve(&r.version)).and_then(|h| Version::load(repo, &h).ok().flatten()) else { return };
+                // (its dev dependencies too, whichever crate it is: Cargo resolves every workspace member's
+                // dev-dependencies, so a crate brought along needs its own as much as one asked for)
+                for d in ["dependencies", "devDependencies"].iter().flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default()) {
+                    let id = &d["id"];
+                    let (Some(name), Some(version)) = (id["name"].as_str(), id["version"].as_str()) else { continue };
+                    add(format!("{}@{version}", ComponentId::new(id["scope"].as_str().unwrap_or_default(), name)), true);
+                }
+            }
+            None => {}
+        }
+    };
+    let mut missing: Vec<(String, bool)> = Vec::new();
+    for (r, graph) in results.iter().zip(&graphs).filter(|_| !along) {
+        wanted(r, graph, true, &mut missing);
+    }
+    // to a fixed point: a graph's walk is whole (its components' own dependencies are in it: not walked again - with
+    // their dev dependencies it would bring every project their tests use); a component brought for a recorded
+    // dependency has what it needs brought in turn - from its graph when it has one (a crate tagged with a graph
+    // before its dependent was tagged without), else from its own recorded dependencies
+    let mut requested: BTreeSet<String> = BTreeSet::new();
+    let mut rounds = 0;
+    while !missing.is_empty() && rounds < 64 {
+        rounds += 1;
+        requested.extend(missing.iter().map(|(c, _)| c.clone()));
+        let (from_graphs, from_records): (Vec<String>, Vec<String>) = {
+            let (g, r): (Vec<_>, Vec<_>) = missing.iter().partition(|(_, recorded)| !recorded);
+            (g.into_iter().map(|(c, _)| c.clone()).collect(), r.into_iter().map(|(c, _)| c.clone()).collect())
+        };
+        let import_along = |ids: &[String]| -> Result<Vec<Imported>> {
+            ALONG.with(|a| a.set(true));
+            let more = crate::import::import(ws, remote, ids, &ImportOptions { objects_only: false, lane_snaps: opts.lane_snaps, ..Default::default() });
+            ALONG.with(|a| a.set(false));
+            more
+        };
+        let mut more: Vec<Imported> = if from_graphs.is_empty() { Vec::new() } else { import_along(&from_graphs)? };
+        let graph_brought = more.len();
+        // (a recorded dependency that can't be had - a lane's snap, a version never exported - is said, not the
+        // import's failure: the others still come)
+        if !from_records.is_empty() {
+            match import_along(&from_records) {
+                Ok(m) => more.extend(m),
+                Err(_) => {
+                    for id in &from_records {
+                        match import_along(std::slice::from_ref(id)) {
+                            Ok(m) => more.extend(m),
+                            Err(e) => notes.push(format!("couldn't import {id}, a dependency a crate's version records (its version has no dependency graph): {}", format!("{e:#}").lines().next().unwrap_or_default())),
+                        }
+                    }
+                }
             }
         }
-    }
-    if !missing.is_empty() {
-        // (their own dependencies are in the walk above already: the nested import doesn't look again - with their
-        // dev dependencies it would bring every project their tests use)
-        ALONG.with(|a| a.set(true));
-        let more = crate::import::import(ws, remote, &missing, &ImportOptions { objects_only: false, lane_snaps: opts.lane_snaps, ..Default::default() });
-        ALONG.with(|a| a.set(false));
-        let more = more?;
-        notes.push(format!("imported what they build with: {}", more.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")));
-        graphs.extend(graphs_of(&more));
+        if !more.is_empty() {
+            notes.push(format!("imported what they build with: {}", more.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")));
+        }
+        let more_graphs = graphs_of(&more);
+        let brought: BTreeSet<String> = results.iter().chain(more.iter()).map(|r| r.id.to_string()).collect();
+        let mut next: Vec<(String, bool)> = Vec::new();
+        // (those a graph's walk brought: theirs are in that walk already)
+        for (r, graph) in more.iter().zip(&more_graphs).skip(graph_brought) {
+            wanted(r, graph, false, &mut next);
+        }
+        next.retain(|(c, _)| !brought.contains(c.split('@').next().unwrap_or(c)) && !requested.contains(c));
+        graphs.extend(more_graphs);
         results.extend(more);
+        missing = next;
     }
     // crates: each with its own Cargo.toml as exported, placed where the crates depending on it have it, and what it
     // inherits from its workspace supplied by this workspace's root Cargo.toml (an import brought along by another
@@ -343,20 +408,19 @@ fn merge_dependency_groups(file: &Path, groups: &[(String, Vec<toml::Value>)]) -
     }
     let shown = |reqs: &[toml::Value]| reqs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
     let said: Vec<String> = adds.iter().map(|(g, reqs)| format!("{g} = [{}]", shown(reqs))).collect();
-    // the expected document: the file's, its groups with the additions
+    // each edit verified as it's made: the whole document reads as the file's, its groups with the additions so far -
+    // no other string or value changed
     let mut expected = doc.clone();
     let mut groups_t = have.clone();
+    let mut text = Some(src.clone());
     for (g, reqs) in &adds {
         let mut list = groups_t.get(g).and_then(|l| l.as_array()).cloned().unwrap_or_default();
         list.extend(reqs.iter().cloned());
         groups_t.insert(g.clone(), toml::Value::Array(list));
+        expected.insert("dependency-groups".into(), toml::Value::Table(groups_t.clone()));
+        text = text.and_then(|t| append_to_group(&t, g, reqs)).filter(|t| toml::from_str::<toml::Table>(t).ok().as_ref() == Some(&expected));
     }
-    expected.insert("dependency-groups".into(), toml::Value::Table(groups_t));
-    let mut text = Some(src.clone());
-    for (g, reqs) in &adds {
-        text = text.and_then(|t| append_to_group(&t, g, reqs));
-    }
-    match text.filter(|t| toml::from_str::<toml::Table>(t).ok().as_ref() == Some(&expected)) {
+    match text {
         Some(t) => {
             fs::write(file, t)?;
             Ok(Some(format!("added the Python projects' test tooling to pyproject.toml's [dependency-groups]: {}", said.join("; "))))
@@ -365,121 +429,62 @@ fn merge_dependency_groups(file: &Path, groups: &[(String, Vec<toml::Value>)]) -
     }
 }
 
-/// `src` (a pyproject.toml's text) with `reqs` appended to its `[dependency-groups]` array `group`, as text: in the
-/// array where it is (one line or several), else a `group = [...]` line under the table's header, else the table added
-/// at the end. None where it can't be found as text (a dotted key, an inline table): the caller says what to add.
+/// `src` (a pyproject.toml's text) with `reqs` appended to its `[dependency-groups]` array `group`, as text
+/// (`crate::toml_text`: strings, comments and line endings read as TOML reads them): in the array where it is (one line
+/// or several), else a `group = [...]` line under the table's header, else the table added at the end. None where it
+/// can't be found as text (a dotted key, an inline table): the caller says what to add.
 fn append_to_group(src: &str, group: &str, reqs: &[toml::Value]) -> Option<String> {
+    use crate::toml_text::{append_to_array, array_span, code_end, key_line, line_ending};
     let items: Vec<String> = reqs.iter().map(|r| r.to_string()).collect();
+    // a header line (`[ dependency-groups ]  # ours` too); an array of tables' (`[[tool.uv.index]]`) ends a body too
     let header_of = |line: &str| -> Option<String> {
-        let t = line.trim();
-        if !t.starts_with('[') || t.starts_with("[[") {
-            return None;
+        let t = line[..code_end(line)].trim();
+        if t.starts_with("[[") {
+            return Some(t.to_string());
         }
-        let end = t.find(']')?;
-        Some(t[1..end].split('.').map(|p| p.trim()).collect::<Vec<_>>().join("."))
+        (t.starts_with('[') && t.ends_with(']')).then(|| t[1..t.len() - 1].split('.').map(str::trim).collect::<Vec<_>>().join("."))
     };
-    let key_line = |k: &str| if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { k.to_string() } else { toml::Value::String(k.to_string()).to_string() };
-    // the table's header and where its body ends
-    let mut pos = 0;
-    let mut body: Option<(usize, usize)> = None;
+    let group_key = if group.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { group.to_string() } else { toml::Value::String(group.to_string()).to_string() };
+    // the table's header and where its body ends: the next header
+    let (mut pos, mut body, mut end) = (0, None, src.len());
     for line in src.split_inclusive('\n') {
         let start = pos;
         pos += line.len();
-        match (&mut body, header_of(line)) {
-            (None, Some(h)) if h == "dependency-groups" => body = Some((pos, src.len())),
-            (Some((b, e)), Some(_)) if *e == src.len() && start >= *b => *e = start,
+        match (body, header_of(line)) {
+            (None, Some(h)) if h == "dependency-groups" => body = Some(pos),
+            (Some(_), Some(_)) => {
+                end = start;
+                break;
+            }
             _ => {}
         }
     }
-    let Some((b, e)) = body else {
+    let Some(body) = body else {
         // (the table defined another way - inline, dotted keys: a header would define it twice)
         if toml::from_str::<toml::Table>(src).ok().is_some_and(|t| t.contains_key("dependency-groups")) {
             return None;
         }
-        return Some(format!("{}\n\n[dependency-groups]\n{} = [{}]\n", src.trim_end(), key_line(group), items.join(", ")));
+        let nl = line_ending(src);
+        return Some(format!("{}{nl}{nl}[dependency-groups]{nl}{group_key} = [{}]{nl}", src.trim_end(), items.join(", ")));
     };
-    // the group's key line in the table
-    let mut at = b;
-    let mut found: Option<usize> = None;
-    for line in src[b..e].split_inclusive('\n') {
-        let k = line.split('=').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'');
-        if line.contains('=') && k == group && !line.trim_start().starts_with('#') {
-            found = Some(at);
-            break;
+    match key_line(src, body, end, group) {
+        Some(at) => {
+            let (open, close) = array_span(src, at)?;
+            append_to_array(src, open, close, &items)
         }
-        at += line.len();
-    }
-    let Some(line_at) = found else {
-        return Some(format!("{}{} = [{}]\n{}", &src[..b], key_line(group), items.join(", "), &src[b..]));
-    };
-    // its array: the matching `]` (strings and comments skipped)
-    let open = line_at + src[line_at..].find('=')? + 1;
-    let open = open + src[open..].find(|c: char| !c.is_whitespace())?;
-    if src.as_bytes()[open] != b'[' {
-        return None;
-    }
-    let bytes = src.as_bytes();
-    let (mut i, mut depth, mut close) = (open, 0usize, None);
-    while i < e {
-        match bytes[i] {
-            b'"' | b'\'' => {
-                let q = bytes[i];
-                i += 1;
-                while i < e && bytes[i] != q {
-                    if bytes[i] == b'\\' && q == b'"' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            b'#' => {
-                while i < e && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let close = close?;
-    let inner = &src[open + 1..close];
-    let empty = inner.lines().map(|l| l.split('#').next().unwrap_or("").trim()).all(|l| l.is_empty());
-    if !inner.contains('\n') {
-        let sep = if empty { "" } else if inner.trim_end().ends_with(',') { " " } else { ", " };
-        let before = open + 1 + inner.trim_end().len();
-        return Some(format!("{}{sep}{}{}", &src[..before], items.join(", "), &src[before..]));
-    }
-    // several lines: each item on its own line before the closing bracket's, indented as the last one, the last one
-    // given its comma (where it ends before a comment, if any)
-    let indent: String = inner.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).collect()).unwrap_or_else(|| "    ".into());
-    let line_start = src[..close].rfind('\n').map(|i| i + 1).unwrap_or(close);
-    if !src[line_start..close].trim().is_empty() {
-        return None;
-    }
-    let mut head = src[..line_start].to_string();
-    if !empty {
-        // the last item's end: the last line with content, before any comment on it
-        let last_nl = head.trim_end_matches('\n').rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let last = head[last_nl..].trim_end_matches('\n').to_string();
-        let code = last.split('#').next().unwrap_or("").trim_end();
-        if last.contains('#') && last.matches('"').count() % 2 == 1 {
-            return None;
-        }
-        if !code.is_empty() && !code.ends_with(',') && !code.ends_with('[') {
-            let rest = &last[code.len()..];
-            head = format!("{}{code},{rest}\n", &head[..last_nl]);
+        None => {
+            // (in the header line's ending; a header ending the file gets one)
+            let nl = if src[..body].ends_with("\r\n") {
+                "\r\n"
+            } else if src[..body].ends_with('\n') {
+                "\n"
+            } else {
+                line_ending(src)
+            };
+            let eof = if src[..body].ends_with('\n') { "" } else { nl };
+            Some(format!("{}{eof}{group_key} = [{}]{nl}{}", &src[..body], items.join(", "), &src[body..]))
         }
     }
-    let lines: String = items.iter().map(|x| format!("{indent}{x},\n")).collect();
-    Some(format!("{head}{lines}{}", &src[line_start..]))
 }
 
 /// The imported Maven modules whose parent pom is a component of this workspace (imported with them, or before):
@@ -856,7 +861,9 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
 fn with_patch_entries(src: &str, source: &str, entries: &[(String, toml::Value)]) -> Option<String> {
     let bare = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     let quote = |k: &str| if bare(k) { k.to_string() } else { toml::Value::String(k.to_string()).to_string() };
-    let lines: String = entries.iter().map(|(k, v)| format!("{} = {v}\n", quote(k))).collect();
+    // (the file's own line ending: a CRLF file stays CRLF)
+    let eol = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: String = entries.iter().map(|(k, v)| format!("{} = {v}{eol}", quote(k))).collect();
     let header = format!("[patch.{}]", quote(source));
     // a line that is the source's table header, as TOML reads it
     let is_header = |line: &str| {
@@ -865,11 +872,13 @@ fn with_patch_entries(src: &str, source: &str, entries: &[(String, toml::Value)]
             && !t.starts_with("[[")
             && toml::from_str::<toml::Table>(line).ok().is_some_and(|d| d.len() == 1 && d.get("patch").and_then(|p| p.as_table()).is_some_and(|p| p.len() == 1 && p.get(source).is_some_and(|t| t.as_table().is_some_and(|t| t.is_empty()))))
     };
+    // (a line inside a multi-line string is text, never a header)
+    let in_string = lines_in_multiline_string(src);
     let mut at = None;
     let mut pos = 0;
-    for line in src.split_inclusive('\n') {
+    for (n, line) in src.split_inclusive('\n').enumerate() {
         pos += line.len();
-        if is_header(line) {
+        if !in_string.get(n).copied().unwrap_or(false) && is_header(line) {
             at = Some(pos);
             break;
         }
@@ -877,14 +886,14 @@ fn with_patch_entries(src: &str, source: &str, entries: &[(String, toml::Value)]
     let before: toml::Table = toml::from_str(src).ok()?;
     let text = match at {
         Some(i) => {
-            let sep = if src[..i].ends_with('\n') { "" } else { "\n" };
+            let sep = if src[..i].ends_with('\n') { "" } else { eol };
             format!("{}{sep}{lines}{}", &src[..i], &src[i..])
         }
         // (the table there another way: a header would define it twice)
         None if before.get("patch").and_then(|p| p.get(source)).is_some() => return None,
         None => {
-            let sep = if src.is_empty() || src.ends_with('\n') { "" } else { "\n" };
-            format!("{src}{sep}\n{header}\n{lines}")
+            let sep = if src.is_empty() || src.ends_with('\n') { "" } else { eol };
+            format!("{src}{sep}{eol}{header}{eol}{lines}")
         }
     };
     // read back: the file as it was, with exactly these entries added
@@ -903,6 +912,67 @@ fn with_patch_entries(src: &str, source: &str, entries: &[(String, toml::Value)]
         }
     }
     (after == before).then_some(text)
+}
+
+/// For each line of a TOML document (as `split_inclusive('\n')` cuts it), whether it starts inside a multi-line string
+/// (`"""…"""`, `'''…'''`): the strings and comments before it read as TOML reads them.
+fn lines_in_multiline_string(src: &str) -> Vec<bool> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum In {
+        Toml,
+        Basic,
+        Literal,
+    }
+    let mut state = In::Toml;
+    let mut out = Vec::new();
+    for line in src.split_inclusive('\n') {
+        out.push(state != In::Toml);
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let three = |q: u8| b.len() >= i + 3 && b[i] == q && b[i + 1] == q && b[i + 2] == q;
+            match state {
+                In::Toml => match b[i] {
+                    b'#' => break,
+                    b'"' if three(b'"') => {
+                        state = In::Basic;
+                        i += 3;
+                        continue;
+                    }
+                    b'\'' if three(b'\'') => {
+                        state = In::Literal;
+                        i += 3;
+                        continue;
+                    }
+                    q @ (b'"' | b'\'') => {
+                        // a one-line string: to its closing quote (a basic one's escapes skipped)
+                        i += 1;
+                        while i < b.len() && b[i] != q && b[i] != b'\n' {
+                            i += if q == b'"' && b[i] == b'\\' { 2 } else { 1 };
+                        }
+                    }
+                    _ => {}
+                },
+                In::Basic if b[i] == b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                In::Basic if three(b'"') => {
+                    state = In::Toml;
+                    i += 3;
+                    continue;
+                }
+                In::Literal if three(b'\'') => {
+                    state = In::Toml;
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    out
 }
 
 /// A manifest's dependency tables: (section - `dependencies`, `target.<cfg>.dev-dependencies` - key, spec).
@@ -1299,6 +1369,59 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// a root's groups edited through `crate::toml_text`: a `#` inside the last item's string (a URL's fragment) isn't
+    /// a comment, an item of another group starting like the group's key isn't its key line, a CRLF file's added lines
+    /// end in CRLF; an edit reading as anything but the groups added isn't made
+    #[test]
+    fn groups_are_appended_as_toml_reads_them() {
+        let s = |x: &str| toml::Value::String(x.into());
+        // (a) a `#` in the last item's string
+        let src = "[dependency-groups]\ndev = [\n    \"foo @ https://h/x#egg=foo\"  # pinned\n]\n";
+        assert_eq!(append_to_group(src, "dev", &[s("bar")]).unwrap(), "[dependency-groups]\ndev = [\n    \"foo @ https://h/x#egg=foo\",  # pinned\n    \"bar\",\n]\n");
+        // (b) an item of another group starting like the key
+        let src = "[dependency-groups]\nlint = [\n    \"dev==1.0\",\n]\ndev = [\"pytest\"]\n";
+        assert_eq!(append_to_group(src, "dev", &[s("ruff")]).unwrap(), "[dependency-groups]\nlint = [\n    \"dev==1.0\",\n]\ndev = [\"pytest\", \"ruff\"]\n");
+        // (c) CRLF: into an array, a new group line, a new table
+        let src = "[dependency-groups]\r\ndev = [\r\n    \"pytest\",  # ours\r\n]\r\n";
+        assert_eq!(append_to_group(src, "dev", &[s("ruff")]).unwrap(), "[dependency-groups]\r\ndev = [\r\n    \"pytest\",  # ours\r\n    \"ruff\",\r\n]\r\n");
+        assert_eq!(append_to_group(src, "lint", &[s("ruff")]).unwrap(), "[dependency-groups]\r\nlint = [\"ruff\"]\r\ndev = [\r\n    \"pytest\",  # ours\r\n]\r\n");
+        assert_eq!(append_to_group("[tool.uv.workspace]\r\nmembers = []\r\n", "dev", &[s("x")]).unwrap(), "[tool.uv.workspace]\r\nmembers = []\r\n\r\n[dependency-groups]\r\ndev = [\"x\"]\r\n");
+        // the header ending the file; a later array of tables isn't the table's body
+        assert_eq!(append_to_group("[dependency-groups]", "dev", &[s("x")]).unwrap(), "[dependency-groups]\ndev = [\"x\"]\n");
+        let src = "[dependency-groups]\n\n[[tool.uv.index]]\ndev = 1\n";
+        assert_eq!(append_to_group(src, "dev", &[s("x")]).unwrap(), "[dependency-groups]\ndev = [\"x\"]\n\n[[tool.uv.index]]\ndev = 1\n");
+        // through the merge, each edit verified: a group under a dotted key (`dev.x`) - said, the file untouched
+        let d = std::env::temp_dir().join(format!("bitx-uv-groups-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("pyproject.toml");
+        let src = "[dependency-groups]\nlint = [\"ruff\"]\ndev.x = 1\n";
+        fs::write(&f, src).unwrap();
+        let note = merge_dependency_groups(&f, &[("lint".into(), vec![s("mypy")]), ("dev".into(), vec![s("pytest")])]).unwrap().unwrap();
+        assert!(note.contains("add the Python projects' test tooling"), "{note}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), src);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// one import's two edits of a root its author wrote - members, then the test tooling's group - each made on the
+    /// other's result: a commented CRLF root keeps its text, both added in CRLF
+    #[test]
+    fn members_and_groups_compose_in_one_root() {
+        let s = |x: &str| toml::Value::String(x.into());
+        let d = std::env::temp_dir().join(format!("bitx-uv-both-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("pyproject.toml");
+        let src = "# our projects\r\n[tool.uv.workspace]\r\nmembers = [\r\n    \"libs/*\",  # globbed\r\n]\r\n\r\n[dependency-groups]  # ours\r\nlint = [\r\n    \"dev==1.0\",\r\n    \"ruff @ https://h/x#egg=ruff\"  # pinned\r\n]\r\n\r\n[tool.ruff]\r\nline-length = 100\r\n";
+        fs::write(&f, src).unwrap();
+        assert!(register_members(&f, "[tool.uv.workspace]", &["s/money".to_string()], "").unwrap().unwrap().starts_with("added "));
+        assert!(merge_dependency_groups(&f, &[("dev".into(), vec![s("pytest==8.3.4")]), ("lint".into(), vec![s("mypy")])]).unwrap().unwrap().starts_with("added "));
+        let want = src
+            .replace("  # globbed\r\n", "  # globbed\r\n    \"s/money\",\r\n")
+            .replace("[dependency-groups]  # ours\r\n", "[dependency-groups]  # ours\r\ndev = [\"pytest==8.3.4\"]\r\n")
+            .replace("egg=ruff\"  # pinned\r\n", "egg=ruff\",  # pinned\r\n    \"mypy\",\r\n");
+        assert_eq!(fs::read_to_string(&f).unwrap(), want);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// The uv workspace root for imported Python projects: its members' list, registered into, and their test tooling
     /// merged into its dependency groups - each requirement once, by name
     #[test]
@@ -1397,5 +1520,29 @@ mod tests {
         // defined another way: not as text
         let dotted = format!("{src}\n[patch]\n\"{url}\".other = {{ path = \"x\" }}\n");
         assert_eq!(with_patch_entries(&dotted, url, &path("remote/util")), None);
+    }
+
+    /// a CRLF root gets CRLF lines; a lookalike header inside a multi-line string isn't the table's
+    #[test]
+    fn patch_entries_keep_the_files_line_endings_and_skip_strings() {
+        let path = || -> Vec<(String, toml::Value)> {
+            let mut t = toml::Table::new();
+            t.insert("path".into(), toml::Value::String("remote/util".into()));
+            vec![("util".into(), toml::Value::Table(t))]
+        };
+        let crlf = "# root\r\n[workspace]\r\nmembers = []\r\n";
+        let out = with_patch_entries(crlf, "crates-io", &path()).unwrap();
+        assert_eq!(out, format!("{crlf}\r\n[patch.crates-io]\r\nutil = {{ path = \"remote/util\" }}\r\n"));
+        assert!(!out.replace("\r\n", "").contains('\n'), "{out:?}");
+        let into = "[workspace]\r\nmembers = []\r\n\r\n[patch.crates-io]\r\nother = { path = \"o\" }\r\n";
+        let out = with_patch_entries(into, "crates-io", &path()).unwrap();
+        assert!(out.contains("[patch.crates-io]\r\nutil = { path = \"remote/util\" }\r\nother") && !out.replace("\r\n", "").contains('\n'), "{out:?}");
+        // a lookalike in a multi-line string (basic and literal) before the real header
+        for (open, close) in [("\"\"\"", "\"\"\""), ("'''", "'''")] {
+            let src = format!("[workspace]\nmembers = []\n\n[workspace.metadata.notes]\ntext = {open}\n[patch.crates-io]\nnot a table\n{close}\n\n[patch.crates-io]\nother = {{ path = \"o\" }}\n");
+            let out = with_patch_entries(&src, "crates-io", &path()).unwrap_or_else(|| panic!("the real table found: {src}"));
+            assert!(out.contains("[patch.crates-io]\nnot a table\n") && out.contains("[patch.crates-io]\nutil = { path = \"remote/util\" }\nother"), "{out}");
+        }
+        assert_eq!(lines_in_multiline_string("a = \"\"\"x\nb\n\"\"\"\nc = '#\"\"\"'\nd\n"), vec![false, true, true, false, false]);
     }
 }

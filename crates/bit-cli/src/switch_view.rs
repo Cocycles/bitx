@@ -14,8 +14,11 @@ pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_instal
     if !as_json {
         return crate::remote_cmds::switch(opts, verbose, skip_install);
     }
-    let ws = Workspace::find(&std::env::current_dir()?)?;
-    let r = bit_core::switch::switch(&ws, &Remote::new(), opts)?;
+    // through the lanes capability (docs/harmony-2.md): the same bit-core switch
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
+    let r = app.get::<bitx_capabilities::units::Lanes>()?.switch(opts.into(), &harmony::Progress::silent())?.report;
     let c = &r.checkout;
     let out = json!({
         "components": c.checked.iter().map(|x| json!({ "id": format!("{}@{}", x.id, x.to), "filesWritten": x.written, "filesRemoved": x.removed, "merged": x.merged, "conflicts": x.conflicts })).collect::<Vec<_>>(),
