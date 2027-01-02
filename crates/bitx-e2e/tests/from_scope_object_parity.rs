@@ -15,9 +15,11 @@ use std::process::Command;
 
 const R: &str = "remote-scope";
 
+/// A released legacy Bit's install directory (`BITX_LEGACY_BIT`): its cases need one (`legacy-bit`, which CI's
+/// runners list in BITX_E2E_SKIP_TOOLS: they have none).
 fn legacy_bit() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("BITX_LEGACY_BIT")?);
-    dir.join("node_modules/@teambit/bit").is_dir().then_some(dir)
+    let dir = std::env::var_os("BITX_LEGACY_BIT").map(PathBuf::from).filter(|d| d.join("node_modules/@teambit/bit").is_dir());
+    if common::require("legacy-bit", dir.is_some()) { dir } else { None }
 }
 
 fn bitx(h: &Helper, dir: &Path, args: &[&str]) -> (bool, String) {
@@ -105,7 +107,7 @@ fn dependent_behind() -> Helper {
 
 #[test]
 fn update_dependencies_tag_records_legacys_version() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = dependent_behind();
     let data = r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
     let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
@@ -117,7 +119,7 @@ fn update_dependencies_tag_records_legacys_version() {
 
 #[test]
 fn update_dependencies_on_a_lane_records_legacys_version() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = dependent_behind();
     h.bit("lane create dev");
     h.write("comp1/index.ts", "export const one: number = 100;\n");
@@ -138,7 +140,7 @@ fn update_dependencies_on_a_lane_records_legacys_version() {
 
 #[test]
 fn tag_from_scope_records_legacys_versions() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
     h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n");
@@ -224,7 +226,7 @@ fn lane_to_main_fixture() -> Helper {
 
 #[test]
 fn merge_lane_to_main_records_legacys_objects() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = lane_to_main_fixture();
     let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
     let o = merge_bitx(&h, &ours, &[&format!("{R}/dev")]);
@@ -243,7 +245,7 @@ fn merge_lane_to_main_records_legacys_objects() {
 
 #[test]
 fn merge_lane_to_main_with_a_title_records_legacys_message() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = lane_to_main_fixture();
     let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
     let (ok, out) = bitx(&h, &ours, &["_merge-lane", &format!("{R}/dev"), "--title", "the CR title"]);
@@ -255,7 +257,7 @@ fn merge_lane_to_main_with_a_title_records_legacys_message() {
 
 #[test]
 fn merge_lane_partial_and_errors_match_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = lane_to_main_fixture();
     for (i, flags) in [vec!["--pattern", "remote-scope/comp2"], vec!["--pattern", "remote-scope/comp1"], vec!["--pattern", "remote-scope/comp1", "--include-deps"], vec!["--pattern", "nothing/here"], vec!["--no-squash"]].into_iter().enumerate() {
         let (ours, theirs) = (bare(&h, &format!("bitx-scope-{i}")), bare(&h, &format!("legacy-scope-{i}")));
@@ -270,7 +272,7 @@ fn merge_lane_partial_and_errors_match_legacy() {
 
 #[test]
 fn merge_main_to_lane_records_legacys_lane_and_history() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
     h.write("comp2/index.ts", "export const two: number = 2;\n");
@@ -305,7 +307,7 @@ fn merge_main_to_lane_records_legacys_lane_and_history() {
 
 #[test]
 fn merge_main_to_lane_conflicts_match_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
     h.bit("add comp1");
@@ -327,7 +329,7 @@ fn merge_main_to_lane_conflicts_match_legacy() {
 
 #[test]
 fn merge_lane_not_up_to_date_matches_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = lane_to_main_fixture();
     h.bit("switch main -x");
     h.bit("snap comp2 --unmodified --skip-build");
@@ -420,7 +422,7 @@ fn two_comps(h: &Helper) {
 
 #[test]
 fn merge_main_to_lane_diverged_dependencies_match_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = Helper::with_remote(R);
     two_comps(&h);
     h.bit("tag --skip-build");
@@ -436,7 +438,7 @@ fn merge_main_to_lane_diverged_dependencies_match_legacy() {
 
 #[test]
 fn merge_main_to_lane_diverged_files_match_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
     h.bit("add comp1");
@@ -455,7 +457,7 @@ fn merge_main_to_lane_diverged_files_match_legacy() {
 
 #[test]
 fn merge_main_to_lane_diverged_new_dependency_matches_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
     h.bit("add comp1");
@@ -476,7 +478,7 @@ fn merge_main_to_lane_diverged_new_dependency_matches_legacy() {
 
 #[test]
 fn merge_main_to_lane_diverged_snaps_the_lane_dependents_as_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else { return };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "import { two } from '@remote-scope/comp2';\nexport const one: number = two - 1;\n");
     h.write("comp2/index.ts", "import { three } from '@remote-scope/comp3';\nexport const two: number = three - 1;\n");

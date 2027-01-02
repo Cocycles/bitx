@@ -337,7 +337,7 @@ fn parity_with_legacys_builder_on_a_custom_env() {
 /// (common/deps_cache.rs) records what its cache gave it, then ends the build.
 #[test]
 fn build_recomputes_dependency_cache_entries_another_bit_wrote_with_core_aspects_as_components() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();

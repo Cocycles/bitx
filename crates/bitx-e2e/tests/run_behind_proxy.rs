@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 const HOST: &str = "scope.example.invalid";
 
 fn has_node() -> bool {
-    std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+    common::require("node", common::has("node"))
 }
 
 /// A loopback CONNECT proxy wanting `auth` (a `Proxy-Authorization` value; None: none); each request's head recorded,

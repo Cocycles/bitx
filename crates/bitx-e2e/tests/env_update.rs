@@ -160,10 +160,6 @@ fn update_of_a_bit_core_env_fails() {
 
 // ---------------------------------------------------------------- bitx's core envs (cocycles.envs/<lang>)
 
-fn has_python() -> bool {
-    std::process::Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
 /// The Python env's version this bitx has (its crate's).
 fn python_env_version() -> String {
     let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../envs/python/Cargo.toml")).unwrap();
@@ -180,7 +176,7 @@ fn python_env_keys(h: &Helper, comp: &str) -> Vec<String> {
 /// .bitmap as it was (the implied env isn't written).
 #[test]
 fn update_of_a_bitx_core_env_moves_to_the_version_given_else_this_bitxs() {
-    if !has_python() {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -205,15 +201,14 @@ fn update_of_a_bitx_core_env_moves_to_the_version_given_else_this_bitxs() {
 /// it does after `env set` to the env, in a bit.lock an older bitx wrote too.
 #[test]
 fn update_back_to_this_bitxs_core_env_leaves_the_workspace_file_as_it_was() {
-    let has = |tool: &str| std::process::Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success());
     let mut langs = Vec::new();
-    if has_python() {
+    if common::require("python", common::has_python()) {
         langs.push(("python-lib", "money", "python"));
     }
-    if has("cargo") {
+    if common::require("cargo", common::has("cargo")) {
         langs.push(("rust-lib", "ledger", "rust"));
     }
-    if has("mvn") && has("java") {
+    if common::require("mvn", common::has("mvn")) && common::require("java", common::has("java")) {
         langs.push(("java-lib", "invoices", "java"));
     }
     for (template, name, lang) in langs {
@@ -262,7 +257,7 @@ fn update_back_to_this_bitxs_core_env_leaves_the_workspace_file_as_it_was() {
 /// Without an env, bitx's core envs are skipped as Bit's are: they move only when named.
 #[test]
 fn update_without_an_env_skips_the_bitx_core_envs() {
-    if !has_python() {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();

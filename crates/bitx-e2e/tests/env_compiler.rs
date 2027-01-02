@@ -60,7 +60,7 @@ module.exports.default = new TemplateEnv();
 
 #[test]
 fn an_env_s_own_per_file_compiler_compiles_the_component() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = env_and_component("tpl-env", PER_FILE_ENV, &[], &[("index.js", "module.exports = require('./greeting');\n"), ("greeting.tpl", "hello\n"), ("notes.txt", "kept\n")]);
@@ -116,7 +116,7 @@ module.exports.default = new BundleEnv();
 
 #[test]
 fn an_env_s_own_whole_component_compiler_writes_the_dist() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = env_and_component("bundle-env", WHOLE_COMPONENT_ENV, &[], &[("index.js", "module.exports = 1;\n"), ("util.js", "module.exports = 2;\n"), ("readme.md", "# comp1\n")]);
@@ -160,7 +160,7 @@ module.exports.default = new OutEnv();
 
 #[test]
 fn an_env_compiler_with_its_own_dist_dir_compiles_into_it() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = env_and_component("out-env", OUT_DIR_ENV, &[], &[("index.js", "module.exports = 1;\n"), ("readme.md", "# comp1\n")]);
@@ -195,7 +195,7 @@ fn an_env_compiler_with_its_own_dist_dir_compiles_into_it() {
 /// compiler.
 #[test]
 fn an_env_compiler_with_a_dist_dir_outside_the_package_is_an_error_not_a_skip() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let base = OUT_DIR_ENV.replace("this.distDir = 'out';", "this.distDir = '../out';").replace("class OutEnv {", "class BaseEnv {").replace("module.exports.default = new OutEnv();", "module.exports = { BaseEnv };");
@@ -211,7 +211,7 @@ fn an_env_compiler_with_a_dist_dir_outside_the_package_is_an_error_not_a_skip() 
 /// env file doesn't follow: the env is asked whether it has a compiler.
 #[test]
 fn an_inherited_compiler_bitx_can_t_trace_is_still_run() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let base = PER_FILE_ENV.replace("class TemplateEnv {", "class BaseEnv {").replace("module.exports.default = new TemplateEnv();", "module.exports = { BaseEnv };");
@@ -226,7 +226,7 @@ fn an_inherited_compiler_bitx_can_t_trace_is_still_run() {
 /// compiler.
 #[test]
 fn an_env_compiler_that_fails_is_an_error_not_a_skip() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let env = "class BrokenEnv {\n  compiler() {\n    return () => { throw new Error('the stand-in compiler is broken'); };\n  }\n}\nmodule.exports.default = new BrokenEnv();\n";
@@ -248,7 +248,7 @@ fn compiler_env(body: &str) -> String {
 /// env and the request - it used to wait forever (install's compile step with it)
 #[test]
 fn an_env_compiler_that_never_returns_is_stopped() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = env_and_component("stuck-env", &compiler_env("for (;;) {}"), &[], &[("index.js", "module.exports = 1;\n"), ("a.tpl", "x\n")]);
@@ -263,7 +263,7 @@ fn an_env_compiler_that_never_returns_is_stopped() {
 /// waited for: the limit is on silence, not on how long a request takes
 #[test]
 fn a_slow_but_responsive_env_compiler_is_waited_for() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = env_and_component("slow-env", &compiler_env("await new Promise((r) => setTimeout(r, 15000));"), &[], &[("index.js", "module.exports = 1;\n"), ("a.tpl", "x\n")]);
@@ -278,7 +278,7 @@ fn a_slow_but_responsive_env_compiler_is_waited_for() {
 /// clone or install leaves nothing for a second compile.
 #[test]
 fn an_env_extending_a_workspace_env_compiles_everything_in_one_pass() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();

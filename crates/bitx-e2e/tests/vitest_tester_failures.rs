@@ -6,7 +6,6 @@
 use crate::common;
 
 use common::*;
-use std::process::Command;
 
 const ENV: &str = r#"// (bitx reads the tester from the source: the env isn't loaded to run it)
 const VitestTester = { from: (options) => options };
@@ -46,7 +45,7 @@ fn github(h: &Helper) -> (Run, String) {
 
 #[test]
 fn a_failed_vitest_test_is_annotated_once_at_its_line_and_named() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = workspace(FAILING);
@@ -66,7 +65,7 @@ fn a_failed_vitest_test_is_annotated_once_at_its_line_and_named() {
 
 #[test]
 fn a_vitest_spec_file_that_does_not_load_is_said_apart_from_a_failed_test() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = workspace("import { missing } from './missing.js';\nit('uses it', () => {\n  expect(missing).toBe(1);\n});\n");
