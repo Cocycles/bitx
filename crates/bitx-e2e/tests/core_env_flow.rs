@@ -14,10 +14,6 @@ fn git(h: &Helper, args: &[&str]) {
     assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
 }
 
-fn has(tool: &str) -> bool {
-    Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
 /// bitx's env crates (crates/envs), the sources this bitx was built from.
 fn envs_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("envs")
@@ -139,15 +135,15 @@ fn core_env_apps_through_local_scopes() {
     git(&h, &["init", "-q"]);
     h.remove(".bitmap");
     let mut apps: Vec<(&str, &str)> = Vec::new();
-    if has("cargo") {
+    if common::require("cargo", common::has("cargo")) {
         h.bit("create rust-app ledger-cli");
         apps.push(("ledger-cli", "rust"));
     }
-    if has("mvn") && has("java") {
+    if common::require("mvn", common::has("mvn")) && common::require("java", common::has("java")) {
         h.bit("create java-app pricing-cli");
         apps.push(("pricing-cli", "java"));
     }
-    if has("python3") {
+    if common::require("python", common::has_python()) {
         h.bit("create python-app shop-cli");
         apps.push(("shop-cli", "python"));
     }
@@ -187,11 +183,37 @@ fn core_env_apps_through_local_scopes() {
     }
 }
 
+/// A Cargo repository whose root package is its workspace too (ripgrep's layout): `tag --build` lays the crates out
+/// as members of one workspace - the root crate's own `[workspace]` and `[profile]` not a second root - and builds,
+/// tests and keeps them.
+#[test]
+fn a_root_package_that_is_its_cargo_workspace_builds_with_its_tag() {
+    if !common::require("cargo", common::has("cargo")) {
+        return;
+    }
+    let h = Helper::new();
+    git(&h, &["init", "-q"]);
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    h.write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"crates/core\", version = \"0.1.0\" }\n\n[workspace]\nmembers = [\"crates/core\"]\n\n[profile.release]\ndebug = 1\n");
+    h.write("src/main.rs", "fn main() { println!(\"{}\", core::answer()); }\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn answer() -> u32 { 42 }\n\n#[test]\nfn answers() { assert_eq!(answer(), 42); }\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    let out = h.bit("tag --build -m first");
+    assert!(!out.contains("multiple workspace roots") && !out.contains("✗"), "{out}");
+    assert!(out.contains("built 2 components"), "{out}");
+    assert!(out.contains("my-scope/app  1.0.0 → 1.0.1"), "{out}");
+}
+
 /// The very env version a component records has to be on the env's scope: an older tag of it doesn't do, nor a head
 /// that's a snap (its hash names no version).
 #[test]
 fn the_env_version_recorded_has_to_be_on_its_scope() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote("my-scope");
@@ -215,7 +237,7 @@ fn the_env_version_recorded_has_to_be_on_its_scope() {
 /// A later version of the env on its scope doesn't stand in for the one recorded: the very version has to be there.
 #[test]
 fn a_later_env_version_on_the_scope_doesnt_do() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote("my-scope");
@@ -230,7 +252,7 @@ fn a_later_env_version_on_the_scope_doesnt_do() {
 /// The env version recorded, deleted on its scope (`delete --range`): no longer one to build with - the export waits.
 #[test]
 fn an_env_version_deleted_on_its_scope_doesnt_do() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote("my-scope");
@@ -252,7 +274,7 @@ fn an_env_version_deleted_on_its_scope_doesnt_do() {
 /// core env nor the bare core id written over it - and its version records that env.
 #[test]
 fn a_variant_aimed_at_a_manifest_component_keeps_its_env() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -275,7 +297,7 @@ fn a_variant_aimed_at_a_manifest_component_keeps_its_env() {
 /// `env set` to one of bitx's envs records it at a version (this bitx's), not a bare id no scope can be checked for.
 #[test]
 fn env_set_to_a_bitx_env_records_its_version() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -290,13 +312,14 @@ fn env_set_to_a_bitx_env_records_its_version() {
 /// warning didn't block its tag).
 #[test]
 fn a_newer_core_env_than_this_bitxs_is_a_status_warning() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
     h.bit("create python-lib money");
-    h.bit("env set my-scope/money cocycles.envs/python@99.0.0");
-    h.bit("tag --skip-build -m first");
+    // (tagged by a bitx whose Python env is 99.0.0: this bitx records only the version it ships)
+    let r = h.run_with("tag --skip-build -m first", &[("BITX_TEST_CORE_ENV_VERSION", "99.0.0")]);
+    assert!(r.ok, "{}", r.out);
     assert_eq!(recorded_env(&h, "my-scope/money"), "cocycles.envs/python@99.0.0");
     let v = h.json("status");
     assert!(v.to_string().contains("NewerCoreEnv"), "{v}");
@@ -308,7 +331,7 @@ fn a_newer_core_env_than_this_bitxs_is_a_status_warning() {
 /// npm dev packages (`@types/jest`, `@types/node`): its next tag isn't blocked on packages it never uses.
 #[test]
 fn a_crate_on_the_node_env_takes_no_npm_dev_packages() {
-    if !has("cargo") {
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = Helper::new();
@@ -335,7 +358,7 @@ fn a_crate_on_the_node_env_takes_no_npm_dev_packages() {
 /// `ci pr --dry-run` says what the real run's export would refuse: components whose env isn't on its scope.
 #[test]
 fn ci_pr_dry_run_checks_the_env_is_on_its_scope() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote("my-scope");
@@ -365,7 +388,7 @@ fn ci_pr_dry_run_checks_the_env_is_on_its_scope() {
 /// keeps its env; the catch-all `*` (the JavaScript default) doesn't override a Python project's core env.
 #[test]
 fn a_variant_aimed_at_a_component_keeps_its_env() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -386,7 +409,7 @@ fn a_variant_aimed_at_a_component_keeps_its_env() {
 /// is resolved for its snap - the repository's committed Cargo.lock stays as it is.
 #[test]
 fn a_snap_never_rewrites_an_enclosing_cargo_workspace_lock() {
-    if !has("cargo") {
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = Helper::new();
@@ -420,13 +443,13 @@ fn language_components_record_their_envs_badge_and_manifest_description() {
     let h = Helper::new();
     // (name, env, manifest, description, keywords)
     let mut comps: Vec<(&str, &str, &str, &str, Vec<&str>)> = Vec::new();
-    if has("python3") {
+    if common::require("python", common::has_python()) {
         h.bit("create python-lib money");
         let p = h.read("my-scope/money/pyproject.toml").replacen("description = \"\"", "description = \"Money for shops\"\nkeywords = [\"money\", \"shop\"]", 1);
         h.write("my-scope/money/pyproject.toml", &p);
         comps.push(("money", "python", "pyproject.toml", "Money for shops", vec!["money", "shop"]));
     }
-    if has("cargo") {
+    if common::require("cargo", common::has("cargo")) {
         h.bit("create rust-lib ledger");
         let c = h.read("my-scope/ledger/Cargo.toml").replacen("[package]\n", "[package]\ndescription = \"Double-entry ledgers\"\nkeywords = [\"ledger\"]\n", 1);
         h.write("my-scope/ledger/Cargo.toml", &c);
@@ -434,7 +457,7 @@ fn language_components_record_their_envs_badge_and_manifest_description() {
         h.remove("my-scope/ledger/README.md");
         comps.push(("ledger", "rust", "Cargo.toml", "Double-entry ledgers", vec!["ledger"]));
     }
-    if has("mvn") && has("java") {
+    if common::require("mvn", common::has("mvn")) && common::require("java", common::has("java")) {
         h.bit("create java-lib invoices");
         let at = h.read("my-scope/invoices/pom.xml");
         let i = at.rfind("</project>").unwrap();
@@ -480,7 +503,7 @@ fn language_components_record_their_envs_badge_and_manifest_description() {
 /// `env replace` - which stays configured on the versioned component and is what its next tag records.
 #[test]
 fn an_env_change_records_the_new_envs_badge() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -515,7 +538,7 @@ fn an_env_change_records_the_new_envs_badge() {
 /// bit.lock configures nothing again and its next tag records the Python env and its badge.
 #[test]
 fn a_manifest_component_tagged_on_another_env_stays_on_it() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -554,7 +577,7 @@ fn a_manifest_component_tagged_on_another_env_stays_on_it() {
 /// across its tag - its next tag is on that env again, not back on its core env.
 #[test]
 fn a_manifest_component_set_to_a_custom_env_keeps_it_across_tags() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::new();
@@ -582,7 +605,7 @@ fn a_manifest_component_set_to_a_custom_env_keeps_it_across_tags() {
 /// default for it) with nothing configured in bit.lock moves to its core env - its next tag records the Python env.
 #[test]
 fn a_manifest_component_recorded_on_node_moves_to_its_core_env() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let h = Helper::with_remote("my-scope");
@@ -627,7 +650,7 @@ fn a_manifest_component_recorded_on_node_moves_to_its_core_env() {
 /// false`) - in a .bitmap and a manifest-mode workspace; a re-tag records the same pin.
 #[test]
 fn a_bitx_upgrade_keeps_the_recorded_env_version() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let upgraded = [("BITX_TEST_CORE_ENV_VERSION", "99.0.0")];
@@ -657,7 +680,7 @@ fn a_bitx_upgrade_keeps_the_recorded_env_version() {
 /// `env set` to a pinned version - is told, and the version this bitx runs is the one recorded.
 #[test]
 fn an_unshipped_core_env_version_is_told_and_the_shipped_one_recorded() {
-    if !has("python3") {
+    if !common::require("python", common::has_python()) {
         return;
     }
     let pinned = format!("cocycles.envs/python@{}", env_version("python"));
@@ -735,8 +758,7 @@ fn an_env_retagged_on_a_new_contract_records_the_new_version() {
 /// pipeline, the contract too - though the other envs depend on it - and each with its own crate as its artifact.
 #[test]
 fn the_env_crates_build_locally_each_with_its_own_crate() {
-    if !has("cargo") {
-        eprintln!("skipped: no cargo on this machine");
+    if !common::require("cargo", common::has("cargo")) {
         return;
     }
     let h = Helper::with_remote("my-scope");

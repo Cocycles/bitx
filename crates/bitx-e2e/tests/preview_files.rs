@@ -67,6 +67,34 @@ fn bitmap_mode_records_preview_and_composition_files() {
     assert!(ids.contains(&"FullMenu") && ids.contains(&"Plain"), "{recorded}");
 }
 
+/// #240: compositions re-exported from another file are recorded in the tagged Version, under the composition file
+/// that re-exports them, as legacy records them (its TypeScriptParser lists `export { X } from` and `export { X }`).
+#[test]
+fn re_exported_compositions_are_recorded_on_tag() {
+    let h = Helper::new();
+    h.write("demo/index.ts", "export const demo = 1;\n");
+    h.write("demo/demo.composition.tsx", "export { Basic } from './basic-composition';\nimport { Other as Local } from './basic-composition';\nexport { Local as Renamed };\nexport * from './basic-composition';\n");
+    h.write("demo/basic-composition.tsx", "export const Basic = () => 'demo';\nexport const Other = () => 'other';\n");
+    h.bit("add demo");
+    h.bit("tag -m demo");
+    let cat = h.json("cat-component demo@latest");
+    let mut recorded = Value::Null;
+    fn walk(v: &Value, recorded: &mut Value) {
+        match v {
+            Value::Object(m) => m.iter().for_each(|(k, x)| {
+                if k == "compositions" && x.is_array() {
+                    *recorded = x.clone();
+                }
+                walk(x, recorded)
+            }),
+            Value::Array(a) => a.iter().for_each(|x| walk(x, recorded)),
+            _ => {}
+        }
+    }
+    walk(&cat, &mut recorded);
+    assert_eq!(recorded, json!([{ "identifier": "Basic", "filepath": "demo.composition.tsx" }, { "identifier": "Renamed", "filepath": "demo.composition.tsx" }]), "{cat}");
+}
+
 /// a component with no preview file records legacy's compositions dev pattern only (its version matches legacy's)
 #[test]
 fn a_component_without_preview_files_records_legacys_patterns() {

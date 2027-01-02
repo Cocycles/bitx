@@ -227,3 +227,133 @@ fn a_call_of_a_removed_overload_breaks_but_a_pre_existing_error_does_not() {
     let breaks: Vec<&(String, u64, String)> = f.iter().filter(|(_, _, verdict)| verdict == "breaks").collect();
     assert_eq!(breaks, [&("src/headers.ts".to_string(), 3, "breaks".to_string())], "{f:?}");
 }
+
+/// (line, note) of each "breaks" in the consumer's `file`
+fn breaks_in(v: &Value, file: &str) -> Vec<(u64, String)> {
+    v["consumers"][0]["uses"].as_array().unwrap().iter().filter(|u| u["verdict"] == "breaks" && u["file"] == file).map(|u| (u["line"].as_u64().unwrap(), u["note"].as_str().unwrap_or("").to_string())).collect()
+}
+
+/// `library` with `extra` added to its entry, committed as the base
+fn library_with(case: &str, extra: &str) -> Option<Helper> {
+    let h = library(case)?;
+    h.write("index.ts", &format!("{INDEX}{extra}"));
+    git(&h.ws, &["add", "-A"]);
+    git(&h.ws, &["commit", "-qm", "4.2.2"]);
+    Some(h)
+}
+
+/// rxjs 7.8.1 → 7.8.2 in small: `start`'s argument becomes required (line 3 stops compiling); `stop` always required
+/// one (line 4 never compiled). Both say "Expected 1 arguments, but got 0." - the old error on line 4 doesn't hide
+/// the new one on line 3, nor is it reported itself.
+#[test]
+fn an_old_error_with_the_same_message_does_not_hide_a_new_one() {
+    let extra = "export declare function start(value?: number): void;\nexport declare function stop(value: number): void;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/calls.ts"), "import { start, stop } from '@acme/fx';\n\nexport const a = () => start();\nexport const b = () => stop();\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("value?: number", "value: number")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/calls.ts");
+    assert_eq!(b.iter().map(|(l, _)| *l).collect::<Vec<_>>(), [3], "{b:?}");
+}
+
+/// A required member `trace` added to `Logger`; the consumer's `const log: Logger = { info: jest.fn() }` had "Cannot
+/// find name 'jest'" before (no jest types) and has it still: the missing `trace` is the break, not hidden by it.
+#[test]
+fn an_old_error_in_the_same_statement_does_not_hide_a_new_one() {
+    let extra = "export interface Logger {\n  info(msg: string): void;\n}\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/logger.ts"), "import type { Logger } from '@acme/fx';\n\nexport const log: Logger = { info: jest.fn() };\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("  info(msg: string): void;\n", "  info(msg: string): void;\n  trace(msg: string): void;\n")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/logger.ts");
+    assert!(b.iter().any(|(l, note)| *l == 3 && note.contains("'trace'")), "{b:?}");
+    assert!(!b.iter().any(|(_, note)| note.contains("jest")), "{b:?}");
+}
+
+/// `mode`'s union widened ('a' | 'b' → 'a' | 'b' | 'c', additive). The consumer's `mode('x')` never compiled; it
+/// still doesn't, with a message that prints the wider union. Not a break of this change.
+#[test]
+fn a_pre_existing_error_whose_message_prints_a_widened_union_is_not_a_break() {
+    let extra = "export declare function mode(m: 'a' | 'b'): void;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/mode.ts"), "import { mode } from '@acme/fx';\n\nexport const m = () => mode('x');\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("'a' | 'b'", "'a' | 'b' | 'c'")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/mode.ts");
+    assert!(b.is_empty(), "{b:?}");
+}
+
+/// `tick` gets an optional second parameter (additive). The consumer's `tick(1, 2, 3)` never compiled ("Expected 1
+/// arguments, but got 3." → "Expected 1-2 arguments, but got 3."). Not a break of this change.
+#[test]
+fn a_pre_existing_arity_error_after_an_optional_parameter_is_added_is_not_a_break() {
+    let extra = "export declare function tick(a: number): void;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/tick.ts"), "import { tick } from '@acme/fx';\n\nexport const t = () => tick(1, 2, 3);\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("a: number)", "a: number, b?: number)")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/tick.ts");
+    assert!(b.is_empty(), "{b:?}");
+}
+
+/// The same as above, but the excess arguments are calls (`tick(1, n(), n())`): TypeScript reports the excess on the
+/// first excess argument, itself a call - the error is `tick`'s (the call passing as many as it says), not that
+/// argument's, which moves with the optional parameter.
+#[test]
+fn review3_pre_existing_arity_error_with_call_arguments_is_not_a_break() {
+    let extra = "export declare function tick(a: number): void;\nexport declare function n(): number;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/tick.ts"), "import { tick, n } from '@acme/fx';\n\nexport const t = () => tick(1, n(), n());\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("tick(a: number)", "tick(a: number, b?: number)")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/tick.ts");
+    assert!(b.is_empty(), "{b:?}");
+}
+
+/// An optional member added to `configure`'s options (additive). The consumer's `configure({ a: 1 })` never
+/// compiled; TypeScript elaborates the same failure. Not a break.
+#[test]
+fn a_pre_existing_assignment_error_after_an_optional_member_is_added_is_not_a_break() {
+    let extra = "export declare function configure(o: { a: string }): void;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/conf.ts"), "import { configure } from '@acme/fx';\n\nexport const c = () => configure({ a: 1 });\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("{ a: string }", "{ a: string; b?: string }")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/conf.ts");
+    assert!(b.is_empty(), "{b:?}");
+}
+
+/// `many(1, 2, 3)` was too many for `many(a)`; the change makes it take four required. "Expected 4 arguments, but got
+/// 3." on the same call isn't the old "Expected 1 arguments, but got 3.": a break.
+#[test]
+fn a_call_with_too_many_arguments_that_now_has_too_few_breaks() {
+    let extra = "export declare function many(a: number): void;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/many.ts"), "import { many } from '@acme/fx';\n\nexport const m = () => many(1, 2, 3);\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("a: number)", "a: number, b: number, c: number, d: number)")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/many.ts");
+    assert!(b.iter().any(|(l, note)| *l == 3 && note.contains("Expected 4 arguments")), "{b:?}");
+}
+
+/// `outer(inner(1))`: the change gives `outer` an optional second parameter (its old "Expected 2 arguments, but got
+/// 1." goes) and makes `inner` take two (the same message, now on `inner`'s call): `inner`'s is a break, not
+/// `outer`'s old error.
+#[test]
+fn a_nested_calls_new_argument_count_error_is_not_its_outer_calls_old_one() {
+    let extra = "export declare function outer(a: number, b: number): number;\nexport declare function inner(a: number): number;\n";
+    let Some(h) = library_with(module_path!(), extra) else { return };
+    write(&h.root.join("app/src/nested.ts"), "import { outer, inner } from '@acme/fx';\n\nexport const n = () => outer(inner(1));\n");
+    h.write("index.ts", &format!("{INDEX}{}", extra.replace("a: number, b: number): number", "a: number, b?: number): number").replace("inner(a: number)", "inner(a: number, b: number)")));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!(v["consumers"][0]["typescript"]["ran"], true, "{v}");
+    let b = breaks_in(&v, "src/nested.ts");
+    assert!(b.iter().any(|(l, note)| *l == 3 && note.contains("Expected 2 arguments, but got 1.")), "{b:?}");
+}
