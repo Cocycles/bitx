@@ -1573,10 +1573,12 @@ fn build_json_log_is_only_the_json_document() {
     assert_eq!(out["mergedNow"], json!([format!("{R}/comp1@{comp1_on_lane}")]), "{out}");
     let merge_snap = cat_in(&h, &b, &format!("{R}/comp1"))["head"].as_str().unwrap().to_string();
     assert_ne!(object_in(&h, &b, &merge_snap)["buildStatus"], "pending");
-    // the output went to the logs dir, the process's own file
+    // the output went to the process's own file in the logs dir, removed with the success
     let logs = h.root.join("home").join(".bitx").join("logs");
     let outputs: Vec<String> = fs::read_dir(&logs).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("merge-lane-output-")).collect();
-    assert!(outputs.iter().any(|n| !fs::read_to_string(logs.join(n)).unwrap_or_default().is_empty()), "the build's output isn't in a merge-lane-output-<pid>.log: {outputs:?}");
+    assert!(outputs.is_empty(), "a success's output file is left: {outputs:?}");
+    let bitx_log = fs::read_to_string(logs.join("bitx.log")).unwrap_or_default();
+    assert!(bitx_log.contains("_merge-lane --json: the command's output goes to"), "bitx.log doesn't say where the output went");
 }
 
 /// No file for the output in the logs dir (read-only), nor in the temp dir (a read-only one): the null device takes

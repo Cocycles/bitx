@@ -589,20 +589,31 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
         // a recorded dependency graph only a workspace can build (a crate's, a Java or Python module's) can't follow
         // the merged dependencies here: the merge snaps, and the snaps along, would land on main unbuildable
         let lane = from_id.as_ref();
+        let auto: Vec<(ComponentId, String, Version)> = match lane {
+            Some(other) => {
+                let moved: Vec<(ComponentId, String)> = succeeded.iter().filter(|c| matches!(c.status, Status::TakeOther { .. })).map(|c| (c.id.clone(), c.other_head.clone())).collect();
+                let merged_ids: Vec<ComponentId> = deps_only.iter().map(|d| d.id.clone()).collect();
+                deps_only_auto_snaps(&repo, remote, &moved, other, &merged_ids)?
+            }
+            None => Vec::new(),
+        };
+        // the lane heads' graphs, and main's head's where the lane's head records none (same env on both sides, else
+        // it isn't deps-only: the lane head's graph says which kind it is), fetched at once
+        let main_too = |d: &DepsOnly| d.oth.value["dependenciesGraphRef"].as_str().is_none();
+        let mut wanted: Vec<(&ComponentId, &Value, Option<&LaneId>)> = deps_only.iter().map(|d| (&d.id, &d.oth.value, lane)).collect();
+        wanted.extend(deps_only.iter().filter(|d| main_too(d)).map(|d| (&d.id, &d.cur.value, None)));
+        wanted.extend(auto.iter().map(|(id, _, v)| (id, &v.value, lane)));
+        prefetch_graphs(&repo, remote, &wanted);
         let mut graphs: Vec<String> = Vec::new();
         for d in &deps_only {
-            let why = unrebuildable_graph(&repo, remote, &d.id, &d.oth.value, lane).or_else(|| unrebuildable_graph(&repo, remote, &d.id, &d.cur.value, None));
+            let why = unrebuildable_graph(&repo, &d.oth.value).or_else(|| if main_too(d) { unrebuildable_graph(&repo, &d.cur.value) } else { None });
             if let Some(why) = why {
                 graphs.push(format!("{} ({why})", d.id));
             }
         }
-        if let Some(other) = lane {
-            let moved: Vec<(ComponentId, String)> = succeeded.iter().filter(|c| matches!(c.status, Status::TakeOther { .. })).map(|c| (c.id.clone(), c.other_head.clone())).collect();
-            let merged_ids: Vec<ComponentId> = deps_only.iter().map(|d| d.id.clone()).collect();
-            for (id, _, v) in deps_only_auto_snaps(&repo, remote, &moved, other, &merged_ids)? {
-                if let Some(why) = unrebuildable_graph(&repo, remote, &id, &v.value, lane) {
-                    graphs.push(format!("{id} (snapped along: {why})"));
-                }
+        for (id, _, v) in &auto {
+            if let Some(why) = unrebuildable_graph(&repo, &v.value) {
+                graphs.push(format!("{id} (snapped along: {why})"));
             }
         }
         if !graphs.is_empty() {
@@ -2236,28 +2247,43 @@ fn deps_only_auto_snaps(repo: &Repository, remote: &Remote, moved: &[(ComponentI
     Ok(candidates.into_iter().filter(|(id, _, _)| auto_ids.contains(id)).collect())
 }
 
-/// The schema of `v`'s recorded dependency graph (`dependenciesGraphRef`): `bitx/1` for a language component's (a
-/// crate's Cargo.toml, a Java module's, a Python package's), `2.0` for an npm tree; None without one. A graph that
-/// can't be read, fetched from `lane` else main, is `?`.
-fn graph_schema(repo: &Repository, remote: &Remote, id: &ComponentId, v: &Value, lane: Option<&LaneId>) -> Option<String> {
+/// The schema of `v`'s recorded dependency graph (`dependenciesGraphRef`), as this scope has it: `bitx/1` for a
+/// language component's (a crate's Cargo.toml, a Java module's, a Python package's), `2.0` (or legacy's earlier
+/// `1.0`) for an npm tree; None without one; `?` when it can't be read (see [`prefetch_graphs`]).
+fn graph_schema(repo: &Repository, v: &Value) -> Option<String> {
     let r = v["dependenciesGraphRef"].as_str()?;
-    if !repo.has(r) {
-        let lane_str = lane.map(|l| l.to_string());
-        let _ = crate::import::fetch_objects_into(repo, remote, &id.scope, lane_str.as_deref(), &[r.to_string()]);
-    }
     let g = repo.load(r).ok().flatten().and_then(|o| o.json_value().ok());
     Some(g.and_then(|g| g["schemaVersion"].as_str().map(String::from)).unwrap_or_else(|| "?".into()))
 }
 
-/// Why a deps-only merge snap (or a snap along) of a version can't be made here: its recorded dependency graph is
-/// one only a workspace can build (a language component's `bitx/1` - a crate's Cargo.toml lives in it - or one that
-/// can't be read). An npm graph (`2.0`) is dropped from the snap instead.
-fn unrebuildable_graph(repo: &Repository, remote: &Remote, id: &ComponentId, v: &Value, lane: Option<&LaneId>) -> Option<String> {
-    match graph_schema(repo, remote, id, v, lane)?.as_str() {
-        "2.0" => None,
-        "?" => Some("its dependency graph couldn't be read".into()),
-        s => Some(format!("its dependency graph ({s}) can't be rebuilt in a scope")),
+/// The dependency graphs of `versions` (each with the lane to fetch it from, None: main) this scope doesn't have,
+/// fetched at once: one request per scope and lane.
+fn prefetch_graphs(repo: &Repository, remote: &Remote, versions: &[(&ComponentId, &Value, Option<&LaneId>)]) {
+    let mut missing: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
+    for (id, v, lane) in versions {
+        if let Some(r) = v["dependenciesGraphRef"].as_str().filter(|r| !repo.has(r)) {
+            let hashes = missing.entry((id.scope.clone(), lane.map(|l| l.to_string()))).or_default();
+            if !hashes.iter().any(|h| h == r) {
+                hashes.push(r.to_string());
+            }
+        }
     }
+    for ((scope, lane), hashes) in missing {
+        let _ = crate::import::fetch_objects_into(repo, remote, &scope, lane.as_deref(), &hashes);
+    }
+}
+
+/// Why a deps-only merge snap (or a snap along) of a version can't be made here: its recorded dependency graph is a
+/// bitx one (`bitx/…`: a language component's - a crate's Cargo.toml lives in it), which only a workspace can build.
+/// Any other graph is an npm tree (`2.0`, legacy's `1.0` before it), dropped from the snap. A graph that can't be read
+/// refuses only a core env's component (whose graph is a bitx one); an npm component's is dropped all the same.
+fn unrebuildable_graph(repo: &Repository, v: &Value) -> Option<String> {
+    let schema = graph_schema(repo, v)?;
+    if schema.starts_with("bitx/") {
+        return Some(format!("its dependency graph ({schema}) can't be rebuilt in a scope"));
+    }
+    let core_env = crate::models::env_of(v).is_some_and(|e| crate::core_envs::descriptor_of(&e).is_some());
+    (schema == "?" && core_env).then(|| "its dependency graph couldn't be read".to_string())
 }
 
 fn snap_deps_only_into_main(repo: &Repository, ctx: &MainSnapContext, deps_only: &[DepsOnly], undo: &mut crate::from_scope::Undo) -> Result<Snapped> {
@@ -2775,24 +2801,35 @@ mod tests {
         assert_eq!((v["devPackageDependencies"]["react"].as_str(), v["peerPackageDependencies"]["react"].as_str()), (Some("18.3.0"), Some("^18.0.0 || ^19.0.0")));
     }
 
-    /// A language component's graph (`bitx/1`: a crate's Cargo.toml lives in it) can't be rebuilt in a scope: the
-    /// deps-only merge refuses it; an npm graph (`2.0`) is dropped from the merge snap; no graph, nothing to say.
+    /// A bitx graph (`bitx/…`: a crate's Cargo.toml lives in it) can't be rebuilt in a scope: the deps-only merge
+    /// refuses it. Any other graph is an npm tree - `2.0`, legacy's `1.0` (Dec 2024 - Mar 2025), a schema this bitx
+    /// doesn't know - dropped from the merge snap. A graph that can't be read refuses a core env's component only.
     #[test]
     fn unrebuildable_graph_refuses_bitx_graphs_only() {
         let dir = std::env::temp_dir().join(format!("bitx-graph-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("objects")).unwrap();
         let repo = Repository::open(&dir).unwrap();
-        let remote = Remote::new();
-        let id = ComponentId::new("s", "crate1");
         let graph = |schema: &str| {
             let o = RawObject::source(serde_json::to_vec(&json!({ "schemaVersion": schema, "packages": {} })).unwrap());
             repo.write(&o).unwrap();
             json!({ "dependenciesGraphRef": o.hash })
         };
-        assert_eq!(unrebuildable_graph(&repo, &remote, &id, &graph("bitx/1"), None).as_deref(), Some("its dependency graph (bitx/1) can't be rebuilt in a scope"));
-        assert_eq!(unrebuildable_graph(&repo, &remote, &id, &graph("2.0"), None), None);
-        assert_eq!(unrebuildable_graph(&repo, &remote, &id, &json!({}), None), None);
+        assert_eq!(unrebuildable_graph(&repo, &graph("bitx/1")).as_deref(), Some("its dependency graph (bitx/1) can't be rebuilt in a scope"));
+        assert_eq!(unrebuildable_graph(&repo, &graph("bitx/2")).as_deref(), Some("its dependency graph (bitx/2) can't be rebuilt in a scope"));
+        for npm in ["2.0", "1.0", "3.0-future"] {
+            assert_eq!(unrebuildable_graph(&repo, &graph(npm)), None, "{npm}");
+        }
+        assert_eq!(unrebuildable_graph(&repo, &json!({})), None);
+        // not in the scope (not fetched): an npm component's is dropped, a core env's refuses
+        let missing = |env: &str| {
+            json!({ "dependenciesGraphRef": "0123456789abcdef0123456789abcdef01234567", "extensions": [
+                { "name": "teambit.envs/envs", "config": {}, "data": { "id": env } }
+            ] })
+        };
+        assert_eq!(unrebuildable_graph(&repo, &missing("teambit.react/react")), None);
+        let rust = crate::core_envs::descriptor(crate::toolchain::Toolchain::Cargo).id;
+        assert_eq!(unrebuildable_graph(&repo, &missing(rust)).as_deref(), Some("its dependency graph couldn't be read"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

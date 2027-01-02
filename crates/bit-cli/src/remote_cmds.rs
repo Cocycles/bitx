@@ -3591,7 +3591,11 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
         if let Some(p) = quiet.as_ref().and_then(|q| q.path.as_ref()) {
             bit_core::progress::log_file(&format!("_merge-lane --json: the command's output goes to {}", p.display()));
         }
-        let (value, error) = match run() {
+        // a panic fails the merge as an error does - the JSON, the exit code, the message on stderr - once: the panic
+        // hook's report goes to the output file (and shows in its tail), stderr is put back only on the way out, so a
+        // panic some thread turns into an error, the merge going on, leaves the log JSON-only
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| Err(anyhow::anyhow!("bitx panicked: {}", bit_core::diag::panic_message(p.as_ref()))));
+        let (value, error) = match outcome {
             Ok(r) => (r.to_json(), None),
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -3614,6 +3618,10 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
                 q.failed(&msg);
             }
             bit_core::diag::exit(1);
+        }
+        // (a success's output isn't kept)
+        if let Some(q) = quiet.as_ref() {
+            q.succeeded();
         }
         return Ok(());
     }
@@ -3649,9 +3657,10 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
 
 /// `_merge-lane --json`: stdout and stderr pointed at a file while the merge runs - this process's and the processes
 /// it starts, which inherit them - so the job's log is only the JSON document. [`JsonOnlyStdio::stdout_back`] puts
-/// stdout back for the document; stderr stays in the file unless the command fails ([`JsonOnlyStdio::failed`], or a
-/// panic): then it's put back for the error and the output's last lines. The file is this process's
-/// (`~/.bitx/logs/merge-lane-output-<pid>.log`, else the temp dir's), else the null device. On Unix the descriptors
+/// stdout back for the document; stderr stays in the file unless the command fails ([`JsonOnlyStdio::failed`], a
+/// panic the caller catches included): only then, on the way out, it's put back for the error and the output's last
+/// lines. The file is this process's (`~/.bitx/logs/merge-lane-output-<pid>.log`, else the temp dir's), else the null
+/// device; a success removes it. On Unix the descriptors
 /// (`dup2`), on Windows the process's standard handles, which Rust's stdout and stderr and spawned children look up
 /// on each use.
 struct JsonOnlyStdio {
@@ -3660,11 +3669,13 @@ struct JsonOnlyStdio {
     path: Option<PathBuf>,
 }
 
-/// the original stderr while it's in the file (for a failure's message, a panic's too); -1: not moved
+/// the original stderr while it's in the file (for a failure's message); -1: not moved
 static JSON_SAVED_ERR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
 static JSON_OUTPUT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 /// how many of the output's last lines a failure shows
 const JSON_FAILURE_TAIL: usize = 50;
+/// how many runs' output files the logs dir keeps (failures': a success's is removed)
+const JSON_OUTPUTS_KEPT: usize = 20;
 
 #[cfg(windows)]
 mod json_std_handles {
@@ -3674,6 +3685,7 @@ mod json_std_handles {
     unsafe extern "system" {
         pub fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
         pub fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+        pub fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
 }
 
@@ -3682,7 +3694,9 @@ impl JsonOnlyStdio {
     fn start() -> Option<Self> {
         use std::io::Write;
         let name = format!("merge-lane-output-{}.log", std::process::id());
-        let candidates = [bit_core::platform::bitx_dir().join("logs").join(&name), std::env::temp_dir().join(format!("bitx-{name}"))];
+        let logs = bit_core::platform::bitx_dir().join("logs");
+        Self::prune(&logs);
+        let candidates = [logs.join(&name), std::env::temp_dir().join(format!("bitx-{name}"))];
         let opened = candidates.into_iter().find_map(|p| {
             let _ = std::fs::create_dir_all(p.parent()?);
             std::fs::File::create(&p).ok().map(|f| (f, Some(p)))
@@ -3727,6 +3741,7 @@ impl JsonOnlyStdio {
             if SetStdHandle(STD_OUTPUT_HANDLE, h) == 0 || SetStdHandle(STD_ERROR_HANDLE, h) == 0 {
                 SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
                 SetStdHandle(STD_ERROR_HANDLE, saved_err);
+                CloseHandle(h);
                 return None;
             }
             (saved_out as isize, saved_err as isize)
@@ -3738,15 +3753,30 @@ impl JsonOnlyStdio {
         };
         JSON_SAVED_ERR.store(saved.1, std::sync::atomic::Ordering::SeqCst);
         *JSON_OUTPUT.lock().unwrap_or_else(|p| p.into_inner()) = path.clone();
-        // a panic fails the command: its message, and the output's end, where the job's log shows them
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if !bit_core::diag::in_caught() {
-                json_failure_to_stderr(&format!("panicked: {info}"));
-            }
-            previous(info);
-        }));
         Some(JsonOnlyStdio { saved_out: saved.0, path })
+    }
+
+    /// The logs dir keeps the newest [`JSON_OUTPUTS_KEPT`] runs' output files (a success's is removed at once; a
+    /// failure's stays for its full output).
+    fn prune(logs: &std::path::Path) {
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(logs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("merge-lane-output-"))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in files.into_iter().skip(JSON_OUTPUTS_KEPT) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// The merge succeeded: its output isn't kept (stderr goes on into the file, removed or not, until the end).
+    fn succeeded(&self) {
+        if let Some(p) = &self.path {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     /// stdout back where it was, for the JSON document.
