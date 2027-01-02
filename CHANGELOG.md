@@ -79,6 +79,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Java (Maven) builds on Windows: compile, test, jar, `bitx run` and `bitx lint` select a module by its pom's
+  `groupId:artifactId`, not its path. Maven there expands a short folder name (`RUNNER~1`) in its modules' paths but
+  not in the folder it reads a path selector from, so a workspace under one failed with "Could not find the selected
+  project in the reactor".
 - When an install bitx runs for itself (Bit's runtime, the core templates, the default preview) stops on packages
   it couldn't fetch, the error counts the ones the registry rate-limited (HTTP 429) apart from the ones it didn't
   answer: `(2 rate-limited (HTTP 429), 1 not answered, or answered with an error)`, and when every one was
