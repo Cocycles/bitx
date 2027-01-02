@@ -23,7 +23,10 @@ pub struct Flags {
 }
 
 pub fn diff(opts: DiffOptions, f: Flags) -> Result<()> {
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the units capability (docs/harmony-2.md): the same bit-core diff (a read: no write lock)
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws: &Workspace = ws_cap.core();
     // flags that can't go together (legacy refuses them)
     if f.files_only && f.configs_only {
         anyhow::bail!("--files-only and --configs-only (or --file) can't be used together");
@@ -31,10 +34,12 @@ pub fn diff(opts: DiffOptions, f: Flags) -> Result<()> {
     if f.name_only && f.stat {
         anyhow::bail!("--name-only and --stat can't be used together");
     }
-    let all = bit_core::diff::diff(&ws, &bit_core::remote::Remote::new(), &opts)?;
     // components asked for by name (or compared with their parents) that have no changes are reported as such
     // (legacy: hasDiff false, "no diff for")
     let explicit = !opts.patterns.is_empty() || opts.parent;
+    let DiffOptions { patterns, version, to_version, parent, files } = opts;
+    let input = bitx_capabilities::units::DiffInput { patterns, version, to_version, parent, files };
+    let all = app.get::<bitx_capabilities::units::Units>()?.diff(input, &harmony::Progress::silent())?.core;
     let (diffs, unchanged): (Vec<ComponentDiff>, Vec<ComponentDiff>) = all.into_iter().partition(|d| d.has_diff());
     let unchanged: Vec<ComponentDiff> = if explicit { unchanged } else { Vec::new() };
     if f.json {

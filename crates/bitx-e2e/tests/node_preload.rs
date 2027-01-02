@@ -36,7 +36,7 @@ fn records(log: &PathBuf) -> Vec<Value> {
 }
 
 fn has_node() -> bool {
-    std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+    common::require("node", common::has("node"))
 }
 
 /// Bit's framework as a stand-in: `loadBit` forks a server process, waits for it, and ends the run.

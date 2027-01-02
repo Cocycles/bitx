@@ -7,6 +7,7 @@ use crate::program::BIT;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
+use crate::error::{conflict, invalid_input, not_found};
 use crate::hash::{random_hash, sha1_hex};
 use crate::heads::{diverge_unexported, Heads, Lane, LaneId, RemoteRefs, VersionGraph};
 use crate::models::{ComponentId, ModelComponent};
@@ -134,7 +135,7 @@ pub struct CreatedLane {
 /// Legacy isValidLaneName: lowercase alphanumerics and `$ - _ !`, at most 800 characters.
 fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 800 || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "$-_!".contains(c)) {
-        bail!("lane \"{name}\" has invalid characters. lane name can only contain alphanumeric, lowercase characters, and the following [\"-\", \"_\", \"$\", \"!\"]");
+        return Err(invalid_input(format!("lane \"{name}\" has invalid characters. lane name can only contain alphanumeric, lowercase characters, and the following [\"-\", \"_\", \"$\", \"!\"]")));
     }
     Ok(())
 }
@@ -151,7 +152,7 @@ pub fn rename(ws: &Workspace, new_name: &str, lane_name: Option<&str>) -> Result
     let mut sj = read_json_opt(&scope_json_path)?.unwrap_or_else(|| json!({}));
     let tracked = |sj: &Value, local: &str| -> Option<Value> { sj["lanes"]["tracking"].as_array()?.iter().find(|t| t["localLane"] == local).cloned() };
     if let Some(t) = tracked(&sj, new_name) {
-        bail!("unable to rename to {new_name}. this name is already used to track: {}/{}", t["remoteLane"].as_str().unwrap_or(""), t["remoteScope"].as_str().unwrap_or(""));
+        return Err(conflict(format!("unable to rename to {new_name}. this name is already used to track: {}/{}", t["remoteLane"].as_str().unwrap_or(""), t["remoteScope"].as_str().unwrap_or(""))));
     }
     let id = match lane_name {
         Some(n) => match LaneId::parse(n) {
@@ -161,17 +162,17 @@ pub fn rename(ws: &Workspace, new_name: &str, lane_name: Option<&str>) -> Result
                 let found: Vec<LaneId> = index.lanes.iter().filter(|l| l.name == n).filter_map(|l| Some(LaneId { scope: l.scope.clone()?, name: l.name.clone() })).collect();
                 match found.as_slice() {
                     [one] => one.clone(),
-                    [] => bail!("unable to find a local lane \"{n}\""),
-                    _ => bail!("more than one local lane is named \"{n}\": use the full id (scope/{n})"),
+                    [] => return Err(not_found(format!("unable to find a local lane \"{n}\""))),
+                    _ => return Err(invalid_input(format!("more than one local lane is named \"{n}\": use the full id (scope/{n})"))),
                 }
             }
         },
-        None => current.clone().ok_or_else(|| anyhow::anyhow!("you're on main, which can't be renamed: pass the lane to rename (--lane-name)"))?,
+        None => current.clone().ok_or_else(|| invalid_input("you're on main, which can't be renamed: pass the lane to rename (--lane-name)"))?,
     };
-    let lane = Lane::load(&repo, &id)?.ok_or_else(|| anyhow::anyhow!("unable to find a local lane \"{id}\""))?;
+    let lane = Lane::load(&repo, &id)?.ok_or_else(|| not_found(format!("unable to find a local lane \"{id}\"")))?;
     let old = id.name.clone();
     if old == new_name {
-        bail!("the lane is already named \"{new_name}\"");
+        return Err(conflict(format!("the lane is already named \"{new_name}\"")));
     }
 
     // the Lane object (its hash stays), and a LaneHistory entry
@@ -264,7 +265,7 @@ pub fn create_with_hash(ws: &Workspace, name: &str, scope: Option<&str>, hash: O
     let id = LaneId { scope: scope.clone(), name: name.to_string() };
     let index = repo.read_index()?;
     if index.lanes.iter().any(|l| l.name == id.name && l.scope.as_deref() == Some(id.scope.as_str())) {
-        bail!("lane {id} already exists");
+        return Err(conflict(format!("lane {id} already exists")));
     }
 
     // forked from the current lane: it starts with that lane's components

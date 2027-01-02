@@ -191,7 +191,7 @@ fn components_on_one_new_env_ask_it_once() {
 /// preview data below (the UI: `includesEnvTemplate` for the env strategy).
 #[test]
 fn a_new_component_gets_the_envs_current_data_not_a_siblings() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = extended_env_workspace();
@@ -357,7 +357,7 @@ fn ui_preview(h: &Helper, id: &str) -> Value {
 /// in the composition iframe, so switching compositions never changes the preview), before a snap and after one.
 #[test]
 fn the_ui_serves_the_preview_settings_of_an_env_extending_a_workspace_env() {
-    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+    if !common::require("node", common::has("node")) {
         return;
     }
     // (the prebuilt UI and preview runtime: Bit's runtime's, which the install linked - never written to here)

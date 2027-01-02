@@ -11,7 +11,6 @@ use crate::common;
 use common::*;
 use std::fs;
 use std::io::{Read, Write};
-use std::process::Command;
 
 const S: &str = "my-scope";
 
@@ -40,7 +39,7 @@ module.exports.default = new TemplateEnv();
 /// tpl-env (a workspace env) and comp1 on it, both snapped; then comp1's Version rewritten by `edit` - as an older
 /// snap recorded it. None: no Node.js here.
 fn snapped_on_tpl_env(edit: impl FnOnce(&mut Value)) -> Option<Helper> {
-    Command::new("node").arg("--version").output().ok()?;
+    common::require("node", common::has("node")).then_some(())?;
     let h = Helper::new();
     // (no `"type": "module"` package.json: the env and the component are CommonJS)
     h.remove("package.json");

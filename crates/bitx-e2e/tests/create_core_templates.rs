@@ -112,10 +112,6 @@ module.exports = GenEnv;
     assert!(!h.read("workspace.jsonc").contains("\"languages\""), "the built-in's workspace edit didn't happen");
 }
 
-fn has(tool: &str) -> bool {
-    Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
-}
-
 /// The app templates run with `bitx run`, each with its own toolchain: `cargo run`, the project's script, the Java
 /// module's main class (its package an identifier though the default scope `my-scope` isn't one); every template
 /// writes a README, its docs page.
@@ -125,16 +121,16 @@ fn the_app_templates_run_with_bitx_run() {
     git(&h, &["init", "-q"]);
     h.remove(".bitmap");
     let mut apps = Vec::new();
-    if has("cargo") {
+    if common::require("cargo", common::has("cargo")) {
         h.bit("create rust-app ledger-cli");
         apps.push("ledger-cli");
     }
-    if has("mvn") && has("java") {
+    if common::require("mvn", common::has("mvn")) && common::require("java", common::has("java")) {
         h.bit("create java-app pricing-cli");
         assert!(h.path("my-scope/pricing-cli/src/main/java/myscope/pricingcli/PricingCli.java").is_file(), "a Java package from my-scope");
         apps.push("pricing-cli");
     }
-    if has("python3") {
+    if common::require("python", common::has_python()) {
         h.bit("create python-app shop-cli");
         apps.push("shop-cli");
     }
@@ -154,15 +150,15 @@ fn imported_apps_land_where_they_were_and_run() {
     git(&h, &["init", "-q"]);
     h.remove(".bitmap");
     let mut apps = Vec::new();
-    if has("cargo") {
+    if common::require("cargo", common::has("cargo")) {
         h.bit("create rust-app ledger-cli");
         apps.push("ledger-cli");
     }
-    if has("mvn") && has("java") {
+    if common::require("mvn", common::has("mvn")) && common::require("java", common::has("java")) {
         h.bit("create java-app pricing-cli");
         apps.push("pricing-cli");
     }
-    if has("python3") {
+    if common::require("python", common::has_python()) {
         h.bit("create python-app shop-cli");
         apps.push("shop-cli");
     }

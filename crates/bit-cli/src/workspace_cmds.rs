@@ -1,10 +1,9 @@
-use std::collections::HashSet;
 use bit_core::program::BIT;
 
 use anyhow::{Context, Result};
 use bit_core::models::{ComponentId, ModelComponent, Version};
 use bit_core::repo::Repository;
-use bit_core::status::{status as compute_status, ComponentStatus, FileChange};
+use bit_core::status::{ComponentStatus, FileChange};
 use bit_core::workspace::Workspace;
 use serde_json::json;
 
@@ -70,9 +69,12 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     if quick {
         return quick_status(as_json, classic);
     }
-    let ws = workspace()?;
+    // through the workspace capability (docs/harmony-2.md): the same bit-core status (a read: no write lock)
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let started = std::time::Instant::now();
-    let mut report = compute_status(&ws)?;
+    let mut report = ws_cap.status(Default::default(), &harmony::Progress::silent())?.report;
     let mut forked_updates: Option<Vec<bit_core::lane_merge::PendingUpdate>> = None;
     // --updates (legacy --lanes): what main has that the lane doesn't (fetches main)
     if updates {
@@ -192,6 +194,8 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                         let data = match *t {
                             "ImportFromDirectory" => json!(s.issues.import_from_directory),
                             "PinnedDependencies" => json!(s.pinned_deps),
+                            "DeprecatedDependencies" => json!(s.deprecated_deps),
+                            "MissingPackagesDependenciesOnFs" => json!(missing_packages_by_file(&s.issues)),
                             _ => json!(true),
                         };
                         issue_json(t, data, false)
@@ -415,15 +419,15 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             item(&warn, format!("{}{}", cyan(&s.id.to_string()), yellow(" ... warnings found")))
         };
         if warnings {
-            for w in &s.warnings {
+            for (w, details) in s.warning_list() {
                 let (desc, solution) = issue_text(w);
-                if *w == "PinnedDependencies" && !s.pinned_deps.is_empty() {
+                if details.is_empty() {
+                    r.push_str(&yellow(&format!("\n       {desc}  ({solution})")));
+                } else {
                     r.push_str(&yellow(&format!("\n       {desc}  ({solution}): ")));
-                    for d in &s.pinned_deps {
+                    for d in details {
                         r.push_str(&format!("\n          {d}"));
                     }
-                } else {
-                    r.push_str(&yellow(&format!("\n       {desc}  ({solution})")));
                 }
             }
         }
@@ -529,28 +533,24 @@ fn issue_data_string(t: &str, data: &serde_json::Value) -> String {
 }
 
 
-/// A component's history as `log` reads it: its versions newest first by date.
-pub(crate) struct LogData {
-    pub model: ModelComponent,
-    pub repo: Repository,
-    pub versions: Vec<Version>,
-}
+// a component's history as `log` reads it, for the IDE server too: the units capability's (docs/harmony-2.md)
+pub(crate) use bitx_capabilities::units::{log_data, log_entries};
 
 /// `one_line`: legacy's `log --one-line` (hash, tag, username, date, message in aligned columns). With it or
 /// `parents`, hashes are cut to 9 characters and messages to their first line unless `full_hash` / `full_message`.
 pub fn log(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_line: bool, full_hash: bool, full_message: bool) -> Result<()> {
-    let ws = workspace()?;
-    let Some(d) = log_data(&ws, id)? else {
-        // a new component: no history (legacy's log is empty)
-        if json_out {
-            println!("[]");
-        }
-        return Ok(());
-    };
+    // through the units capability (docs/harmony-2.md): the same history (a read: no write lock)
+    let app = crate::cap_cmd::app()?;
+    app.get::<bitx_capabilities::units::Workspace>()?;
+    let units = app.get::<bitx_capabilities::units::Units>()?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&log_entries(&ws, id, &d, limit))?);
+        // (a new component: no history, `[]` - legacy's log is empty)
+        let input = bitx_capabilities::units::LogInput { id: id.to_string(), limit };
+        println!("{}", serde_json::to_string_pretty(&units.log(input, &harmony::Progress::silent())?)?);
         return Ok(());
     }
+    // a new component: no history (legacy's log is empty)
+    let Some(d) = units.log_versions(id)? else { return Ok(()) };
     let (model, out) = (&d.model, &d.versions);
     let short = |h: &str| if full_hash { h.to_string() } else { h.chars().take(9).collect::<String>() };
     let message = |v: &Version| if full_message { v.message().to_string() } else { v.message().lines().next().unwrap_or("").to_string() };
@@ -606,19 +606,10 @@ pub fn log(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_li
 /// its `scope { getLogs(id) }`, or a scope directory read directly. As legacy prints it: the entries as the scope
 /// returns them (the date in epoch ms, the hash and message whole), newest first; `--json` oldest first.
 pub fn log_remote(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_line: bool, full_hash: bool, full_message: bool) -> Result<()> {
-    let ws = workspace().ok();
-    let cid = ws.as_ref().and_then(|w| w.bitmap().ok()).and_then(|b| b.find(id).map(|e| e.id())).filter(|c| !c.scope.is_empty()).unwrap_or_else(|| bit_core::models::ComponentId::parse_scoped(id).0);
-    if cid.scope.is_empty() {
-        anyhow::bail!("{id}: log --remote needs the component's scope (scope/name)");
-    }
-    let mut logs = remote_logs(&bit_core::remote::Remote::new(), &cid)?;
-    if logs.is_empty() {
-        anyhow::bail!("no history on {} for {cid}", cid.scope);
-    }
-    if let Some(n) = limit {
-        // (the newest n)
-        logs.drain(..logs.len().saturating_sub(n));
-    }
+    // through the remote scopes capability (docs/harmony-2.md): a read, no workspace needed
+    let app = crate::cap_cmd::app()?;
+    let scopes = app.get::<bitx_capabilities::cloud::RemoteScopes>()?;
+    let logs = scopes.log(bitx_capabilities::cloud::RemoteLogInput { id: id.to_string(), limit }, &harmony::Progress::silent())?.0;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&logs)?);
         return Ok(());
@@ -663,161 +654,6 @@ fn paint_remote_log(st: &crate::pretty::Style, tag: &str, hash: &str, username: 
     format!("{}\n{author}{date}{message}", st.yellow(&title))
 }
 
-/// A component's log as its scope has it, oldest first: { message, username, email, date (epoch ms), hash, tag }.
-fn remote_logs(remote: &bit_core::remote::Remote, cid: &bit_core::models::ComponentId) -> Result<Vec<serde_json::Value>> {
-    if let Some(dir) = remote.file_remote_dir(&cid.scope) {
-        let repo = Repository::open(&dir)?;
-        let Some(model) = ModelComponent::load(&repo, cid)? else { return Ok(Vec::new()) };
-        let mut versions = Vec::new();
-        let mut seen = HashSet::new();
-        let mut frontier: Vec<String> = model.head().into_iter().collect();
-        while let Some(h) = frontier.pop() {
-            if !seen.insert(h.clone()) {
-                continue;
-            }
-            let Some(v) = Version::load(&repo, &h)? else { continue };
-            frontier.extend(v.parents());
-            versions.push(v);
-        }
-        versions.sort_by_key(|v| v.date_ms().unwrap_or(0));
-        return Ok(versions
-            .iter()
-            .map(|v| {
-                let log = &v.value["log"];
-                json!({
-                    "message": v.message(),
-                    "username": log["username"].as_str(),
-                    "email": log["email"].as_str(),
-                    "date": v.date_ms().map(|d| d.to_string()),
-                    "hash": v.hash,
-                    "tag": model.tag_of(&v.hash),
-                })
-            })
-            .collect());
-    }
-    let data = remote.graphql(&cid.scope, "query getLogs($id: String!) { scope { getLogs(id: $id) { message username email date hash tag } } }", json!({ "id": cid.to_string() }), "read")?;
-    Ok(data["scope"]["getLogs"].as_array().cloned().unwrap_or_default())
-}
-
-/// The versions `log` lists for `id` (None: a new component, no history yet). On a lane, the lane's head (its
-/// snaps, then main's history below them); history the local scope lacks is fetched first.
-pub(crate) fn log_data(ws: &Workspace, id: &str) -> Result<Option<LogData>> {
-    let repo = Repository::open(&ws.scope_path)?;
-    let bitmap = ws.bitmap()?;
-    let cid = bitmap.find(id).map(|e| e.id()).unwrap_or_else(|| bit_core::models::ComponentId::parse(id).0);
-    // not in the workspace (deleted from it, say): the local scope's component by that name or full id (a dotless
-    // scope parses as part of the name)
-    let cid = match ModelComponent::load(&repo, &cid)? {
-        Some(_) => cid,
-        None => {
-            let by_full = cid.name.split_once('/').map(|(s, n)| bit_core::models::ComponentId::new(s, n)).filter(|c| cid.scope.is_empty() && ModelComponent::load(&repo, c).ok().flatten().is_some());
-            let by_default = ws.default_scope()?.map(|s| bit_core::models::ComponentId::new(&s, &cid.name)).filter(|c| cid.scope.is_empty() && ModelComponent::load(&repo, c).ok().flatten().is_some());
-            let by_index = repo.read_index().ok().and_then(|i| i.find_component(id).map(|c| bit_core::models::ComponentId::new(c.scope.as_deref().unwrap_or_default(), &c.name)));
-            by_full.or(by_default).or(by_index).unwrap_or(cid)
-        }
-    };
-    if bitmap.find(id).is_some_and(|e| e.version().is_empty()) && ModelComponent::load(&repo, &cid)?.is_none() {
-        return Ok(None);
-    }
-    let model = ModelComponent::load(&repo, &cid)?.with_context(|| format!("component {cid} not found in the local scope"))?;
-    // on a lane, the lane's head (its snaps, then main's history below them)
-    let lane_head = bitmap
-        .lane_id()
-        .and_then(|l| bit_core::heads::LaneId::parse(&l))
-        .and_then(|l| bit_core::heads::Lane::load(&repo, &l).ok().flatten())
-        .and_then(|l| l.components.get(&cid).cloned());
-    // a lane whose object isn't in the scope (new, not exported): the workspace's version is the lane's head
-    let on_lane = bitmap.lane_id().is_some();
-    let workspace_version = bitmap.find(id).map(|e| e.version().to_string()).filter(|v| on_lane && !v.is_empty())
-        .and_then(|v| if bit_core::hash::is_hash(&v) && repo.has(&v) { Some(v) } else { model.resolve(&v) });
-    let head = match lane_head.or(workspace_version) {
-        Some(h) => h,
-        None => model.resolve("latest").with_context(|| format!("{cid} has no versions"))?,
-    };
-
-    // history the local scope lacks (a fresh import brings the head only; a lean lane scope lacks main's): fetched
-    // first, like legacy's log (not for a component that was never exported)
-    if !cid.scope.is_empty() && model.value["remotes"].as_array().is_some_and(|r| !r.is_empty()) || lane_id_of(&bitmap).is_some() {
-        let lane = lane_id_of(&bitmap);
-        let _ = bit_core::import::fetch_missing_history(&repo, &bit_core::remote::Remote::new(), &cid, &head, lane.as_ref());
-    }
-    // walk the parents DAG newest-first by date
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut frontier = vec![head];
-    while let Some(h) = frontier.pop() {
-        if !seen.insert(h.clone()) {
-            continue;
-        }
-        let Some(v) = Version::load(&repo, &h)? else { continue };
-        frontier.extend(v.parents());
-        out.push(v);
-    }
-    out.sort_by_key(|v| std::cmp::Reverse(v.date_ms().unwrap_or(0)));
-    Ok(Some(LogData { model, repo, versions: out }))
-}
-
-/// Legacy's `log --json` (ComponentLogMain.getLogs): oldest first, the date in local time, the author as the
-/// Version records it, `onLane` for versions outside main's history; `deprecated` and `deleted` as the head
-/// component's config says.
-pub(crate) fn log_entries(ws: &Workspace, id: &str, d: &LogData, limit: Option<usize>) -> Vec<serde_json::Value> {
-    let (repo, model) = (&d.repo, &d.model);
-    let bitmap = ws.bitmap().ok();
-    // deprecation as the head component has it (the workspace's unsnapped config first): deprecated, or a tag in
-    // its range
-    let dep_cfg = bitmap.as_ref().and_then(|b| b.find(id)).and_then(|e| e.config()).and_then(|c| c.get("teambit.component/deprecation").cloned()).or_else(|| {
-        model.head().and_then(|h| Version::load(repo, &h).ok().flatten()).and_then(|v| {
-            v.value["extensions"].as_array().and_then(|a| a.iter().find(|e| bit_core::models::ext_id(e).as_deref() == Some("teambit.component/deprecation")).map(|e| e["config"].clone()))
-        })
-    });
-    let range = dep_cfg.as_ref().and_then(|c| c["range"].as_str()).and_then(bit_core::install::range::Range::parse);
-    let all_deprecated = dep_cfg.as_ref().is_some_and(|c| c["deprecate"] == true);
-    // deleted versions (delete --range / --snaps) as the head records them (legacy collectLogs)
-    let rm_cfg = model.head().and_then(|h| Version::load(repo, &h).ok().flatten()).and_then(|v| {
-        v.value["extensions"].as_array().and_then(|a| a.iter().find(|e| bit_core::models::ext_id(e).as_deref() == Some("teambit.component/remove")).map(|e| e["config"].clone()))
-    });
-    let rm_range = rm_cfg.as_ref().and_then(|c| c["range"].as_str()).and_then(bit_core::install::range::Range::parse);
-    let rm_snaps: Vec<String> = rm_cfg.as_ref().and_then(|c| c["snaps"].as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
-    // main's history (legacy getAllVersionsInfo's onLane: what main's head doesn't reach)
-    let parents_of: std::collections::HashMap<&str, Vec<String>> = d.versions.iter().map(|v| (v.hash.as_str(), v.parents())).collect();
-    let mut on_main: HashSet<String> = HashSet::new();
-    let mut frontier: Vec<String> = model.head().into_iter().collect();
-    while let Some(h) = frontier.pop() {
-        if on_main.insert(h.clone()) {
-            frontier.extend(parents_of.get(h.as_str()).cloned().unwrap_or_default());
-        }
-    }
-    // oldest first (legacy getLogs)
-    d.versions
-        .iter()
-        .take(limit.unwrap_or(usize::MAX))
-        .rev()
-        .map(|v| {
-            let tag = model.tag_of(&v.hash);
-            let in_range = tag.as_deref().and_then(bit_core::semver::Semver::parse).zip(range.as_ref()).is_some_and(|(t, r)| r.satisfies(&t));
-            let deleted = match tag.as_deref() {
-                Some(t) => bit_core::semver::Semver::parse(t).zip(rm_range.as_ref()).is_some_and(|(t, r)| r.satisfies(&t)),
-                None => rm_snaps.contains(&v.hash),
-            };
-            let log = &v.value["log"];
-            let mut e = json!({
-                "message": v.message(),
-                "date": v.date_ms().map(bit_core::ripple::format_local_datetime),
-                "username": log["username"].as_str().unwrap_or("unknown"),
-                "email": log["email"].as_str().unwrap_or("unknown"),
-            });
-            if let Some(t) = tag {
-                e["tag"] = json!(t);
-            }
-            e["hash"] = json!(v.hash);
-            e["parents"] = json!(v.parents());
-            e["onLane"] = json!(!on_main.contains(&v.hash));
-            e["deleted"] = json!(deleted);
-            e["deprecated"] = json!(all_deprecated || in_range);
-            e
-        })
-        .collect()
-}
 
 pub(crate) fn fmt_date(ms: i64) -> String {
     // civil-from-days (UTC), avoids pulling in a date crate
@@ -967,7 +803,7 @@ pub fn debug_component(id: &str) -> Result<()> {
     println!("\nstored:     {:#?}", stored);
     println!("\nfilesystem: {:#?}", fs);
     println!("\ndifferences:");
-    for d in stored.diff(&fs) {
+    for d in stored.diff_with(&version, &fs, &ctx.root, &ctx.root.join(entry.root_dir())) {
         println!("  {d}");
     }
     let peers: Vec<String> = version.value["peerDependencies"].as_array().into_iter().flatten()
@@ -1084,7 +920,9 @@ pub fn move_component(from: &str, to: &str) -> Result<()> {
 }
 
 /// `bitx start [pattern]`: the workspace UI.
-pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool, next: bool) -> Result<()> {
+pub fn start_native(host: Option<std::net::IpAddr>, port: Option<u16>, no_browser: bool, skip_compilation: bool, next: bool) -> Result<()> {
+    // (before compiling: a bad BITX_START_HOST fails right away)
+    let host = bit_core::ui::server::listen_host(host, std::env::var(bit_core::ui::server::HOST_ENV).ok().as_deref())?;
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = crate::pretty::Style::detect();
     // the preview servers the last start warmed load their envs while this compiles and loads the workspace
@@ -1113,37 +951,40 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool,
             eprintln!(" {} {id} failed to compile: {}", st.red("✗"), err.lines().next().unwrap_or(err));
         }
     };
-    bit_core::ui::start(ws, port, next, ready, |url| {
+    // the Harmony capabilities at /api/v1 (docs/harmony-2.md)
+    if let Ok(app) = bitx_capabilities::app(ws.root.clone()) {
+        bitx_capabilities::units::serving_many_callers();
+        bit_core::ui::set_api_handler(move |req| bitx_capabilities::http::handle(&app, req));
+    }
+    bit_core::ui::start(ws, host, port, next, ready, |url| {
         if !no_browser {
             crate::account_cmds::open_browser(url);
         }
     })
 }
 
-/// The exported lane the workspace is on, if any.
-fn lane_id_of(bitmap: &bit_core::workspace::BitMap) -> Option<bit_core::heads::LaneId> {
-    bitmap.lane.as_ref().filter(|l| l["exported"] != false).and_then(|_| bitmap.lane_id()).and_then(|l| bit_core::heads::LaneId::parse(&l))
-}
-
 /// `status --quick` (legacy's): the new components and those whose files changed, from their files alone - no
 /// dependency, config or API check. `--json` is legacy's `{ modified, newComponents }`.
 fn quick_status(as_json: bool, classic: bool) -> Result<()> {
-    let ws = workspace()?;
+    // through the workspace capability (docs/harmony-2.md): a read, no write lock
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws = ws_cap.core();
     let started = std::time::Instant::now();
-    let (modified, new) = bit_core::status::quick_status(&ws)?;
+    let r = ws_cap.quick_status(Default::default(), &harmony::Progress::silent())?;
     if as_json {
-        let ids = |l: &[ComponentId]| l.iter().map(|i| i.to_string()).collect::<Vec<_>>();
-        println!("{}", serde_json::to_string_pretty(&json!({ "modified": ids(&modified), "newComponents": ids(&new) }))?);
+        println!("{}", serde_json::to_string_pretty(&r)?);
         return Ok(());
     }
+    let (modified, new) = (r.modified, r.new_components);
     let st = crate::pretty::Style::detect();
     if classic {
         // legacy's reportQuick
-        let section = |title: &str, ids: &[ComponentId]| -> Option<String> {
+        let section = |title: &str, ids: &[String]| -> Option<String> {
             (!ids.is_empty()).then(|| {
                 let mut out = st.bold(&format!("{title} ({})", ids.len()));
                 for i in ids {
-                    out.push_str(&format!("\n   {} {}", st.dim("›"), st.cyan(&i.to_string())));
+                    out.push_str(&format!("\n   {} {}", st.dim("›"), st.cyan(i)));
                 }
                 out
             })
