@@ -256,6 +256,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - Gradle modules take the version their root build file sets in `allprojects { }` or `subprojects { }` (moshi's
   `version = "1.15.2"`). Before, they were versioned from 0.0.1 with "no version in the manifest". A tag notes that it
   doesn't rewrite that shared version, as it does for the root gradle.properties version.
+- A package imported without being declared gets the version pnpm hoists, as with Bit: of a package installed in
+  several versions, `node_modules/.pnpm/node_modules` links the one nearest the workspace's own dependencies. It was
+  the first in text order (`unified` 10.1.2 before 9.2.2), so a build could fail on types that pass with Bit
+  (remark-gfm 1 with react-markdown 6: TS2322). The next install lays `node_modules` out again (#244).
 - Compositions a composition file re-exports (`export { Basic } from './basic'`, `export { Local as Renamed }`,
   `export * as ns from './x'`) are recorded in the tagged or snapped version, under that file, as Bit records them
   (#240); so are `export default function X` and `export abstract class X`. `export const enum` is no longer taken

@@ -193,6 +193,29 @@ pub(crate) fn plan(
     out
 }
 
+/// The hidden hoist (`node_modules/.pnpm/node_modules`): link name → node, for every package but those `at_root`
+/// (pnpm's default `hoistPattern`, `*`), by [`plan`]'s walk - the version nearest the workspace's own dependencies, not
+/// the first in the order of the ids (`unified@10.1.2` before `unified@9.2.2`). A package the walk doesn't reach
+/// (nothing in the plan leads to it from a direct dependency) is hoisted too, at its first version.
+pub(crate) fn plan_hidden(
+    nodes: &BTreeSet<String>,
+    edges: &BTreeMap<String, BTreeSet<String>>,
+    aliases: &HashMap<(String, String), String>,
+    direct: &[(String, String)],
+    at_root: &HashSet<String>,
+) -> BTreeMap<String, String> {
+    let mut out = plan(nodes, edges, aliases, direct, at_root, &["*".to_string()]);
+    let mut names: HashSet<String> = at_root.iter().chain(out.keys()).map(|n| n.to_lowercase()).collect();
+    for n in nodes {
+        if let Some((name, _)) = super::parse_node_id(n) {
+            if names.insert(name.to_lowercase()) {
+                out.insert(name, n.clone());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +345,17 @@ mod tests {
         ]);
         let out = plan(&nodes, &edges, &HashMap::new(), &d(&["a@1.0.0", "b@1.0.0", "c@1.0.0"]), &HashSet::new(), &patterns_for(false));
         assert_eq!(out["eslint-plugin-x"], "eslint-plugin-x@2.0.0");
+    }
+
+    #[test]
+    fn the_hidden_hoist_takes_the_nearest_version() {
+        // gfm imports unified without declaring it: markdown's 9.2.2 (depth 0), not the deep 10.1.2 its id sorts before
+        let nodes = s(&["gfm@1.0.0", "markdown@6.0.0", "docs@1.0.0", "mdx@2.0.0", "unified@9.2.2", "unified@10.1.2", "lone@1.0.0", "lone@2.0.0"]);
+        let edges = e(&[("markdown@6.0.0", &["unified@9.2.2"]), ("docs@1.0.0", &["mdx@2.0.0"]), ("mdx@2.0.0", &["unified@10.1.2"])]);
+        let direct = d(&["docs@1.0.0", "gfm@1.0.0", "markdown@6.0.0"]);
+        let out = plan_hidden(&nodes, &edges, &HashMap::new(), &direct, &names(&["docs", "gfm", "markdown"]));
+        // (lone: nothing leads to it)
+        assert_eq!(out, d(&["lone@1.0.0", "mdx@2.0.0", "unified@9.2.2"]).into_iter().collect());
     }
 
     #[test]
