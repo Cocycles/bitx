@@ -10,3 +10,4 @@ publish = false
 harmony = { path = "../../harmony" }
 bit-core = { path = "../../bit-core" }
 anyhow.workspace = true
+serde_json.workspace = true

@@ -938,13 +938,24 @@ enum Cmd {
         interactive_merge: bool,
         #[arg(long, hide = true)]
         include_new_from_scope: bool,
+        /// show what would change (versions, unsnapped files carried, conflicts, files removed) and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// the result (with --dry-run: the plan) as JSON; a refusal is a JSON error with a reason, and exits 1
+        #[arg(short = 'j', long)]
+        json: bool,
     },
     /// Switch the workspace to another lane (or main), local changes merged
     ///
-    /// Every component moves to its head there.
+    /// Every component moves to its head there. Unsnapped changes that would conflict stop the switch before anything
+    /// changes (unless --auto-merge-resolve, --force-ours or --force-theirs), and the ones it touches are stashed
+    /// first. `switch -` goes back to the previous lane, with those changes restored as they were.
     Switch {
-        /// main, a lane id (scope/name) or a local lane's name
+        /// main, a lane id (scope/name), a local lane's name, or `-` for the previous lane
         lane: String,
+        /// show what would change (versions, unsnapped files carried, conflicts, files removed) and change nothing
+        #[arg(long)]
+        dry_run: bool,
         /// use the lane / main state already in the local scope (no fetch)
         #[arg(long)]
         skip_fetch: bool,
@@ -3480,7 +3491,7 @@ impl Cli {
                 if branch {
                     crate::switch_view::git_branch_for_lane(&lane, false)?;
                 }
-                let opts = bit_core::switch::SwitchOptions { lane, skip_fetch: false, fetch: false, strategy: Default::default(), workspace_only: false, pattern: Some(pattern), alias: None, scopes: None };
+                let opts = bit_core::switch::SwitchOptions { lane, skip_fetch: false, fetch: false, strategy: Default::default(), workspace_only: false, pattern: Some(pattern), alias: None, scopes: None, dry_run: false };
                 crate::switch_view::switch(&opts, false, skip_dependency_installation, false, false)
             }
             Cmd::Lane(LaneCmd::Import { lane, full, skip_dependency_installation, branch, .. }) => {
@@ -3754,7 +3765,8 @@ impl Cli {
             Cmd::Reset { ids, all, head, force, silent, .. } => crate::remote_cmds::reset(&ids, all || (silent && ids.is_empty()), head, force),
             Cmd::Checkout { interactive_merge: true, .. } => bail!("{BIT} checkout --interactive-merge isn't in bitx yet: use --auto-merge-resolve <manual|ours|theirs>"),
             Cmd::Checkout { include_new_from_scope: true, to, .. } if to != "head" => bail!("--include-new-from-scope is only relevant when running \"bit checkout head\""),
-            Cmd::Checkout { to, patterns, all, auto_merge_resolve, manual, force_ours, force_theirs, workspace_only, skip_dependency_installation, verbose, include_new_from_scope, .. } => {
+            Cmd::Checkout { include_new_from_scope: true, dry_run: true, .. } => bail!("--dry-run doesn't apply with --include-new-from-scope"),
+            Cmd::Checkout { to, patterns, all, auto_merge_resolve, manual, force_ours, force_theirs, workspace_only, skip_dependency_installation, verbose, include_new_from_scope, dry_run, json, .. } => {
                 let strategy = match (auto_merge_resolve, manual, force_ours, force_theirs) {
                     (_, _, true, _) => bit_core::checkout::Strategy::ForceOurs,
                     (_, _, _, true) => bit_core::checkout::Strategy::ForceTheirs,
@@ -3765,7 +3777,7 @@ impl Cli {
                 let opts = bit_core::checkout::Options { to: bit_core::checkout::To::parse(&to)?, patterns, all, strategy, workspace_only };
                 // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
                 let _lock = crate::cap_cmd::lock_writes("units.checkout")?;
-                crate::remote_cmds::checkout(&opts, verbose, skip_dependency_installation)?;
+                crate::remote_cmds::checkout_guarded(&opts, verbose, skip_dependency_installation, dry_run, json)?;
                 if include_new_from_scope {
                     crate::remote_cmds::import_new_from_default_scope(skip_dependency_installation)?;
                 }
@@ -3792,8 +3804,10 @@ impl Cli {
                 Some(ConfigCmd::Set { key, value, local, local_track }) => crate::account_cmds::config_set(&key, &value, local, local_track),
                 Some(ConfigCmd::Del { key, origin }) => crate::account_cmds::config_del(&key, origin.as_deref()),
             },
-            Cmd::Switch { lane, skip_fetch, auto_merge_resolve, manual, force_ours, force_theirs, workspace_only, skip_dependency_installation, verbose, fetch, head, pattern, alias, json, branch, .. } => {
+            Cmd::Switch { lane, branch: true, .. } if lane == bit_core::switch::PREVIOUS => bail!("--branch doesn't apply to \"{BIT} switch -\""),
+            Cmd::Switch { lane, skip_fetch, auto_merge_resolve, manual, force_ours, force_theirs, workspace_only, skip_dependency_installation, verbose, fetch, head, pattern, alias, json, branch, dry_run, .. } => {
                 let fetch = fetch || head;
+                let branch = branch && !dry_run;
                 let strategy = match (auto_merge_resolve, manual, force_ours, force_theirs) {
                     (_, _, true, _) => bit_core::checkout::Strategy::ForceOurs,
                     (_, _, _, true) => bit_core::checkout::Strategy::ForceTheirs,
@@ -3801,7 +3815,7 @@ impl Cli {
                     (None, true, _, _) => bit_core::checkout::Strategy::Manual,
                     _ => bit_core::checkout::Strategy::None,
                 };
-                let opts = bit_core::switch::SwitchOptions { lane, skip_fetch, fetch, strategy, workspace_only, pattern, alias, scopes: None };
+                let opts = bit_core::switch::SwitchOptions { lane, skip_fetch, fetch, strategy, workspace_only, pattern, alias, scopes: None, dry_run };
                 // the workspace's write lock, once for the whole command (docs/harmony-2.md, D1)
                 let _lock = crate::cap_cmd::lock_writes("lanes.switch")?;
                 crate::switch_view::switch(&opts, verbose, skip_dependency_installation, json, branch)

@@ -648,16 +648,83 @@ fn print_workspace_deps(st: &Style, deps: &Option<bit_core::config_merge::Worksp
 }
 
 pub fn checkout(opts: &bit_core::checkout::Options, verbose: bool, skip_install: bool) -> Result<()> {
+    checkout_guarded(opts, verbose, skip_install, false, false)
+}
+
+/// `checkout`'s target as typed (`head`, `head~2`, `latest`, `1.0.0`).
+fn describe_to(to: &bit_core::checkout::To) -> String {
+    use bit_core::checkout::To;
+    match to {
+        To::Head => "head".into(),
+        To::HeadBack(n) => format!("head~{n}"),
+        To::Latest => "latest".into(),
+        To::Reset => "reset".into(),
+        To::Version(v) => v.clone(),
+    }
+}
+
+/// A dry run's plan: what each component would go through, and the refusal it would stop with.
+fn print_dry_run(st: &Style, what: &str, c: &bit_core::checkout::CheckoutReport, verbose: bool) {
+    println!(" {} {}  {}", st.cyan("?"), st.bold(&format!("{what} (dry run)")), st.dim("nothing was changed"));
+    if c.plan.is_empty() {
+        println!("   {} {}", st.dim("·"), st.dim("no component would change"));
+    }
+    crate::plan_view::print_plan(st, &c.plan, verbose, true);
+    if let Some(r) = &c.refusal {
+        println!();
+        for (i, l) in r.message().lines().enumerate() {
+            if i == 0 {
+                println!(" {} would stop: {l}", st.yellow("!"));
+            } else {
+                println!("   {l}");
+            }
+        }
+    } else if c.plan.iter().any(|p| !p.unsnapped.is_empty() && (!p.changed.is_empty() || !p.removed.is_empty() || !p.conflicts.is_empty() || p.component_removed)) {
+        println!("   {} {}", st.cyan("⤓"), st.dim("your changed files would be saved as a stash first"));
+    }
+}
+
+/// `bitx checkout`: [`checkout`] with `--dry-run` (the plan only) and `--json` (the API's output; a refusal is a JSON
+/// error with its reason).
+pub fn checkout_guarded(opts: &bit_core::checkout::Options, verbose: bool, skip_install: bool, dry_run: bool, as_json: bool) -> Result<()> {
     // through the units capability (docs/harmony-2.md): the same bit-core checkout (the write lock: the dispatch's)
     let app = crate::cap_cmd::app()?;
     let units = app.get::<bitx_capabilities::units::Units>()?;
     let st = Style::detect();
     let started = Instant::now();
     // what it's doing while it fetches and writes (it can take a while on a big workspace)
-    let prog = crate::progress_view::Progress::start("checkout");
-    let r = units.checkout(opts.into(), &harmony::Progress::silent());
-    prog.finish();
-    let r = r?.report;
+    let prog = if as_json { None } else { Some(crate::progress_view::Progress::start("checkout")) };
+    let mut input: bitx_capabilities::units::CheckoutInput = opts.into();
+    input.dry_run = dry_run;
+    let r = units.checkout(input, &harmony::Progress::silent());
+    if let Some(p) = prog {
+        p.finish();
+    }
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            if as_json {
+                crate::plan_view::exit_json_if_reasoned(&e);
+            }
+            return Err(e);
+        }
+    };
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        if !dry_run && !r.report.checked.is_empty() && !skip_install && !left_conflicts(&r.report) {
+            let ws = Workspace::find(&std::env::current_dir()?)?;
+            let report = bit_core::install::install(&ws, &Remote::new(), false, false, false, false)?;
+            if !report.failures.is_empty() {
+                eprintln!("install: {}", report.failures.join("; "));
+            }
+        }
+        return Ok(());
+    }
+    let r = r.report;
+    if r.dry_run {
+        print_dry_run(&st, &format!("checkout {}", describe_to(&opts.to)), &r, verbose);
+        return Ok(());
+    }
     if let Some(e) = &r.fetch_error {
         println!(" {} couldn't fetch from the remote, checked out what the local scope has  {}", st.yellow("!"), st.dim(e.lines().next().unwrap_or("")));
     }
@@ -672,15 +739,23 @@ pub fn checkout(opts: &bit_core::checkout::Options, verbose: bool, skip_install:
             st.dim(&format!("{} up to date · {} ms", r.up_to_date, started.elapsed().as_millis()))
         );
     }
+    crate::plan_view::print_safety_stash(&st, &r.safety_stash);
     for c in &r.checked {
-        let versions = if c.from.is_empty() {
+        let planned = r.plan.iter().find(|p| p.id == c.id.to_string());
+        let mut versions = if c.from.is_empty() {
             format!("new · {}", short_version(&c.to))
         } else if c.from == c.to {
             short_version(&c.to).to_string()
         } else {
             format!("{} → {}", short_version(&c.from), short_version(&c.to))
         };
+        if planned.is_some_and(|p| p.older) {
+            versions.push_str(&format!("  {}", st.yellow("⚠ older")));
+        }
         let mut detail = vec![format!("{} written", c.written)];
+        if let Some(p) = planned.filter(|p| !p.unsnapped.is_empty()) {
+            detail.insert(0, format!("{} unsnapped file{} {}", p.unsnapped.len(), if p.unsnapped.len() == 1 { "" } else { "s" }, if p.carried { "carried" } else { "dropped" }));
+        }
         if c.removed > 0 {
             detail.push(format!("{} removed", c.removed));
         }
@@ -770,11 +845,25 @@ pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_instal
     prog.finish();
     let r = r?.report;
     let c = &r.checkout;
+    let target = r.lane.as_ref().map(|l| format!("lane {l}")).unwrap_or_else(|| "main".into());
+    if c.dry_run {
+        print_dry_run(&st, &format!("switch to {target}"), c, verbose);
+        if let Some(s) = &r.restored_stash {
+            println!("   {} would restore {} as it was (the unsnapped changes the last switch saved)", st.cyan("⤒"), st.bold(s));
+        }
+        if !r.unavailable.is_empty() {
+            println!("   {} {} component{} not on {target}: files kept, unavailable there", st.dim("·"), r.unavailable.len(), if r.unavailable.len() == 1 { "" } else { "s" });
+        }
+        return Ok(());
+    }
     if let Some(e) = &c.fetch_error {
         println!(" {} couldn't reach the remote, switched to what the local scope has  {}", st.yellow("!"), st.dim(e.lines().next().unwrap_or("")));
     }
-    let target = r.lane.as_ref().map(|l| format!("lane {l}")).unwrap_or_else(|| "main".into());
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("switched to {target}")), st.dim(&duration(started.elapsed().as_millis())));
+    crate::plan_view::print_safety_stash(&st, &c.safety_stash);
+    if let Some(s) = &r.restored_stash {
+        println!("   {} restored the unsnapped changes the last switch saved ({s}), as they were", st.cyan("⤒"));
+    }
     // offline-first: switched to what the local scope has; the remote is checked behind the scenes
     if !r.fetched && !opts.skip_fetch {
         refresh_heads_in_background();
@@ -795,6 +884,8 @@ pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_instal
     if !parts.is_empty() {
         println!("   {} {}", st.magenta("↻"), parts.join(" · "));
     }
+    // what happened to unsnapped changes, and which components went back to an older version (all with -v)
+    crate::plan_view::print_plan(&st, &c.plan, verbose, false);
     let merged: Vec<&bit_core::checkout::Checked> = c.checked.iter().filter(|x| !x.merged.is_empty() && x.conflicts.is_empty()).collect();
     if !merged.is_empty() {
         println!("   {} your local changes were merged into {} component{}", st.cyan("⇄"), merged.len(), if merged.len() == 1 { "" } else { "s" });
@@ -808,12 +899,6 @@ pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_instal
         };
         let files: Vec<String> = x.conflicts.iter().map(|f| if x.binary_conflicts.contains(f) { format!("{f} (binary conflict)") } else { f.clone() }).collect();
         println!("   {} {}  {}  {}", st.yellow("!"), x.id, files.join(", "), st.dim(how));
-    }
-    if verbose {
-        for x in &c.checked {
-            let versions = if x.from.is_empty() { format!("new · {}", short_version(&x.to)) } else if x.from == x.to { short_version(&x.to).to_string() } else { format!("{} → {}", short_version(&x.from), short_version(&x.to)) };
-            println!("     {} {}  {}", st.dim("·"), x.id, st.dim(&versions));
-        }
     }
     if !r.unavailable.is_empty() {
         let n = r.unavailable.len();
@@ -1099,6 +1184,7 @@ pub fn lane_import(lane: &str, full: bool, skip_install: bool) -> Result<()> {
                 pattern: None,
                 alias: None,
                 scopes: None,
+                dry_run: false,
             };
             return crate::switch_view::switch(&opts, false, skip_install, false, false);
         }

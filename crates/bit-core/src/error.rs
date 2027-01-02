@@ -28,6 +28,11 @@ pub enum Code {
 pub struct Coded {
     pub code: Code,
     pub message: String,
+    /// a finer, stable reason within the code, for callers that react to it (agents, `--json`):
+    /// `local-changes-conflict`, `local-changes-removed`
+    pub reason: Option<&'static str>,
+    /// what the reason is about (the components and files), as the JSON surfaces show it
+    pub details: Option<serde_json::Value>,
 }
 
 impl fmt::Display for Coded {
@@ -44,7 +49,17 @@ pub fn code_of(e: &anyhow::Error) -> Option<Code> {
 }
 
 pub fn coded(code: Code, message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(Coded { code, message: message.into() })
+    anyhow::Error::new(Coded { code, message: message.into(), reason: None, details: None })
+}
+
+/// A coded error with a stable `reason` and its `details` ([`Coded::reason`]).
+pub fn coded_with_reason(code: Code, reason: &'static str, message: impl Into<String>, details: serde_json::Value) -> anyhow::Error {
+    anyhow::Error::new(Coded { code, message: message.into(), reason: Some(reason), details: Some(details) })
+}
+
+/// The first [`Coded`] error in `e`'s chain that has a reason.
+pub fn reasoned(e: &anyhow::Error) -> Option<&Coded> {
+    e.chain().filter_map(|c| c.downcast_ref::<Coded>()).find(|c| c.reason.is_some())
 }
 
 pub fn invalid_input(message: impl Into<String>) -> anyhow::Error {

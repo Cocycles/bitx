@@ -8,6 +8,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
+- `switch` and `checkout` keep unsnapped changes safe. Before they write to, or remove, a file of a component with
+  unsnapped changes, they save those changes as a stash entry, in the stash format legacy reads too, and print
+  `saved your 15 changed files as stash-3 (bitx stash load stash-3 restores them)`. Nothing is saved when nothing
+  unsnapped is touched, and `checkout reset`, which drops changes on purpose, saves nothing.
+  `BITX_NO_SAFETY_STASH=1` turns it off.
+- Their output shows each component's move: `from → to`, marked `⚠ older` when the target is an ancestor of the
+  version the workspace is at, with the unsnapped files carried (or dropped), conflicts, files removed and files
+  changed. Components with nothing to note are listed with `-v`.
+- `--dry-run` for `switch` and `checkout` prints that plan, and the refusal it would stop with, then changes nothing.
+  `--json` prints it as JSON. `checkout --json` prints the API's output.
+- `switch -` goes back to the lane the last switch left, from the local state, and restores the unsnapped changes that
+  switch stashed exactly, without a merge. Whatever changed in those components since is stashed first.
+- A refusal for agents: with `--json`, and through the API (`lanes.switch`, `units.checkout` for `bitx start` and
+  MCP), it's an error with `code` `conflict` and a new `reason` field: `local-changes-conflict` or
+  `local-changes-removed`. Its `details` list the components and their files. The exit code is 1. Any bit-core error
+  can carry a reason this way (`error.reason`).
+
 - In a Bit Cloud cloud workspace (`_WORKSPACE_ID` set), bitx tells Bit Cloud when the workspace changed, as legacy
   Bit's `@teambit/workspaces.workspace-events` plugin did: Bit Cloud's lane badge, component list and status no longer
   stay stale after `lane create`, `snap`, `export`, `switch` and the like. A command that changed `.bitmap`,
@@ -58,6 +75,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
   to the core env's icon for versions tagged before.
 
 ### Changed
+
+- `switch` and `checkout` without a strategy: unsnapped changes that would conflict still stop them before anything is
+  written, as in legacy. The message now names the components, their `from → to` (with `⚠ older`) and the
+  conflicting files, and lists the ways on: `snap`, `stash save`, `--auto-merge-resolve manual` (conflict markers),
+  `--force-ours`, `--force-theirs`. It still starts with "automatic merge failed".
+- A deliberate change from legacy: `checkout head` no longer removes a component whose head is a deletion while the
+  component has unsnapped changes. Legacy removes it, and the changes with it. bitx refuses with
+  `local-changes-removed` unless a strategy is given. `BITX_NO_LOCAL_CHANGES_GUARD=1` restores legacy's behaviour here,
+  and the plain "automatic merge failed" message.
+- Conflict markers written by `switch`, `checkout`, `stash load` and `import --merge` keep legacy's labels and name each
+  side: `<<<<<<< 0.0.2 modified (yours, unsnapped)` and `>>>>>>> 0.0.1 (incoming)`. Markers are still found by their
+  `<<<<<<< ` and `>>>>>>> ` prefixes, as bitx and legacy both detect them.
 
 - The builds bitx runs natively - `sign`'s, the crates, Python projects and Java modules of `ci pr/merge --build` and
   `snap/tag --build`, a snap or tag's build for a `file://` scope - show their tasks' output (the env's tester, the

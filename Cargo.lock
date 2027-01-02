@@ -549,6 +549,7 @@ dependencies = [
  "anyhow",
  "bit-core",
  "harmony",
+ "serde_json",
 ]
 
 [[package]]

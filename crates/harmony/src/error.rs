@@ -60,13 +60,16 @@ pub struct Error {
     /// What to do next, e.g. "run lanes.merge-status to see the conflicts".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// A stable, finer reason within the code that callers (agents) can branch on, e.g. `local-changes-conflict`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Box<serde_json::Value>>,
 }
 
 impl Error {
     pub fn new(code: Code, message: impl Into<String>) -> Self {
-        Error { code, message: message.into(), hint: None, details: None }
+        Error { code, message: message.into(), hint: None, reason: None, details: None }
     }
     pub fn invalid_input(message: impl Into<String>) -> Self {
         Self::new(Code::InvalidInput, message)
@@ -95,6 +98,10 @@ impl Error {
         self.details = Some(Box::new(details));
         self
     }
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
 }
 
 /// The message alone: a CLI printing an error it got from a capability prints what it always did. Surfaces that
@@ -111,16 +118,30 @@ impl std::error::Error for Error {}
 /// given one error of a chain. Set with [`crate::AppBuilder::error_codes`]: this crate knows none of those types.
 pub type CodeOf = fn(&(dyn std::error::Error + 'static)) -> Option<Code>;
 
+/// Finds the reason (and its details) of an error the app's capabilities raise with their own types, given one error
+/// of a chain. Set with [`crate::AppBuilder::error_reasons`].
+pub type ReasonOf = fn(&(dyn std::error::Error + 'static)) -> Option<(String, Option<serde_json::Value>)>;
+
 impl Error {
     /// `e` as the exposed API reports it: a [`Error`] anywhere in the chain keeps its code (and hint, details);
     /// else the first code `code_of` finds in the chain; else `internal`. The message is the whole chain (`{e:#}`),
     /// what the CLI prints.
     pub fn from_anyhow(e: anyhow::Error, code_of: Option<CodeOf>) -> Self {
+        Self::from_anyhow_with(e, code_of, None)
+    }
+
+    /// [`Error::from_anyhow`], with the reason and details `reason_of` finds in the chain.
+    pub fn from_anyhow_with(e: anyhow::Error, code_of: Option<CodeOf>, reason_of: Option<ReasonOf>) -> Self {
         if let Some(typed) = e.chain().find_map(|c| c.downcast_ref::<Error>()) {
             return typed.clone();
         }
         let code = code_of.and_then(|f| e.chain().find_map(f)).unwrap_or(Code::Internal);
-        Error::new(code, format!("{e:#}"))
+        let mut out = Error::new(code, format!("{e:#}"));
+        if let Some((reason, details)) = reason_of.and_then(|f| e.chain().find_map(f)) {
+            out.reason = Some(reason);
+            out.details = details.map(Box::new);
+        }
+        out
     }
 }
 

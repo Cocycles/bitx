@@ -421,6 +421,9 @@ pub struct CheckoutInput {
     /// checked-out version's (`ci merge`'s checkout to main head)
     #[serde(default)]
     pub keep_local_config: bool,
+    /// plan only (`plan`, and the `refusal` it would stop with): nothing is written
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 impl From<&bit_core::checkout::Options> for CheckoutInput {
@@ -433,7 +436,7 @@ impl From<&bit_core::checkout::Options> for CheckoutInput {
             To::Reset => "reset".to_string(),
             To::Version(v) => v.clone(),
         };
-        CheckoutInput { to, patterns: o.patterns.clone(), all: o.all, strategy: CheckoutStrategy::of(o.strategy), workspace_only: o.workspace_only, keep_local_config: false }
+        CheckoutInput { to, patterns: o.patterns.clone(), all: o.all, strategy: CheckoutStrategy::of(o.strategy), workspace_only: o.workspace_only, keep_local_config: false, dry_run: false }
     }
 }
 
@@ -446,9 +449,77 @@ pub struct CheckedOut {
     pub up_to_date: usize,
     /// the remote couldn't be reached: what the local scope has was used
     pub fetch_error: Option<String>,
+    /// what happens to each component, planned before anything was written (empty: not planned this way -
+    /// `keep_local_config`)
+    pub plan: Vec<PlannedUnit>,
+    /// the unsnapped changes saved before they were touched
+    pub safety_stash: Option<SafetyStash>,
+    /// planned only: nothing was written
+    pub dry_run: bool,
+    /// `dry_run`: the refusal the action would stop with (`error.reason` and `error.details` when it runs)
+    pub refusal: Option<Refusal>,
     /// bit-core's report, for the CLI's view
     #[serde(skip)]
     pub report: bit_core::checkout::CheckoutReport,
+}
+
+/// One component's planned move.
+#[derive(Serialize, JsonSchema)]
+pub struct PlannedUnit {
+    pub id: String,
+    /// the version it's at (empty: new to the workspace)
+    pub from: String,
+    pub to: String,
+    /// `to` is an ancestor of `from`: it goes back to an older version
+    pub older: bool,
+    /// its files with unsnapped changes
+    pub unsnapped: Vec<String>,
+    /// the unsnapped changes stay (false: the strategy drops them)
+    pub carried: bool,
+    /// files whose unsnapped changes conflict with `to`
+    pub conflicts: Vec<String>,
+    /// files removed from the workspace
+    pub removed: Vec<String>,
+    /// files written (the conflicts aside)
+    pub changed: Vec<String>,
+    /// the component leaves the workspace (its head is a deletion)
+    pub component_removed: bool,
+}
+
+impl From<&bit_core::local_changes::ComponentPlan> for PlannedUnit {
+    fn from(c: &bit_core::local_changes::ComponentPlan) -> Self {
+        PlannedUnit {
+            id: c.id.clone(),
+            from: c.from.clone(),
+            to: c.to.clone(),
+            older: c.older,
+            unsnapped: c.unsnapped.clone(),
+            carried: c.carried,
+            conflicts: c.conflicts.clone(),
+            removed: c.removed.clone(),
+            changed: c.changed.clone(),
+            component_removed: c.component_removed,
+        }
+    }
+}
+
+/// Unsnapped changes saved in the stash before an action touched them.
+#[derive(Serialize, JsonSchema)]
+pub struct SafetyStash {
+    /// `stash-<n>`: `stash load stash-<n>` brings it back
+    pub id: String,
+    /// the files with unsnapped changes it holds
+    pub files: usize,
+    pub components: Vec<String>,
+}
+
+/// Why an action would stop before writing anything: unsnapped changes that don't carry over cleanly.
+#[derive(Serialize, JsonSchema)]
+pub struct Refusal {
+    /// `local-changes-conflict` or `local-changes-removed`
+    pub reason: String,
+    pub target: String,
+    pub components: Vec<PlannedUnit>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -475,6 +546,10 @@ impl From<bit_core::checkout::CheckoutReport> for CheckedOut {
             skipped: r.skipped.iter().map(|(id, why)| Skipped { id: id.to_string(), reason: why.clone() }).collect(),
             up_to_date: r.up_to_date,
             fetch_error: r.fetch_error.clone(),
+            plan: r.plan.iter().map(PlannedUnit::from).collect(),
+            safety_stash: r.safety_stash.as_ref().map(|s| SafetyStash { id: s.id.clone(), files: s.files, components: s.components.clone() }),
+            dry_run: r.dry_run,
+            refusal: r.refusal.as_ref().map(|f| Refusal { reason: f.reason.to_string(), target: f.target.clone(), components: f.components.iter().map(PlannedUnit::from).collect() }),
             report: r,
         }
     }
@@ -869,10 +944,13 @@ impl Units {
             strategy: CheckoutStrategy::core(input.strategy),
             workspace_only: input.workspace_only,
         };
+        if input.keep_local_config && input.dry_run {
+            return Err(harmony::Error::invalid_input("dry_run doesn't apply with keep_local_config").into());
+        }
         let r = if input.keep_local_config {
             bit_core::checkout::checkout(self.ws(), &self.workspace.remote(), &opts)
         } else {
-            bit_core::checkout::checkout_merging_local_config(self.ws(), &self.workspace.remote(), &opts)
+            bit_core::checkout::checkout_merging_local_config_with(self.ws(), &self.workspace.remote(), &opts, input.dry_run)
         };
         Ok(r?.into())
     }
