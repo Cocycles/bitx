@@ -246,9 +246,12 @@ impl Workspace {
         let files = self.bitmap_files(bitmap)?;
         crate::scope_write::test_barrier();
         let _writing = crate::scope_write::lock(&self.scope_path)?;
+        let bitmap_path = self.root.join(BITMAP);
         for (path, content) in files {
             if crate::scope_write::enabled() {
-                crate::scope_write::write_pointer_file(&self.scope_path, &path, content.as_bytes())?;
+                // (`.bitmap`'s base: the text this bitmap was loaded from, not whatever this process read first)
+                let read = bitmap.loaded_from.as_deref().filter(|_| path == bitmap_path).map(str::as_bytes);
+                crate::scope_write::write_pointer_file(&self.scope_path, &path, content.as_bytes(), read)?;
                 continue;
             }
             if let Some(dir) = path.parent() {

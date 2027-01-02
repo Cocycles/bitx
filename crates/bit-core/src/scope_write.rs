@@ -239,6 +239,15 @@ pub fn reconcile(path: &Path, mine: &[u8], absent_unless_noted: bool, merge: imp
         None if absent_unless_noted => Vec::new(),
         None => return Ok(Reconciled::Mine),
     };
+    reconcile_against(path, mine, base, merge)
+}
+
+/// [`reconcile`] against a base the caller knows exactly - the bytes `mine` was built from (a `.bitmap` as
+/// [`crate::workspace::bitmap::BitMap::load`] read it) - instead of this process' recorded one.
+pub fn reconcile_against(path: &Path, mine: &[u8], base: Vec<u8>, merge: impl FnOnce(&[u8], &[u8], &[u8]) -> Result<Vec<u8>>) -> Result<Reconciled> {
+    if !enabled() {
+        return Ok(Reconciled::Mine);
+    }
     let theirs = match fs::read(path) {
         Ok(b) => b,
         // (deleted by another process since the base - or never there, when the base is empty too)
@@ -622,14 +631,22 @@ pub fn clear_staged_snaps(scope: &Path) -> Result<()> {
 }
 
 /// A pointer file written outside a transaction, under the write lock (the caller holds it): merged with what
-/// another process wrote there since this process first read it, as a commit does ([`reconcile`]), then renamed
-/// into place. `.bitmap` and the scope's pointer files ([`file_kind`]); anything else is written as given.
-pub fn write_pointer_file(scope: &Path, path: &Path, mine: &[u8]) -> Result<()> {
+/// another process wrote there since, as a commit does ([`reconcile`]), then renamed into place. `.bitmap` and the
+/// scope's pointer files ([`file_kind`]); anything else is written as given.
+///
+/// `read`: the bytes `mine` was built from, when the caller has them (a [`crate::workspace::bitmap::BitMap`]'s
+/// `loaded_from`) - the exact base, whatever this process read before (an earlier call of a long-running process, one
+/// classified as a read that still syncs `.bitmap`) or since. Without it, this process' recorded base.
+pub fn write_pointer_file(scope: &Path, path: &Path, mine: &[u8], read: Option<&[u8]>) -> Result<()> {
     let merged = match file_kind(scope, path) {
         Some(kind) => {
             let what = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             // (no Version history here: a remote ref's head both changed is the other process')
-            reconcile(path, mine, kind != FileKind::Bitmap, |b, m, t| merge_file(kind, &what, b, m, t, &|_, _| false))?
+            let merge = |b: &[u8], m: &[u8], t: &[u8]| merge_file(kind, &what, b, m, t, &|_, _| false);
+            match read {
+                Some(base) => reconcile_against(path, mine, base.to_vec(), merge)?,
+                None => reconcile(path, mine, kind != FileKind::Bitmap, merge)?,
+            }
         }
         None => Reconciled::Mine,
     };

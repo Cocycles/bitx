@@ -82,3 +82,31 @@ fn a_later_call_merges_against_what_it_read_not_what_an_earlier_call_did() {
     // (reset doesn't prune staged-snaps, with or without the merge - export reads it against the Components)
     assert!(staged.lines().any(|l| l == h1), "h1 is still staged: {staged}");
 }
+
+/// A call classified as a read still writes `.bitmap` (status syncs it with the scope) and takes no write lock, so no
+/// fresh bases: its write merges against the text that bitmap was loaded from. This process snaps h1; another writer
+/// blanks comp1's version in `.bitmap` (a git checkout of an older one); status puts h1 back - on disk, not only in
+/// its report. Against the stale base (what the snap wrote, h1), h1 read as "unchanged here" and the blank stayed.
+#[test]
+fn a_read_call_that_syncs_the_bitmap_merges_against_what_it_loaded() {
+    let dir = workspace_with_component();
+    let app = bitx_capabilities::app(dir.path().to_path_buf()).unwrap();
+    let p = Progress::silent();
+
+    app.call("units.snap", json!({ "message": "first", "ignore_issues": "*" }), &p).unwrap();
+    let (h1, v1, _) = state(dir.path());
+    let h1 = h1.expect("snapped");
+    assert_eq!(v1, h1);
+
+    // another writer blanks comp1's version
+    let path = dir.path().join(".bitmap");
+    let mut bitmap = bit_core::workspace::bitmap::BitMap::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let entry = bitmap.entries.iter_mut().find(|e| e.id().name == "comp1").unwrap();
+    entry.value["version"] = json!("");
+    std::fs::write(&path, bitmap.to_string().unwrap()).unwrap();
+    assert_eq!(state(dir.path()).1, "");
+
+    let status = app.call("workspace.status", json!({}), &p).unwrap();
+    assert_eq!(status["components"][0]["version"], h1.as_str(), "{status}");
+    assert_eq!(state(dir.path()).1, h1, "status synced .bitmap back to h1 on disk");
+}
