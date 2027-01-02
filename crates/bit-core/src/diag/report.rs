@@ -51,7 +51,7 @@ pub fn file_name(path: &str, timestamp: u128) -> PathBuf {
 /// Collect the report's files (`build`: the binary's build id).
 pub fn collect(cwd: &Path, build: &str) -> Vec<Entry> {
     // the config file's token too (never the OS credential store's: that could ask the user)
-    if let Some(t) = crate::remote::GlobalConfig::load().file_token() {
+    if let Some(t) = crate::global_config::GlobalConfig::load().file_token() {
         redact::register(&t);
     }
     let root = cwd.ancestors().find(|d| d.join("workspace.jsonc").is_file()).map(Path::to_path_buf);
@@ -141,7 +141,7 @@ pub fn last_commands(log: &Path, n: usize) -> String {
     while !text.is_char_boundary(from) {
         from += 1;
     }
-    redact_lines(&crate::ripple::strip_ansi(&text[from..]))
+    redact_lines(&bitx_ansi::strip_ansi(&text[from..]))
 }
 
 fn environment(build: &str) -> String {
@@ -165,7 +165,7 @@ fn environment(build: &str) -> String {
         }
     }
     let v = json!({
-        "bitx": crate::remote::CLIENT_VERSION,
+        "bitx": crate::program::CLIENT_VERSION,
         "build": build,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,

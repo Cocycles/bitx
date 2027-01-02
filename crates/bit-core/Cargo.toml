@@ -16,6 +16,9 @@ bitx-env = { path = "../envs/env", version = "0.1.0" }
 bitx-env-python = { path = "../envs/python", version = "1.0.0" }
 bitx-env-java = { path = "../envs/java", version = "1.0.0" }
 bitx-env-rust = { path = "../envs/rust", version = "1.0.0" }
+# a pure lib (crates/libs: below bit-core and every capability, crates/caps/README.md)
+bitx-ansi = { path = "../libs/ansi" }
+bitx-time = { path = "../libs/time" }
 # `bitx api` for Rust crates: their public items, parsed (no build)
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "printing"] }
 quote = { version = "1.0.47", default-features = false }

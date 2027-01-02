@@ -75,7 +75,7 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     let ws = ws_cap.core();
     let started = std::time::Instant::now();
     let mut report = ws_cap.status(Default::default(), &harmony::Progress::silent())?.report;
-    let mut forked_updates: Option<Vec<bit_core::lane_merge::PendingUpdate>> = None;
+    let mut forked_updates: Option<Vec<bit_core::models::PendingUpdate>> = None;
     // --updates (legacy --lanes): what main has that the lane doesn't (fetches main)
     if updates {
         let prog = crate::progress_view::Progress::start("status");
@@ -878,7 +878,7 @@ fn warn_about_remote_id_collisions(ws: &Workspace, added: &[bit_core::add::Added
         bitmap.entries.iter().filter(|e| e.scope().is_empty() && added.iter().any(|a| a.id == e.id().to_string())).map(|e| e.id()).filter(|id| !id.scope.is_empty()).collect();
     // BITX_BIT_CLOUD=off: a check the add can do without - only against the workspace's own remotes (file:// or
     // http:// in scope.json), never bit.cloud
-    if bit_core::remote::bit_cloud_off() {
+    if bit_core::cloud_gate::bit_cloud_off() {
         let remote = bit_core::remote::Remote::new();
         new_ids.retain(|id| id.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s)));
     }

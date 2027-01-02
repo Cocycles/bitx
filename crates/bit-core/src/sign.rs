@@ -90,15 +90,10 @@ pub const SUCCEED: &str = "succeed";
 pub const FAILED: &str = "failed";
 const SKIPPED: &str = "skipped";
 
-/// A bare scope (a scope directory, no workspace): `scope.json` and `objects`, no `workspace.jsonc`/`.bitmap`.
-pub fn is_bare_scope(dir: &Path) -> bool {
-    dir.join("scope.json").is_file() && dir.join("objects").is_dir() && !dir.join("workspace.jsonc").exists() && !dir.join(".bitmap").exists()
-}
-
 /// Signs `ids` (`scope/name@version`; none: every component of the scope, as legacy) from the bare scope at
 /// `scope_dir`. None when there's nothing to sign.
 pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOptions) -> Result<Option<SignReport>> {
-    if !is_bare_scope(scope_dir) {
+    if !crate::file_remote::is_bare_scope(scope_dir) {
         bail!("sign command is not available from a workspace, please create a new bare-scope and run it from there");
     }
     if opts.push && opts.rebuild {
@@ -171,7 +166,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         crate::progress::phase(format!("importing the lane {lane} (the seeders of the sign)"), 0);
         let fetched = crate::import::fetch_lane(repo, remote, lane, true, true).with_context(|| format!("importing the lane {lane}"))?;
         // (a component deleted on the lane has nothing to build or sign: left out, as before isDeleted entries were kept)
-        lane_heads = fetched.components.iter().filter(|(_, head)| !crate::import::head_is_deleted(repo, head)).map(|(id, head)| format!("{id}@{head}")).collect();
+        lane_heads = fetched.components.iter().filter(|(_, head)| !crate::models::head_is_deleted(repo, head)).map(|(id, head)| format!("{id}@{head}")).collect();
         // seeders the lane doesn't point at (earlier snaps of it): their objects from the lane's scope
         let missing: Vec<String> = ids.iter().filter_map(|s| s.rsplit_once('@').map(|(_, h)| h.to_string())).filter(|h| crate::hash::is_hash(h) && !repo.has(h)).collect();
         if !missing.is_empty() {
@@ -347,7 +342,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         versions.iter().cloned().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
     // a version recorded with a core env newer than this bitx's: built with this one's, and said
     for (id, _, hash) in &core_versions {
-        if let Some(why) = Version::load(repo, hash)?.and_then(|v| crate::snap::env_of(&v.value)).and_then(|e| crate::core_envs::newer_than_this_bitx(&e)) {
+        if let Some(why) = Version::load(repo, hash)?.and_then(|v| crate::models::env_of(&v.value)).and_then(|e| crate::core_envs::newer_than_this_bitx(&e)) {
             crate::ui::console::get().line(&format!(" ⚠ {id}: {why}"));
         }
     }
@@ -450,7 +445,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         });
     }
     report.published = build.built.iter().map(|(_, p)| p.clone()).collect();
-    let who = crate::lane::Identity::load(scope_dir);
+    let who = crate::global_config::Identity::load(scope_dir);
     for (id, named, hash) in &versions {
         let obj = signed_version(repo, hash, status, (!opts.no_modified_log).then_some(&who))?;
         repo.write_compressed(hash, &obj.compress()?)?;
@@ -639,7 +634,7 @@ fn env_peers(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String
                 out.push((name.to_string(), version.to_string()));
             }
         };
-        if crate::env_policy::is_core_env(&env_id.to_string()) {
+        if crate::deps::core_aspects::is_core_env(&env_id.to_string()) {
             if let Some(p) = crate::env_policy::core_env_policy(&env_id.to_string()) {
                 for (name, v) in p["peerDependencies"].as_object().into_iter().flatten() {
                     add(name, v.as_str().unwrap_or_default());
@@ -738,7 +733,7 @@ fn clear_build_data(repo: &Repository, hash: &str) -> Result<()> {
 
 /// The Version `hash` as signed: its `buildStatus`, and the `modified` log entry legacy's enrichComp adds (`who`: none
 /// for a version made in the same run, which legacy saves without one).
-fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crate::lane::Identity>) -> Result<RawObject> {
+fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crate::global_config::Identity>) -> Result<RawObject> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} vanished"))?.value;
     v["buildStatus"] = json!(status);
     let Some(who) = who else {
@@ -751,7 +746,7 @@ fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crat
     if let Some(e) = &who.email {
         log.insert("email".into(), e.clone().into());
     }
-    log.insert("date".into(), crate::lane::now_ms().into());
+    log.insert("date".into(), bitx_time::now_ms().into());
     log.insert("message".into(), format!("sign. buildStatus: {status}").into());
     if !v["modified"].is_array() {
         v["modified"] = json!([]);
@@ -764,7 +759,7 @@ fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crat
 /// sets it to its capsules volume) with its build-capsules directory (`capsules_build_components_base_dir`, relative to
 /// the root), else the scope's own `tmp`.
 pub fn build_root(scope_dir: &Path) -> PathBuf {
-    let cfg = crate::remote::GlobalConfig::load();
+    let cfg = crate::global_config::GlobalConfig::load();
     let clean = |v: String| v.trim().trim_matches('\'').trim_matches('"').to_string();
     match cfg.get("capsules_root_base_dir").map(clean).filter(|v| !v.is_empty()) {
         Some(root) => {

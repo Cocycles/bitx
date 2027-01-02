@@ -115,7 +115,7 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
     let unavailable: Vec<&ComponentStatus> = c.iter().filter(|s| s.unavailable_on_main).collect();
     let soft_tagged: Vec<&ComponentStatus> = c.iter().filter(|s| s.soft_tagged).collect();
     // --updates: main's snaps the lane doesn't have
-    let from_main: &[bit_core::lane_merge::PendingUpdate] = report.updates_from_main.as_deref().unwrap_or(&[]);
+    let from_main: &[bit_core::models::PendingUpdate] = report.updates_from_main.as_deref().unwrap_or(&[]);
 
     let mut out = String::new();
 

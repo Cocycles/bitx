@@ -239,7 +239,7 @@ struct TokenNames {
 
 impl Default for TokenNames {
     fn default() -> Self {
-        Self { env: bit_core::remote::TOKEN_ENV.into(), secret: bit_core::remote::TOKEN_ENV.into() }
+        Self { env: bit_core::global_config::TOKEN_ENV.into(), secret: bit_core::global_config::TOKEN_ENV.into() }
     }
 }
 
@@ -248,7 +248,7 @@ impl Default for TokenNames {
 fn token_names_in(text: &str) -> Option<TokenNames> {
     text.lines().find_map(|l| {
         let l = l.trim();
-        let (env, value) = [bit_core::remote::TOKEN_ENV, bit_core::remote::LEGACY_TOKEN_ENV].iter().find_map(|e| l.strip_prefix(&format!("{e}:")).map(|v| (*e, v.trim())))?;
+        let (env, value) = [bit_core::global_config::TOKEN_ENV, bit_core::global_config::LEGACY_TOKEN_ENV].iter().find_map(|e| l.strip_prefix(&format!("{e}:")).map(|v| (*e, v.trim())))?;
         let rest = match value.split_once("secrets.") {
             Some((_, r)) => r,
             None => value.strip_prefix("$(")?,

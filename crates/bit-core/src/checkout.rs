@@ -386,23 +386,23 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
         // (a recovered one - `bitx recover` marked it `removed: false` - stays: checked out at that head, the recovery
         // still pending, as legacy's isRecovered entry)
         let recovered = entry.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
-        if opts.to == To::Head && to_hash != from_hash && !recovered && crate::import::head_is_deleted(&repo, &to_hash) && !removes_on_main(&repo, &to_hash) {
+        if opts.to == To::Head && to_hash != from_hash && !recovered && crate::models::head_is_deleted(&repo, &to_hash) && !removes_on_main(&repo, &to_hash) {
             removals.push((id.clone(), entry.root_dir().to_string()));
             continue;
         }
         // a recovered one behind its deleted head: the files of its last version before the deletion (a deletion's
         // Version may not keep them all - checked out, the rest would be removed from the workspace), the entry on the
         // deleted head, as `recover` leaves it
-        if recovered && to_hash != from_hash && crate::import::head_is_deleted(&repo, &to_hash) {
+        if recovered && to_hash != from_hash && crate::models::head_is_deleted(&repo, &to_hash) {
             let graph = VersionGraph::load(&repo, &id)?;
             let mut live = Some(to_hash.clone());
             for _ in 0..1000 {
                 match &live {
-                    Some(h) if crate::import::head_is_deleted(&repo, h) => live = graph.parents_of(h)?.into_iter().next(),
+                    Some(h) if crate::models::head_is_deleted(&repo, h) => live = graph.parents_of(h)?.into_iter().next(),
                     _ => break,
                 }
             }
-            if let Some(live) = live.filter(|l| !crate::import::head_is_deleted(&repo, l)) {
+            if let Some(live) = live.filter(|l| !crate::models::head_is_deleted(&repo, l)) {
                 match plan_component(ws, &repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &live, opts, &mut report)? {
                     Some(mut plan) => {
                         plan.to_hash = to_hash.clone();
@@ -428,7 +428,7 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
                 .filter(|(id, _)| matches(id) && bitmap.entries.iter().all(|e| e.id() != **id))
                 .filter(|(id, _)| scopes.is_none_or(|s| s.contains(&id.scope)))
                 // (deleted on the lane: not brought in)
-                .filter(|(_, h)| !crate::import::head_is_deleted(&repo, h))
+                .filter(|(_, h)| !crate::models::head_is_deleted(&repo, h))
                 .map(|(id, h)| (id.clone(), h.clone()))
                 .collect();
             plans.extend(plan_new_components(ws, &repo, missing, &root_dirs, &mut report)?);
@@ -824,7 +824,7 @@ pub(crate) fn plan_adopted(
         .iter()
         .filter(|e| e.is_new() && matches(&e.id()))
         .filter_map(|e| lane.head_of(&e.id()).map(|h| (e.id(), h.clone(), e.root_dir().to_string())))
-        .filter(|(_, h, _)| !crate::import::head_is_deleted(repo, h))
+        .filter(|(_, h, _)| !crate::models::head_is_deleted(repo, h))
         .collect();
     let mut plans = Vec::new();
     for (id, head, dir) in adopt {

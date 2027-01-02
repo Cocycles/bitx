@@ -1,7 +1,7 @@
 // Review: the changed units ordered by risk; for each, what changed in its contract, the red flags, what it
 // reaches, its checks, and its diff with flagged lines first. Marking a unit reviewed is kept locally.
 import { useEffect, useMemo, useState } from 'react';
-import { Avatar } from '../shell/avatar';
+import { Avatar, ScopeIcon } from '../shell/avatar';
 import { stepPath, useVerification } from './verification';
 import { DiffView } from './diff-view';
 import { LinkedOutput } from './linked-output';
@@ -13,6 +13,7 @@ import type { ChangedUnit } from '../api';
 import { Overview } from './overview';
 import { EmptyReview } from './empty-review';
 import { StepDetail } from './step-detail';
+import { SigDiff, ApiName } from './sig-diff';
 import s from './review-page.module.css';
 import { cx } from '../shell/cx';
 
@@ -216,43 +217,15 @@ function UnitReview({ c, reviewed, onToggle }: { c: ChangedUnit; reviewed: boole
               {contract.changes.map((x) => (
                 <div key={x.name + x.change} className="api-change">
                   <span className={`chip ${x.verdict}`}>{x.verdict}</span>
-                  <code>{x.name}</code>
+                  <ApiName name={x.name} />
                   <span className="muted small">{x.reason ?? x.change}</span>
-                  {(x.before || x.after) && (
-                    <div className="sig-diff">
-                      {x.before && <div className="del">− {x.before}</div>}
-                      {x.after && <div className="add">+ {x.after}</div>}
-                    </div>
-                  )}
+                  <SigDiff before={x.before} after={x.after} />
                 </div>
               ))}
             </div>
           )}
         </section>
-        <section className="card">
-          <div className="card-h">
-            <span className="num">2</span> Impact <span className="muted small">what it reaches</span>
-          </div>
-          {c.dependents.length ? (
-            <>
-              <div className="muted small">
-                Used directly by {c.dependents.length} unit{c.dependents.length === 1 ? '' : 's'}
-                {v.breakingUnits.has(c.id) ? ': these may break' : ''}
-              </div>
-              <div className="chips">
-                {c.dependents.map((d) => (
-                  <Link key={d} to={unitPath(d)} className={`chip link${v.breakingUnits.has(c.id) ? ' breaking' : ''}`}>
-                    {d.split('/').pop()}
-                  </Link>
-                ))}
-              </div>
-            </>
-          ) : (
-            <div className="ok-line">
-              <CheckIcon /> Nothing in the workspace uses it
-            </div>
-          )}
-        </section>
+        <ImpactCard c={c} />
         <section className="card span2">
           <div className="card-h">
             <span className="num">3</span> Red flags <span className="muted small">patterns worth a look</span>
@@ -338,5 +311,115 @@ function UnitReview({ c, reviewed, onToggle }: { c: ChangedUnit; reviewed: boole
         </div>
       ))}
     </div>
+  );
+}
+
+const SHOWN = 8;
+
+/** who uses the unit directly, and whether the change can reach them: a verdict first, then the users by scope -
+ *  each one breaks, needs a look, is unaffected, or is in this review too */
+function ImpactCard({ c }: { c: ChangedUnit }) {
+  const v = useVerification();
+  const [all, setAll] = useState(false);
+  const contract = v.contracts[c.id];
+  const risky = contract ? contract.breaking + contract.review : 0;
+  const inReview = new Set((v.changes?.changed ?? []).map((x) => x.id));
+  const checked = new Map((v.impact?.dependents ?? []).map((d) => [d.id, d]));
+  const users = c.dependents;
+  type State = 'breaks' | 'review' | 'safe' | 'pending';
+  const stateOf = (id: string): State => {
+    if (!contract) return 'pending';
+    if (!risky) return 'safe';
+    const d = checked.get(id);
+    if (!d) return v.impact ? 'review' : 'pending';
+    // a dependent of several changed units: what it uses from this one decides (uses name their package)
+    const mine = d.uses.filter((u) => u.package === c.packageName);
+    const uses = mine.length || !c.packageName ? mine : d.uses;
+    return uses.some((u) => u.verdict === 'breaks') ? 'breaks' : uses.some((u) => u.verdict !== 'safe') || d.verdict === 'unknown' ? 'review' : 'safe';
+  };
+  const rank: Record<State, number> = { breaks: 0, review: 1, pending: 2, safe: 3 };
+  // breaks first, then the users changed in this review too (they're read together with this one), then the rest
+  const rows = users
+    .map((id) => ({ id, state: stateOf(id), also: inReview.has(id) }))
+    .sort((a, b) => rank[a.state] - rank[b.state] || Number(b.also) - Number(a.also) || a.id.localeCompare(b.id));
+  const together = rows.filter((r) => r.also).length;
+  const added = contract ? contract.changes.filter((x) => x.change === 'added').length : 0;
+  const n = (st: State) => rows.filter((r) => r.state === st).length;
+  const plural = (k: number, w: string) => `${k} ${w}${k === 1 ? '' : 's'}`;
+  const verdict = !users.length ? null : !contract ? (
+    <div className="muted">Reading the API to tell whether its {plural(users.length, 'user')} are affected…</div>
+  ) : !risky ? (
+    <div className="ok-line">
+      <CheckIcon />{' '}
+      {!contract.changes.length
+        ? `No API change: its ${plural(users.length, 'user')} see the same API`
+        : `No API break for its ${plural(users.length, 'user')}: ${added === contract.changes.length ? `${plural(added, 'export')} added, nothing removed or changed` : 'every change is compatible'}`}
+    </div>
+  ) : n('breaks') ? (
+    <div className={s.impactBad}>
+      {plural(n('breaks'), 'user')} of {users.length} break{n('breaks') === 1 ? 's' : ''} on {plural(contract.breaking, 'breaking change')}
+    </div>
+  ) : n('review') || n('pending') ? (
+    <div className={s.impactWarn}>
+      {n('pending') ? `Reading the code of its ${plural(users.length, 'user')}…` : `${plural(n('review'), 'user')} of ${users.length} to check: they use what changed`}
+    </div>
+  ) : (
+    <div className="ok-line">
+      <CheckIcon /> None of its {plural(users.length, 'user')} uses what changed
+    </div>
+  );
+  const shown = all ? rows : rows.slice(0, SHOWN);
+  const groups = new Map<string, typeof rows>();
+  shown.forEach((r) => groups.set(r.id.split('/')[0]!, [...(groups.get(r.id.split('/')[0]!) ?? []), r]));
+  const label: Record<State, string> = { breaks: 'breaks', review: 'to check', safe: 'unaffected', pending: '' };
+  const chip: Record<State, string> = { breaks: 'breaking', review: 'review', safe: 'compatible', pending: '' };
+  return (
+    <section className="card">
+      <div className="card-h">
+        <span className="num">2</span> Impact <span className="muted small">who uses it, and whether the change reaches them</span>
+      </div>
+      {!users.length ? (
+        <div className="ok-line">
+          <CheckIcon /> Nothing in the workspace uses it
+        </div>
+      ) : (
+        <>
+          {verdict}
+          <div className="muted small">Types only: what it does at runtime is for Tests and Builds.</div>
+          {together > 0 && (
+            <div className={s.togetherNote}>
+              {together === 1 ? '1 of them is' : `${together} of them are`} changed in this review too: marked <b>also changed</b>, worth reading with this one.
+            </div>
+          )}
+          <div className={s.users}>
+            {[...groups.entries()].map(([scope, list]) => (
+              <div key={scope} className={s.userGroup}>
+                <div className={s.userScope}>
+                  <ScopeIcon scope={scope} /> <span className="mono">{scope}</span>
+                </div>
+                {list.map((r) => (
+                  <div key={r.id} className={s.user}>
+                    <Link to={unitPath(r.id)} className={s.userName}>
+                      {r.id.slice(scope.length + 1)}
+                    </Link>
+                    {r.also && (
+                      <Link to={`/review?unit=${encodeURIComponent(r.id)}`} className={cx('chip link', s.alsoChip)} title={`${r.id} is changed in this review too - open its review`}>
+                        <ReviewIcon size={12} /> also changed
+                      </Link>
+                    )}
+                    {r.state !== 'pending' && (risky > 0 || r.state !== 'safe') && <span className={`chip ${chip[r.state]}`}>{label[r.state]}</span>}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+          {rows.length > SHOWN && (
+            <button className={cx('btn', s.more)} onClick={() => setAll(!all)}>
+              {all ? 'Show fewer' : `Show all ${rows.length}`}
+            </button>
+          )}
+        </>
+      )}
+    </section>
   );
 }

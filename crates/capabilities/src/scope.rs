@@ -9,20 +9,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// What only the host knows. Always provided by the host ([`harmony::AppBuilder::provide`]), never built.
-pub struct Host {
-    /// the directory the command runs in (the workspace is found from here)
-    pub cwd: PathBuf,
-}
-
-impl Capability for Host {
-    const ID: &'static str = "cocycles.scope/host";
-    type Deps = ();
-    type Config = ();
-    fn new(_: (), _: ()) -> Result<Self> {
-        Err(harmony::Error::internal("the host provides cocycles.scope/host"))
-    }
-}
+// (in the kernel crate, below the capability crates that need them too)
+pub use bitx_cap_kernel::Host;
+pub(crate) use bitx_cap_kernel::classify;
 
 /// Object stores, opened once per path. A store isn't tied to a workspace: a workspace's local scope, a bare
 /// scope served over HTTP and the global caches are all stores. Store-level locks (shared across worktrees) go here.
@@ -176,7 +165,7 @@ impl Remote {
 
     /// Whether there's a bit.cloud token to send.
     pub fn logged_in(&self) -> bool {
-        bit_core::remote::GlobalConfig::load().token().is_some()
+        bit_core::global_config::GlobalConfig::load().token().is_some()
     }
 
     /// Starts a login: the local callback and the URL to open in a browser (`PendingLogin::finish` saves the token).
@@ -221,7 +210,7 @@ impl Remote {
         if let Some(v) = bit_core::account::config_get_layered(&input.key, self.config_workspace().as_ref())? {
             return Ok(Some(v));
         }
-        Ok(if input.key == "user.token" { bit_core::remote::GlobalConfig::load().token() } else { None })
+        Ok(if input.key == "user.token" { bit_core::global_config::GlobalConfig::load().token() } else { None })
     }
 
     /// Saves a config globally, or in the local scope's scope.json (`local`), or in workspace.jsonc (`local_track`).
@@ -365,26 +354,4 @@ pub(crate) fn mask_url_credentials(url: &str) -> String {
         Some(at) => format!("{scheme}://***{}", &rest[at..]),
         None => url.to_string(),
     }
-}
-
-/// An error from bit-core as the exposed API reports it: a [`harmony::Error`] in the chain keeps its code, a bit-core
-/// coded error gets its code ([`crate::code_of`]); else not logged in or refused by bit.cloud is `permission_denied`;
-/// no answer from the network or bit.cloud turned off is `unavailable`; anything else `internal`. The message is
-/// always the original text. (Exposed methods only: a CLI command calling the typed method gets bit-core's error
-/// itself.)
-pub(crate) fn classify(e: anyhow::Error) -> harmony::Error {
-    if e.chain().any(|c| c.is::<harmony::Error>() || crate::code_of(c).is_some()) {
-        return harmony::Error::from_anyhow(e, Some(crate::code_of));
-    }
-    let msg = format!("{e:#}");
-    let lower = msg.to_ascii_lowercase();
-    let unreachable = e.chain().any(|c| c.is::<bit_core::remote::Unreachable>() || c.is::<bit_core::remote::HostUnreachable>());
-    let code = if lower.contains("not logged in") || lower.contains("returned http 401") || lower.contains("returned http 403") {
-        harmony::Code::PermissionDenied
-    } else if unreachable || lower.contains("api request failed") || lower.contains("bit.cloud is off") || lower.contains("connecting to") {
-        harmony::Code::Unavailable
-    } else {
-        harmony::Code::Internal
-    };
-    harmony::Error::new(code, msg)
 }

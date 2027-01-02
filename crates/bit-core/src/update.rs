@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::{bail, Result};
 use serde_json::Value;
 
-use crate::fs_version::DEP_RESOLVER_ASPECT;
+use crate::deps::core_aspects::DEP_RESOLVER_ASPECT;
 use crate::install::range::Range;
 use crate::install::registry::{Downloader, Registries};
 use crate::models::ComponentId;
@@ -180,7 +180,7 @@ pub fn outdated(ws: &Workspace, patterns: &[String], bump: Bump) -> Result<Vec<O
     }
 
     // the registry: each package's metadata once, the packages at once
-    let regs = Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    let regs = Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
     let dl = Downloader::new();
     let age = crate::install::age_policy(ws)?;
     let names: BTreeSet<String> = cands.iter().map(|c| c.name.clone()).collect();

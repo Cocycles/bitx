@@ -1307,8 +1307,8 @@ fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, 
     let mut out = Vec::new();
     // a Java build's workspace-root component: legacy's root env (its files are built by its modules' builds)
     if d.source == JAVA_ROOT {
-        out.push((crate::add::WORKSPACE_ROOT_ENV.to_string(), json!({})));
-        out.push((ENVS_ASPECT.to_string(), json!({ "env": crate::add::WORKSPACE_ROOT_ENV })));
+        out.push((crate::deps::core_aspects::WORKSPACE_ROOT_ENV.to_string(), json!({})));
+        out.push((ENVS_ASPECT.to_string(), json!({ "env": crate::deps::core_aspects::WORKSPACE_ROOT_ENV })));
         return out;
     }
     let pj: Value = fs::read_to_string(root.join(&d.path).join("package.json")).ok().and_then(|s| serde_json::from_str(strip_bom(&s)).ok()).unwrap_or(Value::Null);
@@ -1324,7 +1324,7 @@ fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, 
     let env = if implied_core.is_some() { None } else { core.or_else(|| pj["bit"]["env"].as_str().map(String::from)) };
     // one of bitx's env crates (an env isn't its own env): Bit's empty env, which adds nothing to it - not the Node env
     // a crate fell back to, whose dev packages (`@types/jest`, `@types/node`) legacy adds to every component on it
-    let env = if crate::core_envs::is_env_component(id) && core_t.is_some() && !elsewhere { env.or_else(|| Some(crate::env_policy::EMPTY_ENV.to_string())) } else { env };
+    let env = if crate::core_envs::is_env_component(id) && core_t.is_some() && !elsewhere { env.or_else(|| Some(crate::deps::core_aspects::EMPTY_ENV.to_string())) } else { env };
     out.extend(implied_core.unwrap_or_default());
     let env = env.or_else(|| {
         if out.iter().any(|(k, _)| k == ENVS_ASPECT) {
@@ -1337,9 +1337,9 @@ fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, 
     let env = env.map(|e| if e.contains('@') { e } else { pinned_env(ws_config, &e).unwrap_or(e) });
     if let Some(env) = env {
         let bare = env.split('@').next().unwrap_or(&env).to_string();
-        if !crate::env_policy::is_core_env(&bare) {
+        if !crate::deps::core_aspects::is_core_env(&bare) {
             out.push((env.clone(), json!({ "__env": true })));
-        } else if bare == crate::env_policy::EMPTY_ENV {
+        } else if bare == crate::deps::core_aspects::EMPTY_ENV {
             // the empty env's own entry, as the Java root records it: a core env only from legacy 2.2.164 - before
             // it (Ripple's), an env with no entry of its own isn't configured for the component (EnvNotConfiguredForComponent)
             out.push((bare.clone(), json!({})));
@@ -1481,7 +1481,7 @@ fn package_at(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, p
     let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
     let soft = l["nextVersion"]["version"].as_str().and_then(|n| model.resolve(n));
     for h in [head, soft].into_iter().flatten() {
-        match crate::import::deleted_state(&repo, &h) {
+        match crate::models::deleted_state(&repo, &h) {
             Some(true) => return PackageAt::Another,
             None => return PackageAt::Unsure,
             Some(false) => {}
@@ -1586,7 +1586,7 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<
             let v = l["version"].as_str().filter(|v| !v.is_empty() && marked)?;
             crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
         });
-        if at.is_some_and(|h| crate::import::head_is_deleted(&repo, &h)) {
+        if at.is_some_and(|h| crate::models::head_is_deleted(&repo, &h)) {
             out.insert(path.clone());
         }
     }

@@ -166,7 +166,7 @@ fn link_file(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str) ->
         .filter_map(|c| c["identifier"].as_str().map(|i| json!({ "displayName": humanize(i), "identifier": i })))
         .collect();
     let content = component_link(&[("compositions", &compositions, Some(json!({ "compositions": metadata }))), ("overview", &overview, None)]);
-    let ms = crate::lane::now_ms();
+    let ms = bitx_time::now_ms();
     let link = dist.join(format!("preview-{ms}.js"));
     std::fs::create_dir_all(&dist)?;
     std::fs::write(&link, content)?;

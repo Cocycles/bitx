@@ -6,7 +6,8 @@ use anyhow::{anyhow, bail, Result};
 use crate::program::BIT;
 use serde_json::{json, Map, Value};
 
-use crate::fs_version::{WorkspaceContext, DEP_RESOLVER_ASPECT};
+use crate::deps::core_aspects::DEP_RESOLVER_ASPECT;
+use crate::fs_version::WorkspaceContext;
 use crate::models::{ext_id, ComponentId, ModelComponent};
 use crate::repo::Repository;
 use crate::workspace::files::WorkspaceIgnore;
@@ -155,7 +156,7 @@ pub struct SetReport {
 pub fn set(ws: &Workspace, pattern: &str, packages: &[String], lifecycle: Lifecycle, optional: bool) -> Result<SetReport> {
     let (mut bitmap, comps) = load(ws, pattern)?;
     // a package without a version gets the registry's latest (legacy resolveRemoteVersion), as is
-    let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    let regs = crate::install::registry::Registries::load(&ws.root, crate::global_config::GlobalConfig::load().token());
     let dl = crate::install::registry::Downloader::new();
     let mut resolved = Vec::new();
     let mut policy = Map::new();

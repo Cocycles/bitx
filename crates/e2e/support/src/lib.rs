@@ -1,4 +1,5 @@
-//! The e2e harness (each tests/<area>.rs has `mod common;`): each case gets its own directory with a private
+//! The e2e harness, shared by every e2e crate (bitx-e2e names it `common`: each tests/<area>.rs has
+//! `use crate::common;`; an area's own crate, crates/e2e/<area>, depends on it): each case gets its own directory with a private
 //! `HOME`, a workspace and, when it needs one, scope directories as remotes (`file://`). It runs the bitx binary
 //! named by `BITX_E2E_BIN`. bitx's package store and Bit runtime are linked in from the real `~/.bitx`, so a case
 //! never downloads Bit. Cases assert on behavior (state read back as JSON, files, exit codes), not on output

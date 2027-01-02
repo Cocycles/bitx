@@ -297,7 +297,7 @@ fn plan(
                 .filter(|(id, _)| opts.pattern.as_deref().is_none_or(|p| crate::models::matches_pattern(id, p)))
                 .filter(|(id, _)| opts.scopes.as_ref().is_none_or(|s| s.contains(&id.scope)))
                 // a component deleted on the lane isn't brought into the workspace (legacy)
-                .filter(|(_, h)| !crate::import::head_is_deleted(repo, h))
+                .filter(|(_, h)| !crate::models::head_is_deleted(repo, h))
                 .map(|(id, h)| (id.clone(), h.clone()))
                 .collect();
             for (id, _) in &missing {

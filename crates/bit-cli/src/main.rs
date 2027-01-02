@@ -220,8 +220,8 @@ fn log_panics() {
 /// config, `BIT_CLOUD_TOKEN` or `BIT_CONFIG_USER_TOKEN` (both, when both are set), masked before anything could echo it.
 fn mask_secrets() {
     if matches!(bit_core::ci_format::format(), Some(bit_core::ci_format::Format::GitHub | bit_core::ci_format::Format::Azure)) {
-        let mut tokens: Vec<String> = bit_core::remote::GlobalConfig::load().token().into_iter().collect();
-        for k in [bit_core::remote::TOKEN_ENV, bit_core::remote::LEGACY_TOKEN_ENV] {
+        let mut tokens: Vec<String> = bit_core::global_config::GlobalConfig::load().token().into_iter().collect();
+        for k in [bit_core::global_config::TOKEN_ENV, bit_core::global_config::LEGACY_TOKEN_ENV] {
             if let Some(t) = std::env::var(k).ok().filter(|t| !t.trim().is_empty() && !tokens.contains(t)) {
                 tokens.push(t);
             }

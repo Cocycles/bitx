@@ -5,6 +5,29 @@
 //! can't act on. Everything is decided before a scope is created or an object sent.
 
 use anyhow::{bail, Result};
+use serde_json::{json, Value};
+
+/// A package going into a scope bit.cloud creates: what its generated display name, description and icon come from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackageHint {
+    pub package_name: String,
+    pub description: Option<String>,
+    pub keywords: Vec<String>,
+}
+
+impl PackageHint {
+    /// as provisionScope's `ProvisionScopePackageInput`
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({ "packageName": self.package_name });
+        if let Some(d) = &self.description {
+            v["description"] = json!(d);
+        }
+        if !self.keywords.is_empty() {
+            v["keywords"] = json!(self.keywords);
+        }
+        v
+    }
+}
 
 /// What bit.cloud says of a scope.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,7 +55,7 @@ pub struct NewScope {
     pub display_name: Option<String>,
     pub public: bool,
     /// the packages going into it (bit.cloud generates the scope's display name, description and icon from them)
-    pub packages: Vec<crate::package_naming::PackageHint>,
+    pub packages: Vec<PackageHint>,
 }
 
 impl Cloud for crate::remote::Remote {
@@ -130,7 +153,7 @@ pub fn create_one(cloud: &dyn Cloud, scope: &str, new: &NewScope) -> Result<Outc
 /// The scopes among `scopes` bit.cloud doesn't have, created when `policy` (and bit.cloud) allow; an error naming
 /// what to do otherwise. Returns the scopes created.
 /// `packages`: per scope, the packages the export sends there (for bit.cloud's generated scope metadata).
-pub fn ensure(cloud: &dyn Cloud, scopes: &[String], policy: &Policy, packages: &std::collections::BTreeMap<String, Vec<crate::package_naming::PackageHint>>) -> Result<Vec<String>> {
+pub fn ensure(cloud: &dyn Cloud, scopes: &[String], policy: &Policy, packages: &std::collections::BTreeMap<String, Vec<PackageHint>>) -> Result<Vec<String>> {
     let mut to_create: Vec<(String, String, bool)> = Vec::new();
     for scope in scopes {
         if cloud.scope(scope) != Scope::Missing {
@@ -225,7 +248,7 @@ mod tests {
     #[test]
     fn an_admin_is_asked_and_yes_creates() {
         let f = fake(Some(true));
-        let hint = crate::package_naming::PackageHint { package_name: "@acme/billing.invoice".into(), description: None, keywords: vec![] };
+        let hint = PackageHint { package_name: "@acme/billing.invoice".into(), description: None, keywords: vec![] };
         let packages = [("acme.billing".to_string(), vec![hint])].into_iter().collect();
         let created = ensure(&f, &scopes(), &Policy { create: false, ask: Some(|q| q == "Scope acme.billing doesn't exist. Create it? (Y/n)") }, &packages).unwrap();
         assert_eq!(created, ["acme.billing"]);
