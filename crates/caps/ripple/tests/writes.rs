@@ -1,13 +1,28 @@
 //! The cloud capabilities' writes (change requests, Ripple retry / stop) through `App::call`, against a fake bit.cloud
 //! GraphQL API on loopback: bit.cloud is off (`BITX_BIT_CLOUD=off` allows only a loopback API), the global config is
 //! a temp directory, the token a fake one. Its own test binary: the environment it sets is process-wide.
+//!
+//! The app is this crate's capabilities alone, with a stand-in for the account capability they depend on.
 
 use bit_core::workspace::init::{init, InitOptions};
-use harmony::{Code, Progress};
+use bitx_cap_ripple::{ChangeRequestsCap, CrRef, NoSimulationStarted, Ripple, SimulateInput};
+use harmony::{Capability, Code, Progress};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+
+/// The account capability both depend on (in the app, `bitx-capabilities`' `cocycles.cloud/account`).
+struct Account;
+
+impl Capability for Account {
+    const ID: &'static str = "cocycles.cloud/account";
+    type Deps = ();
+    type Config = serde_json::Value;
+    fn new(_: (), _: serde_json::Value) -> harmony::Result<Self> {
+        Ok(Account)
+    }
+}
 
 /// The operations the fake API got, in order: (operation, variables).
 type Seen = Arc<Mutex<Vec<(String, Value)>>>;
@@ -89,7 +104,14 @@ fn fake_cloud() -> Seen {
 fn app() -> (tempfile::TempDir, harmony::App) {
     let dir = tempfile::tempdir().unwrap();
     init(dir.path(), &InitOptions { default_scope: Some("acme.web".into()), ..Default::default() }).unwrap();
-    let app = bitx_capabilities::app(dir.path().to_path_buf()).unwrap();
+    let app = harmony::App::builder()
+        .provide(bitx_cap_kernel::Host { cwd: dir.path().to_path_buf() })
+        .with::<Account>()
+        .with::<Ripple<Account>>()
+        .with::<ChangeRequestsCap<Account>>()
+        .error_codes(bitx_cap_kernel::code_of)
+        .build()
+        .unwrap();
     (dir, app)
 }
 
@@ -141,10 +163,10 @@ fn change_request_inputs_are_checked() {
 fn the_typed_methods_share_one_client() {
     fake_cloud();
     let (_dir, app) = app();
-    let crs = app.get::<bitx_capabilities::cloud::ChangeRequestsCap>().unwrap();
+    let crs = app.get::<ChangeRequestsCap<Account>>().unwrap();
     assert!(crs.logged_in().unwrap());
     assert_eq!(crs.cloud_domain().unwrap(), "bit.cloud");
-    let cr = crs.close(bitx_capabilities::cloud::CrRef { lane: "acme.web/fix-cart".into(), number: 7 }, &Progress::silent()).unwrap();
+    let cr = crs.close(CrRef { lane: "acme.web/fix-cart".into(), number: 7 }, &Progress::silent()).unwrap();
     assert_eq!(cr.change_request.status, "CLOSED");
 }
 
@@ -194,10 +216,9 @@ fn ripple_simulate_starts_a_job_in_the_lanes_scope() {
 
 #[test]
 fn ripple_simulate_typed_deadline_exported_and_no_job() {
-    use bitx_capabilities::cloud::{NoSimulationStarted, Ripple, SimulateInput};
     fake_cloud();
     let (dir, app) = app();
-    let ripple = app.get::<Ripple>().unwrap();
+    let ripple = app.get::<Ripple<Account>>().unwrap();
     let p = Progress::silent();
     let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
 

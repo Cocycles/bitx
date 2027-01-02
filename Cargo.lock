@@ -406,7 +406,10 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bit-core",
+ "bitx-ansi",
+ "bitx-cap-ripple",
  "bitx-capabilities",
+ "bitx-time",
  "clap",
  "globset",
  "harmony",
@@ -425,10 +428,12 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bit-pnpm",
+ "bitx-ansi",
  "bitx-env",
  "bitx-env-java",
  "bitx-env-python",
  "bitx-env-rust",
+ "bitx-time",
  "diffy",
  "flate2",
  "globset",
@@ -534,11 +539,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitx-ansi"
+version = "0.1.0-beta.7"
+
+[[package]]
+name = "bitx-cap-kernel"
+version = "0.1.0-beta.7"
+dependencies = [
+ "anyhow",
+ "bit-core",
+ "harmony",
+]
+
+[[package]]
+name = "bitx-cap-ripple"
+version = "0.1.0-beta.7"
+dependencies = [
+ "anyhow",
+ "bit-core",
+ "bitx-ansi",
+ "bitx-cap-kernel",
+ "harmony",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "bitx-capabilities"
 version = "0.1.0-beta.7"
 dependencies = [
  "anyhow",
  "bit-core",
+ "bitx-cap-kernel",
+ "bitx-cap-ripple",
+ "bitx-time",
  "harmony",
  "schemars",
  "serde",
@@ -550,6 +587,7 @@ dependencies = [
 name = "bitx-e2e"
 version = "0.1.0-beta.7"
 dependencies = [
+ "bitx-e2e-support",
  "flate2",
  "libc",
  "rustls",
@@ -557,8 +595,24 @@ dependencies = [
  "sha1_smol",
  "sha2 0.10.9",
  "toml",
- "ureq",
  "yaml-rust2",
+]
+
+[[package]]
+name = "bitx-e2e-ripple"
+version = "0.1.0-beta.7"
+dependencies = [
+ "bitx-e2e-support",
+ "serde_json",
+]
+
+[[package]]
+name = "bitx-e2e-support"
+version = "0.1.0-beta.7"
+dependencies = [
+ "serde_json",
+ "sha1_smol",
+ "ureq",
 ]
 
 [[package]]
@@ -584,6 +638,13 @@ name = "bitx-env-rust"
 version = "1.0.0"
 dependencies = [
  "bitx-env",
+]
+
+[[package]]
+name = "bitx-time"
+version = "0.1.0-beta.7"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -2911,7 +2911,7 @@ enum LaneCmd {
 
 impl Cli {
     pub fn run(self) -> Result<()> {
-        bit_core::remote::init_token_env(self.token.as_deref());
+        bit_core::global_config::init_token_env(self.token.as_deref());
         // --log: the command's log lines on the console too, starting with legacy's first line
         if self.log.is_some() {
             bit_core::progress::log_to_console();
@@ -3106,7 +3106,7 @@ impl Cli {
                 Some(RippleCmd::Errors { job_id, lane, full_log, json }) => crate::ripple_view::errors(job_id.as_deref(), lane.as_deref(), full_log, json),
                 Some(RippleCmd::Retry { job_id, lane, json }) => crate::ripple_view::retry(job_id.as_deref(), lane.as_deref(), json),
                 Some(RippleCmd::Stop { job_id, lane, json }) => crate::ripple_view::stop(job_id.as_deref(), lane.as_deref(), json),
-                Some(RippleCmd::Simulate { lane, scopes, owners, exclude_scopes, json }) => crate::ripple_view::simulate(bit_core::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes }, json),
+                Some(RippleCmd::Simulate { lane, scopes, owners, exclude_scopes, json }) => crate::ripple_view::simulate(bitx_cap_ripple::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes }, json),
             },
             Cmd::Ci(CiCmd::Verify { no_cache, reuse_capsules }) => {
                 if no_cache {

@@ -68,7 +68,7 @@ pub fn package_files(root: &Path, (name, version): (&str, &str)) -> Result<PathB
 /// A package's files in the package store, downloaded when the store doesn't have them (true: downloaded now), from
 /// the registries configured for `root` (its .npmrc, the user's, npm_config_*: as an install there)
 fn store_package(root: &Path, (name, version): (&str, &str)) -> Result<(PathBuf, bool)> {
-    let token = crate::remote::GlobalConfig::load().token();
+    let token = crate::global_config::GlobalConfig::load().token();
     let regs = Registries::load(root, token);
     let store = Store::open()?;
     let dl = Downloader::new();
@@ -421,7 +421,7 @@ fn install_bit_runtime_from(dir: &Path, ver: &str, title: &str) -> Result<()> {
 /// unless `BITX_RUNTIME_REGISTRY=company` (a company that allows packages from its own registry only) or
 /// `BITX_BIT_CLOUD=off` (no bit.cloud - but a loopback stand-in for its registry, `BITX_BIT_REGISTRY_URL`, as anywhere).
 fn runtime_from_bit_cloud() -> bool {
-    crate::remote::cloud_url_allowed(&crate::install::registry::bit_registry()) && !std::env::var("BITX_RUNTIME_REGISTRY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("company"))
+    crate::cloud_gate::cloud_url_allowed(&crate::install::registry::bit_registry()) && !std::env::var("BITX_RUNTIME_REGISTRY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("company"))
 }
 
 /// An `.npmrc` in the runtime project `dir` routing its packages - Bit's scopes and the rest - to bit.cloud's registry
@@ -479,7 +479,7 @@ fn release_lock(version: &str) -> Option<(Vec<u8>, String)> {
         let id = crate::hash::sha1_hex(&lock);
         return Some((lock, id));
     }
-    if version != RELEASE_LOCK.0 || crate::remote::bit_cloud_off() || crate::install::registry::not_bit_cloud(&runtime_dir().join(bit_core_project())).is_some() {
+    if version != RELEASE_LOCK.0 || crate::cloud_gate::bit_cloud_off() || crate::install::registry::not_bit_cloud(&runtime_dir().join(bit_core_project())).is_some() {
         return None;
     }
     let mut out = Vec::new();
@@ -655,7 +655,7 @@ fn discard_set_aside(project: &Path) {
 /// within a few seconds, or the proxy npm and Bit are configured with accepting one when there is one (proxy-only
 /// egress is online): an update isn't started offline.
 pub(crate) fn registry_unreachable(project: &Path) -> Option<String> {
-    let regs = Registries::load(project, crate::remote::GlobalConfig::load().token());
+    let regs = Registries::load(project, crate::global_config::GlobalConfig::load().token());
     let mut urls = vec![regs.registry_for(crate::install::BIT_RUNTIME), regs.registry_for("typescript")];
     urls.dedup();
     let tls = crate::install::network::tls_config(regs.network());
@@ -1439,7 +1439,7 @@ mod tests {
         let line = f.to_string();
         assert!(line.starts_with("Bit's runtime couldn't be installed from http://127.0.0.1:4987: 3 packages couldn't be fetched (2 not found there, 1 with other contents than the recorded ones) - http://127.0.0.1:4987 has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign (and npm for the rest); see "), "{line}");
         assert!(!line.contains('\n'));
-        let on_bit = RuntimeFetchFailed::parse(out, "Bit's runtime", crate::install::registry::BIT_REGISTRY.into(), true).unwrap().to_string();
+        let on_bit = RuntimeFetchFailed::parse(out, "Bit's runtime", crate::cloud_gate::BIT_REGISTRY.into(), true).unwrap().to_string();
         assert!(!on_bit.contains("has to proxy"), "{on_bit}");
         assert_eq!(RuntimeFetchFailed::parse("error: the registry didn't answer\n", "x", "x".into(), false), None);
         let section = "\n ✖ 2 failures\n   @teambit/x: http://r/@teambit%2Fx responded with HTTP 404 Not Found\n   @teambit/y@^1.0.0: no published version satisfies it\n";

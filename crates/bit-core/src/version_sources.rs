@@ -377,7 +377,7 @@ fn recorded_env(ver: &Version) -> Option<(ComponentId, String)> {
 pub fn fetch(repo: &Repository, remote: &crate::remote::Remote, lacking: &[Lacking], lane: Option<&str>) -> Vec<Lacking> {
     let mut by_scope: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     // (offline - BITX_BIT_CLOUD=off - a scope on a server isn't asked; a scope directory still is)
-    let offline = |scope: &str| crate::remote::bit_cloud_off() && remote.endpoint_of(scope).is_some();
+    let offline = |scope: &str| crate::cloud_gate::bit_cloud_off() && remote.endpoint_of(scope).is_some();
     for l in lacking {
         if offline(&l.id.scope) {
             crate::progress::log(&format!("version sources: {}@{} lacks {} files; offline, {} isn't asked", l.id, l.version, l.missing.len(), l.id.scope));

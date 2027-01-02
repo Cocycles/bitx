@@ -238,7 +238,7 @@ pub fn extract_component_schema(ws_root: &std::path::Path, dir: &std::path::Path
     // the TypeScript Bit's TypeScript aspect resolves (its runtime is pnpm-laid-out: no top-level typescript)
     let ts = runtime
         .as_ref()
-        .and_then(|nm| crate::compile::resolve_package(&nm.join("@teambit/typescript"), "typescript"))
+        .and_then(|nm| crate::node_resolve::resolve_package(&nm.join("@teambit/typescript"), "typescript"))
         .or_else(|| runtime.as_ref().map(|nm| nm.join("typescript")).filter(|d| d.join("package.json").exists()))
         .or_else(|| super::runtime::typescript(ws_root))
         .ok_or_else(|| anyhow!("no TypeScript to extract the schema with"))?;

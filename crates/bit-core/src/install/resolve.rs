@@ -104,7 +104,7 @@ pub fn resolve(
     overrides: &[Override],
     roots: &HashMap<String, Vec<(String, String)>>,
 ) -> Result<Resolution> {
-    let cutoff = (age.minutes > 0).then(|| crate::lane::now_ms().parse::<i64>().unwrap_or(0) / 1000 - age.minutes as i64 * 60);
+    let cutoff = (age.minutes > 0).then(|| bitx_time::now_ms().parse::<i64>().unwrap_or(0) / 1000 - age.minutes as i64 * 60);
     // the release-age cutoff a range resolves with (an exact version is taken at any age). Metadata trimmed to the
     // versions earlier ranges allowed is fetched whole when none of its versions old enough fits: a trimmed list
     // whose only fit was too new (stringify-entities: ^3 kept the 3.x versions and `latest`, 4.0.5 published that
@@ -689,7 +689,7 @@ fn registry_spec(range: &str) -> bool {
 pub fn latest_allowed(dl: &Downloader, regs: &Registries, name: &str, age: &AgePolicy) -> Result<String> {
     let applies = age.applies(name, regs);
     let meta = dl.metadata(regs, name, applies)?;
-    let cutoff = (applies && age.minutes > 0).then(|| crate::lane::now_ms().parse::<i64>().unwrap_or(0) / 1000 - age.minutes as i64 * 60);
+    let cutoff = (applies && age.minutes > 0).then(|| bitx_time::now_ms().parse::<i64>().unwrap_or(0) / 1000 - age.minutes as i64 * 60);
     // (a file remote's component without a built version: why it isn't installable)
     pick(&meta, "latest", cutoff).ok_or_else(|| match regs.scope_packages().not_built(name, "latest") {
         Some(why) => anyhow!("{why}"),
@@ -700,7 +700,7 @@ pub fn latest_allowed(dl: &Downloader, regs: &Registries, name: &str, age: &AgeP
 /// What `spec` (a range or a dist-tag) resolves to in `meta` (fetched full when `age.applies`), as install
 /// picks it: the release-age policy holds back versions too new. None: nothing satisfies it.
 pub fn pick_allowed(meta: &Value, name: &str, regs: &Registries, spec: &str, age: &AgePolicy) -> Option<String> {
-    let cutoff = (age.applies(name, regs) && age.minutes > 0).then(|| crate::lane::now_ms().parse::<i64>().unwrap_or(0) / 1000 - age.minutes as i64 * 60);
+    let cutoff = (age.applies(name, regs) && age.minutes > 0).then(|| bitx_time::now_ms().parse::<i64>().unwrap_or(0) / 1000 - age.minutes as i64 * 60);
     pick(meta, spec, cutoff)
 }
 

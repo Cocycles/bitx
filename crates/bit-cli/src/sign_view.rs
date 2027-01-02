@@ -340,7 +340,7 @@ fn recorded_artifacts(r: &SignReport, id: &ComponentId) -> Value {
 pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result<Option<&SignReport>, String>, total_ms: u128, exit_code: i32, lane: Option<&str>) -> anyhow::Result<()> {
     let comps_dir = dir.join("components");
     std::fs::create_dir_all(&comps_dir)?;
-    let now = bit_core::lane::now_ms().parse::<u64>().unwrap_or_default();
+    let now = bitx_time::now_ms().parse::<u64>().unwrap_or_default();
     let mut summary_comps: Vec<Value> = Vec::new();
     let write_comp = |stem: &str, report: &Value, log: &str| -> anyhow::Result<()> {
         std::fs::write(comps_dir.join(format!("{stem}.json")), serde_json::to_string_pretty(report)? + "\n")?;

@@ -185,12 +185,48 @@ fn gitlab_vars(env: &dyn Fn(&str) -> Option<String>) -> CiVars {
     CiVars { provider: "gitlab", host, repo: env("CI_PROJECT_PATH"), branch: env("CI_COMMIT_BRANCH"), sha: env("CI_COMMIT_SHA"), pull, ci_run_url: env("CI_PIPELINE_URL") }
 }
 
+/// An Azure Repos repository: its organization (or collection), project and name, from SYSTEM_COLLECTIONURI,
+/// SYSTEM_TEAMPROJECT and BUILD_REPOSITORY_NAME.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AzureRepo {
+    /// `https://dev.azure.com/acme`, `https://acme.visualstudio.com` or a server's collection (no trailing `/`)
+    pub collection_uri: String,
+    pub organization: String,
+    pub project: String,
+    pub name: String,
+}
+
+impl AzureRepo {
+    /// `organization/project/repository`
+    pub fn full(&self) -> String {
+        format!("{}/{}/{}", self.organization, self.project, self.name)
+    }
+
+    /// The repository's web page: `<collection>/<project>/_git/<name>` (spaces escaped).
+    pub fn web_url(&self) -> String {
+        format!("{}/{}/_git/{}", self.collection_uri, self.project.replace(' ', "%20"), self.name.replace(' ', "%20"))
+    }
+}
+
+/// The Azure Repos repository of an Azure Pipelines job, when its variables are there.
+pub fn azure_repo(env: &dyn Fn(&str) -> Option<String>) -> Option<AzureRepo> {
+    let collection_uri = env("SYSTEM_COLLECTIONURI").or_else(|| env("SYSTEM_TEAMFOUNDATIONCOLLECTIONURI"))?.trim_end_matches('/').to_string();
+    let rest = collection_uri.split_once("://")?.1;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    // dev.azure.com/<org>, <org>.visualstudio.com, a server's https://host/tfs/<collection>
+    let organization = match path.rsplit('/').find(|s| !s.is_empty()) {
+        Some(seg) => seg.to_string(),
+        None => host.split('.').next()?.to_string(),
+    };
+    Some(AzureRepo { organization, project: env("SYSTEM_TEAMPROJECT")?, name: env("BUILD_REPOSITORY_NAME")?, collection_uri })
+}
+
 /// Azure Pipelines: an Azure Repos repository as `organization/project/repository` (the collection's host when it
 /// isn't dev.azure.com), or a GitHub repository's `owner/name` (provider github). A pull request's
 /// BUILD_SOURCEVERSION is the merge commit: its head is SYSTEM_PULLREQUEST_SOURCECOMMITID.
 fn azure_vars(env: &dyn Fn(&str) -> Option<String>) -> CiVars {
     let github = env("BUILD_REPOSITORY_PROVIDER").as_deref() == Some("GitHub");
-    let azure = crate::ci_event::azure_repo(env);
+    let azure = azure_repo(env);
     let strip = |b: String| b.strip_prefix("refs/heads/").map(String::from).unwrap_or(b);
     let pull = if env("BUILD_REASON").as_deref() == Some("PullRequest") {
         let id = if github { env("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER") } else { None }.or_else(|| env("SYSTEM_PULLREQUEST_PULLREQUESTID"));

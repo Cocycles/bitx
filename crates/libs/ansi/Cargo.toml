@@ -1,0 +1,9 @@
+[package]
+name = "bitx-ansi"
+description = "Terminal text: ANSI escape sequences (a pure lib: crates/caps/README.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]

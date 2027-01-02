@@ -34,7 +34,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
 use crate::heads::{Lane, LaneId, VersionGraph};
-use crate::models::{ext_id, ComponentId, ModelComponent, Version};
+use crate::models::{ext_id, flattened_deps, ComponentId, ModelComponent, Version};
 use crate::object::{ObjectType, RawObject};
 use crate::program::BIT;
 use crate::remote::Remote;
@@ -299,27 +299,6 @@ fn divergence(repo: &Repository, id: &ComponentId, source: Option<&str>, target:
     let Some(common) = graph.common(source, target)? else { return Ok(Err(no_common_snap(id))) };
     let d = crate::heads::diverge(&graph, Some(source), Some(target))?;
     Ok(Ok((Some(common), d.source_only, d.target_only)))
-}
-
-/// The flattened dependencies of a Version (legacy loadFlattenedDependencies): `flattenedDependencies`, else the
-/// object `flattenedDependenciesRef` points to.
-pub(crate) fn flattened_deps(repo: &Repository, v: &Version) -> Result<Vec<(ComponentId, Option<String>)>> {
-    let mut vals: Vec<Value> = v.value["flattenedDependencies"].as_array().cloned().unwrap_or_default();
-    if let Some(r) = v.value["flattenedDependenciesRef"].as_str() {
-        if let Some(o) = repo.load(r)? {
-            vals = serde_json::from_slice(&o.body)?;
-        }
-    }
-    Ok(vals
-        .iter()
-        .filter_map(|d| match d.as_str() {
-            Some(s) => {
-                let (id, ver) = ComponentId::parse_scoped(s);
-                Some((id, ver))
-            }
-            None => Some((ComponentId::new(d["scope"].as_str()?, d["name"].as_str()?), d["version"].as_str().map(String::from))),
-        })
-        .collect())
 }
 
 /// legacy filterIdsFromPoolIdsByPattern (`crate::pattern`, without a workspace): comma-separated patterns (a version
@@ -661,8 +640,8 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
 
     // 6. squash into main (legacy squashSnaps / squashOneComp)
     let mut txn = Transaction::new();
-    let who = crate::lane::Identity::load(scope_dir);
-    let date = crate::lane::now_ms();
+    let who = crate::global_config::Identity::load(scope_dir);
+    let date = bitx_time::now_ms();
     if should_squash {
         let other = from_id.as_ref().expect("squashing merges a lane");
         let other_lane_json = json!({ "scope": other.scope, "name": other.name });
@@ -691,8 +670,8 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
                 None => None,
             };
             if let Some(obj) = crate::lane_merge::squash_version(&repo, id, other_head, common.as_deref(), target_only.len(), !to_main, &other_lane_json, &who, &date, replace.as_deref())? {
-                let (vh_hash, mut vh) = crate::export::load_version_history(&repo, id)?;
-                crate::export::add_to_version_history(&mut vh, other_head, &obj.json_value()?)?;
+                let (vh_hash, mut vh) = crate::models::load_version_history(&repo, id)?;
+                crate::models::add_to_version_history(&mut vh, other_head, &obj.json_value()?)?;
                 txn.replace_object(RawObject::json(ObjectType::VersionHistory, vh_hash, &vh)?);
                 txn.replace_object(obj);
             }
@@ -1109,7 +1088,7 @@ struct SnapContext<'a> {
     message: Option<&'a str>,
     build: bool,
     partial: bool,
-    who: &'a crate::lane::Identity,
+    who: &'a crate::global_config::Identity,
 }
 
 struct Snapped {
@@ -1358,7 +1337,7 @@ fn apply_merged_config(exts: Vec<Value>, mut conf: Map<String, Value>) -> (Vec<V
         conf.insert(ENVS.into(), Value::Object(e));
         conf.insert(env.clone(), if specific { json!({ "__specific": true }) } else { json!({}) });
     }
-    let core = |k: &str| crate::fs_version::is_core_aspect_id(k);
+    let core = |k: &str| crate::deps::core_aspects::is_core_aspect_id(k);
     let mut from_conf: Vec<Value> = Vec::new();
     for (k, cfg) in &conf {
         if k.starts_with("file:") {
@@ -1508,7 +1487,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
     let lane_keys: HashSet<String> = lane_ids_all.iter().map(|(id, _)| id.to_string()).collect();
     let tag_or = |id: &ComponentId, h: &str| ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.tag_of(h)).unwrap_or_else(|| h.to_string());
     let batch_id = uuid::Uuid::new_v4().to_string();
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     let (user, email) = (ctx.who.username.as_deref(), ctx.who.email.as_deref());
     let mut planned: Vec<crate::from_scope::Planned> = Vec::new();
 
@@ -2215,7 +2194,7 @@ struct MainSnapContext<'a> {
     message: Option<&'a str>,
     build: bool,
     partial: bool,
-    who: &'a crate::lane::Identity,
+    who: &'a crate::global_config::Identity,
 }
 
 /// The deps-only merge snaps on main (parents main's head and the lane's), and the components the merge moved that
@@ -2284,7 +2263,7 @@ fn unrebuildable_graph(repo: &Repository, remote: &Remote, id: &ComponentId, v: 
 fn snap_deps_only_into_main(repo: &Repository, ctx: &MainSnapContext, deps_only: &[DepsOnly], undo: &mut crate::from_scope::Undo) -> Result<Snapped> {
     let tag_or = |id: &ComponentId, h: &str| ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.tag_of(h)).unwrap_or_else(|| h.to_string());
     let batch_id = uuid::Uuid::new_v4().to_string();
-    let date = crate::lane::now_ms();
+    let date = bitx_time::now_ms();
     let (user, email) = (ctx.who.username.as_deref(), ctx.who.email.as_deref());
     let mut planned: Vec<crate::from_scope::Planned> = Vec::new();
     for d in deps_only {

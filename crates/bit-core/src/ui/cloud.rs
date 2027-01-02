@@ -23,11 +23,11 @@ impl Cloud {
                 return v.clone();
             }
         }
-        let has_token = crate::remote::GlobalConfig::load().token().is_some();
+        let has_token = crate::global_config::GlobalConfig::load().token().is_some();
         let v = if !has_token {
             Value::Null
         } else {
-            crate::impact::symphony("query GET_ME { me { id username image displayName } }", json!({}))
+            crate::remote::symphony("query GET_ME { me { id username image displayName } }", json!({}))
                 .ok()
                 .map(|d| d["me"].clone())
                 .filter(|me| me.is_object())
@@ -50,7 +50,7 @@ impl Cloud {
         let v = if valid.is_empty() {
             json!([])
         } else {
-            crate::impact::symphony("query GET_SCOPES($ids: [String]!) { getScopes(ids: $ids) { id scopeStyle { icon backgroundIconColor stripColor } } }", json!({ "ids": valid }))
+            crate::remote::symphony("query GET_SCOPES($ids: [String]!) { getScopes(ids: $ids) { id scopeStyle { icon backgroundIconColor stripColor } } }", json!({ "ids": valid }))
                 .ok()
                 .and_then(|d| d["getScopes"].as_array().cloned())
                 .map(|list| {
@@ -68,7 +68,7 @@ impl Cloud {
 
     /// bit.cloud's login page, returning to bitx's login listener (port 8888, as `bitx login` uses)
     pub fn login_url(&self) -> String {
-        let cfg = crate::remote::GlobalConfig::load();
+        let cfg = crate::global_config::GlobalConfig::load();
         let domain = cfg.get("cloud_domain_login").unwrap_or_else(|| cfg.cloud_domain());
         let host = std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
