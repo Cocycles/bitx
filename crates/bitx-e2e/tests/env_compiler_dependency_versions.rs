@@ -15,7 +15,6 @@
 use crate::common;
 
 use common::*;
-use std::process::Command;
 
 const EMPTY_ENV: &str = "teambit.harmony/empty-env";
 
@@ -73,7 +72,7 @@ module.exports.default = new PluginEnv();
 /// plugin peering on it finds the API it calls and the component compiles - after an install from scratch too.
 #[test]
 fn an_env_s_old_core_gets_the_newest_types_its_range_allows_and_its_plugin_compiles() {
-    if Command::new("node").arg("--version").output().is_err() {
+    if !common::require("node", common::has("node")) {
         return;
     }
     let h = Helper::new();

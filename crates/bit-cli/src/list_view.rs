@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use bit_core::models::{ComponentId, ModelComponent};
 use bit_core::repo::Repository;
-use bit_core::status::{status as compute_status, ComponentStatus};
+use bit_core::status::ComponentStatus;
 use bit_core::workspace::Workspace;
 use globset::{Glob, GlobSetBuilder};
 use serde_json::json;
@@ -54,12 +54,15 @@ pub fn list(opts: ListOptions) -> Result<()> {
             return list_remote(&remote, scope, &filters, opts.json);
         }
     }
-    let ws = Workspace::find(&std::env::current_dir()?)?;
+    // through the workspace capability (docs/harmony-2.md): the same bit-core status (a read: no write lock)
+    let app = crate::cap_cmd::app()?;
+    let ws_cap = app.get::<bitx_capabilities::units::Workspace>()?;
+    let ws: &Workspace = ws_cap.core();
     if opts.local_scope {
-        return list_local_scope(&ws, opts.namespace.as_deref(), opts.json);
+        return list_local_scope(ws, opts.namespace.as_deref(), opts.json);
     }
     let started = std::time::Instant::now();
-    let report = compute_status(&ws)?;
+    let report = ws_cap.status(Default::default(), &harmony::Progress::silent())?.report;
     let elapsed = started.elapsed();
     let repo = Repository::open(&ws.scope_path).ok();
 

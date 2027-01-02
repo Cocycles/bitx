@@ -1175,6 +1175,9 @@ pub struct RuntimeFetchFailed {
     pub too_new: usize,
     /// the registry didn't answer, or answered with an error (timeouts, 5xx, 429): worth trying again
     pub transient: usize,
+    /// of the transient ones, those the registry rate-limited (HTTP 429): named on their own - a registry (or the
+    /// CDN in front of it) limiting this machine reads differently from one that doesn't answer
+    pub rate_limited: usize,
 }
 
 impl RuntimeFetchFailed {
@@ -1210,6 +1213,9 @@ impl RuntimeFetchFailed {
                 f.not_found += 1;
             } else if crate::install::registry::transient(l) {
                 f.transient += 1;
+                if crate::install::registry::http_status(l) == Some(429) {
+                    f.rate_limited += 1;
+                }
             }
         }
         // (the network's alone: every one of them - downloads cut off at a host come as one summary, "couldn't reach
@@ -1234,8 +1240,11 @@ impl std::fmt::Display for RuntimeFetchFailed {
         if self.too_new > 0 {
             why.push(format!("{} newer than the minimum release age allows", self.too_new));
         }
-        if self.transient > 0 {
-            why.push(format!("{} not answered, or answered with an error", self.transient));
+        if self.rate_limited > 0 {
+            why.push(format!("{} rate-limited (HTTP 429)", self.rate_limited));
+        }
+        if self.transient > self.rate_limited {
+            why.push(format!("{} not answered, or answered with an error", self.transient - self.rate_limited));
         }
         let classified = self.not_found + self.other_contents + self.too_new + self.transient;
         if classified > 0 && classified < self.failed {
@@ -1248,6 +1257,8 @@ impl std::fmt::Display for RuntimeFetchFailed {
         // registry that's unreachable or erroring - later
         if (self.not_found > 0 || self.other_contents > 0) && !self.bit_cloud {
             write!(f, " - {}", crate::install::registry::bit_cloud_scopes_hint(&self.registry))?;
+        } else if self.rate_limited > 0 && self.rate_limited == classified {
+            write!(f, " - the registry is rate-limiting this machine: try again later")?;
         } else if self.transient > 0 && self.transient == classified {
             write!(f, " - the registry is unreachable or erroring: try again later")?;
         }
@@ -1449,6 +1460,23 @@ mod tests {
         // (one summary line for downloads cut off at a host: the network's)
         let cut = " ✖ install failed: 40 packages couldn't be fetched - node_modules and bit.lock are unchanged\n   every download from r was cut off: connection refused\n";
         assert_eq!(RuntimeFetchFailed::parse(cut, "x", "http://r".into(), false).map(|f| f.transient), Some(40));
+    }
+
+    /// A registry that rate-limited the install (HTTP 429): still transient (tried again), but counted on its own in
+    /// the one line - not lumped with the requests nothing answered
+    #[test]
+    fn a_rate_limited_fetch_is_counted_apart_from_no_answer() {
+        use super::RuntimeFetchFailed;
+        let out = " ✖ install failed: 3 packages couldn't be fetched - node_modules and bit.lock are unchanged\n   @teambit/a@1.0.0: http://r/@teambit%2Fa responded with HTTP 429 Too Many Requests (retry after 2 s)\n   @teambit/b@1.0.0: http://r/@teambit%2Fb responded with HTTP 429 Too Many Requests\n   @teambit/c@1.0.0: http://r/@teambit%2Fc: timed out reading the response\n";
+        let f = RuntimeFetchFailed::parse(out, "the core templates", "http://r".into(), false).unwrap();
+        assert_eq!((f.failed, f.not_found, f.transient, f.rate_limited), (3, 0, 3, 2));
+        let line = f.to_string();
+        assert!(line.starts_with("the core templates couldn't be installed from http://r: 3 packages couldn't be fetched (2 rate-limited (HTTP 429), 1 not answered, or answered with an error) - the registry is unreachable or erroring: try again later; see "), "{line}");
+        // (all of them rate-limited: said so)
+        let limited = " ✖ install failed: 1 package couldn't be fetched - node_modules and bit.lock are unchanged\n   @teambit/a@1.0.0: http://r/@teambit%2Fa responded with HTTP 429 Too Many Requests\n";
+        let line = RuntimeFetchFailed::parse(limited, "x", "http://r".into(), false).unwrap().to_string();
+        assert!(line.contains("(1 rate-limited (HTTP 429)) - the registry is rate-limiting this machine: try again later; see "), "{line}");
+        assert!(!line.contains("not answered"), "{line}");
     }
     /// A child that exits leaving a process behind holding its pipes is done when it exits, not when that process
     /// closes them; one that never exits is stopped at the limit.
