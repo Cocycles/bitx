@@ -534,7 +534,7 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
 
     // 6. squash into main (legacy squashSnaps / squashOneComp)
     let mut txn = Transaction::new();
-    let who = crate::lane::Identity::load(scope_dir);
+    let who = crate::global_config::Identity::load(scope_dir);
     let date = bitx_time::now_ms();
     if should_squash {
         let other = from_id.as_ref().expect("squashing merges a lane");
@@ -929,7 +929,7 @@ struct SnapContext<'a> {
     message: Option<&'a str>,
     build: bool,
     partial: bool,
-    who: &'a crate::lane::Identity,
+    who: &'a crate::global_config::Identity,
 }
 
 struct Snapped {

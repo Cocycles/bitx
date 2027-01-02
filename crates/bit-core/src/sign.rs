@@ -445,7 +445,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         });
     }
     report.published = build.built.iter().map(|(_, p)| p.clone()).collect();
-    let who = crate::lane::Identity::load(scope_dir);
+    let who = crate::global_config::Identity::load(scope_dir);
     for (id, named, hash) in &versions {
         let obj = signed_version(repo, hash, status, (!opts.no_modified_log).then_some(&who))?;
         repo.write_compressed(hash, &obj.compress()?)?;
@@ -733,7 +733,7 @@ fn clear_build_data(repo: &Repository, hash: &str) -> Result<()> {
 
 /// The Version `hash` as signed: its `buildStatus`, and the `modified` log entry legacy's enrichComp adds (`who`: none
 /// for a version made in the same run, which legacy saves without one).
-fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crate::lane::Identity>) -> Result<RawObject> {
+fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crate::global_config::Identity>) -> Result<RawObject> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} vanished"))?.value;
     v["buildStatus"] = json!(status);
     let Some(who) = who else {

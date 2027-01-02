@@ -474,7 +474,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     save_last_merged(ws, &repo, current_lane.as_ref())?;
 
     let mut txn = Transaction::new();
-    let who = crate::lane::Identity::load(&ws.root);
+    let who = crate::global_config::Identity::load(&ws.root);
     let date = bitx_time::now_ms();
     let other_lane_json = match &other_id {
         Some(l) => json!({ "scope": l.scope, "name": l.name }),
@@ -754,7 +754,7 @@ pub(crate) fn squash_version(
     target_only: usize,
     onto_lane: bool,
     other_lane: &Value,
-    who: &crate::lane::Identity,
+    who: &crate::global_config::Identity,
     date: &str,
     replace_message: Option<&str>,
 ) -> Result<Option<RawObject>> {

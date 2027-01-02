@@ -73,7 +73,7 @@ pub fn save(ws: &Workspace, remote: &crate::remote::Remote, pattern: Option<&str
     let selected: Option<Vec<ComponentId>> = pattern.map(|p| crate::deprecation::matching(ws, &bitmap.entries, p)).transpose()?;
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
-    let who = crate::lane::Identity::load(&ws.root);
+    let who = crate::global_config::Identity::load(&ws.root);
     let date = bitx_time::now_ms();
     let mut stashed = Vec::new();
     let mut comps_data = Vec::new();

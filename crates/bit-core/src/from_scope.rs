@@ -481,7 +481,7 @@ pub(crate) fn add_lane_history(repo: &Repository, scope_dir: &Path, lane_id: &La
         Some(o) => o.json_value()?,
         None => json!({ "name": lane_id.name, "scope": lane_id.scope, "laneHash": lane.hash, "history": {} }),
     };
-    let who = crate::lane::Identity::load(scope_dir);
+    let who = crate::global_config::Identity::load(scope_dir);
     let mut log = Map::new();
     if let Some(u) = &who.username {
         log.insert("username".into(), u.clone().into());
@@ -819,7 +819,7 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
             }
         }
         // the snaps tagged are marked hidden (legacy updateHiddenProp: `hidden`, a modified entry "marked as hidden")
-        let who = crate::lane::Identity::load(scope_dir);
+        let who = crate::global_config::Identity::load(scope_dir);
         let mut txn = Transaction::new();
         for p in &planned {
             let mut v = p.base.value.clone();
