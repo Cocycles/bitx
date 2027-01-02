@@ -197,7 +197,7 @@ pub fn filter_ids(ws: &Workspace, entries: &[BitMapEntry], pool: &[ComponentId],
 /// version, a workspace component with its .bitmap version, else the full id (and version) given.
 fn resolve_id(ws: &Workspace, entries: &[BitMapEntry], s: &str) -> Result<(ComponentId, Option<String>)> {
     let (id, version) = ComponentId::parse(s);
-    if crate::fs_version::is_core_aspect_id(&id.to_string()) || crate::env_policy::is_core_env(&id.to_string()) {
+    if crate::deps::core_aspects::is_core_aspect_id(&id.to_string()) || crate::deps::core_aspects::is_core_env(&id.to_string()) {
         return Ok((id, None));
     }
     if let Some(e) = crate::show::find_entry(ws, entries, s) {

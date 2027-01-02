@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::{bail, Result};
 use serde_json::Value;
 
-use crate::fs_version::DEP_RESOLVER_ASPECT;
+use crate::deps::core_aspects::DEP_RESOLVER_ASPECT;
 use crate::install::range::Range;
 use crate::install::registry::{Downloader, Registries};
 use crate::models::ComponentId;

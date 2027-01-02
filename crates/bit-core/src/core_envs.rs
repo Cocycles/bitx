@@ -306,8 +306,8 @@ pub fn newer_than_this_bitx(env: &str) -> Option<String> {
 /// its component.json, or a workspace variant aimed at it - what the implied core env must not override.
 pub fn env_configured_elsewhere(root: &Path, ws_config: Option<&serde_json::Value>, id: &crate::models::ComponentId, rel: &str) -> bool {
     let component_json = std::fs::read_to_string(root.join(rel).join("component.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let in_component_json = component_json.is_some_and(|c| c["extensions"].as_object().is_some_and(|e| e.keys().any(|k| k == crate::fs_version::ENVS_ASPECT || crate::env_policy::is_core_env(k.split('@').next().unwrap_or(k)) || k.contains('@'))));
-    in_component_json || ws_config.is_some_and(|c| crate::fs_version::variant_sets_env(c, id, rel))
+    let in_component_json = component_json.is_some_and(|c| c["extensions"].as_object().is_some_and(|e| e.keys().any(|k| k == crate::deps::core_aspects::ENVS_ASPECT || crate::deps::core_aspects::is_core_env(k.split('@').next().unwrap_or(k)) || k.contains('@'))));
+    in_component_json || ws_config.is_some_and(|c| crate::workspace::variants::variant_sets_env(c, id, rel))
 }
 
 /// In manifest mode, a language component's env config (`config`: its bit.lock entry's) naming another env than its
@@ -319,7 +319,7 @@ pub fn chosen_env_config(ws: &Workspace, root_dir: &str, config: &serde_json::Va
     if !ws.is_manifest_mode() {
         return None;
     }
-    let env = config.get(crate::fs_version::ENVS_ASPECT)?.get("env")?.as_str()?;
+    let env = config.get(crate::deps::core_aspects::ENVS_ASPECT)?.get("env")?.as_str()?;
     let bare = env.split('@').next().unwrap_or(env);
     let own = for_dir(&ws.root, &ws.root.join(root_dir))?;
     if descriptor(own.toolchain()).id == bare {
@@ -327,7 +327,7 @@ pub fn chosen_env_config(ws: &Workspace, root_dir: &str, config: &serde_json::Va
     }
     let mut out = serde_json::Map::new();
     for (k, v) in config.as_object()? {
-        if k == crate::fs_version::ENVS_ASPECT || k.split('@').next() == Some(bare) {
+        if k == crate::deps::core_aspects::ENVS_ASPECT || k.split('@').next() == Some(bare) {
             out.insert(k.clone(), v.clone());
         }
     }
@@ -338,7 +338,7 @@ pub fn chosen_env_config(ws: &Workspace, root_dir: &str, config: &serde_json::Va
 /// implied core env for those - an env isn't its own env (Bit Cloud refuses a version that records itself as its env,
 /// and the contract and the Rust env would be each other's) - they keep the env a crate had before core envs.
 pub fn is_env_component(id: &crate::models::ComponentId) -> bool {
-    crate::env_policy::is_bitx_env(&id.to_string())
+    crate::deps::core_aspects::is_bitx_env(&id.to_string())
 }
 
 /// The env config a core env's component gets when it has none configured: its env at the version this bitx has
@@ -352,7 +352,7 @@ pub fn implied_env_config(root: &Path, dir: &Path, new: bool) -> Vec<(String, se
     }
     let Some(t) = Toolchain::of(root, dir) else { return Vec::new() };
     let d = descriptor(t);
-    vec![(d.id_at_version(), serde_json::json!({ "__env": true })), (crate::fs_version::ENVS_ASPECT.to_string(), serde_json::json!({ "env": d.id }))]
+    vec![(d.id_at_version(), serde_json::json!({ "__env": true })), (crate::deps::core_aspects::ENVS_ASPECT.to_string(), serde_json::json!({ "env": d.id }))]
 }
 
 /// A version's `package` record: `{ ecosystem, name, registries?, publish? }` (registries only when the manifest

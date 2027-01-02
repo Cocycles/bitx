@@ -44,7 +44,7 @@ fn configured(ws: &Workspace) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for (key, value) in root {
         // ids only (`scope/name[@version]`), Bit's own aspects ship inside Bit
-        if key.starts_with('$') || !key.contains('/') || crate::fs_version::is_core_aspect_id(key) || key.starts_with("teambit.") {
+        if key.starts_with('$') || !key.contains('/') || crate::deps::core_aspects::is_core_aspect_id(key) || key.starts_with("teambit.") {
             continue;
         }
         let (id, version) = ComponentId::parse_scoped(key);

@@ -152,7 +152,7 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
         if patterns.is_empty() {
             if let (Some(r), Some(e)) = (&repo, &env) {
                 let data = crate::env_aspects::for_new_component(&ws.root, r, &ctx.components, &st.id, e, entry.main_file());
-                if let Some((_, d)) = data.iter().find(|(n, _)| *n == crate::fs_version::DEV_FILES_ASPECT) {
+                if let Some((_, d)) = data.iter().find(|(n, _)| *n == crate::deps::core_aspects::DEV_FILES_ASPECT) {
                     patterns = d["devPatterns"]["teambit.defender/tester"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
                 }
             }
@@ -598,7 +598,7 @@ fn tester_patterns(version: Option<&Version>) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|e| crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEV_FILES_ASPECT))
+        .find(|e| crate::models::ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEV_FILES_ASPECT))
         .map(|e| e["data"]["devPatterns"]["teambit.defender/tester"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect())
         .unwrap_or_default()
 }
@@ -606,7 +606,7 @@ fn tester_patterns(version: Option<&Version>) -> Vec<String> {
 /// The env's tester, from its `tester()` (inherited from the env it extends when it doesn't define one). Why it can't
 /// run doesn't name the env again: it's the group's label, which every report prints beside it.
 fn env_runner(ws: &Workspace, env: &str) -> Runner {
-    if crate::env_policy::is_core_env(env) {
+    if crate::deps::core_aspects::is_core_env(env) {
         return core_runner(ws, env, None);
     }
     // an env id always names its scope, dotted or not (legacy's default remote names have no dot)

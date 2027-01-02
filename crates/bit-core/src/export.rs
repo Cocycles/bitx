@@ -360,7 +360,7 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
     let mut needed: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for p in plans {
         for h in &p.versions {
-            let Some(env) = crate::models::Version::load(repo, h).ok().flatten().and_then(|v| crate::models::env_of(&v.value)).filter(|e| crate::env_policy::is_bitx_env(e)) else { continue };
+            let Some(env) = crate::models::Version::load(repo, h).ok().flatten().and_then(|v| crate::models::env_of(&v.value)).filter(|e| crate::deps::core_aspects::is_bitx_env(e)) else { continue };
             let (id, ver) = match env.split_once('@') {
                 Some((i, v)) => (i.to_string(), Some(v.to_string())),
                 None => (env.clone(), None),

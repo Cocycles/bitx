@@ -1178,7 +1178,7 @@ fn apply_merged_config(exts: Vec<Value>, mut conf: Map<String, Value>) -> (Vec<V
         conf.insert(ENVS.into(), Value::Object(e));
         conf.insert(env.clone(), if specific { json!({ "__specific": true }) } else { json!({}) });
     }
-    let core = |k: &str| crate::fs_version::is_core_aspect_id(k);
+    let core = |k: &str| crate::deps::core_aspects::is_core_aspect_id(k);
     let mut from_conf: Vec<Value> = Vec::new();
     for (k, cfg) in &conf {
         if k.starts_with("file:") {

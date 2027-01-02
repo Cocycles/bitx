@@ -6,7 +6,8 @@ use anyhow::Result;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-use crate::fs_version::{dev_globset, from_filesystem, FsIssues, WorkspaceContext, DEP_RESOLVER_ASPECT, DEV_FILES_ASPECT, ENVS_ASPECT};
+use crate::deps::core_aspects::{DEP_RESOLVER_ASPECT, DEV_FILES_ASPECT, ENVS_ASPECT};
+use crate::fs_version::{dev_globset, from_filesystem, FsIssues, WorkspaceContext};
 use crate::models::{ext_id, ComponentId, Version};
 use crate::workspace::files::ComponentFile;
 use crate::workspace::BitMapEntry;
@@ -189,7 +190,7 @@ pub fn build(
                     // origin carries its own `__specific`)
                     let from_merge = ctx.merge_configs.get(&entry.id()).and_then(|r| r.as_ref().ok()).is_some_and(|m| {
                         m.keys().any(|k| k.split('@').next() == Some(name.as_str()))
-                            || m.get(crate::fs_version::ENVS_ASPECT).and_then(|e| e["env"].as_str()).is_some_and(|env| env.split('@').next() == Some(name.as_str()))
+                            || m.get(crate::deps::core_aspects::ENVS_ASPECT).and_then(|e| e["env"].as_str()).is_some_and(|env| env.split('@').next() == Some(name.as_str()))
                     });
                     let was_specific = !from_merge && e["config"]["__specific"].as_bool() == Some(true);
                     let mut cfg = cfg.clone();
@@ -398,7 +399,7 @@ fn add_extension_dependencies(exts: &mut [Value], issues: &FsIssues) {
             let id = ComponentId::new(x["scope"].as_str()?, x["name"].as_str()?);
             Some((id, x["version"].as_str().unwrap_or_default().to_string()))
         })
-        .filter(|(id, _)| !crate::env_policy::is_bitx_env(&id.to_string()))
+        .filter(|(id, _)| !crate::deps::core_aspects::is_bitx_env(&id.to_string()))
         .collect();
     if aspects.is_empty() {
         return;
@@ -600,7 +601,7 @@ pub(crate) fn drop_derived_package_name(cfg: &mut Value, id: &ComponentId) {
 fn env_dependency(ctx: &WorkspaceContext, issues: &FsIssues, env: Option<&str>) -> Option<(ComponentId, String)> {
     let env = env?;
     let cid = ctx.parse_id(env).0;
-    if crate::fs_version::is_core_aspect_id(env) || crate::env_policy::is_core_env(env) {
+    if crate::deps::core_aspects::is_core_aspect_id(env) || crate::deps::core_aspects::is_core_env(env) {
         return None;
     }
     let ver = issues
@@ -1026,7 +1027,8 @@ mod code_only_tests {
 #[cfg(test)]
 mod dependency_resolver_tests {
     use super::*;
-    use crate::fs_version::{OrderedComponentDep, OrderedPackageDep};
+    use crate::fs_version::OrderedComponentDep;
+    use crate::workspace::manifest_deps::OrderedPackageDep;
 
     fn comp(name: &str, dev: bool, peer_range: Option<&str>) -> OrderedComponentDep {
         OrderedComponentDep { id: ComponentId::new("acme.ui", name), version: "1.0.0".into(), package_name: format!("@acme/ui.{name}"), dev, peer_range: peer_range.map(String::from) }

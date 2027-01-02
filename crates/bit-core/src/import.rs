@@ -634,12 +634,12 @@ fn without_packages(src: &str, written: &[Version]) -> Result<String> {
     let packages: Vec<String> = written
         .iter()
         .filter_map(|v| {
-            v.value["extensions"].as_array()?.iter().find(|e| crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).and_then(|e| e["data"]["packageName"].as_str().map(String::from))
+            v.value["extensions"].as_array()?.iter().find(|e| crate::models::ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT)).and_then(|e| e["data"]["packageName"].as_str().map(String::from))
         })
         .collect();
     for pkg in &packages {
         for field in ["dependencies", "peerDependencies", "devDependencies"] {
-            src = crate::workspace::jsonc::remove_key(&src, &[crate::fs_version::DEP_RESOLVER_ASPECT, "policy", field, pkg])?.0;
+            src = crate::workspace::jsonc::remove_key(&src, &[crate::deps::core_aspects::DEP_RESOLVER_ASPECT, "policy", field, pkg])?.0;
         }
     }
     Ok(src)
@@ -1233,7 +1233,7 @@ pub fn component_dir(template: &str, id: &ComponentId) -> String {
 
 /// Whether a Version is of a workspace-root component: the marker its versions carry (`isRoot` aspect data).
 pub(crate) fn is_workspace_root_version(v: &Version) -> bool {
-    v.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some(crate::snap::WORKSPACE_ROOT_ASPECT) && e["data"]["isRoot"] == true)
+    v.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some(crate::deps::core_aspects::WORKSPACE_ROOT_ASPECT) && e["data"]["isRoot"] == true)
 }
 
 /// The files of `ver` a write to `root_dir` lands: never the versioned `.bitmap` (the live map isn't written from

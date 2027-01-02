@@ -1080,7 +1080,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     for env in status_report.components.iter().filter(|st| comps.iter().any(|c| c.id == st.id)).filter_map(|st| st.issues.env.as_ref()) {
         let (id, ver) = ComponentId::parse_scoped(env);
         let pkg = component_package_name(&id);
-        if let (Some(ver), false) = (ver, crate::env_policy::is_core_env(env) || ws_packages.contains_key(&pkg)) {
+        if let (Some(ver), false) = (ver, crate::deps::core_aspects::is_core_env(env) || ws_packages.contains_key(&pkg)) {
             // (an env snapped on a lane, `<hash>`: its package version is `0.0.0-<hash>`)
             let ver = if crate::hash::is_hash(&ver) { format!("0.0.0-{ver}") } else { ver };
             env_versions.insert((pkg.clone(), ver.clone()));
@@ -4699,7 +4699,7 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
             .filter_map(|(id, _, ver)| {
                 let ver = ver.clone()?;
                 let bare = id.split('@').next().unwrap_or(id);
-                if crate::fs_version::is_core_aspect_id(bare) || st.issues.ordered.components.iter().any(|d| d.id.to_string() == bare) {
+                if crate::deps::core_aspects::is_core_aspect_id(bare) || st.issues.ordered.components.iter().any(|d| d.id.to_string() == bare) {
                     return None;
                 }
                 let pkg = component_package_name(&ComponentId::parse_scoped(bare).0);
@@ -4745,7 +4745,7 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
         };
         let (cid, _) = ComponentId::parse_scoped(&env);
         let pkg = component_package_name(&cid);
-        let core = crate::env_policy::is_core_env(&env);
+        let core = crate::deps::core_aspects::is_core_env(&env);
         let in_ws = ws_packages.contains_key(&pkg);
         let mut self_peers = Vec::new();
         if let Some(policy) = env_peer_policy(ws, nm, &env, ver.as_deref().unwrap_or_default(), integrity) {
@@ -6755,7 +6755,7 @@ fn env_peers_to_root(
     let mut unplanned = false;
     for env in &envs {
         // (core envs are Bit's: their peers come with its runtime)
-        if crate::env_policy::is_core_env(env) {
+        if crate::deps::core_aspects::is_core_env(env) {
             continue;
         }
         // (scoped: a scope without a dot, `my-scope/env`, is the scope's, as the env's package is named)
@@ -7218,7 +7218,7 @@ fn generator_env_packages(ws: &Workspace, cfg: &Value) -> Vec<(String, String)> 
                 Some((i, v)) => (i.to_string(), v.to_string()),
                 None => (env.clone(), String::new()),
             };
-            if crate::env_policy::is_core_env(&id) || own.contains(&id) {
+            if crate::deps::core_aspects::is_core_env(&id) || own.contains(&id) {
                 return None;
             }
             let ver = if ver.is_empty() { keys.iter().find_map(|k| k.strip_prefix(&format!("{id}@")).map(String::from)).unwrap_or_else(|| "*".into()) } else { ver };
@@ -7267,7 +7267,7 @@ fn own_component_pins<'a>(
 /// what an env's own policy gives it are the env's, whatever the workspace root has: an env peering user-event ^13.5.0
 /// gives its components 13.5.0 beside a policy's ^14.6.1 at the root, and a stock env peering react ^18 gives its
 /// components react 18 beside another env's ~19.2 at the root.
-fn from_env_root(p: &crate::fs_version::OrderedPackageDep, env_roots: bool) -> bool {
+fn from_env_root(p: &crate::workspace::manifest_deps::OrderedPackageDep, env_roots: bool) -> bool {
     env_roots && ((p.source == "env" && p.lifecycle == "peer") || p.source == "env-own")
 }
 
@@ -7305,7 +7305,7 @@ impl EnvRoots {
             for env in report.components.iter().filter_map(|st| st.issues.env.as_deref()) {
                 let (id, ver) = env.rsplit_once('@').unwrap_or((env, ""));
                 // (core envs' peers come with Bit's runtime)
-                if versions.contains_key(env) || crate::env_policy::is_core_env(id) {
+                if versions.contains_key(env) || crate::deps::core_aspects::is_core_env(id) {
                     continue;
                 }
                 // (an env that's there without an env.jsonc - one configured in code - gives no peers this way: read,
@@ -7360,7 +7360,7 @@ impl EnvRoots {
 
     /// The range a component gets `p` at from its env's root (None: not from there, or its env unread): an env peer at
     /// the env's `version`, else (a `+` version) as the component records it.
-    fn range(&self, st: &crate::status::ComponentStatus, p: &crate::fs_version::OrderedPackageDep) -> Option<String> {
+    fn range(&self, st: &crate::status::ComponentStatus, p: &crate::workspace::manifest_deps::OrderedPackageDep) -> Option<String> {
         if !from_env_root(p, self.on) || p.version.is_empty() || self.unread(st) {
             return None;
         }
@@ -7478,7 +7478,7 @@ pub(crate) fn env_unknown(ws: &Workspace, st: &crate::status::ComponentStatus, i
         || st.issues.env.as_deref().is_some_and(|env| {
             let (id, ver) = ComponentId::parse_scoped(env);
             let bare = id.to_string();
-            !crate::env_policy::is_core_env(&bare)
+            !crate::deps::core_aspects::is_core_env(&bare)
                 && !is_ws_component(&bare)
                 && crate::compile::find_package_version(&ws.root.join("node_modules"), &crate::deps::detect::component_package_name(&id), ver.as_deref().unwrap_or("")).is_none()
         })

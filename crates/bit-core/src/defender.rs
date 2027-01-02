@@ -342,7 +342,7 @@ fn core_env_tools(env_id: &str) -> Option<&str> {
 }
 
 pub(crate) fn env_main(nm: &std::path::Path, env_id: &str, ver: &str) -> std::result::Result<std::path::PathBuf, String> {
-    if crate::env_policy::is_core_env(env_id) {
+    if crate::deps::core_aspects::is_core_env(env_id) {
         return Err("a core env (it ships inside Bit)".into());
     }
     let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(env_id).0);
@@ -592,7 +592,7 @@ pub(crate) fn env_job_base(ws: &Workspace, nm: &std::path::Path, bitmap: &crate:
     } else {
         None
     };
-    if core_react.is_none() && crate::env_policy::is_core_env(&env_id) {
+    if core_react.is_none() && crate::deps::core_aspects::is_core_env(&env_id) {
         return Err("a core env (it ships inside Bit)".into());
     }
     // an env that is a workspace component runs from its dist: compiled first when it isn't yet (legacy loads it

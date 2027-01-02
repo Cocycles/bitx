@@ -137,7 +137,7 @@ fn load(ws: &Workspace) -> Result<Context> {
     let mut kinds: Vec<WriterKind> = Vec::new();
     let mut envs_failed = Vec::new();
     for (env_id, (ver, ids, paths)) in &by_env {
-        if crate::env_policy::is_core_env(env_id) {
+        if crate::deps::core_aspects::is_core_env(env_id) {
             // core envs ship inside Bit's runtime; their writers aren't loadable on their own (yet)
             envs_failed.push((env_id.clone(), CORE_ENV_NOTE.into()));
             continue;
@@ -726,7 +726,7 @@ pub fn ts_projects(ws: &Workspace) -> Result<(BTreeMap<String, PathBuf>, Vec<(St
         let nm = ws.root.join("node_modules");
         let bitmap = ws.bitmap()?;
         for (env_id, (ver, _, paths)) in &by_env {
-            if crate::env_policy::is_core_env(env_id) || paths.iter().all(|p| projects.contains_key(p)) {
+            if crate::deps::core_aspects::is_core_env(env_id) || paths.iter().all(|p| projects.contains_key(p)) {
                 continue;
             }
             let Ok(job) = crate::defender::env_job_base(ws, &nm, &bitmap, env_id, ver) else { continue };

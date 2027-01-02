@@ -634,7 +634,7 @@ fn env_peers(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String
                 out.push((name.to_string(), version.to_string()));
             }
         };
-        if crate::env_policy::is_core_env(&env_id.to_string()) {
+        if crate::deps::core_aspects::is_core_env(&env_id.to_string()) {
             if let Some(p) = crate::env_policy::core_env_policy(&env_id.to_string()) {
                 for (name, v) in p["peerDependencies"].as_object().into_iter().flatten() {
                     add(name, v.as_str().unwrap_or_default());

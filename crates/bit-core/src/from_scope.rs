@@ -272,7 +272,7 @@ pub(crate) fn apply_dep_versions(v: &mut Value, id: &ComponentId, updated: &[(Co
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT))
+        .filter(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT))
         .flat_map(|e| e["data"]["dependencies"].as_array().cloned().unwrap_or_default())
         .filter(|d| d["__type"] == "component" || d["componentId"].is_object())
         .filter_map(|d| Some((key(&d["componentId"]), d["packageName"].as_str()?.to_string())))
@@ -300,7 +300,7 @@ pub(crate) fn apply_dep_versions(v: &mut Value, id: &ComponentId, updated: &[(Co
                 *eid = json!({ "scope": scope, "name": name, "version": ver });
             }
         }
-        if ext_id(e).as_deref() != Some(crate::fs_version::DEP_RESOLVER_ASPECT) {
+        if ext_id(e).as_deref() != Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT) {
             continue;
         }
         for d in e["data"]["dependencies"].as_array_mut().into_iter().flatten() {
@@ -896,7 +896,7 @@ fn tag_pipeline_on_copied_build(repo: &Repository, remote: &Remote, planned: &[P
         let mut pack_errors: Vec<String> = Vec::new();
         let snap_builder = p.base.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(BUILDER)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
         // the package.json: the snap's build's (pkgJson), at the tag (legacy mergePkgJsonFromLastBuild)
-        let dr = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
+        let dr = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
         let (deps, dev, peers) = crate::local_build::dependency_maps(&v, &dr);
         let last = snap_builder["aspectsData"].as_array().into_iter().flatten().find(|a| a["aspectId"] == PKG).map(|a| a["data"]["pkgJson"].clone()).filter(|p| p.is_object());
         let pj: Option<Value> = match last {

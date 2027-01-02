@@ -653,7 +653,7 @@ fn calculated_env(ws: &Workspace, ctx: &crate::fs_version::WorkspaceContext, e: 
     let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
     let recorded = v.env().map(|e| bare(&e));
     // (the Version consistent with itself and nothing on the workspace side to change it: the stored env, no load)
-    let configured = v.value["extensions"].as_array().into_iter().flatten().find(|x| ext_id(x).as_deref() == Some(crate::fs_version::ENVS_ASPECT)).and_then(|x| x["config"]["env"].as_str()).map(bare);
+    let configured = v.value["extensions"].as_array().into_iter().flatten().find(|x| ext_id(x).as_deref() == Some(crate::deps::core_aspects::ENVS_ASPECT)).and_then(|x| x["config"]["env"].as_str()).map(bare);
     if configured.is_some() && configured == recorded && !ctx.may_set_env(e) {
         return None;
     }
@@ -669,7 +669,7 @@ fn calculated_env(ws: &Workspace, ctx: &crate::fs_version::WorkspaceContext, e: 
     // an exported env that isn't installed: legacy can't load it, its components stay on the env the Version recorded
     let nm = ws.root.join("node_modules");
     let workspace_env = ctx.components.contains_key(&ctx.parse_id(&id).0);
-    if !crate::env_policy::is_core_env(&id) && !workspace_env {
+    if !crate::deps::core_aspects::is_core_env(&id) && !workspace_env {
         let pkg = component_package_name(&ComponentId::parse_scoped(&id).0);
         find_package_version(&nm, &pkg, &version).or_else(|| find_package_version(&nm, &pkg, ""))?;
     }

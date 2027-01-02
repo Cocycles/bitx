@@ -290,9 +290,9 @@ pub(crate) fn report(id: &ComponentId, version: Option<&str>, modified: bool, v:
         .map(|(aspect, files)| (aspect.clone(), files.as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect()))
         .collect();
     let aspects: Vec<Value> = exts.iter().map(|e| json!({ "id": full_id(e), "config": e["config"], "data": e["data"] })).collect();
-    let dependencies: Vec<Value> = ext(crate::fs_version::DEP_RESOLVER_ASPECT).and_then(|e| e["data"]["dependencies"].as_array()).cloned().unwrap_or_default();
+    let dependencies: Vec<Value> = ext(crate::deps::core_aspects::DEP_RESOLVER_ASPECT).and_then(|e| e["data"]["dependencies"].as_array()).cloned().unwrap_or_default();
     // the recorded package name (a pkg `packageJson.name` template, resolved), else the default
-    let package_name = ext(crate::fs_version::DEP_RESOLVER_ASPECT)
+    let package_name = ext(crate::deps::core_aspects::DEP_RESOLVER_ASPECT)
         .and_then(|e| e["data"]["packageName"].as_str())
         .map(String::from)
         .unwrap_or_else(|| crate::deps::detect::component_package_name(id));

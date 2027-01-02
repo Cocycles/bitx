@@ -1183,7 +1183,7 @@ pub fn npm_ignore(env: Option<&str>) -> String {
     let mut entries = vec!["package-tar/", ".bit-capsule-ready"];
     match env.map(|e| e.split('@').next().unwrap_or(e)) {
         Some("teambit.envs/env") => entries.extend(["/*.ts", "artifacts/*"]),
-        Some(e) if crate::env_policy::is_core_env(e) => entries.push("artifacts/*"),
+        Some(e) if crate::deps::core_aspects::is_core_env(e) => entries.push("artifacts/*"),
         _ => {}
     }
     format!("\n{}", entries.join("\n"))
@@ -1950,7 +1950,7 @@ pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Vers
     // that does (`type: module`, `exports`) shows up as this build's own failure, under this warning
     if !crate::env_aspects::records_package_json(&v.value) && crate::env_aspects::version_env_package_json(ws_root, &v.value).is_none() {
         let env = crate::models::env_of(&v.value).unwrap_or_else(|| "its env".into());
-        if !crate::env_policy::is_core_env(env.split('@').next().unwrap_or(&env)) && warn_once(&env) {
+        if !crate::deps::core_aspects::is_core_env(env.split('@').next().unwrap_or(&env)) && warn_once(&env) {
             eprintln!(" ⚠ {env}'s package.json props couldn't be read (see ~/.bitx/logs/bitx.log): {id} and the other components on it build without them (`type`, `exports`)");
         }
     }

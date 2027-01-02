@@ -6,7 +6,8 @@ use anyhow::{anyhow, bail, Result};
 use crate::program::BIT;
 use serde_json::{json, Map, Value};
 
-use crate::fs_version::{WorkspaceContext, DEP_RESOLVER_ASPECT};
+use crate::deps::core_aspects::DEP_RESOLVER_ASPECT;
+use crate::fs_version::WorkspaceContext;
 use crate::models::{ext_id, ComponentId, ModelComponent};
 use crate::repo::Repository;
 use crate::workspace::files::WorkspaceIgnore;

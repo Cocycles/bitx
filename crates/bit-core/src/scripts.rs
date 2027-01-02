@@ -68,7 +68,7 @@ pub fn groups(ws: &Workspace) -> Result<Groups> {
 
 /// An env's built main file in the workspace's node_modules; none for a core env (it ships inside Bit).
 fn env_main(ws: &Workspace, env: &str, ver: &str) -> Option<std::path::PathBuf> {
-    if crate::env_policy::is_core_env(env) {
+    if crate::deps::core_aspects::is_core_env(env) {
         return None;
     }
     let nm = ws.root.join("node_modules");

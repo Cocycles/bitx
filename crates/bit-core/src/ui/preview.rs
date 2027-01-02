@@ -484,7 +484,7 @@ impl Previews {
         let mut out = Planned::default();
         let root = self.root.as_path();
         // a core env is never installed: it previews with the default preview
-        let (installed, missing): (Vec<String>, Vec<String>) = envs.iter().cloned().partition(|e| crate::env_policy::is_core_env(e) || env_dir(root, snap, e).is_some());
+        let (installed, missing): (Vec<String>, Vec<String>) = envs.iter().cloned().partition(|e| crate::deps::core_aspects::is_core_env(e) || env_dir(root, snap, e).is_some());
         let mut said = self.missing.lock().unwrap();
         out.missing = missing.into_iter().filter(|e| said.insert(e.clone())).collect();
         drop(said);

@@ -11,21 +11,20 @@ use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde_json::{Map, Value};
 
-use crate::deps::core_aspects::is_core_aspect_package;
+use crate::deps::core_aspects::{is_core_aspect_id, is_core_aspect_package, DEP_RESOLVER_ASPECT, DEV_FILES_ASPECT, ENVS_ASPECT};
 use crate::env_policy::{component_policy, core_env_policy, env_jsonc_policy, self_policy, PolicyEntry};
 use crate::deps::detect::component_package_name;
 use crate::deps::{is_builtin, is_relative, package_name, scan_file_checked};
 use crate::models::{ext_id, ComponentId, Version};
 use crate::workspace::files::ComponentFile;
+use crate::workspace::manifest_deps::OrderedPackageDep;
+use crate::workspace::variants::variant_specificity;
 use crate::workspace::BitMapEntry;
 
 /// Keys of a variant that configure the variant itself, not an aspect (legacy variants' INTERNAL_FIELDS): never
 /// recorded as an extension of the component
 pub(crate) const VARIANT_INTERNAL_FIELDS: [&str; 3] = ["propagate", "exclude", "defaultScope"];
 
-pub const ENVS_ASPECT: &str = "teambit.envs/envs";
-pub const DEP_RESOLVER_ASPECT: &str = "teambit.dependencies/dependency-resolver";
-pub const DEV_FILES_ASPECT: &str = "teambit.component/dev-files";
 /// The dependency-resolver data key a crate's version has when the bitx that recorded it records a crate's component
 /// dependencies from its Cargo.toml: a version without it recorded none, whatever its Cargo.toml said.
 pub const MANIFEST_DEPENDENCIES: &str = "manifestDependencies";
@@ -249,7 +248,7 @@ impl WorkspaceContext {
     /// Whether an aspect id names an env: a core env, or a workspace component that is one (its env file or
     /// env.jsonc in its root dir).
     pub fn is_env_id(&self, id: &str) -> bool {
-        if crate::env_policy::is_core_env(id) {
+        if crate::deps::core_aspects::is_core_env(id) {
             return true;
         }
         let cid = self.parse_id(id).0;
@@ -283,7 +282,7 @@ impl WorkspaceContext {
     /// [`Self::is_env_id`] for an aspect at a version: an exported env is one when that version of it is (legacy's
     /// findFirstEnv loads the env component at the version the component's aspect names).
     pub fn is_env_at(&self, id: &str, version: Option<&str>) -> bool {
-        if crate::fs_version::is_core_aspect_id(id) && !crate::env_policy::is_core_env(id) {
+        if crate::deps::core_aspects::is_core_aspect_id(id) && !crate::deps::core_aspects::is_core_env(id) {
             return false;
         }
         let cid = self.parse_id(id).0;
@@ -656,90 +655,6 @@ fn merge_with_concat(target: &mut Map<String, Value>, src: Map<String, Value>) {
     }
 }
 
-pub fn variant_aspect_config(workspace_config: &Value, id: &ComponentId, root_dir: &str, aspect: &str) -> Option<Value> {
-    let variants = workspace_config["teambit.workspace/variants"].as_object()?;
-    let mut best: Option<(usize, &Value)> = None;
-    for (pattern, cfg) in variants {
-        let Some(c) = cfg.get(aspect) else { continue };
-        if let Some(spec) = variant_specificity(pattern, id, root_dir) {
-            // later patterns win ties, like legacy's reversed stable sort
-            if best.is_none_or(|(b, _)| spec >= b) {
-                best = Some((spec, c));
-            }
-        }
-    }
-    best.map(|(_, c)| c.clone())
-}
-
-/// Whether a variants pattern matches, as legacy's `isMatchPattern`: a specificity score (higher = more
-/// specific), `None` when no item matches or a `!` item excludes the component. Items are comma separated:
-/// `*` (everything, least specific), `{glob}` matched against the component name without its scope
-/// (`*` within one namespace level, `**` across: `{*/**}` = names with a namespace), or a directory the
-/// rootDir is inside of.
-/// Whether workspace.jsonc's variants configure an env for the component at `root_dir` - one aimed at it, not the
-/// catch-all `*` (which sets the JavaScript default and never meant a crate or a Python project): the envs aspect, or
-/// an env configured by its own id (legacy's findFirstEnv: a key that's one of Bit's core envs).
-pub(crate) fn variant_sets_env(workspace_config: &Value, id: &ComponentId, root_dir: &str) -> bool {
-    let Some(variants) = workspace_config["teambit.workspace/variants"].as_object() else { return false };
-    variants.iter().any(|(pattern, cfg)| {
-        pattern.trim() != "*"
-            && variant_specificity(pattern, id, root_dir).is_some()
-            && cfg.as_object().is_some_and(|c| c.keys().any(|k| k == ENVS_ASPECT || crate::env_policy::is_core_env(k)))
-    })
-}
-
-fn variant_specificity(pattern: &str, id: &ComponentId, root_dir: &str) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut excluded = false;
-    for raw in pattern.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (neg, p) = match raw.strip_prefix('!') {
-            Some(p) => (true, p.trim()),
-            None => (false, raw),
-        };
-        let spec = if p == "*" {
-            Some(0)
-        } else if p.starts_with('{') {
-            name_pattern_specificity(&id.name, p)
-        } else {
-            // a directory: the component's rootDir is it or inside it; each level is one unit
-            let dir = p.trim_end_matches('/');
-            (root_dir == dir || root_dir.starts_with(&format!("{dir}/"))).then(|| dir.split('/').count() * 1000)
-        };
-        if let Some(spec) = spec {
-            if neg {
-                excluded = true;
-            } else {
-                best = best.max(Some(spec));
-            }
-        }
-    }
-    if excluded {
-        None
-    } else {
-        best
-    }
-}
-
-/// `{glob}` against a component name (minimatch: `*` stays within a level, `**` spans levels). Legacy's
-/// specificity, scaled by 1000: an exact level counts 1, a `*` at level i i/10, a `**` at level i i/20.
-fn name_pattern_specificity(name: &str, item: &str) -> Option<usize> {
-    let p = item.replacen('{', "", 1).replacen('}', "", 1);
-    let p = p.trim().trim_end_matches('/').trim();
-    let glob = globset::GlobBuilder::new(p).literal_separator(true).build().ok()?;
-    if !glob.compile_matcher().is_match(name) {
-        return None;
-    }
-    Some(
-        p.split('/')
-            .enumerate()
-            .map(|(i, part)| match part {
-                "**" => i * 50,
-                "*" => i * 100,
-                _ => 1000,
-            })
-            .sum(),
-    )
-}
 
 /// Expand Bit's micromatch-style extglobs (`+(a|b)`, `?(s)`, `@(a|b)`, `*(x)`) into plain globs.
 /// globset ignores empty brace alternatives, so optional groups become separate patterns.
@@ -881,7 +796,7 @@ pub fn env_jsonc_named_patterns_of(ctx: &WorkspaceContext, env: &str) -> Option<
     if let Some((_, root_dir)) = ctx.components.get(&cid) {
         return crate::env_policy::env_jsonc_named_patterns(&ctx.root.join(root_dir));
     }
-    if crate::env_policy::is_core_env(bare) {
+    if crate::deps::core_aspects::is_core_env(bare) {
         return None;
     }
     let dir = ctx.installed_package_at(&ctx.root, &component_package_name(&cid), ver?)?;
@@ -929,17 +844,6 @@ pub struct OrderedComponentDep {
     pub dev: bool,
     /// a peer (its package is a workspace policy peer): the policy's range, recorded as `versionRange`
     pub peer_range: Option<String>,
-}
-
-/// A package dependency with its recorded source (`auto`, `env`, `env-own`, `config`…).
-#[derive(Debug, Clone)]
-pub struct OrderedPackageDep {
-    pub name: String,
-    pub version: String,
-    pub lifecycle: &'static str,
-    pub source: String,
-    pub optional: Option<bool>,
-    pub hidden: Option<bool>,
 }
 
 /// Dependencies in legacy's recorded order: components in detection order (files sorted by path, imports
@@ -1433,7 +1337,7 @@ pub fn from_filesystem(
     let unversioned_env = issues.env.as_deref().filter(|e| {
         !e.contains('@')
             && (configured_env.is_some() || final_ext.contains_key(*e))
-            && !crate::env_policy::is_core_env(e)
+            && !crate::deps::core_aspects::is_core_env(e)
             && !is_core_aspect_id(e)
             && !ctx.components.contains_key(&ctx.parse_id(e).0)
     });
@@ -1469,7 +1373,7 @@ pub fn from_filesystem(
     // compositions, docs), an installed env package's env.jsonc `patterns` - so a spec's imports are dev dependencies
     if dev_groups.is_empty() && !ctx.root.join(crate::workspace::BITMAP).exists() {
         if let Some(env) = env_id.as_deref() {
-            let patterns = if crate::env_policy::is_core_env(env) {
+            let patterns = if crate::deps::core_aspects::is_core_env(env) {
                 Some(["**/*.spec.*", "**/*.test.*", "**/*.composition.*", "**/*.compositions.*", "**/*.docs.*"].iter().map(|s| s.to_string()).collect())
             } else {
                 let version = issues.env.as_deref().and_then(|e| e.rsplit_once('@')).map(|(_, v)| v.to_string()).unwrap_or_default();
@@ -1525,7 +1429,7 @@ pub fn from_filesystem(
             }
             None => policy.extend(stored.iter().filter(|p| p.source == "env-own").cloned()),
         }
-    } else if crate::env_policy::is_core_env(&id.to_string()) {
+    } else if crate::deps::core_aspects::is_core_env(&id.to_string()) {
         // a core env (teambit.harmony/aspect, teambit.mdx/readme…) is an env too: its legacy
         // peerDependencies are runtime dependencies of its own (includeLegacyPeersInSelfPolicy)
         let stored_own: Vec<PolicyEntry> = stored.iter().filter(|p| p.source == "env-own").cloned().collect();
@@ -1728,7 +1632,7 @@ pub fn from_filesystem(
                 }
                 Import::Component(other, ver, pkg) => {
                     // core aspects aren't component dependencies to legacy's check
-                    let core = is_core_aspect_id(&other.to_string()) || crate::env_policy::is_core_env(&other.to_string()) || pkg == "@teambit/harmony";
+                    let core = is_core_aspect_id(&other.to_string()) || crate::deps::core_aspects::is_core_env(&other.to_string()) || pkg == "@teambit/harmony";
                     if let Some(nm) = (!core).then(|| non_main_import(ctx, f.abs.parent().unwrap_or(&comp_dir), &pkg, &spec)).flatten() {
                         // manifest mode: a deep import (`@repo/test-utils/ref-stability`) is how npm workspaces share
                         // files - fine as long as Node resolves it: no `exports` map, or one that exposes the subpath
@@ -2305,12 +2209,6 @@ fn apply_env_self_peers(env_self: &[PolicyEntry], c: &mut Comparable, touched: &
     }
 }
 
-/// `teambit.x/y` is core when `@teambit/y` (name segments joined with `.`) is a core aspect package.
-/// A core aspect's id (exact: legacy's getCoreAspectIds).
-pub fn is_core_aspect_id(id: &str) -> bool {
-    crate::deps::core_aspects::is_core_aspect_id(id)
-}
-
 /// `package/path` when importing `spec` (of `pkg`) from `from_dir` reaches a file other than the package's main -
 /// legacy's addImportNonMainIssueIfNeeded on what its resolver (Node's algorithm from the importing file's
 /// directory, `main` first, else `index` with the code extensions) finds on disk: a code file (.ts/.tsx/.js/.jsx),
@@ -2786,29 +2684,6 @@ mod tests {
         assert!(g.is_match("b.compositions.tsx"));
         assert!(g.is_match("b.composition.tsx"));
         assert!(!g.is_match("b.tsx"));
-    }
-
-    #[test]
-    fn variants() {
-        let id = ComponentId::new("acme.ui", "ui/button");
-        assert!(variant_specificity("*", &id, "comps/ui/button").is_some());
-        assert!(variant_specificity("{comps/**}", &id, "comps/ui/button").is_none());
-        assert!(variant_specificity("comps/ui", &id, "comps/ui/button").is_some());
-        assert!(variant_specificity("comps, !comps/ui", &id, "comps/ui/button").is_none());
-        // `{}` is matched against the name, like legacy's minimatch
-        let plain = ComponentId::new("teambit.bit", "get-bit-version");
-        assert!(variant_specificity("{*/**}", &plain, "components/bit/get-bit-version").is_none());
-        assert!(variant_specificity("{*/**}", &id, "comps/ui/button").is_some());
-        assert!(variant_specificity("{ui/*}", &id, "x").is_some());
-        assert!(variant_specificity("{ui/*}", &ComponentId::new("s", "ui/a/b"), "x").is_none());
-        assert!(variant_specificity("{ui/**}", &ComponentId::new("s", "ui/a/b"), "x").is_some());
-        assert!(variant_specificity("{ui/**}", &ComponentId::new("s", "ui"), "x").is_none());
-        assert!(variant_specificity("{*}", &id, "x").is_none());
-        // a directory pattern isn't a name
-        assert!(variant_specificity("ui/button", &id, "comps/ui/button").is_none());
-        // more specific wins: an exact level beats a wildcard, a deeper dir beats a shallower one
-        assert!(variant_specificity("{ui/button}", &id, "x") > variant_specificity("{ui/*}", &id, "x"));
-        assert!(variant_specificity("comps/ui", &id, "comps/ui/button") > variant_specificity("comps", &id, "comps/ui/button"));
     }
 }
 
