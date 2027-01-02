@@ -34,6 +34,13 @@ pub fn code_of(e: &(dyn std::error::Error + 'static)) -> Option<harmony::Code> {
     })
 }
 
+/// A bit-core coded error's reason and details ([`bit_core::error::Coded::reason`]: `local-changes-conflict`...), as
+/// the exposed API's `reason` and `details`.
+pub fn reason_of(e: &(dyn std::error::Error + 'static)) -> Option<(String, Option<serde_json::Value>)> {
+    let c = e.downcast_ref::<bit_core::error::Coded>()?;
+    Some((c.reason?.to_string(), c.details.clone()))
+}
+
 /// An error from bit-core as the exposed API reports it: a [`harmony::Error`] in the chain keeps its code, a bit-core
 /// coded error gets its code ([`code_of`]); else not logged in or refused by bit.cloud is `permission_denied`;
 /// no answer from the network or bit.cloud turned off is `unavailable`; anything else `internal`. The message is
@@ -41,7 +48,7 @@ pub fn code_of(e: &(dyn std::error::Error + 'static)) -> Option<harmony::Code> {
 /// itself.)
 pub fn classify(e: anyhow::Error) -> harmony::Error {
     if e.chain().any(|c| c.is::<harmony::Error>() || code_of(c).is_some()) {
-        return harmony::Error::from_anyhow(e, Some(code_of));
+        return harmony::Error::from_anyhow_with(e, Some(code_of), Some(reason_of));
     }
     let msg = format!("{e:#}");
     let lower = msg.to_ascii_lowercase();

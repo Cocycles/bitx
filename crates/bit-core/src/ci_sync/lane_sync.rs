@@ -488,7 +488,7 @@ impl<'a> LaneSyncExecutor<'a> {
         crate::switch::switch(
             &ws,
             &self.remote,
-            &crate::switch::SwitchOptions { lane: lane.into(), skip_fetch: false, fetch: lane != "main", strategy, workspace_only: false, pattern: None, alias: None, scopes: Some(vec![self.default_scope.to_string()]) },
+            &crate::switch::SwitchOptions { lane: lane.into(), skip_fetch: false, fetch: lane != "main", strategy, workspace_only: false, pattern: None, alias: None, scopes: Some(vec![self.default_scope.to_string()]), dry_run: false },
         )?;
         Ok(())
     }

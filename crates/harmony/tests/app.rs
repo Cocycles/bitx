@@ -441,3 +441,21 @@ fn error_codes_find_the_apps_own_coded_errors() {
     let e = app.call("lib.missing", json!(null), &p).unwrap_err();
     assert_eq!((e.code, e.message.as_str()), (Code::Internal, "showing x: unit x isn't here"));
 }
+
+fn missing_reason(e: &(dyn std::error::Error + 'static)) -> Option<(String, Option<serde_json::Value>)> {
+    e.downcast_ref::<Missing>().map(|m| ("unit-missing".to_string(), Some(json!({ "what": m.0 }))))
+}
+
+#[test]
+fn error_reasons_add_the_apps_reason_and_details() {
+    let p = Progress::silent();
+    let app = App::builder().with::<Lib>().error_codes(missing_code).error_reasons(missing_reason).build().unwrap();
+    let e = app.call("lib.missing", json!(null), &p).unwrap_err();
+    assert_eq!((e.code, e.reason.as_deref()), (Code::NotFound, Some("unit-missing")));
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["reason"], "unit-missing");
+    assert_eq!(v["details"]["what"], "unit x isn't here");
+    // none found: no reason, and none serialized
+    let e = app.call("lib.plain", json!(null), &p).unwrap_err();
+    assert!(e.reason.is_none() && serde_json::to_value(&e).unwrap().get("reason").is_none());
+}

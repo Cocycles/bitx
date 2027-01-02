@@ -19,6 +19,6 @@ mod progress;
 pub use api::{Api, Kind, MethodInfo};
 pub use app::{App, AppBuilder, ConfigSource, WriteLock};
 pub use capability::{Capability, Dep, Deps, Optional};
-pub use error::{Code, CodeOf, Error, Result};
+pub use error::{Code, CodeOf, Error, ReasonOf, Result};
 pub use ext::{Contributed, Contributions, ExtPoint, HookHandler, HookPoint, WriteGuard, WriteGuards};
 pub use progress::Progress;

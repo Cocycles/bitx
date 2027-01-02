@@ -8,6 +8,11 @@
 //! main. A component the target doesn't have (a lane-only component, switching to main) keeps its files and
 //! becomes unavailable on the current lane. Local changes are merged into the version checked out, like
 //! `bitx checkout`. Lane components that aren't in the workspace are brought in (unless `workspace_only`).
+//!
+//! Unsnapped changes are guarded (`crate::local_changes`): the plan is in the report (`dry_run`: nothing else
+//! happens), changes that would conflict stop the switch before anything is written unless a strategy is given, and
+//! the ones it touches are stashed first. Every switch records the lane it left (and that stash): `switch -` goes
+//! back there and restores the stash exactly.
 
 use anyhow::{anyhow, bail, Result};
 use crate::program::BIT;
@@ -40,6 +45,8 @@ pub struct SwitchOptions {
     /// only the lane's components of these scopes are brought into the workspace (`ci sync` mirrors a cross-scope
     /// lane over its own scope's slice)
     pub scopes: Option<Vec<String>>,
+    /// plan only (`checkout.plan`, `checkout.refusal`): nothing is written
+    pub dry_run: bool,
 }
 
 pub struct SwitchReport {
@@ -53,9 +60,35 @@ pub struct SwitchReport {
     pub checkout: CheckoutReport,
     /// components the target doesn't have: their files stay, unavailable on the current lane
     pub unavailable: Vec<ComponentId>,
+    /// `switch -`: the safety stash of the switch it undid, restored exactly (dry run: the one it would restore)
+    pub restored_stash: Option<String>,
+}
+
+/// `switch -`'s argument: back to the lane the last switch left.
+pub const PREVIOUS: &str = "-";
+
+/// Where the last switch came from, for `switch -` (`<scope>/last-switch.json`).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LastSwitch {
+    /// the lane it left: `main` or `scope/name`
+    from: String,
+    /// the safety stash it took
+    #[serde(default)]
+    stash: Option<String>,
+}
+
+fn last_switch_path(ws: &Workspace) -> std::path::PathBuf {
+    ws.scope_path.join("last-switch.json")
+}
+
+fn lane_name(l: &Option<LaneId>) -> String {
+    l.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into())
 }
 
 pub fn switch(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<SwitchReport> {
+    if opts.lane == PREVIOUS {
+        return switch_back(ws, remote, opts);
+    }
     crate::checkout::ensure_workspace_config_resolved(ws)?;
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
@@ -102,7 +135,21 @@ pub fn switch(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<S
         planned = plan(ws, &repo, remote, opts, &bitmap, target.as_ref(), local, &checkout_opts, true)?;
     }
     let Planned { mut report, lane, lane_moves, remote_heads, plans, unavailable, lane_only, .. } = planned;
+    // unsnapped changes: the plan, and a refusal (before anything is written) when they don't carry over cleanly
+    let target_name = lane_name(&target);
+    report.plan = crate::local_changes::summarize(&repo, &plans, opts.strategy);
+    let refusal = crate::local_changes::check(&report.plan, opts.strategy, &target_name);
+    if opts.dry_run {
+        report.dry_run = true;
+        report.refusal = refusal;
+        return Ok(SwitchReport { lane: target, checkout: report, unavailable, lock_restored: false, fetched: fetch_first, restored_stash: None });
+    }
+    if let Some(r) = refusal {
+        return Err(r.into_error());
+    }
     crate::checkout::ensure_resolved(&plans, opts.strategy)?;
+    // the unsnapped changes about to be touched, saved first
+    report.safety_stash = crate::local_changes::safety_stash(ws, &report.plan, &format!("switch to {target_name}"))?;
 
     // 3. apply: files, then .bitmap (versions, availability, the lane) and the Lane in one transaction
     crate::progress::phase("writing", 0);
@@ -142,12 +189,91 @@ pub fn switch(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<S
     }
     txn.commit(&repo)?;
     // bit.lock goes with the lane (the install afterwards starts from the versions the target had)
-    let name = |l: &Option<LaneId>| l.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
-    let lock_restored = crate::install::swap_lock_for_lane(&ws.root, &name(&current), &name(&target))?;
+    let lock_restored = crate::install::swap_lock_for_lane(&ws.root, &lane_name(&current), &target_name)?;
     if let (Some(alias), Some(id)) = (&opts.alias, &target) {
         crate::lane::alias(ws, &id.to_string(), alias)?;
     }
-    Ok(SwitchReport { lane: target, checkout: report, unavailable, lock_restored, fetched: fetch_first })
+    // for `switch -`: where this switch came from, and what it stashed
+    let last = LastSwitch { from: lane_name(&current), stash: report.safety_stash.as_ref().map(|s| s.id.clone()) };
+    std::fs::write(last_switch_path(ws), serde_json::to_vec_pretty(&last)?)?;
+    Ok(SwitchReport { lane: target, checkout: report, unavailable, lock_restored, fetched: fetch_first, restored_stash: None })
+}
+
+/// `switch -`: back to the lane the last switch left, from the local state (nothing fetched), with the unsnapped
+/// changes that switch stashed restored exactly - no merge. The stashed components' changes since (the ones carried
+/// over, and any made after) are stashed first and dropped, so they go back to the lane's files before those are
+/// restored; the rest switches as any switch does (a change that would conflict stops it, and nothing changes).
+fn switch_back(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<SwitchReport> {
+    let last: LastSwitch = match std::fs::read(last_switch_path(ws)) {
+        Ok(b) => serde_json::from_slice(&b)?,
+        Err(_) => return Err(precondition_failed(format!("no previous lane: \"{BIT} switch -\" goes back to the lane the last switch left"))),
+    };
+    let back = SwitchOptions {
+        lane: last.from.clone(),
+        skip_fetch: true,
+        fetch: false,
+        strategy: opts.strategy,
+        workspace_only: opts.workspace_only,
+        pattern: None,
+        alias: None,
+        scopes: None,
+        dry_run: opts.dry_run,
+    };
+    let stash = last.stash.filter(|s| crate::stash::list(ws).is_ok_and(|l| l.iter().any(|i| i.id == *s)));
+    let Some(stash) = stash else { return switch(ws, remote, &back) };
+    let ids = crate::stash::list(ws)?.into_iter().find(|i| i.id == stash).map(|i| i.components).unwrap_or_default();
+    if opts.dry_run {
+        // (the stashed components' files are put back as they were, whatever the plan says about them)
+        let mut r = switch(ws, remote, &back)?;
+        r.checkout.plan.retain(|c| !ids.iter().any(|id| id.to_string() == c.id));
+        r.checkout.refusal = crate::local_changes::check(&r.checkout.plan, opts.strategy, &last.from);
+        r.restored_stash = Some(stash);
+        return Ok(r);
+    }
+    // the stashed components' changes since, saved, then dropped: they switch back clean
+    let changed = crate::checkout::unsnapped_files(ws, &ids)?;
+    let changed_ids: Vec<ComponentId> = changed.iter().map(|(id, _)| id.clone()).collect();
+    let before = if changed.is_empty() { None } else { crate::stash::save_keeping_workspace(ws, &changed_ids, "bitx: unsnapped changes before switch -")? };
+    reset_files(ws, remote, &ids)?;
+    let mut r = match switch(ws, remote, &back) {
+        Ok(r) => r,
+        Err(e) => {
+            // nothing switched: the dropped changes come back as they were
+            if let Some(b) = &before {
+                crate::stash::restore_exact(ws, b)?;
+            }
+            return Err(e);
+        }
+    };
+    crate::stash::restore_exact(ws, &stash)?;
+    r.restored_stash = Some(stash);
+    // the changes saved before it are this switch's safety stash (when the switch itself stashed other components'
+    // changes too, both are in `stash list`: that one is reported, and `switch -` again restores it)
+    if let (Some(b), None) = (before, &r.checkout.safety_stash) {
+        let components: Vec<String> = changed.iter().map(|(id, _)| id.to_string()).collect();
+        r.checkout.safety_stash = Some(crate::local_changes::SafetyStash { id: b.clone(), files: changed.iter().map(|(_, n)| n).sum(), components });
+        // (the switch recorded the lane it left, without a stash)
+        let mut last: LastSwitch = serde_json::from_slice(&std::fs::read(last_switch_path(ws))?)?;
+        last.stash = Some(b);
+        std::fs::write(last_switch_path(ws), serde_json::to_vec_pretty(&last)?)?;
+    }
+    Ok(r)
+}
+
+/// The components' files back to the version .bitmap has them at (their unsnapped changes dropped).
+fn reset_files(ws: &Workspace, remote: &Remote, ids: &[ComponentId]) -> Result<()> {
+    let repo = Repository::open(&ws.scope_path)?;
+    let bitmap = ws.bitmap()?;
+    let mut targets = Vec::new();
+    for e in bitmap.entries.iter().filter(|e| ids.contains(&e.id()) && !e.is_new()) {
+        if let Some(h) = ModelComponent::load(&repo, &e.id())?.and_then(|m| m.resolve(e.version())) {
+            targets.push((e.id(), h.clone(), h));
+        }
+    }
+    if !targets.is_empty() {
+        crate::checkout::write_versions_keeping_bitmap(ws, remote, &targets, To::Reset, Strategy::None)?;
+    }
+    Ok(())
 }
 
 /// What a switch would do, planned before anything is written: the fetched (or local) target and every

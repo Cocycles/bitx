@@ -348,6 +348,7 @@ mod status_quick;
 mod status_units;
 mod store_install_runtime;
 mod switch_lanes_legacy;
+mod switch_local_changes;
 mod switch_status_remote_moved;
 mod tag;
 mod tag_dependent_api;

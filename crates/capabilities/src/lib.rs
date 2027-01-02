@@ -55,6 +55,7 @@ pub fn app(cwd: PathBuf) -> harmony::Result<App> {
         .with::<cloud::Ripple>()
         .with::<cloud::ChangeRequestsCap>()
         .error_codes(code_of)
+        .error_reasons(bitx_cap_kernel::reason_of)
         .build()
 }
 

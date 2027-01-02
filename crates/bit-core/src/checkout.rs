@@ -152,6 +152,15 @@ pub struct CheckoutReport {
     /// components whose local config (.bitmap) conflicted with the checked-out version, left in the merge-conflict
     /// file (`manual`)
     pub config_conflicts: Vec<String>,
+    /// what the checkout does to each component, planned before anything was written (user-facing checkout and
+    /// switch only: [`Safety`])
+    pub plan: Vec<crate::local_changes::ComponentPlan>,
+    /// the unsnapped changes saved before they were touched
+    pub safety_stash: Option<crate::local_changes::SafetyStash>,
+    /// planned only (`--dry-run`): nothing was written
+    pub dry_run: bool,
+    /// `--dry-run`: the refusal the checkout would have stopped with
+    pub refusal: Option<crate::local_changes::Refusal>,
 }
 
 /// One component's planned checkout.
@@ -175,6 +184,8 @@ pub(crate) struct Plan {
     pub(crate) new_entry: bool,
     /// files still holding conflict markers from an earlier merge (nothing is planned for the component)
     pub(crate) unresolved: Vec<String>,
+    /// the component's files with unsnapped changes: modified, added or deleted since the version it merges from
+    pub(crate) local_changes: Vec<String>,
 }
 
 impl Plan {
@@ -194,8 +205,19 @@ impl Plan {
             deleted_conflicts: Vec::new(),
             new_entry: false,
             unresolved: Vec::new(),
+            local_changes: Vec::new(),
         }
     }
+}
+
+/// What the user-facing `checkout` and `switch` add to a checkout: a plan shown before anything changes, a refusal
+/// when unsnapped changes don't carry over cleanly, and a safety stash of them (`crate::local_changes`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Safety {
+    /// plan only: nothing is written
+    pub dry_run: bool,
+    /// refuse when unsnapped changes would conflict or be removed (no strategy given), stash them first otherwise
+    pub enabled: bool,
 }
 
 pub fn checkout(ws: &Workspace, remote: &Remote, opts: &Options) -> Result<CheckoutReport> {
@@ -205,18 +227,24 @@ pub fn checkout(ws: &Workspace, remote: &Remote, opts: &Options) -> Result<Check
 /// `checkout`, bringing in only lane components of `scopes` (new to the workspace): `ci sync` mirrors a cross-scope
 /// lane over its own scope's slice.
 pub fn checkout_in_scopes(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option<&[String]>) -> Result<CheckoutReport> {
-    checkout_with(ws, remote, opts, scopes, false)
+    checkout_with(ws, remote, opts, scopes, false, Safety::default())
 }
 
 /// `bitx checkout`: `checkout`, with each component's local config (.bitmap's `config`: `env set`, `deps set`…)
 /// three-way merged with the checked-out version's (legacy #10916): a conflict stops the checkout like a file
 /// conflict; `ours` keeps the local config, `theirs` drops the conflicted aspects from it (the version's apply),
-/// `manual` drops them too and writes the conflicts to the merge-conflict file.
+/// `manual` drops them too and writes the conflicts to the merge-conflict file. Unsnapped changes are guarded
+/// ([`Safety`]): a plan, a refusal when they don't carry over cleanly, a safety stash before they're touched.
 pub fn checkout_merging_local_config(ws: &Workspace, remote: &Remote, opts: &Options) -> Result<CheckoutReport> {
-    checkout_with(ws, remote, opts, None, true)
+    checkout_merging_local_config_with(ws, remote, opts, false)
 }
 
-fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option<&[String]>, merge_local_config: bool) -> Result<CheckoutReport> {
+/// [`checkout_merging_local_config`]; `dry_run`: the plan only, nothing written.
+pub fn checkout_merging_local_config_with(ws: &Workspace, remote: &Remote, opts: &Options, dry_run: bool) -> Result<CheckoutReport> {
+    checkout_with(ws, remote, opts, None, true, Safety { dry_run, enabled: true })
+}
+
+fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option<&[String]>, merge_local_config: bool, safety: Safety) -> Result<CheckoutReport> {
     if matches!(opts.to, To::Version(_) | To::HeadBack(_)) && opts.patterns.is_empty() && !opts.all {
         return Err(invalid_input("specify the components to check out (ids, names or patterns), or --all"));
     }
@@ -229,6 +257,11 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
     let lane_id = bitmap.lane_id().and_then(|l| LaneId::parse(&l));
     let lane_exported = bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false);
     let matches = |id: &ComponentId| opts.patterns.is_empty() || opts.patterns.iter().any(|p| crate::models::matches_pattern(id, p));
+    // (`reset` drops local changes on purpose: no guard, and no safety stash to become the latest `stash load` picks)
+    let safety = Safety { enabled: safety.enabled && opts.to != To::Reset, ..safety };
+    if safety.dry_run && opts.to == To::Reset {
+        return Err(invalid_input(format!("--dry-run doesn't apply to \"{BIT} checkout reset\"")));
+    }
     // `checkout reset` undoes a local delete too (its mark in .bitmap; the files come back with the version)
     if opts.to == To::Reset {
         // and the unsnapped config (deprecate, env set, deps set...): the version's config again (legacy resetConfig)
@@ -281,7 +314,8 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
         if let Err(e) = fetched {
             report.fetch_error = Some(format!("{e:#}"));
         }
-        if lane_id.is_none() {
+        // (it writes .bitmap: not under --dry-run)
+        if lane_id.is_none() && !safety.dry_run {
             sync_new_components(ws, remote, &repo, &mut bitmap, &matches)?;
         }
     }
@@ -311,6 +345,8 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
     let skipped_ids: Vec<ComponentId> = report.skipped.iter().map(|(id, _)| id.clone()).collect();
     let mut plans: Vec<Plan> = Vec::new();
     let mut removals: Vec<(ComponentId, String)> = Vec::new();
+    // the removed components as the plan shows them (with their unsnapped changes), when guarded
+    let mut removal_plans: Vec<crate::local_changes::ComponentPlan> = Vec::new();
     let mut made_available: Vec<ComponentId> = Vec::new();
     // recovered components whose files are up to date, onto their deleted head: (id, version)
     let mut moved_to: Vec<(ComponentId, String)> = Vec::new();
@@ -387,6 +423,13 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
         // still pending, as legacy's isRecovered entry)
         let recovered = entry.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
         if opts.to == To::Head && to_hash != from_hash && !recovered && crate::models::head_is_deleted(&repo, &to_hash) && !removes_on_main(&repo, &to_hash) {
+            if safety.enabled {
+                let base = Version::load(&repo, &from_hash)?;
+                let on_disk = workspace_files(ws, &ignore, &root_dirs, entry)?;
+                let unsnapped = base.as_ref().map(|b| changed_files(&version_files(b), &on_disk)).unwrap_or_default();
+                let removed: Vec<String> = on_disk.keys().cloned().collect();
+                removal_plans.push(crate::local_changes::ComponentPlan::removal(&id, model.display_version(&from_hash), model.display_version(&to_hash), unsnapped, removed));
+            }
             removals.push((id.clone(), entry.root_dir().to_string()));
             continue;
         }
@@ -444,6 +487,20 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
         return Err(not_found(format!("no workspace component matches {}", opts.patterns.join(", "))));
     }
     let config_conflicts = if merge_local_config { local_config_conflicts(&repo, &bitmap, &plans, opts) } else { Vec::new() };
+    // unsnapped changes: the plan, and a refusal (before anything is written) when they don't carry over cleanly
+    if safety.enabled {
+        report.plan = crate::local_changes::summarize(&repo, &plans, opts.strategy);
+        report.plan.extend(removal_plans);
+        let refusal = crate::local_changes::check(&report.plan, opts.strategy, &describe(&opts.to));
+        if safety.dry_run {
+            report.dry_run = true;
+            report.refusal = refusal;
+            return Ok(report);
+        }
+        if let Some(r) = refusal {
+            return Err(r.into_error());
+        }
+    }
     ensure_resolved(&plans, opts.strategy)?;
     if !config_conflicts.is_empty() && opts.strategy == Strategy::None {
         let list: Vec<String> = config_conflicts.iter().map(|r| format!("{} (config: {})", r.comp_id, r.conflicted_aspects().join(", "))).collect();
@@ -453,6 +510,10 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
             if list.len() == 1 { "" } else { "s" },
             list.join("\n  ")
         )));
+    }
+    // the unsnapped changes about to be touched, saved first
+    if safety.enabled {
+        report.safety_stash = crate::local_changes::safety_stash(ws, &report.plan, &format!("checkout {}", describe(&opts.to)))?;
     }
 
     // 3. apply: files, then .bitmap / lane in one transaction
@@ -778,7 +839,9 @@ pub(crate) fn plan_component(
     let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
     let dir_exists = ws.root.join(entry.root_dir()).is_dir();
     let on_disk = if dir_exists { component_files(ignore, entry.root_dir(), &nested)? } else { Vec::new() };
-    let labels = (format!("{} modified", model.display_version(from_hash)), model.display_version(to_hash));
+    // legacy's labels (`<from> modified`, `<to>`), each side named after them: which one is the unsnapped work
+    // (markers are found by their `<<<<<<< ` / `>>>>>>> ` prefix, by bitx and legacy alike - the label is free text)
+    let labels = (format!("{} modified (yours, unsnapped)", model.display_version(from_hash)), format!("{} (incoming)", model.display_version(to_hash)));
     let own_opts;
     let file_opts = if strategy == opts.strategy {
         opts
@@ -884,6 +947,7 @@ pub(crate) fn plan_new_components(
             deleted_conflicts: Vec::new(),
             new_entry: true,
             unresolved: Vec::new(),
+            local_changes: Vec::new(),
         });
     }
     Ok(plans)
@@ -1264,6 +1328,60 @@ fn describe(to: &To) -> String {
     }
 }
 
+/// A version's files: relative path → file hash.
+fn version_files(v: &Version) -> HashMap<String, String> {
+    v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect()
+}
+
+/// A component's files on disk: relative path → (hash as versioned, absolute path).
+fn disk_hashes(entry: &BitMapEntry, on_disk: &[crate::workspace::files::ComponentFile]) -> Result<HashMap<String, (String, std::path::PathBuf)>> {
+    let mut disk = HashMap::new();
+    for f in on_disk {
+        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
+            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(".", ".bitmap", crate::workspace::files::normalize_eol(fs::read(&f.abs)?))).hash
+        } else {
+            file_hash(&f.abs)?
+        };
+        disk.insert(f.relative_path.clone(), (h, f.abs.clone()));
+    }
+    Ok(disk)
+}
+
+/// A workspace component's files on disk ([`disk_hashes`]); none when its directory is gone.
+fn workspace_files(ws: &Workspace, ignore: &WorkspaceIgnore, root_dirs: &[String], entry: &BitMapEntry) -> Result<HashMap<String, (String, std::path::PathBuf)>> {
+    if !ws.root.join(entry.root_dir()).is_dir() {
+        return Ok(HashMap::new());
+    }
+    let prefix = format!("{}/", entry.root_dir());
+    let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+    disk_hashes(entry, &component_files(ignore, entry.root_dir(), &nested)?)
+}
+
+/// The workspace components among `ids` with unsnapped file changes (since their .bitmap version), each with how many
+/// files changed.
+pub(crate) fn unsnapped_files(ws: &Workspace, ids: &[ComponentId]) -> Result<Vec<(ComponentId, usize)>> {
+    let repo = Repository::open(&ws.scope_path)?;
+    let bitmap = ws.bitmap()?;
+    let ignore = WorkspaceIgnore::new(&ws.root, false)?;
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let mut out = Vec::new();
+    for e in bitmap.entries.iter().filter(|e| ids.contains(&e.id()) && !e.is_new()) {
+        let Some(v) = ModelComponent::load(&repo, &e.id())?.and_then(|m| m.resolve(e.version())).and_then(|h| Version::load(&repo, &h).ok().flatten()) else { continue };
+        let n = changed_files(&version_files(&v), &workspace_files(ws, &ignore, &root_dirs, e)?).len();
+        if n > 0 {
+            out.push((e.id(), n));
+        }
+    }
+    Ok(out)
+}
+
+/// The files with unsnapped changes - modified, added or deleted on disk since `base` - sorted.
+fn changed_files(base: &HashMap<String, String>, disk: &HashMap<String, (String, std::path::PathBuf)>) -> Vec<String> {
+    let mut out: Vec<String> = disk.iter().filter(|(p, (h, _))| base.get(*p) != Some(h)).map(|(p, _)| p.clone()).chain(base.keys().filter(|p| !disk.contains_key(*p)).cloned()).collect();
+    out.sort();
+    out
+}
+
 /// The files to write for one component going from `base` (the version it's at) to `target`, given its
 /// files on disk: overwrite when it has no local changes, else a three-way merge per file.
 #[allow(clippy::too_many_arguments)]
@@ -1285,22 +1403,15 @@ fn plan_files(
     opts: &Options,
     labels: &(String, String),
 ) -> Result<Plan> {
-    let base_files: HashMap<String, String> = base.map(|b| b.files().into_iter().map(|f| (f.relative_path, f.hash)).collect()).unwrap_or_default();
-    let target_files: HashMap<String, String> = target.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
-    let mut disk: HashMap<String, (String, std::path::PathBuf)> = HashMap::new();
-    for f in on_disk {
-        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
-            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(".", ".bitmap", crate::workspace::files::normalize_eol(fs::read(&f.abs)?))).hash
-        } else {
-            file_hash(&f.abs)?
-        };
-        disk.insert(f.relative_path.clone(), (h, f.abs.clone()));
-    }
+    let base_files: HashMap<String, String> = base.map(version_files).unwrap_or_default();
+    let target_files: HashMap<String, String> = version_files(target);
+    let disk = disk_hashes(entry, on_disk)?;
     // a component deleted here (bitx delete: its files gone on purpose) has no local work to merge: the target's
     // files are written as they are
     let deleted_here = !dir_exists && entry.is_soft_removed();
     let modified = !deleted_here
         && (!dir_exists || disk.len() != base_files.len() || disk.iter().any(|(p, (h, _))| base_files.get(p) != Some(h)));
+    let local_changes = if modified { changed_files(&base_files, &disk) } else { Vec::new() };
     let load = |h: &str| -> Result<Vec<u8>> { Ok(repo.load_required(h).with_context(|| format!("a file of {id}"))?.body) };
     // a file still holding conflict markers from an earlier merge isn't merged again (markers would nest):
     // like git, resolve first. Discarding (--force-theirs, reset) or keeping (--force-ours) is fine.
@@ -1309,26 +1420,11 @@ fn plan_files(
         let mut unresolved: Vec<&String> = disk.iter().filter(|(p, (h, _))| base_files.get(*p) != Some(h)).filter(|(_, (_, abs))| fs::read(abs).is_ok_and(|b| has_conflict_markers(&b))).map(|(p, _)| p).collect();
         unresolved.sort();
         if !unresolved.is_empty() {
-            return Ok(Plan { unresolved: unresolved.into_iter().cloned().collect(), ..Plan::empty(id, entry) });
+            return Ok(Plan { unresolved: unresolved.into_iter().cloned().collect(), local_changes, ..Plan::empty(id, entry) });
         }
     }
 
-    let mut plan = Plan {
-        id: id.clone(),
-        root_dir: entry.root_dir().to_string(),
-        from_hash: None,
-        from: String::new(),
-        to_hash: String::new(),
-        to: String::new(),
-        main_file: String::new(),
-        writes: BTreeMap::new(),
-        merged: Vec::new(),
-        conflicts: Vec::new(),
-        binary_conflicts: Vec::new(),
-        deleted_conflicts: Vec::new(),
-        new_entry: false,
-        unresolved: Vec::new(),
-    };
+    let mut plan = Plan { local_changes, ..Plan::empty(id, entry) };
     // `reset`, or no local changes, or --force-theirs: the target's files exactly
     let overwrite = opts.to == To::Reset || !modified || opts.strategy == Strategy::ForceTheirs;
     // --force-ours leaves the files of every component on disk as they are, changed or not - only its version moves

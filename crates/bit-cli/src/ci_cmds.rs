@@ -100,7 +100,7 @@ fn ci_mode() -> bool {
 }
 
 fn switch_options(lane: &str, fetch: bool, skip_fetch: bool) -> bit_core::switch::SwitchOptions {
-    bit_core::switch::SwitchOptions { lane: lane.into(), skip_fetch, fetch, strategy: bit_core::checkout::Strategy::ForceOurs, workspace_only: true, pattern: None, alias: None, scopes: None }
+    bit_core::switch::SwitchOptions { lane: lane.into(), skip_fetch, fetch, strategy: bit_core::checkout::Strategy::ForceOurs, workspace_only: true, pattern: None, alias: None, scopes: None, dry_run: false }
 }
 
 /// legacy's CI switch (forceOurs, the workspace's components only). In CI mode one line and the conflicts, without
@@ -3034,7 +3034,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     guard.capture_sources(&w)?;
     let prog = crate::progress_view::Progress::start("checkout");
     let strategy = bitx_capabilities::units::CheckoutStrategy::of(strategy);
-    let input = bitx_capabilities::units::CheckoutInput { to: "head".into(), patterns: Vec::new(), all: false, strategy, workspace_only: false, keep_local_config: true };
+    let input = bitx_capabilities::units::CheckoutInput { to: "head".into(), patterns: Vec::new(), all: false, strategy, workspace_only: false, keep_local_config: true, dry_run: false };
     let r = units().and_then(|u| u.checkout(input, &harmony::Progress::silent()));
     prog.finish();
     let r = r?.report;

@@ -423,6 +423,7 @@ impl Lanes {
             pattern: input.pattern,
             alias: input.alias,
             scopes: input.scopes,
+            dry_run: input.dry_run,
         };
         let r = bit_core::switch::switch(self.workspace.core(), &self.workspace.remote(), &opts)?;
         Ok(Switched {
@@ -430,6 +431,7 @@ impl Lanes {
             fetched: r.fetched,
             unavailable: r.unavailable.iter().map(|i| i.to_string()).collect(),
             checkout: r.checkout.clone().into(),
+            restored_stash: r.restored_stash.clone(),
             report: r,
         })
     }
@@ -492,13 +494,15 @@ pub struct AliasInput {
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct SwitchInput {
-    /// `main`, a lane id (`scope/name`) or a local lane's name
+    /// `main`, a lane id (`scope/name`), a local lane's name, or `-`: back to the lane the last switch left, with the
+    /// unsnapped changes it stashed restored exactly
     pub lane: String,
     /// use only what the local scope has, fetching nothing
     pub skip_fetch: bool,
     /// fetch the target's heads before switching
     pub fetch: bool,
-    /// how conflicts with local changes resolve (absent: a conflict stops the switch)
+    /// how conflicts with local changes resolve (absent: unsnapped changes that would conflict stop the switch,
+    /// `error.reason` `local-changes-conflict`)
     pub strategy: Option<CheckoutStrategy>,
     /// only the components already in the workspace
     pub workspace_only: bool,
@@ -508,6 +512,8 @@ pub struct SwitchInput {
     pub alias: Option<String>,
     /// only the lane's components of these scopes
     pub scopes: Option<Vec<String>>,
+    /// plan only (`checkout.plan`, and the `checkout.refusal` it would stop with): nothing is written
+    pub dry_run: bool,
 }
 
 impl From<&bit_core::switch::SwitchOptions> for SwitchInput {
@@ -521,6 +527,7 @@ impl From<&bit_core::switch::SwitchOptions> for SwitchInput {
             pattern: o.pattern.clone(),
             alias: o.alias.clone(),
             scopes: o.scopes.clone(),
+            dry_run: o.dry_run,
         }
     }
 }
@@ -534,6 +541,8 @@ pub struct Switched {
     /// components the target doesn't have (their files stay)
     pub unavailable: Vec<String>,
     pub checkout: CheckedOut,
+    /// `-`: the safety stash of the switch it undid, restored exactly
+    pub restored_stash: Option<String>,
     /// bit-core's report, for the CLI's view
     #[serde(skip)]
     pub report: bit_core::switch::SwitchReport,
