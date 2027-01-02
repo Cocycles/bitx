@@ -1,0 +1,11 @@
+[package]
+name = "bitx-time"
+description = "Timestamps as bitx prints them: ISO-8601 parsing, local date formats, durations and ages (a pure lib: crates/caps/README.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# (the local time zone: localtime_r / localtime_s)
+libc.workspace = true

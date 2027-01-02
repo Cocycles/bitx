@@ -1935,7 +1935,7 @@ impl Statuses {
 /// Whether a line Bit's logger persisted is the builder's own: the pipeline's title (`Running build pipeline using 1
 /// environment(s), total 10 tasks`, and its end), a task's result or its failure, skip or throw.
 fn builder_line(line: &str) -> bool {
-    let t = crate::ripple::strip_ansi(line);
+    let t = bitx_ansi::strip_ansi(line);
     let t = t.trim_start_matches(['✔', '✖', '⚠', 'ℹ', ' ']);
     (t.starts_with("Running ") && t.contains(" pipeline using ")) || task_result(t)
 }
@@ -1944,7 +1944,7 @@ fn builder_line(line: &str) -> bool {
 /// build pipeline using 2 environment(s), total 21 tasks. Succeeded in 3s` - legacy's builder says so whatever its
 /// tasks did) says it failed; `failed` follows the pipeline's tasks, from its title on.
 fn pipeline_line(line: &str, failed: &mut bool) -> String {
-    let t = crate::ripple::strip_ansi(line);
+    let t = bitx_ansi::strip_ansi(line);
     let t = t.trim_start_matches(['✔', '✖', '⚠', 'ℹ', ' ']);
     if t.starts_with("Running ") && t.contains(" pipeline using ") {
         if let Some((title, took)) = t.rsplit_once(". Succeeded in ") {
@@ -1963,7 +1963,7 @@ fn pipeline_line(line: &str, failed: &mut bool) -> String {
 /// Whether a persisted line ends the task: its result (`✔ (2/10) [Compiler: TSCompiler] Completed successfully in
 /// 844ms`, `✖ (3/10) env: …, task "…" has failed in 7s`), its failure, throw or skip.
 fn task_result(line: &str) -> bool {
-    let t = crate::ripple::strip_ansi(line);
+    let t = bitx_ansi::strip_ansi(line);
     let t = t.trim_start_matches(['✔', '✖', '⚠', 'ℹ', ' ']);
     let progress = t.strip_prefix('(').and_then(|r| r.split_once(')')).is_some_and(|(n, _)| n.contains('/') && n.split('/').all(|x| x.parse::<u32>().is_ok()));
     progress || (t.contains("task \"") && (t.contains("has failed") || t.contains("threw an error") || t.contains("has skipped")))
@@ -2015,7 +2015,7 @@ impl CiStream {
 
 /// A line of Bit's own progress (not a task's console output): shown on the live line.
 fn status_line(line: &str) -> Option<String> {
-    let clean = crate::ripple::strip_ansi(line);
+    let clean = bitx_ansi::strip_ansi(line);
     let t = clean.trim();
     const STARTS: [&str; 13] = ["building ", "running ", "compil", "testing ", "linting ", "bundling ", "generating ", "extract", "packing ", "pre-bundling", "preparing ", "publishing ", "importing "];
     let starts = |s: &str| STARTS.iter().any(|p| s.to_ascii_lowercase().starts_with(p));
@@ -2277,7 +2277,7 @@ impl HostActivity {
     /// A line of the host's stderr.
     fn saw(&mut self, line: &str) {
         self.at = std::time::Instant::now();
-        let clean = crate::ripple::strip_ansi(line);
+        let clean = bitx_ansi::strip_ansi(line);
         let t = clean.trim();
         if let Some(status) = t.strip_prefix("BITX_STATUS ") {
             self.status = Some(status.to_string());

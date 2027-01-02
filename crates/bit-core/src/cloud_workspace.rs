@@ -188,7 +188,7 @@ fn send(id: &str, why: &str) {
     // (no redirects: the token never follows one to another host)
     let agent = crate::platform::http_agent("cloud-workspace", |c| c.timeout_global(Some(TIMEOUT)).http_status_as_error(false).max_redirects(0));
     // a loopback target goes direct, never through a proxy (the proxy would see the token over plain http)
-    let loopback = crate::ripple::is_loopback(&url);
+    let loopback = crate::remote::is_loopback(&url);
     let plain_http = url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("http:"));
     let token = if !trusted {
         progress::log_file(&format!("cloud workspace: {API_ENV} {shown} isn't bit.cloud's: the change notice goes without the token"));

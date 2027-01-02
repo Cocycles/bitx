@@ -210,6 +210,15 @@ How cycles are prevented:
 3. **Language-specific services live on the `Env` trait** (analyzer, resolver, compiler…), asked for by higher layers. They are not separate extension points that envs would also contribute to; that would create both an edge and a reverse edge.
 4. **`App::build()` checks the capability graph** (missing dependencies, cycles through `Lazy<T>`) and each app has a unit test for it.
 
+### Capability crates (in progress)
+
+Capabilities move out of `crates/capabilities` (and their logic out of bit-core) one crate at a time, under `crates/caps/`; pure helpers go to `crates/libs/`. The layout, the rules and the order are in `crates/caps/README.md`; what is left in bit-core and its cycles in `docs/split-plan.md`.
+
+- `crates/caps/kernel` (`bitx-cap-kernel`): what every capability crate shares: the host capability and `classify` / `code_of` (bit-core's errors as codes). `bitx-capabilities` re-exports them.
+- `crates/caps/ripple` (`bitx-cap-ripple`): `cocycles.cloud/ripple` and `cocycles.cloud/change-requests`, with their logic (`ripple`, `change_request`, formerly in bit-core) and their tests, in-process (`tests/`).
+
+A capability crate depends on bit-core, harmony and the kernel; bit-core never depends on it. A dependency on a capability still in `bitx-capabilities` (the account here) is a type parameter, named there (`pub type Ripple = bitx_cap_ripple::Ripple<Account>`), so the app's graph and `harmony.capabilities` are unchanged. `bitx-capabilities` registers the crate's capabilities in `app()`.
+
 ### The `units.workspace-changed` hook
 
 Eject, import, checkout and fork need an install, but `deps` sits above `units`. `units` owns the hook and runs it inside those actions; `deps/install` contributes the handler. A failing handler stops the action. Eject installs the package first and removes the local unit only after that succeeds.

@@ -56,7 +56,7 @@ impl ChangeRequest {
             description: s("description"),
             status: v["status"].as_str().filter(|s| !s.is_empty()).unwrap_or("OPEN").to_string(),
             lane: v["source"]["laneId"].as_str().unwrap_or_default().to_string(),
-            lane_hash: v["source"]["hash"].as_str().filter(|h| crate::hash::is_hash(h)).map(String::from),
+            lane_hash: v["source"]["hash"].as_str().filter(|h| bit_core::hash::is_hash(h)).map(String::from),
         })
     }
 
