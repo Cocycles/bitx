@@ -1016,7 +1016,7 @@ fn unrecorded_version(version: &str) -> bool {
 /// Bit's.
 fn portable_host(host: &str) -> bool {
     let of = |u: &str| crate::install::npm_config::host_of(u);
-    let npm = crate::install::registry::npm_registry();
+    let npm = crate::install::npm_config::npm_registry();
     let bit = crate::install::registry::bit_registry();
     Some(host.to_string()) == of(&npm) || Some(host.to_string()) == of(&bit) || host == "registry.npmjs.org" || host == "registry.yarnpkg.com"
 }

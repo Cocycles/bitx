@@ -134,7 +134,7 @@ pub fn get_deps_json(ws: &Workspace, pattern: &str, flat: bool, components_only:
             .as_array()
             .into_iter()
             .flatten()
-            .find(|x| bit_core::models::ext_id(x).as_deref() == Some(bit_core::fs_version::DEP_RESOLVER_ASPECT))
+            .find(|x| bit_core::models::ext_id(x).as_deref() == Some(bit_core::deps::core_aspects::DEP_RESOLVER_ASPECT))
             .and_then(|x| x["data"]["dependencies"].as_array())
             .into_iter()
             .flatten()

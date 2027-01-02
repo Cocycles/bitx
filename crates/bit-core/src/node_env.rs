@@ -92,7 +92,7 @@ pub fn prepare(args: &[OsString]) {
         std::env::set_var("NODE_OPTIONS", options);
     }
     let off = std::env::var(NODE_PROXY_SWITCH_ENV).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false"));
-    let cfg = crate::remote::GlobalConfig::load_without_import();
+    let cfg = crate::global_config::GlobalConfig::load_without_import();
     let proxy = node_proxy(&|k| cfg.get(k), &|k| std::env::var(k).ok()).filter(|_| !off);
     // fail closed: the proxy (its credentials) is never in bitx's own environment, which every process it starts
     // inherits - only on the commands that start Bit's engine ([`engine_process`]) - unless BITX_NODE_PROXY=all

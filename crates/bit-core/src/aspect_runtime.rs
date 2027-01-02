@@ -44,12 +44,12 @@ fn configured(ws: &Workspace) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for (key, value) in root {
         // ids only (`scope/name[@version]`), Bit's own aspects ship inside Bit
-        if key.starts_with('$') || !key.contains('/') || crate::fs_version::is_core_aspect_id(key) || key.starts_with("teambit.") {
+        if key.starts_with('$') || !key.contains('/') || crate::deps::core_aspects::is_core_aspect_id(key) || key.starts_with("teambit.") {
             continue;
         }
         let (id, version) = ComponentId::parse_scoped(key);
         let pkg = crate::deps::detect::component_package_name(&id);
-        let dir = crate::compile::find_package_version(&nm, &pkg, version.as_deref().unwrap_or_default()).or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
+        let dir = crate::node_resolve::find_package_version(&nm, &pkg, version.as_deref().unwrap_or_default()).or_else(|| crate::node_resolve::find_package_version(&nm, &pkg, ""));
         let Some(dir) = dir else { continue };
         let has_runtime = std::fs::read_dir(dir.join("dist")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".main.runtime.js"));
         if has_runtime {

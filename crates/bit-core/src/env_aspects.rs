@@ -9,7 +9,7 @@ use crate::platform::Canonical;
 
 use serde_json::{json, Map, Value};
 
-use crate::fs_version::{DEV_FILES_ASPECT, ENVS_ASPECT};
+use crate::deps::core_aspects::{DEV_FILES_ASPECT, ENVS_ASPECT};
 use crate::models::{ext_id, ComponentId, Version};
 use crate::repo::Repository;
 
@@ -91,7 +91,7 @@ pub fn schema_data(root: &Path) -> Value {
 /// `strategyName` and `splitComponentBundle` (false when unset). None when either part isn't known here.
 fn native_preview_data(root: &Path, repo: &Repository, components: &std::collections::HashMap<ComponentId, (String, String)>, env: &str, main_file: &str) -> Option<Value> {
     let bare = env.split('@').next().unwrap_or(env);
-    if crate::env_policy::is_core_env(bare) {
+    if crate::deps::core_aspects::is_core_env(bare) {
         return None;
     }
     let _ = main_file;
@@ -185,7 +185,7 @@ pub fn env_package_types(root: &Path, env: &str, main_file: &str) -> EnvPackageT
 /// The package.json props of a Version's env, for a Version that recorded none (an older bitx's, whose env data
 /// came without them): what legacy recomputes when it loads the component (the pkg aspect's onCompAspectReCalc).
 pub fn version_env_package_json(root: &Path, v: &Value) -> Option<Value> {
-    let env = crate::snap::env_of(v)?;
+    let env = crate::models::env_of(v)?;
     env_package_json(root, &env, false, v["mainFile"].as_str().unwrap_or("index.ts"))
 }
 
@@ -310,7 +310,7 @@ fn env_host_answer(root: &Path, env: &str, main_file: &str) -> Option<Value> {
 
 /// The env host's `dev-patterns` answer for `env`, when the env is installed and built (never compiled for this).
 fn ask_env_host(root: &Path, env: &str, main_file: &str) -> Option<Value> {
-    if crate::env_policy::is_core_env(env) {
+    if crate::deps::core_aspects::is_core_env(env) {
         return None;
     }
     let (bare, ver) = env.split_once('@').unwrap_or((env, ""));
@@ -477,7 +477,7 @@ fn bit_package(root: &Path, env: &str, workspace_ids: Option<&std::collections::
         return Some(bit);
     }
     let id = ComponentId::parse_scoped(env.split('@').next().unwrap_or(env)).0;
-    if crate::remote::bit_cloud_off() || workspace_ids.is_none_or(|ids| ids.contains_key(&id)) || !nm.join(crate::deps::detect::component_package_name(&id)).join("package.json").exists() {
+    if crate::cloud_gate::bit_cloud_off() || workspace_ids.is_none_or(|ids| ids.contains_key(&id)) || !nm.join(crate::deps::detect::component_package_name(&id)).join("package.json").exists() {
         return None;
     }
     let bit = crate::ui::runtime::installed_bit_core()?.join(crate::install::BIT_RUNTIME);
@@ -727,7 +727,7 @@ fn workspace_env_packages(root: &Path) -> std::collections::HashSet<String> {
     crate::workspace::Workspace::find(root)
         .ok()
         .and_then(|ws| ws.bitmap().ok())
-        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).filter(|p| crate::compile::env_main_file(&nm.join(p)).is_some()).collect())
+        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).filter(|p| crate::node_resolve::env_main_file(&nm.join(p)).is_some()).collect())
         .unwrap_or_default()
 }
 
@@ -825,7 +825,7 @@ pub fn prewarm(root: &Path, envs: &[(String, bool, String)]) -> Vec<(String, Str
     let mut jobs: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (env, workspace, main) in envs {
-        if crate::env_policy::is_core_env(env) || (!*workspace && !env.contains('@')) {
+        if crate::deps::core_aspects::is_core_env(env) || (!*workspace && !env.contains('@')) {
             continue;
         }
         let Some(key) = env_key(root, env, *workspace) else { continue };
@@ -951,12 +951,12 @@ pub fn envs_to_warm(root: &Path) -> Vec<(String, bool, String)> {
         }
         let Some(model) = crate::models::ModelComponent::load(&repo, &id).ok().flatten() else { continue };
         let Some(v) = model.resolve(e.version()).and_then(|h| Version::load(&repo, &h).ok().flatten()) else { continue };
-        let Some(env) = crate::snap::env_of(&v.value) else { continue };
+        let Some(env) = crate::models::env_of(&v.value) else { continue };
         let bare = env.split('@').next().unwrap_or(&env).to_string();
         let workspace = in_ws.contains(&bare);
         // (a workspace env: asked as installed, whatever version its components recorded)
         let env = if workspace { bare } else { env };
-        if crate::env_policy::is_core_env(&env) || !seen.insert(env.clone()) || is_cached(root, &env, workspace) {
+        if crate::deps::core_aspects::is_core_env(&env) || !seen.insert(env.clone()) || is_cached(root, &env, workspace) {
             continue;
         }
         out.push((env, workspace, e.main_file().to_string()));
@@ -1518,7 +1518,7 @@ fn log_probe_end(cmd: &std::process::Command, out: &std::process::Output) {
 /// answer is cached, or one that can't be asked anyway (a workspace env not installed: no cache key; one whose probe
 /// failed in this process).
 pub fn is_cached(root: &Path, env: &str, workspace: bool) -> bool {
-    if crate::env_policy::is_core_env(env) || core_defaults(env.split('@').next().unwrap_or(env)).is_some() {
+    if crate::deps::core_aspects::is_core_env(env) || core_defaults(env.split('@').next().unwrap_or(env)).is_some() {
         return true;
     }
     env_key(root, env, workspace).is_none_or(|key| failed(&key).is_some() || cached(root, &key).is_some())
@@ -1569,7 +1569,7 @@ pub fn env_descriptor(root: &Path, env: &str, workspace: bool) -> Option<Value> 
 
 /// The preview settings a component on `env` records (legacy's calcPreviewData), from the warmed env cache.
 pub fn env_preview(root: &Path, env: &str, workspace: bool) -> Option<Value> {
-    if crate::env_policy::is_core_env(env.split('@').next().unwrap_or(env)) {
+    if crate::deps::core_aspects::is_core_env(env.split('@').next().unwrap_or(env)) {
         return None;
     }
     let data = cached(root, &env_key(root, env, workspace)?)?;
@@ -1599,7 +1599,7 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
     // doesn't have and a local snap's isn't loadable at (Bit falls back to its default env there)
     let bare = env.split('@').next().unwrap_or(env);
     let workspace = workspace_ids.is_some_and(|ids| ids.contains_key(&ComponentId::parse_scoped(bare).0));
-    if crate::env_policy::is_core_env(env) || (!workspace && !env.contains('@')) {
+    if crate::deps::core_aspects::is_core_env(env) || (!workspace && !env.contains('@')) {
         return None;
     }
     if workspace {
@@ -1746,7 +1746,7 @@ fn siblings(repo: &Repository, components: &std::collections::HashMap<ComponentI
         let Some(hash) = model.resolve(version) else { continue };
         let Ok(Some(v)) = Version::load(repo, &hash) else { continue };
         // a version an older Bit made (schema "1.0.0") records what that Bit did, not what the env records now
-        if v.value["schema"].as_str().is_some_and(|s| s != crate::snap::CURRENT_VERSION_SCHEMA) {
+        if v.value["schema"].as_str().is_some_and(|s| s != crate::models::CURRENT_VERSION_SCHEMA) {
             continue;
         }
         let exts = v.value["extensions"].as_array().cloned().unwrap_or_default();

@@ -117,7 +117,7 @@ pub fn examine(d: Diagnosis, t: &Target) -> Result<ExamineResult> {
 fn npm_registry(t: &Target) -> ExamineResult {
     let root = t.workspace.as_ref().map(|w| w.root.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     // (with the bit.cloud token an install sends: Bit's default registry gets it)
-    let regs = crate::install::registry::Registries::load(&root, crate::remote::GlobalConfig::load().token());
+    let regs = crate::install::registry::Registries::load(&root, crate::global_config::GlobalConfig::load().token());
     let (default, source) = regs.default_registry();
     let redact = crate::install::npm_config::redact;
     let mut lines = vec![format!("registry {}/ (from {source})", redact(default))];
@@ -173,7 +173,7 @@ fn workspace_config(t: &Target) -> Result<ExamineResult> {
 
 /// The git executable (`git_path` config, else `git`) must run.
 fn git_exec() -> ExamineResult {
-    let path = crate::remote::GlobalConfig::load().get("git_path").unwrap_or_else(|| "git".into());
+    let path = crate::global_config::GlobalConfig::load().get("git_path").unwrap_or_else(|| "git".into());
     let runs = std::process::Command::new(&path).arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
     if runs {
         return ExamineResult::passed(GIT_EXEC, None);
@@ -326,7 +326,7 @@ pub fn meta_data(timestamp: u128) -> Value {
         .and_then(|n| std::process::Command::new(n).arg("--version").output().ok())
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    let cfg = crate::remote::GlobalConfig::load();
+    let cfg = crate::global_config::GlobalConfig::load();
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -336,7 +336,7 @@ pub fn meta_data(timestamp: u128) -> Value {
         "nodeVersion": node,
         "runningTimestamp": timestamp,
         "platform": platform,
-        "bitVersion": crate::remote::CLIENT_VERSION,
+        "bitVersion": crate::program::CLIENT_VERSION,
         "npmVersion": tool_version("npm", "--version"),
         "yarnVersion": tool_version("yarn", "-v"),
         "userDetails": format!("{}<{}>", cfg.get("user.name").unwrap_or_default(), cfg.get("user.email").unwrap_or_default()),
@@ -456,12 +456,12 @@ pub fn save(file: &str, results: &[ExamineResult], meta: &Value, ws: Option<&Wor
     // bitx's own log (what each command did, its errors and panics), and the legacy CLI's when there is one
     let logs = [
         ("bitx.log", crate::platform::bitx_dir().join("logs").join("bitx.log")),
-        ("debug.log", crate::remote::GlobalConfig::legacy_dir().join("logs").join("debug.log")),
+        ("debug.log", crate::global_config::GlobalConfig::legacy_dir().join("logs").join("debug.log")),
     ];
     for (name, path) in logs {
         // (a regular file only: reading a FIFO there would hang)
         if let Some(log) = path.is_file().then(|| std::fs::read(&path).ok()).flatten() {
-            add(&mut tar, name, crate::ripple::strip_ansi(&String::from_utf8_lossy(&log)).as_bytes())?;
+            add(&mut tar, name, bitx_ansi::strip_ansi(&String::from_utf8_lossy(&log)).as_bytes())?;
         }
     }
     if let Some(ws) = ws {

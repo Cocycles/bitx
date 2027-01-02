@@ -80,14 +80,14 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
     let bare = id.to_string();
     // one of bitx's envs: at the version given, else this bitx's - as a new component records it (a bare id names no
     // version its scope can be checked for)
-    if crate::env_policy::is_bitx_env(&bare) {
+    if crate::deps::core_aspects::is_bitx_env(&bare) {
         return Ok(match (version, crate::core_envs::descriptor_of(&bare)) {
             (Some(v), _) => format!("{bare}@{v}"),
             (None, Some(d)) => d.id_at_version(),
             (None, None) => bail!("\"{bare}\" isn't one of bitx's envs: {}", crate::core_envs::all().iter().map(|e| crate::core_envs::descriptor(e.toolchain()).id).collect::<Vec<_>>().join(", ")),
         });
     }
-    if crate::env_policy::is_core_env(&bare) {
+    if crate::deps::core_aspects::is_core_env(&bare) {
         return Ok(bare);
     }
     if id.scope.is_empty() {
@@ -320,12 +320,12 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
                 let bare = id.to_string();
                 // one of bitx's envs: built in, never fetched - to the version given, else this bitx's (as `env set`
                 // and a new component record it)
-                if crate::env_policy::is_bitx_env(&bare) {
+                if crate::deps::core_aspects::is_bitx_env(&bare) {
                     let d = crate::core_envs::descriptor_of(&bare).ok_or_else(|| {
                         anyhow!("\"{bare}\" isn't one of bitx's envs: {}", crate::core_envs::all().iter().map(|e| crate::core_envs::descriptor(e.toolchain()).id).collect::<Vec<_>>().join(", "))
                     })?;
                     vec![(bare, Some(version.unwrap_or_else(|| d.version.to_string())))]
-                } else if crate::env_policy::is_core_env(&bare) {
+                } else if crate::deps::core_aspects::is_core_env(&bare) {
                     bail!("{bare} is a core env: it comes with bit and has no versions to update to");
                 } else if id.scope.is_empty() {
                     bail!("\"{env}\" isn't a workspace component or a core env: use the env's full id (scope/name)");
@@ -339,7 +339,7 @@ pub fn update(ws: &Workspace, remote: &crate::remote::Remote, env: Option<&str>,
         // built in: they move only when named)
         None => {
             let mut envs: Vec<String> =
-                loaded.iter().filter_map(|i| i.env.as_deref()).map(|e| bare_id(e).to_string()).filter(|e| !crate::env_policy::is_core_env(e)).collect();
+                loaded.iter().filter_map(|i| i.env.as_deref()).map(|e| bare_id(e).to_string()).filter(|e| !crate::deps::core_aspects::is_core_env(e)).collect();
             envs.sort();
             envs.dedup();
             envs.into_iter()

@@ -15,7 +15,7 @@ use crate::error::{invalid_input, not_found, precondition_failed};
 
 use crate::heads::{diverge, Lane, LaneId, VersionGraph};
 use crate::merge::{ComponentMerge, Outcome, Strategy};
-use crate::models::{ComponentId, ModelComponent, Version};
+use crate::models::{ComponentId, ModelComponent, PendingUpdate, Version};
 use crate::object::{ObjectType, RawObject};
 use crate::repo::{Repository, Transaction};
 use crate::unmerged::Unmerged;
@@ -300,21 +300,21 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         // a deletion made with --update-main is meant for main too: it merges like any version (onto main's head,
         // into another lane's object) - only the workspace drops the component (below, after the merge)
         let remove_on_main = |h: &str| Version::load(&repo, h).ok().flatten().is_some_and(|v| v.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removeOnMain"] == true));
-        let other_deleted = crate::import::head_is_deleted(&repo, other_head) && !remove_on_main(other_head);
+        let other_deleted = crate::models::head_is_deleted(&repo, other_head) && !remove_on_main(other_head);
         let our_head = current_lane.as_ref().and_then(|l| l.head_of(id)).cloned();
         // (recovered - bitx recover marks it `removed: false` - it merges again)
         let recovered = entry.is_some_and(|e| e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false));
         // deleted here and not snapped yet (the workspace's version isn't the deletion): nothing to merge it with
         // (legacy refuses); a deletion with --update-main merges like any version
         let marked_deleted = entry.is_some_and(|e| e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == true && r["removeOnMain"] != true));
-        let version_deleted = entry.and_then(|e| model.resolve(e.version())).is_some_and(|h| crate::import::head_is_deleted(&repo, &h));
+        let version_deleted = entry.and_then(|e| model.resolve(e.version())).is_some_and(|h| crate::models::head_is_deleted(&repo, &h));
         if marked_deleted && !version_deleted {
             failures.push(format!("{id} - component is locally deleted, please snap and export first or undo by {BIT} recover"));
             continue;
         }
         // deleted on this lane (snapped): it stays deleted, unless the other lane is ahead (it recovered it there) or
         // their histories are unrelated - then the other side's version is taken (legacy merge-status-provider)
-        let ours_deleted = (!recovered && our_head.as_deref().is_some_and(|h| crate::import::head_is_deleted(&repo, h)) && !our_head.as_deref().is_some_and(|h| remove_on_main(h)))
+        let ours_deleted = (!recovered && our_head.as_deref().is_some_and(|h| crate::models::head_is_deleted(&repo, h)) && !our_head.as_deref().is_some_and(|h| remove_on_main(h)))
             || (marked_deleted && version_deleted);
         let deleted_but_unrelated = ours_deleted && other_id.is_some() && our_head.as_deref().is_some_and(|h| unrelated_to(&repo, remote, id, h, other_head, &current_id, &other_id));
         if ours_deleted && !deleted_but_unrelated && !(other_id.is_some() && our_head.as_deref().is_some_and(|h| remote_is_ahead(&repo, id, h, other_head))) {
@@ -333,7 +333,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             unrelated.push((id.clone(), h.clone(), other_head.clone(), other_head.clone(), h.clone(), lane_json(cur), other_lane, false));
             continue;
         }
-        if crate::import::head_is_deleted(&repo, other_head) && !other_deleted {
+        if crate::models::head_is_deleted(&repo, other_head) && !other_deleted {
             update_main_deletions.push(id.clone());
         }
         if other_deleted {
@@ -474,8 +474,8 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     save_last_merged(ws, &repo, current_lane.as_ref())?;
 
     let mut txn = Transaction::new();
-    let who = crate::lane::Identity::load(&ws.root);
-    let date = crate::lane::now_ms();
+    let who = crate::global_config::Identity::load(&ws.root);
+    let date = bitx_time::now_ms();
     let other_lane_json = match &other_id {
         Some(l) => json!({ "scope": l.scope, "name": l.name }),
         None => json!({ "scope": "", "name": "main" }),
@@ -492,8 +492,8 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     for (id, current_head, other_head, common, target_only) in &fast_forward {
         if should_squash {
             if let Some(obj) = squash_version(&repo, id, other_head, common.as_deref(), *target_only, current_id.is_some(), &other_lane_json, &who, &date, None)? {
-                let (vh_hash, mut vh) = crate::export::load_version_history(&repo, id)?;
-                crate::export::add_to_version_history(&mut vh, other_head, &obj.json_value()?)?;
+                let (vh_hash, mut vh) = crate::models::load_version_history(&repo, id)?;
+                crate::models::add_to_version_history(&mut vh, other_head, &obj.json_value()?)?;
                 txn.replace_object(RawObject::json(ObjectType::VersionHistory, vh_hash, &vh)?);
                 txn.replace_object(obj);
                 report.squashed += 1;
@@ -518,8 +518,8 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         for (id, h) in &new_comps {
             if should_squash {
                 if let Some(obj) = squash_version(&repo, id, h, None, usize::MAX, current_id.is_some(), &other_lane_json, &who, &date, None)? {
-                    let (vh_hash, mut vh) = crate::export::load_version_history(&repo, id)?;
-                    crate::export::add_to_version_history(&mut vh, h, &obj.json_value()?)?;
+                    let (vh_hash, mut vh) = crate::models::load_version_history(&repo, id)?;
+                    crate::models::add_to_version_history(&mut vh, h, &obj.json_value()?)?;
                     txn.replace_object(RawObject::json(ObjectType::VersionHistory, vh_hash, &vh)?);
                     txn.replace_object(obj);
                     report.squashed += 1;
@@ -754,7 +754,7 @@ pub(crate) fn squash_version(
     target_only: usize,
     onto_lane: bool,
     other_lane: &Value,
-    who: &crate::lane::Identity,
+    who: &crate::global_config::Identity,
     date: &str,
     replace_message: Option<&str>,
 ) -> Result<Option<RawObject>> {
@@ -789,7 +789,7 @@ pub(crate) fn squash_version(
     if let Some(msg) = replace_message {
         let original = value["log"]["message"].as_str().filter(|m| !m.is_empty()).unwrap_or("<empty>").to_string();
         if let Some(m) = value["modified"].as_array_mut() {
-            m.push(json!({ "date": crate::lane::now_ms(), "message": format!("squashing: replacing the original log.message, which was: \"{original}\"") }));
+            m.push(json!({ "date": bitx_time::now_ms(), "message": format!("squashing: replacing the original log.message, which was: \"{original}\"") }));
         }
         value["log"]["message"] = json!(msg);
     }
@@ -1192,23 +1192,6 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Mer
         let _ = crate::checkout::checkout(ws, remote, &crate::checkout::Options { to: crate::checkout::To::Reset, patterns: vec![], all: true, strategy: crate::checkout::Strategy::None, workspace_only: false });
     }
     Ok(out)
-}
-
-/// A workspace component main has snaps for that the current lane doesn't (legacy's pending updates from main)
-#[derive(Debug, Clone)]
-pub struct PendingUpdate {
-    pub id: ComponentId,
-    /// snaps on main only
-    pub main_ahead: usize,
-    /// snaps on the lane only (> 0: diverged)
-    pub lane_ahead: usize,
-    /// the snaps on main only, and on the lane only (legacy's divergeData snapsOnTargetOnly / snapsOnSourceOnly)
-    pub main_snaps: Vec<String>,
-    pub lane_snaps: Vec<String>,
-    /// the last snap both have, when diverged
-    pub common: Option<String>,
-    /// why the histories couldn't be compared
-    pub error: Option<String>,
 }
 
 /// `bitx status --updates` (legacy `bit status --lanes`, listUpdatesFromMainPending): on a lane, the workspace's

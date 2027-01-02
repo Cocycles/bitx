@@ -15,6 +15,9 @@ use std::sync::OnceLock;
 /// The product's name, and the program name unless it was run as `bit`.
 pub const PRODUCT: &str = "bitx";
 
+/// The Bit release whose protocol we speak; the server only requires a valid semver > 0.0.782.
+pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Set by what runs bitx on a user's behalf where argv[0] can't carry the name: the Windows `bit.cmd` that
 /// `bitx link --as bit` writes (it runs `bitx.exe` or npm's `bitx.cmd`), npm's launcher (it spawns the platform
 /// package's `bitx` binary), and bitx running itself. Read once at startup and cleared, so what bitx runs

@@ -34,6 +34,11 @@ pub fn remotes_at(dir: &Path) -> HashMap<String, PathBuf> {
     out
 }
 
+/// A bare scope (a scope directory, no workspace): `scope.json` and `objects`, no `workspace.jsonc`/`.bitmap`.
+pub fn is_bare_scope(dir: &Path) -> bool {
+    dir.join("scope.json").is_file() && dir.join("objects").is_dir() && !dir.join("workspace.jsonc").exists() && !dir.join(".bitmap").exists()
+}
+
 /// The scope.json whose remotes apply at `dir`: the workspace's local scope's, else - in a bare scope (`bitx sign`,
 /// a scope server's directory) - the scope's own.
 /// Read-only: a workspace whose local scope is missing has no remotes of its own (nothing is created here, whatever
@@ -44,7 +49,7 @@ fn local_scope_json(dir: &Path) -> Option<Value> {
         .filter(|s| !(s.join("scope.json").is_file() && !s.join("objects").is_dir()));
     let path = match scope {
         Some(s) => s.join("scope.json"),
-        None if crate::sign::is_bare_scope(dir) => dir.join("scope.json"),
+        None if is_bare_scope(dir) => dir.join("scope.json"),
         None => return None,
     };
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
@@ -56,7 +61,7 @@ fn file_urls(v: &Value) -> HashMap<String, PathBuf> {
 
 /// the global remotes file (legacy's format): `<global config dir>/global-remotes.json`, `{ name: url }`
 pub fn global_remotes_path() -> PathBuf {
-    crate::remote::GlobalConfig::config_dir().join("global-remotes.json")
+    crate::global_config::GlobalConfig::config_dir().join("global-remotes.json")
 }
 
 pub fn global_remotes() -> Value {
@@ -260,7 +265,7 @@ pub fn fetch(dir: &Path, scope: &str, ids: &[String], options: &Value) -> Result
 /// The component's VersionHistory with `head` and its ancestors added from their Version objects, when the stored one
 /// (or none) doesn't list `head` - None when it does (it's sent as stored). Not saved.
 fn populated_history(repo: &Repository, id: &ComponentId, head: &str) -> Result<Option<RawObject>> {
-    let (hash, mut vh) = crate::export::load_version_history(repo, id)?;
+    let (hash, mut vh) = crate::models::load_version_history(repo, id)?;
     let listed = |vh: &Value, h: &str| vh["versions"].as_array().is_some_and(|a| a.iter().any(|i| i["hash"] == h));
     if listed(&vh, head) {
         return Ok(None);
@@ -272,7 +277,7 @@ fn populated_history(repo: &Repository, id: &ComponentId, head: &str) -> Result<
             continue;
         }
         let Some((_, v)) = repo.load_json(&h)? else { continue };
-        crate::export::add_to_version_history(&mut vh, &h, &v)?;
+        crate::models::add_to_version_history(&mut vh, &h, &v)?;
         stack.extend(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
     }
     Ok(Some(RawObject::json(crate::object::ObjectType::VersionHistory, hash, &vh)?))

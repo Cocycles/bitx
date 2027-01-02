@@ -12,7 +12,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use sha2::{Digest, Sha512};
 
-pub const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+use super::npm_config::{npm_registry, url_override, NPM_REGISTRY};
+use crate::cloud_gate::BIT_REGISTRY;
+
 /// The npm scopes of Bit's own packages on bit.cloud's registry: a company registry proxies node-registry.bit.cloud
 /// for them (npm has only some of their versions, and other tarballs for some of those)
 pub const BIT_CLOUD_SCOPES: &[&str] = &["@teambit", "@bitdev", "@bitdesign"];
@@ -29,13 +31,6 @@ pub fn bit_cloud_scopes_hint(registry: &str) -> String {
     }
     format!("{registry} has to proxy {BIT_REGISTRY} for {} (and npm for the rest)", BIT_CLOUD_SCOPES.join(", "))
 }
-pub const BIT_REGISTRY: &str = "https://node-registry.bit.cloud";
-
-/// npm's registry: `BITX_NPM_REGISTRY_URL` when set (for tests: a local registry standing in for npm, so what bitx
-/// does when npm lacks a package runs offline), else registry.npmjs.org.
-pub fn npm_registry() -> String {
-    url_override("BITX_NPM_REGISTRY_URL").unwrap_or_else(|| NPM_REGISTRY.to_string())
-}
 
 /// bit.cloud's registry: `BITX_BIT_REGISTRY_URL` when set (for tests: a local stand-in for it), else the `registry`
 /// in Bit's global config (legacy's CFG_REGISTRY_URL_KEY, `bit config set registry <url>`: a self-hosted bit.cloud's),
@@ -48,7 +43,7 @@ pub fn bit_registry() -> String {
 fn configured_bit_registry() -> Option<String> {
     static CONFIGURED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     CONFIGURED
-        .get_or_init(|| crate::remote::GlobalConfig::load().get("registry").map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| v.starts_with("http://") || v.starts_with("https://")))
+        .get_or_init(|| crate::global_config::GlobalConfig::load().get("registry").map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| v.starts_with("http://") || v.starts_with("https://")))
         .clone()
 }
 
@@ -60,9 +55,6 @@ fn bit_default_source() -> String {
     BIT_DEFAULT_SOURCE.to_string()
 }
 
-fn url_override(var: &str) -> Option<String> {
-    std::env::var(var).ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| !v.is_empty())
-}
 
 /// npm's abbreviated metadata, full metadata as the fallback
 pub const ABBREVIATED_METADATA: &str = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8";
@@ -144,7 +136,7 @@ fn default_registry_of(npm: &super::npm_config::NpmConfig, dr: &serde_json::Valu
         // BITX_BIT_CLOUD=off: never ask bit.cloud's own registry (sandboxed runs, tests that must stay off
         // bit.cloud); a local stand-in for it (BITX_BIT_REGISTRY_URL on loopback) still answers, and Bit's
         // `registry` set to a company's registry (an Artifactory) stays the default as legacy has it
-        && (crate::remote::cloud_url_allowed(&bit) || !crate::remote::is_cloud_registry_url(&bit));
+        && (crate::cloud_gate::cloud_url_allowed(&bit) || !crate::cloud_gate::is_cloud_registry_url(&bit));
     match npm.registry() {
         Some((r, s)) if !(from_bit && is_npm_registry(&r)) => (r, s, false),
         Some((_, s)) => (bit, format!("{}, in place of npm's registry set in {s}", bit_default_source()), true),
@@ -178,7 +170,7 @@ fn not_bit_cloud_with(project: &Path, sys: &super::npm_config::Inputs) -> Option
     let (default, ..) = default_registry_of(&npm, &dependency_resolver_config(project));
     let scoped = npm.scoped_registries();
     let stand_in = url_override("BITX_BIT_REGISTRY_URL");
-    let on_bit = |url: &str| crate::remote::is_cloud_registry_url(url) || stand_in.as_deref() == Some(url.trim_end_matches('/'));
+    let on_bit = |url: &str| crate::cloud_gate::is_cloud_registry_url(url) || stand_in.as_deref() == Some(url.trim_end_matches('/'));
     std::iter::once(default).chain(BIT_CLOUD_SCOPES.iter().filter_map(|s| scoped.get(*s).map(|(r, _)| r.clone()))).find(|r| !on_bit(r))
 }
 
@@ -194,7 +186,7 @@ impl Registries {
         let dr = dependency_resolver_config(workspace_root);
         let sys = super::npm_config::Inputs::current();
         let npm = super::npm_config::NpmConfig::from_inputs(workspace_root, &sys);
-        let globals = crate::remote::GlobalConfig::load();
+        let globals = crate::global_config::GlobalConfig::load();
         let network = super::network::install(super::network::Network::resolve(&npm, &sys, &dr, &|k| globals.get(k)));
         let (default, default_source, bit_default) = default_registry_of(&npm, &dr);
         let scoped_full = npm.scoped_registries();
@@ -2615,7 +2607,7 @@ mod release_lock_registry_tests {
     /// elsewhere serves other bytes for some of its packages.
     #[test]
     fn release_lock_needs_bit_clouds_registry() {
-        if url_override("BITX_BIT_REGISTRY_URL").is_some() || configured_bit_registry().is_some() || crate::remote::bit_cloud_off() {
+        if url_override("BITX_BIT_REGISTRY_URL").is_some() || configured_bit_registry().is_some() || crate::cloud_gate::bit_cloud_off() {
             return;
         }
         assert_eq!(not_bit_cloud_for(&[]), None);

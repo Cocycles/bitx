@@ -149,7 +149,7 @@ impl Tracked {
                     line.push_str("\n    ");
                     // (a tool's minified bundle or JSON blob on one line: its start is enough)
                     // (redacted before it's cut: a cut could leave a secret's start that no longer matches)
-                    line.push_str(&crate::progress::clip(&redact::text(&crate::ripple::strip_ansi(l)), 1024));
+                    line.push_str(&crate::progress::clip(&redact::text(&bitx_ansi::strip_ansi(l)), 1024));
                 }
             }
             progress::log_file(&line);

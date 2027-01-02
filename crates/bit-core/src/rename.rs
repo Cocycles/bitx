@@ -116,7 +116,7 @@ fn rename_in(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions,
     let recorded_pkg = ModelComponent::load(&repo, &source_id)?
         .and_then(|m| m.resolve(entry.version()))
         .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten())
-        .and_then(|v| v.value["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).and_then(|e| e["data"]["packageName"].as_str().map(String::from))));
+        .and_then(|v| v.value["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::deps::core_aspects::DEP_RESOLVER_ASPECT)).and_then(|e| e["data"]["packageName"].as_str().map(String::from))));
     let source_id_for_pkg = ComponentId::new(&source_scope_for_pkg(&source_id, &entry, &ws_default), &source_id.name);
     let source_pkg = recorded_pkg.unwrap_or_else(|| package_name_for(&ws_config, &source_id_for_pkg, entry.root_dir()));
     let dest = destination_for(ws, &entry, is_new, &target, opts)?;
@@ -636,7 +636,7 @@ pub fn refactor_dependency_name(ws: &Workspace, old: &str, new: &str) -> Result<
 /// A component's package name: a variant's `teambit.pkg/pkg` packageJson.name template ({name} with
 /// namespaces as dots, {scope}, {owner}), else the default.
 pub(crate) fn package_name_for(ws_config: &Value, id: &ComponentId, root_dir: &str) -> String {
-    let template = crate::fs_version::variant_aspect_config(ws_config, id, root_dir, "teambit.pkg/pkg").and_then(|c| c["packageJson"]["name"].as_str().map(String::from));
+    let template = crate::workspace::variants::variant_aspect_config(ws_config, id, root_dir, "teambit.pkg/pkg").and_then(|c| c["packageJson"]["name"].as_str().map(String::from));
     match template {
         Some(t) => {
             let (owner, scope_name) = id.scope.split_once('.').unwrap_or(("", id.scope.as_str()));
