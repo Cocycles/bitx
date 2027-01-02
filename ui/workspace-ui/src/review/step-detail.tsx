@@ -1,6 +1,7 @@
 // A verification step opened: its evidence and what to do about it. Contract: every public API change of the changed
 // units with its verdict. Impact: where the units using them use what changed, file and line - and how many use
 // nothing that changed.
+import { SigDiff, ApiName } from './sig-diff';
 import { useVerification } from './verification';
 import { navigate, unitPath } from '../shell/router';
 import { CheckIcon } from '../shell/icons';
@@ -100,14 +101,13 @@ function Change({ x }: { x: ApiChange }) {
     <div className={cx(o.row, s.change)}>
       <span className={cx('chip', x.verdict)}>{VERDICT[x.verdict] ?? x.verdict}</span>
       <b>
-        <code>{x.name}</code> <span className="muted small">{x.kind} {x.change}</span>
+        <ApiName name={x.name} /> <span className="muted small">{x.kind} {x.change}</span>
       </b>
       <span />
       {x.reason && <span className={o.detail}>{x.reason}</span>}
       {(x.before || x.after) && (
         <span className={o.ba}>
-          {x.before && <code className={o.before}>− {x.before}</code>}
-          {x.after && <code className={o.after}>+ {x.after}</code>}
+          <SigDiff before={x.before} after={x.after} />
         </span>
       )}
     </div>
