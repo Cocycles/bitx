@@ -3,6 +3,11 @@
 //! a commit re-reads them under the scope's write lock and merges what the other one wrote meanwhile. The hidden
 //! `BITX_TEST_COMMIT_BARRIER` hook holds every command at its commit until both reached it, so both have read
 //! everything before either writes - the race, every time. `BITX_NO_SCOPE_MERGE=1` (the kill switch) shows it lost.
+//!
+//! Writing CLI commands also take the workspace's one-writer lock (`<scope>/bitx-write.lock`) for their whole run,
+//! which would run them one after the other. The processes here run as a lock holder's children do (a script or hook
+//! of a writing command: `BITX_WRITE_LOCK_HELD`), which skip it - the case, like a bitx that takes no workspace lock
+//! or worktrees sharing one scope, that the scope's own lock is for.
 
 use crate::common;
 
@@ -15,7 +20,10 @@ fn at_once(h: &Helper, lines: &[String], extra: &[(&str, &str)], round: usize) -
     let barrier = h.root.join(format!("barrier-{round}-{}", lines.len()));
     let _ = std::fs::remove_dir_all(&barrier);
     let spec = format!("{}:{}", barrier.display(), lines.len());
-    let mut env: Vec<(&str, &str)> = vec![("BITX_TEST_COMMIT_BARRIER", spec.as_str())];
+    // (as the children of the workspace lock's holder: see the module's doc)
+    let held = std::fs::canonicalize(h.path(".bit")).unwrap().join("bitx-write.lock");
+    let held = held.to_string_lossy().to_string();
+    let mut env: Vec<(&str, &str)> = vec![("BITX_TEST_COMMIT_BARRIER", spec.as_str()), ("BITX_WRITE_LOCK_HELD", held.as_str())];
     env.extend_from_slice(extra);
     let children: Vec<_> = lines.iter().map(|l| h.spawn_with(l, &env)).collect();
     children
@@ -124,6 +132,28 @@ fn concurrent_snaps_on_a_lane_both_land_in_the_lane() {
         }
         let st = h.status();
         assert_eq!(st["modifiedComponents"], json!([]), "round {round}");
+    }
+}
+
+/// A writer outside a transaction (`add` writes `.bitmap` directly) at once with a snap: the new component and the
+/// snap both land - the direct write takes the same lock and merges as a commit does.
+#[test]
+fn an_add_and_a_snap_at_once_both_land() {
+    let h = two_components();
+    h.bit("snap -m first");
+    for round in 0..ROUNDS {
+        let new = format!("comp-new{round}");
+        h.write(&format!("{new}/index.js"), "module.exports = () => 'new';");
+        h.write("comp1/index.js", &format!("module.exports = () => 'comp1 add {round}';"));
+        let lines = vec![format!("add {new}"), format!("snap comp1 -m add-{round}")];
+        for (ok, out) in at_once(&h, &lines, &[], 100 + round) {
+            assert!(ok, "round {round}: {out}");
+        }
+        let bitmap = h.bitmap();
+        assert!(bitmap.get(&new).is_some(), "round {round}: .bitmap lost the added {new}: {bitmap}");
+        let head = component(&h, "my-scope/comp1")["head"].as_str().unwrap().to_string();
+        assert_eq!(bitmap["comp1"]["version"], head.as_str(), "round {round}: .bitmap lost comp1's snap");
+        assert!(h.status()["newComponents"].to_string().contains(&new), "round {round}");
     }
 }
 

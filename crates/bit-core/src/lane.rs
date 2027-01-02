@@ -485,6 +485,7 @@ pub fn alias(ws: &Workspace, lane_name: &str, alias: &str) -> Result<LaneId> {
     if Lane::load(&repo, &id)?.is_none() {
         bail!("unable to find a local lane \"{lane_name}\"");
     }
+    let _writing = crate::scope_write::lock(&repo.path)?;
     let path = repo.path.join("scope.json");
     let mut sj = read_json_opt(&path)?.unwrap_or_else(|| json!({}));
     let lanes = sj.as_object_mut().ok_or_else(|| anyhow::anyhow!("scope.json is malformed"))?.entry("lanes").or_insert_with(|| json!({ "current": "main", "tracking": [], "new": [] }));
@@ -502,7 +503,7 @@ pub fn alias(ws: &Workspace, lane_name: &str, alias: &str) -> Result<LaneId> {
             None => t.push(json!({ "localLane": alias, "remoteLane": id.name, "remoteScope": id.scope })),
         }
     }
-    std::fs::write(&path, crate::json::stringify_indent(&sj, 4)?)?;
+    crate::platform::write_replacing(&path, crate::json::stringify_indent(&sj, 4)?.as_bytes())?;
     Ok(id)
 }
 

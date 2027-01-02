@@ -240,7 +240,15 @@ impl Workspace {
         if crate::read_only::on() {
             return Ok(());
         }
+        // (under the scope's write lock, merged with what another bitx command wrote since this one read it, as a
+        // transaction's commit does: crate::scope_write)
+        crate::scope_write::test_barrier();
+        let _writing = crate::scope_write::lock(&self.scope_path)?;
         for (path, content) in self.bitmap_files(bitmap)? {
+            if crate::scope_write::enabled() {
+                crate::scope_write::write_pointer_file(&self.scope_path, &path, content.as_bytes())?;
+                continue;
+            }
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }

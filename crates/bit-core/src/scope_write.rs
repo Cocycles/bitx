@@ -2,14 +2,27 @@
 //! the mutable objects (Component, Lane, LaneHistory, VersionHistory) early and writes them back whole when its
 //! [`crate::repo::Transaction`] commits, so another bitx command committing in between (parallel agents in one
 //! workspace) would have its changes overwritten. A commit therefore takes the scope's write lock
-//! (`<scope>/.bitx-write.lock`, flock/LockFileEx: released by the OS with its process, so a holder that died leaves
+//! (`<scope>/.bitx-scope.lock`, flock/LockFileEx: released by the OS with its process, so a holder that died leaves
 //! no stale lock), re-reads each of those targets under it, and when another process changed one since this process
 //! first read it, merges three ways: what this process first saw (its base, recorded here as files are read), what
 //! it means to write, and what's on disk now. Maps and keyed lists are unioned (keys added on either side kept, keys
 //! removed on one side gone), a field changed on both sides keeps this command's value, except a `head` - there the
 //! descendant wins, and two heads that diverged are refused. Readers take no lock: every write is a rename.
 //!
+//! The other read-modify-writes of those pointers outside a transaction (an import's merge of fetched Components,
+//! VersionHistories and Lanes; its index.json, refs/remotes and scope.json updates; `.bitmap` written directly) take
+//! the same lock.
+//!
+//! This is below the workspace's one-writer lock (`<scope>/bitx-write.lock`, taken by writing CLI commands and API
+//! calls for their whole run: capabilities `units`). That one serializes whole commands in one workspace; this one
+//! guards the scope itself, for the writers the workspace lock doesn't cover: processes a lock holder starts (hooks,
+//! scripts, builds: `BITX_WRITE_LOCK_HELD`), commands that don't take it, and - with worktrees - several workspaces
+//! sharing one scope, each with its own workspace lock.
+//!
 //! `BITX_NO_SCOPE_MERGE=1` turns it off (the whole files as the command built them, as before).
+
+/// The scope write lock's file, in the scope.
+pub const LOCK_FILE: &str = ".bitx-scope.lock";
 
 use std::collections::HashMap;
 use std::fs;
@@ -95,20 +108,21 @@ pub fn snapshot(scope: &Path) {
     if !enabled() || !SEEN.get_or_init(Default::default).lock().unwrap().insert(scope.to_path_buf()) {
         return;
     }
-    for name in ["index.json", "staged-snaps"] {
+    for name in ["index.json", "staged-snaps", "scope.json"] {
         let p = scope.join(name);
         if let Ok(b) = fs::read(&p) {
             note(&p, &b);
         }
     }
-    let mut dirs = vec![scope.join("staged-config")];
+    let remotes = scope.join("refs").join("remotes");
+    let mut dirs = vec![scope.join("staged-config"), remotes.clone()];
     while let Some(d) = dirs.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let p = e.path();
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 dirs.push(p);
-            } else if p.extension().is_some_and(|x| x == "json") {
+            } else if p.extension().is_some_and(|x| x == "json") || (p.starts_with(&remotes) && !is_temp_name(&p)) {
                 if let Ok(b) = fs::read(&p) {
                     note(&p, &b);
                 }
@@ -117,10 +131,15 @@ pub fn snapshot(scope: &Path) {
     }
 }
 
+/// A temp file a write left beside its target (`.name.<pid>.<n>`, `name.<pid>.<uuid>.tmp`): not a pointer.
+fn is_temp_name(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.') || n.ends_with(".tmp"))
+}
+
 /// How a transaction's file target is merged with what another process wrote meanwhile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FileKind {
-    /// `index.json`, `staged-config/*.json`
+    /// `index.json`, `scope.json`, `refs/remotes/<scope>/<lane>`, `staged-config/*.json`
     Json,
     /// `.bitmap` (a stamp comment, then JSON)
     Bitmap,
@@ -134,7 +153,10 @@ pub fn file_kind(scope: &Path, path: &Path) -> Option<FileKind> {
     if name == crate::workspace::BITMAP {
         return Some(FileKind::Bitmap);
     }
-    if parent == scope && name == "index.json" {
+    if parent == scope && (name == "index.json" || name == "scope.json") {
+        return Some(FileKind::Json);
+    }
+    if path.starts_with(scope.join("refs").join("remotes")) && !is_temp_name(path) {
         return Some(FileKind::Json);
     }
     if parent == scope && name == "staged-snaps" {
@@ -185,7 +207,7 @@ pub fn merge_json_file(base: &[u8], mine: &[u8], theirs: &[u8], what: &str) -> R
             None => return Ok(mine.to_vec()),
         },
     };
-    let merged = merge(bv.as_ref(), &mv, &tv, &Ctx::new(what, &|_, _| false))?;
+    let merged = merge(bv.as_ref(), &mv, &tv, &Ctx::plain(what))?;
     let text = String::from_utf8_lossy(mine);
     let indent = text.lines().nth(1).map(|l| l.len() - l.trim_start().len()).filter(|n| *n > 0);
     let mut out = match indent {
@@ -201,7 +223,7 @@ pub fn merge_json_file(base: &[u8], mine: &[u8], theirs: &[u8], what: &str) -> R
 pub fn merge_bitmap(base: &[u8], mine: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
     let parse = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|s| crate::workspace::jsonc::parse(s).ok());
     let (Some(bv), Some(mv), Some(tv)) = (parse(base), parse(mine), parse(theirs)) else { return Ok(mine.to_vec()) };
-    let merged = merge(Some(&bv), &mv, &tv, &Ctx::new(".bitmap", &|_, _| false))?;
+    let merged = merge(Some(&bv), &mv, &tv, &Ctx::plain(".bitmap"))?;
     Ok(crate::workspace::bitmap::BitMap::parse(&serde_json::to_string(&merged)?)?.to_string()?.into_bytes())
 }
 
@@ -215,12 +237,20 @@ pub fn merge_lines(base: &[u8], mine: &[u8], theirs: &[u8]) -> Vec<u8> {
 pub struct Ctx<'a> {
     what: String,
     is_ancestor: &'a dyn Fn(&str, &str) -> bool,
+    /// whether a `head` field is a local head (a Component's, a Lane's component's), merged by ancestry; a file's
+    /// `head` (refs/remotes: what a remote said) is a field like any other
+    heads: bool,
 }
 
 impl<'a> Ctx<'a> {
     /// `is_ancestor(a, b)`: whether version `a` is in `b`'s history.
     pub fn new(what: &str, is_ancestor: &'a dyn Fn(&str, &str) -> bool) -> Self {
-        Ctx { what: what.to_string(), is_ancestor }
+        Ctx { what: what.to_string(), is_ancestor, heads: true }
+    }
+
+    /// A file's merge: no field is a local head.
+    pub fn plain(what: &str) -> Self {
+        Ctx { what: what.to_string(), is_ancestor: &|_, _| false, heads: false }
     }
 }
 
@@ -249,7 +279,7 @@ fn merge_field(base: Option<&Value>, mine: &Value, theirs: &Value, field: &str, 
                 mine.clone()
             }
         }
-        (Value::String(m), Value::String(t)) if field == "head" => {
+        (Value::String(m), Value::String(t)) if field == "head" && cx.heads => {
             if (cx.is_ancestor)(m, t) {
                 theirs.clone()
             } else if (cx.is_ancestor)(t, m) {
@@ -303,14 +333,18 @@ fn merge_set(b: &[Value], m: &[Value], t: &[Value]) -> Vec<Value> {
     out
 }
 
-/// An item's key in a keyed list: its `id` (`scope/name`, without a version), else its `hash` (VersionHistory).
+/// An item's key in a keyed list: its `id` (`scope/name`, without a version), else its `hash` (VersionHistory), else
+/// its `localLane` (scope.json's lane tracking).
 fn item_key(v: &Value) -> Option<String> {
     let o = v.as_object()?;
     match o.get("id") {
         Some(Value::Object(id)) => Some(format!("{}/{}", id.get("scope").and_then(Value::as_str).unwrap_or(""), id.get("name")?.as_str()?)),
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => None,
-        None => o.get("hash")?.as_str().map(String::from),
+        None => match o.get("hash") {
+            Some(h) => h.as_str().map(String::from),
+            None => o.get("localLane")?.as_str().map(|l| format!("lane:{l}")),
+        },
     }
 }
 
@@ -343,9 +377,42 @@ fn merge_keyed(b: &[Value], m: &[Value], t: &[Value], cx: &Ctx) -> Result<Option
     Ok(Some(out))
 }
 
-/// The scope's write lock, held while a transaction re-reads, merges and swaps its pointers in.
+/// The scope's write lock, held while a transaction re-reads, merges and swaps its pointers in, and around every
+/// other read-modify-write of a shared pointer (an import's Component, VersionHistory and Lane objects, index.json,
+/// refs/remotes, scope.json, a `.bitmap` written outside a transaction).
+///
+/// Re-entrant on one thread: a thread holding it takes it again for free (an import's write of index.json inside
+/// one that already holds it), so a nested writer can't deadlock on its own process' flock. Another thread of the
+/// same process waits for it as another process does.
 pub struct WriteLock {
+    scope: PathBuf,
+}
+
+/// The flock a thread of this process holds on a scope, and how many times that thread took it.
+struct Held {
     _file: fs::File,
+    owner: std::thread::ThreadId,
+    depth: usize,
+}
+
+fn held() -> &'static (Mutex<HashMap<PathBuf, Held>>, std::sync::Condvar) {
+    static H: OnceLock<(Mutex<HashMap<PathBuf, Held>>, std::sync::Condvar)> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        let (map, freed) = held();
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = map.get_mut(&self.scope) {
+            h.depth -= 1;
+            if h.depth == 0 {
+                // (dropping the file lets the flock go)
+                map.remove(&self.scope);
+                freed.notify_all();
+            }
+        }
+    }
 }
 
 /// How long a commit waits for another one: `BITX_SCOPE_LOCK_TIMEOUT` seconds, 300 by default (a commit takes
@@ -354,18 +421,55 @@ fn timeout() -> Duration {
     Duration::from_secs(std::env::var("BITX_SCOPE_LOCK_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
 }
 
-/// Take the write lock of the scope at `scope`, waiting for another process holding it. None when the lock file
-/// can't be opened (a read-only scope: the commit goes on unguarded, as before).
+/// Take the write lock of the scope at `scope`, waiting for another process (or another thread of this one) holding
+/// it. None when the lock file can't be opened (a read-only scope: the write goes on unguarded, as before), in
+/// read-only mode, and with `BITX_NO_SCOPE_MERGE=1`.
+///
+/// Never hold it across work that waits on other threads taking it (a rayon loop whose items write pointers): they
+/// would wait for the holder, which waits for them.
 pub fn lock(scope: &Path) -> Result<Option<WriteLock>> {
     // (read-only mode writes nothing into the scope, not even a lock file)
     if !enabled() || crate::read_only::on() {
         return Ok(None);
     }
-    lock_within(scope, timeout())
+    let k = fs::canonicalize(scope).unwrap_or_else(|_| scope.to_path_buf());
+    let me = std::thread::current().id();
+    let (map, freed) = held();
+    let started = std::time::Instant::now();
+    {
+        let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match m.get_mut(&k) {
+                Some(h) if h.owner == me => {
+                    h.depth += 1;
+                    return Ok(Some(WriteLock { scope: k }));
+                }
+                Some(_) => {
+                    let left = timeout().saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        bail!("another thread of this bitx command held the scope's write lock ({}) for over {}s", scope.join(LOCK_FILE).display(), timeout().as_secs());
+                    }
+                    m = freed.wait_timeout(m, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                None => break,
+            }
+        }
+    }
+    // (two threads of this process that both found it free: their flocks, on two files, take turns)
+    let Some(file) = lock_within(scope, timeout().saturating_sub(started.elapsed()))? else { return Ok(None) };
+    map.lock().unwrap_or_else(|e| e.into_inner()).insert(k.clone(), Held { _file: file, owner: me, depth: 1 });
+    Ok(Some(WriteLock { scope: k }))
 }
 
-fn lock_within(scope: &Path, limit: Duration) -> Result<Option<WriteLock>> {
-    let path = scope.join(".bitx-write.lock");
+/// `f` under the scope's write lock ([`lock`]).
+pub fn with_lock<T>(scope: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _writing = lock(scope)?;
+    f()
+}
+
+/// The flock itself (not re-entrant): the open lock file, held until it's dropped.
+fn lock_within(scope: &Path, limit: Duration) -> Result<Option<fs::File>> {
+    let path = scope.join(LOCK_FILE);
     let Ok(f) = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path) else { return Ok(None) };
     let got = crate::diag::lock::flock(&f, &path, "the scope's write lock", Some(limit), || {})?;
     if !got {
@@ -376,7 +480,47 @@ fn lock_within(scope: &Path, limit: Duration) -> Result<Option<WriteLock>> {
             path.display()
         );
     }
-    Ok(Some(WriteLock { _file: f }))
+    Ok(Some(f))
+}
+
+/// `staged-snaps` emptied (an export sent every snap staged when it read it): under the write lock, the lines another
+/// bitx command staged since then stay; the file goes when none did.
+pub fn clear_staged_snaps(scope: &Path) -> Result<()> {
+    let path = scope.join("staged-snaps");
+    let _writing = lock(scope)?;
+    let left = reconcile(&path, b"", true, |b, m, t| Ok(merge_lines(b, m, t)))?.unwrap_or_default();
+    if left.iter().all(u8::is_ascii_whitespace) {
+        let _ = fs::remove_file(&path);
+        set(&path, None);
+    } else {
+        crate::platform::write_replacing(&path, &left)?;
+        set(&path, Some(&left));
+    }
+    Ok(())
+}
+
+/// A pointer file written outside a transaction, under the write lock (the caller holds it): merged with what
+/// another process wrote there since this process first read it, as a commit does ([`reconcile`]), then renamed
+/// into place. `.bitmap` and the scope's pointer files ([`file_kind`]); anything else is written as given.
+pub fn write_pointer_file(scope: &Path, path: &Path, mine: &[u8]) -> Result<()> {
+    let merged = match file_kind(scope, path) {
+        Some(kind) => {
+            let what = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            reconcile(path, mine, kind != FileKind::Bitmap, |b, m, t| match kind {
+                FileKind::Json => merge_json_file(b, m, t, &what),
+                FileKind::Bitmap => merge_bitmap(b, m, t),
+                FileKind::Lines => Ok(merge_lines(b, m, t)),
+            })?
+        }
+        None => None,
+    };
+    let bytes = merged.as_deref().unwrap_or(mine);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    crate::platform::write_replacing(path, bytes)?;
+    set(path, Some(bytes));
+    Ok(())
 }
 
 /// A test hook (`BITX_TEST_COMMIT_BARRIER=<dir>:<n>`): a commit first waits until `n` processes reached theirs, so
@@ -516,6 +660,69 @@ mod tests {
         }
         drop(held);
         assert!(lock_within(&d, Duration::ZERO).unwrap().is_some(), "taken once let go");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_write_lock_is_reentrant_on_its_thread_and_exclusive_across_threads() {
+        let d = std::env::temp_dir().join(format!("bitx-scope-reentrant-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let outer = lock(&d).unwrap().expect("taken");
+        // (a nested writer on the same thread: no deadlock on its own flock)
+        let inner = lock(&d).unwrap().expect("taken again");
+        drop(inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = d.clone();
+        let other = std::thread::spawn(move || {
+            let _l = lock(&dir).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "another thread waits while this one holds it");
+        drop(outer);
+        rx.recv_timeout(Duration::from_secs(10)).expect("the other thread gets it once it's let go");
+        other.join().unwrap();
+        assert!(lock_within(&d, Duration::ZERO).unwrap().is_some(), "and the flock is gone with the last holder");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_remote_ref_head_is_a_plain_field_and_lane_tracking_merges_by_lane() {
+        let r = |n: &str, h: &str| json!({ "id": { "scope": "org.s", "name": n }, "head": h });
+        let out = merge(Some(&json!([r("a", "a1")])), &json!([r("a", "a2")]), &json!([r("a", "a3"), r("b", "b1")]), &Ctx::plain("refs")).unwrap();
+        assert_eq!(out, json!([r("a", "a2"), r("b", "b1")]), "what a remote said isn't refused as a diverged local head");
+        let t = |l: &str| json!({ "localLane": l, "remoteLane": l, "remoteScope": "org.s" });
+        let base = json!({ "lanes": { "tracking": [t("x")], "new": ["x"] } });
+        let mine = json!({ "lanes": { "tracking": [t("x"), t("y")], "new": ["x", "y"] } });
+        let theirs = json!({ "lanes": { "tracking": [t("x"), t("z")], "new": ["x", "z"] } });
+        let out = merge(Some(&base), &mine, &theirs, &Ctx::plain("scope.json")).unwrap();
+        assert_eq!(out["lanes"]["tracking"], json!([t("x"), t("y"), t("z")]));
+        assert_eq!(out["lanes"]["new"], json!(["x", "y", "z"]));
+    }
+
+    #[test]
+    fn scope_json_and_remote_refs_are_merged_pointers() {
+        let s = Path::new("/ws/.bit");
+        assert_eq!(file_kind(s, &s.join("scope.json")), Some(FileKind::Json));
+        assert_eq!(file_kind(s, &s.join("refs/remotes/org.s/main")), Some(FileKind::Json));
+        assert_eq!(file_kind(s, &s.join("refs/remotes/org.s/.main.123.4")), None);
+        assert_eq!(file_kind(s, &s.join("last-export.json")), None);
+    }
+
+    #[test]
+    fn clearing_staged_snaps_keeps_what_another_command_staged_meanwhile() {
+        let d = std::env::temp_dir().join(format!("bitx-scope-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("staged-snaps");
+        fs::write(&p, "h1\nh2").unwrap();
+        note(&p, b"h1\nh2");
+        // (another command staged h3 after this one read the file)
+        fs::write(&p, "h1\nh2\nh3").unwrap();
+        clear_staged_snaps(&d).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "h3");
+        clear_staged_snaps(&d).unwrap();
+        assert!(!p.exists(), "nothing left: the file goes");
         let _ = fs::remove_dir_all(&d);
     }
 }

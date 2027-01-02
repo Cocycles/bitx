@@ -317,7 +317,7 @@ fn locks(root: Option<&Path>) -> String {
     if let Some(root) = root {
         paths.push(root.join("node_modules").join(".bitx-install.lock"));
         for scope in [root.join(".bit"), root.join(".git").join("bit")] {
-            for f in [".bitx-background.lock", ".bitx-api-refresh.lock", ".bitx-export.lock", ".bitx-journal.lock", ".bitx-write.lock"] {
+            for f in [".bitx-background.lock", ".bitx-api-refresh.lock", ".bitx-export.lock", ".bitx-journal.lock", crate::scope_write::LOCK_FILE, "bitx-write.lock"] {
                 paths.push(scope.join(f));
             }
         }

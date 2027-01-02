@@ -79,15 +79,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- Two bitx commands writing one workspace's scope at once (parallel agents snapping different components) no longer
-  lose each other's updates. A command read `.bitmap`, `index.json`, `staged-snaps` and the Component and Lane objects
-  early and wrote them back whole, so the one committing last dropped the other's snap from `.bitmap` and
-  `staged-snaps`. A commit now takes the scope's write lock (`.bitx-write.lock`, released by the system if its
-  process dies) and merges what another command wrote meanwhile: versions, index entries, a lane's components and
-  staged snaps from both are kept. Two commands moving the same component's head apart are refused ("another bitx
-  command moved its head ..."), with nothing written. A commit waits up to 5 minutes for the lock
-  (`BITX_SCOPE_LOCK_TIMEOUT`, in seconds), then fails naming the holder's pid. `BITX_NO_SCOPE_MERGE=1` turns the
-  merge off.
+- Two bitx processes writing one workspace's scope at once no longer lose each other's updates where the workspace's
+  one-writer lock doesn't keep them apart: a bitx started by a script, hook or build of a writing command, a command
+  that doesn't take that lock (`add`, `create`), an import's writes. A command read `.bitmap`, `index.json`,
+  `staged-snaps`, `scope.json`, `refs/remotes` and the Component and Lane objects early and wrote them back whole, so
+  the one writing last dropped the other's snap or component. Every write of those now takes the scope's write lock
+  (`.bitx-scope.lock`, held for milliseconds, released by the system if its process dies) and merges what another
+  process wrote meanwhile: versions, index entries, a lane's components, lane tracking, `.bitmap` entries and staged
+  snaps from both are kept. Two processes moving the same component's head apart are refused ("another bitx command
+  moved its head ..."), with nothing written. An export keeps a snap staged meanwhile staged. A write waits up to 5
+  minutes for the lock (`BITX_SCOPE_LOCK_TIMEOUT`, in seconds), then fails naming the holder's pid.
+  `BITX_NO_SCOPE_MERGE=1` turns the merge off.
 - Java (Maven) builds on Windows: compile, test, jar, `bitx run` and `bitx lint` select a module by its pom's
   `groupId:artifactId`, not its path. Maven there expands a short folder name (`RUNNER~1`) in its modules' paths but
   not in the folder it reads a path selector from, so a workspace under one failed with "Could not find the selected
