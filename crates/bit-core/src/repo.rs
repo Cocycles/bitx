@@ -312,6 +312,23 @@ pub struct Transaction {
 
 const JOURNAL: &str = "journal.json";
 
+/// The check of a commit made through a child worktree's state dir (`repo.path != repo.shared`): the replaced objects
+/// as (kind, hash, JSON), and the file targets. Err refuses the commit.
+pub type ChildCommitGuard = fn(&Repository, &[(ObjectType, String, Value)], &[PathBuf]) -> Result<()>;
+
+static CHILD_COMMIT_GUARD: std::sync::OnceLock<ChildCommitGuard> = std::sync::OnceLock::new();
+
+/// Register the child-worktree commit guard (`bitx-cap-worktree` does, at start; the first registration stays).
+pub fn set_child_commit_guard(guard: ChildCommitGuard) {
+    let _ = CHILD_COMMIT_GUARD.set(guard);
+}
+
+/// A test hook (`BITX_TEST_CRASH_IN_COMMIT=<n>`): a commit exits (86) after its journal is written and `n` of its
+/// swaps are done, as a process killed there - the next bitx on the scope rolls the commit forward.
+fn crash_in_commit() -> Option<usize> {
+    std::env::var("BITX_TEST_CRASH_IN_COMMIT").ok()?.parse().ok()
+}
+
 impl Transaction {
     pub fn new() -> Self {
         Self::default()
@@ -353,11 +370,15 @@ impl Transaction {
         if !repo.path.is_dir() {
             bail!("the scope at {} is gone", repo.path.display());
         }
-        // a child worktree never moves a head, whatever command got here (crate::worktree::guard_commit)
+        // a child worktree never moves a head, whatever command got here: the guard the worktree capability
+        // registers; none registered, a child's commit is refused (fail closed)
         if repo.path != repo.shared {
+            let Some(guard) = CHILD_COMMIT_GUARD.get() else {
+                bail!("{} is a child worktree's state, and no worktree guard is registered to check its commit", repo.path.display());
+            };
             let replaced: Vec<(ObjectType, String, Value)> = self.replace.iter().map(|o| (o.kind, o.hash.clone(), o.json_value().unwrap_or(Value::Null))).collect();
             let files: Vec<PathBuf> = self.files.iter().map(|(p, _)| p.clone()).collect();
-            crate::worktree::guard_commit(repo, &replaced, &files)?;
+            guard(repo, &replaced, &files)?;
         }
         // 1. immutable objects (compressed in parallel: a snap of big components writes MBs of graphs)
         {
@@ -458,7 +479,12 @@ impl Transaction {
         let partial = journal.with_extension(format!("tmp-{}", std::process::id()));
         fs::write(&partial, serde_json::to_vec(&entries)?)?;
         fs::rename(&partial, &journal)?;
-        for (from, to) in &renames {
+        let crash_after = crash_in_commit();
+        for (i, (from, to)) in renames.iter().enumerate() {
+            if crash_after == Some(i) {
+                // (the test hook: killed mid-commit, journal written, some swaps done)
+                std::process::exit(86);
+            }
             fs::rename(from, to)?;
         }
         for p in &removes {

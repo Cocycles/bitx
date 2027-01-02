@@ -240,7 +240,9 @@ fn run() -> Result<()> {
         help_view::print(&req, bit_core::program::name());
         return Ok(());
     }
-    // a child worktree refuses what would move heads, before any work (bit_core::worktree)
+    // a child worktree refuses what would move heads: before any work, and at the scope for whatever gets through
+    // (bitx_cap_worktree::guard)
+    bitx_capabilities::worktree::guard::install_hooks();
     worktree_cmd::refuse_in_child(&args);
     // `bitx worktree …`: child worktrees with BITX_WORKTREES=1, else git's (the passthrough)
     if let Some(at) = args.iter().skip(1).position(|a| !a.to_string_lossy().starts_with('-')).map(|i| i + 1) {

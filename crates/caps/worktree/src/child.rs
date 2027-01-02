@@ -147,7 +147,7 @@ pub fn add(cwd: &Path, input: &AddInput) -> Result<AddReport> {
     if fs::read_dir(&path).is_ok_and(|mut d| d.next().is_some()) || path.is_file() {
         return Err(err(Conflict, "path-exists", format!("{} exists and isn't empty", path.display())).into());
     }
-    // 1. the parent's working state, copied: sources cloned (never hard-linked), node_modules linked
+    // 1. the parent's working state, copied: sources and node_modules cloned copy-on-write (never hard-linked)
     let t = Instant::now();
     fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
     let path = fs::canonicalize(&path)?;

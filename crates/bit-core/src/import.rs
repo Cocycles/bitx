@@ -154,6 +154,20 @@ pub fn take_notes() -> Vec<String> {
     std::mem::take(&mut *IMPORT_NOTES.lock().unwrap())
 }
 
+/// A child worktree's import: the additions its parent's Lane object would have got, recorded in the child's state
+/// dir instead (`crate::worktree::LANE_ADDS`, the latest head per component).
+fn record_lane_adds(state_dir: &std::path::Path, adds: &[(ComponentId, String)]) -> Result<()> {
+    let path = state_dir.join(crate::worktree::LANE_ADDS);
+    let mut all: Vec<Value> = crate::repo::read_json_opt(&path)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
+    for (id, head) in adds {
+        let id = id.to_string();
+        all.retain(|e| e["id"].as_str() != Some(id.as_str()));
+        all.push(json!({ "id": id, "head": head }));
+    }
+    fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&all)?))?;
+    Ok(())
+}
+
 pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOptions) -> Result<Vec<Imported>> {
     let repo = Repository::open(&ws.scope_path)?;
     let config = ws.config()?;
@@ -607,9 +621,9 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
     }
     crate::progress::log(&format!("import: native projects and workspace.jsonc's policy in {:?}", took.elapsed()));
     // a child worktree: the Lane is its parent's - the additions are recorded in the child's state, and its `.bitmap`
-    // entries reach the parent's lane through apply and the parent's next snap (crate::worktree)
+    // entries reach the parent's lane through apply and the parent's next snap (crate::worktree::LANE_ADDS)
     if let (Some(_), false, true) = (&ws_lane, lane_adds.is_empty(), repo.path != repo.shared) {
-        crate::worktree::record_lane_adds(&repo.path, &lane_adds)?;
+        record_lane_adds(&repo.path, &lane_adds)?;
     } else if let (Some(l), false) = (&ws_lane, lane_adds.is_empty()) {
         let mut txn = crate::repo::Transaction::new();
         txn.replace_object(crate::checkout::lane_object_with(&repo, l, &lane_adds)?);

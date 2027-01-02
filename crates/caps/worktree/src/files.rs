@@ -308,9 +308,10 @@ pub fn set_mode(path: &Path, mode: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-/// `src`'s `node_modules` tree at `dst`: one `clonefile` of the whole tree on macOS, else directories made, files
-/// hard-linked (store files are never edited in place) or copied where a hard link fails, links recreated. Returns
-/// how many entries were linked (0 for a clone).
+/// `src`'s `node_modules` tree at `dst`, copy-on-write: one `clonefile` of the whole tree on macOS, else directories
+/// made, links recreated, and each file a reflink (FICLONE) or, where the file system has none, a real copy. Never a
+/// hard link (see [`link_dir`]): a child's writes in its `node_modules` stay its own. Returns how many entries were
+/// made (0 for a whole-tree clone).
 pub fn link_tree(src: &Path, dst: &Path) -> Result<usize> {
     if let Some(d) = dst.parent() {
         fs::create_dir_all(d)?;
@@ -324,12 +325,11 @@ pub fn link_tree(src: &Path, dst: &Path) -> Result<usize> {
         }
     }
     let count = std::sync::atomic::AtomicUsize::new(0);
-    let hard = std::sync::atomic::AtomicBool::new(true);
-    link_dir(src, dst, &hard, &count)?;
+    link_dir(src, dst, &count)?;
     Ok(count.into_inner())
 }
 
-fn link_dir(src: &Path, dst: &Path, hard: &std::sync::atomic::AtomicBool, count: &std::sync::atomic::AtomicUsize) -> Result<()> {
+fn link_dir(src: &Path, dst: &Path, count: &std::sync::atomic::AtomicUsize) -> Result<()> {
     use rayon::prelude::*;
     use std::sync::atomic::Ordering;
     fs::create_dir_all(dst)?;
@@ -342,14 +342,11 @@ fn link_dir(src: &Path, dst: &Path, hard: &std::sync::atomic::AtomicBool, count:
             let t = fs::read_link(&from)?;
             make_link(&t.to_string_lossy(), &to)
         } else if ft.is_dir() {
-            link_dir(&from, &to, hard, count)
+            link_dir(&from, &to, count)
         } else {
-            if hard.load(Ordering::Relaxed) && fs::hard_link(&from, &to).is_ok() {
-                return Ok(());
-            }
-            hard.store(false, Ordering::Relaxed);
-            fs::copy(&from, &to).with_context(|| format!("copying {}", from.display()))?;
-            Ok(())
+            // never a hard link: it shares the inode, so a write in place in the child (an install patching a
+            // package.json, a postinstall, patch-package) would change the parent's file and every other child's
+            clone_file(&from, &to)
         }
     })
 }
