@@ -79,6 +79,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `_merge-lane`, `_tag` and `update-dependencies` run in a directory that is neither a bare scope nor a workspace
+  now say so (`<dir> is not a bare scope (no scope.json and objects): create one there with "bitx init --bare"`),
+  instead of legacy's "unable to run this command from a workspace". From a workspace the message is legacy's, as
+  before.
+- `_merge-lane --push` run again in the bare scope of a merge whose export didn't finish (the job stopped during the
+  push) exports it: the components were "merged previously" there, so nothing was exported and the command succeeded
+  while the remote never got the merge (legacy does the same). The versions the earlier run left local are exported
+  now. A new bare scope, as Bit Cloud's change requests use, has nothing local: nothing changes there.
+- Exporting to a scope directory (a `file://` remote, or a pending export a scope stores) is no longer quadratic in
+  the components sent: each dependency is checked once, and the Versions being sent are read once rather than once per
+  component. A lane of 200 chained components spent most of its `_merge-lane --push` there (about 20,000 Component
+  loads and 40,000 Version reads).
 - Java (Maven) builds on Windows: compile, test, jar, `bitx run` and `bitx lint` select a module by its pom's
   `groupId:artifactId`, not its path. Maven there expands a short folder name (`RUNNER~1`) in its modules' paths but
   not in the folder it reads a path selector from, so a workspace under one failed with "Could not find the selected

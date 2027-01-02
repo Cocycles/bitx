@@ -178,11 +178,17 @@ pub struct FromScopeReport {
     pub published: Vec<String>,
 }
 
+/// `msg` (legacy's) from a workspace; from a directory that's neither, that it isn't a bare scope (Bit Cloud's capsule
+/// jobs run these commands in their image's working directory, which must be one).
 pub(crate) fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
-    if !crate::sign::is_bare_scope(scope_dir) {
-        bail!("{msg}");
+    if crate::sign::is_bare_scope(scope_dir) {
+        return Ok(());
     }
-    Ok(())
+    let workspace = ["workspace.jsonc", ".bitmap", ".bit"].iter().any(|f| scope_dir.join(f).exists());
+    if !workspace {
+        bail!("{} is not a bare scope (no scope.json and objects): create one there with \"{} init --bare\" and run it from there", scope_dir.display(), crate::program::BIT);
+    }
+    bail!("{msg}");
 }
 
 /// A workspace whose local scope is the bare scope, for the imports and the export (removed after).

@@ -498,3 +498,371 @@ fn merge_main_to_lane_diverged_snaps_the_lane_dependents_as_legacy() {
     h.bit("export");
     diverged_parity(&h, &lb);
 }
+
+// Bit Cloud's change-request merge (`_merge-lane <lane> --json [--pattern] [--push]`, into main) on more lane shapes:
+// each side in its own new bare scope against its own copy of the remote (`--push` changes it), compared: the `--json`
+// data, then each component's Component and head Version in the bare scope and, pushed, on the remote.
+
+/// A copy of the remote `R` as it is now, at `name` in the case directory.
+fn remote_copy(h: &Helper, name: &str) -> PathBuf {
+    let dst = h.root.join(name);
+    let _ = fs::remove_dir_all(&dst);
+    assert!(Command::new(posix_tool("cp")).arg("-a").arg(h.root.join(R)).arg(&dst).status().unwrap().success());
+    dst
+}
+
+/// A new bare scope `name` whose remote `R` is the scope directory `remote`.
+fn bare_on(h: &Helper, name: &str, remote: &Path) -> PathBuf {
+    let dir = bare(h, name);
+    let p = dir.join("scope.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    v["remotes"][R] = Value::String(format!("file://{}", remote.display()));
+    fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    dir
+}
+
+/// The ids `scope/name` of the remote lane `dev`: its components, then its updateDependents.
+fn remote_lane_ids(h: &Helper) -> Vec<String> {
+    let remote = h.root.join(R);
+    let lane = json_of(h, &remote, &["cat-lane", "remote-scope/dev", "--scope", &remote.display().to_string()]);
+    let mut ids: Vec<String> = lane["components"].as_array().into_iter().flatten().map(|c| format!("{}/{}", c["id"]["scope"].as_str().unwrap(), c["id"]["name"].as_str().unwrap())).collect();
+    ids.extend(lane["updateDependents"].as_array().into_iter().flatten().filter_map(|u| u.as_str()).map(|u| u.split('@').next().unwrap().to_string()));
+    ids
+}
+
+/// The Component `id` and its head Version in the scope `dir` (none: the scope doesn't have it).
+fn comp_and_head(h: &Helper, dir: &Path, id: &str) -> Option<(Value, Value)> {
+    let (ok, out) = bitx(h, dir, &["cat-component", id, "--scope", &dir.display().to_string()]);
+    if !ok || !out.trim_start().starts_with('{') {
+        return None;
+    }
+    let mut c: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
+    c.as_object_mut().unwrap().remove("remotes");
+    let head = c["head"].as_str().map(String::from);
+    let v = head.map(|hh| object_normalized(h, dir, &hh)).unwrap_or(Value::Null);
+    Some((c, v))
+}
+
+/// `unchanged_too`: the head Versions the merge didn't change compared too (the remotes: what the export left there).
+fn assert_scopes_same(h: &Helper, ours: &Path, theirs: &Path, ids: &[String], what: &str, unchanged_too: bool) {
+    for id in ids {
+        let (o, t) = (comp_and_head(h, ours, id), comp_and_head(h, theirs, id));
+        let (Some((co, vo)), Some((ct, vt))) = (o.clone(), t.clone()) else {
+            assert_eq!(o.is_some(), t.is_some(), "{what}: whether {id} is there");
+            continue;
+        };
+        assert_eq!(co, ct, "{what}: {id}'s Component");
+        // (a Version the merge didn't change: legacy keeps the one it fetched in its own format, bitx as fetched)
+        let (mut vo, mut vt) = (vo, vt);
+        if vo.get("squashed").is_none() && vt.get("squashed").is_none() {
+            if !unchanged_too {
+                continue;
+            }
+            // (legacy's export writes the Version again as it serializes one: a component dependency without the
+            // package name bitx records - the fixtures' Versions are bitx's)
+            for v in [&mut vo, &mut vt] {
+                for k in ["dependencies", "devDependencies"] {
+                    for d in v[k].as_array_mut().into_iter().flatten() {
+                        d.as_object_mut().unwrap().remove("packageName");
+                    }
+                }
+            }
+        }
+        if vo.is_object() {
+            assert_eq!(vo.as_object().unwrap().keys().collect::<Vec<_>>(), vt.as_object().unwrap().keys().collect::<Vec<_>>(), "{what}: {id}'s head Version, the fields in order");
+        }
+        assert_eq!(vo, vt, "{what}: {id}'s head Version");
+    }
+}
+
+/// The `--json` data with `exportResult.newIdsOnRemote` sorted: legacy lists them in the order its remotes answered
+/// (Bit Cloud reads `mergedNow`, `mergedPreviously` and `exportedIds`).
+fn sorted_remote_ids(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(ids) = v["exportResult"]["newIdsOnRemote"].as_array_mut() {
+        ids.sort_by_key(|i| i.as_str().unwrap_or_default().to_string());
+    }
+    v
+}
+
+/// `_merge-lane remote-scope/dev <flags>` into main by bitx and by legacy (`push`: `--push`, each to its own copy of
+/// the remote), compared; the two JSON outputs returned.
+fn ripple_merge_parity(h: &Helper, lb: &Path, tag: &str, flags: &[&str], push: bool) -> (Value, Value) {
+    let ids = remote_lane_ids(h);
+    let (ro, rt) = if push { (remote_copy(h, &format!("{tag}-remote-bitx")), remote_copy(h, &format!("{tag}-remote-legacy"))) } else { (h.root.join(R), h.root.join(R)) };
+    let (ours, theirs) = (bare_on(h, &format!("{tag}-bitx"), &ro), bare_on(h, &format!("{tag}-legacy"), &rt));
+    let lane = format!("{R}/dev");
+    let mut args: Vec<&str> = vec![&lane];
+    args.extend_from_slice(flags);
+    let mut lflags: Vec<&str> = flags.to_vec();
+    if push {
+        args.push("--push");
+        lflags.push("--push");
+    }
+    let o = merge_bitx(h, &ours, &args);
+    let t = merge_legacy(h, lb, &theirs, &lane, "main", &lflags);
+    assert_eq!(sorted_remote_ids(&o), sorted_remote_ids(&t), "{tag}: the --json data");
+    // (refused: nothing to compare but the remote - legacy rewrites the Versions it fetched in its own format)
+    if o.get("code").is_none() {
+        assert_scopes_same(h, &ours, &theirs, &ids, &format!("{tag}: the bare scope"), false);
+    }
+    if push {
+        assert_scopes_same(h, &ro, &rt, &ids, &format!("{tag}: the remote"), true);
+    }
+    (o, t)
+}
+
+fn comps(h: &Helper, n: usize) {
+    for i in 1..=n {
+        h.write(&format!("comp{i}/index.ts"), &format!("export const v{i}: number = {i};\n"));
+        h.bit(&format!("add comp{i}"));
+    }
+}
+
+#[test]
+fn ripple_merge_clean_fast_forward_and_export_match_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = lane_to_main_fixture();
+    let (o, _) = ripple_merge_parity(&h, &lb, "ff", &[], true);
+    assert_eq!(o["exportedIds"].as_array().unwrap().len(), 2, "{o}");
+    ripple_merge_parity(&h, &lb, "ff-no-squash", &["--no-squash"], true);
+}
+
+#[test]
+fn ripple_merge_main_moved_elsewhere_matches_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = Helper::with_remote(R);
+    comps(&h, 3);
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "export const v1: number = 10;\n");
+    h.bit("snap comp1 --skip-build -m on-lane");
+    h.bit("export");
+    h.bit("switch main -x");
+    // main moves on a component the lane doesn't have
+    h.write("comp3/index.ts", "export const v3: number = 30;\n");
+    h.bit("tag comp3 --skip-build -m on-main");
+    h.bit("export");
+    ripple_merge_parity(&h, &lb, "moved", &[], true);
+}
+
+#[test]
+fn ripple_merge_lane_that_merged_main_matches_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
+    h.bit("add comp1");
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "export const one: number = 1; // on-lane\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
+    h.bit("snap --skip-build -m on-lane");
+    h.bit("export");
+    h.bit("switch main -x");
+    h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base'; // on-main\n");
+    h.bit("tag --skip-build -m on-main");
+    h.bit("export");
+    // Bit Cloud's "update from main" first: a merge snap on the lane, both heads its parents
+    let up = bare(&h, "update-from-main");
+    let out = merge_bitx(&h, &up, &["main", &format!("{R}/dev"), "--push"]);
+    assert_eq!(out["snappedIds"].as_array().unwrap().len(), 1, "{out}");
+    ripple_merge_parity(&h, &lb, "merged-main", &[], true);
+}
+
+#[test]
+fn ripple_merge_new_components_on_the_lane_match_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = Helper::with_remote(R);
+    comps(&h, 1);
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp2/index.ts", "import { v1 } from '@remote-scope/comp1';\nexport const v2: number = v1 + 1;\n");
+    h.write("comp3/index.ts", "export const v3: number = 3;\n");
+    h.bit("add comp2");
+    h.bit("add comp3");
+    h.bit("link");
+    h.bit("snap --skip-build -m new-on-lane");
+    h.bit("snap --unmodified --skip-build -m second-on-lane");
+    h.bit("export");
+    ripple_merge_parity(&h, &lb, "new", &[], true);
+}
+
+#[test]
+fn ripple_merge_deleted_components_on_the_lane_match_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = Helper::with_remote(R);
+    comps(&h, 3);
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.bit("snap --unmodified --skip-build -m on-lane");
+    h.bit("export");
+    h.bit("delete comp2 --lane --silent");
+    h.bit("delete comp3 --update-main --silent");
+    h.bit("snap --skip-build -m deleted-on-lane");
+    h.bit("export");
+    ripple_merge_parity(&h, &lb, "deleted", &[], true);
+}
+
+#[test]
+fn ripple_merge_some_components_changed_match_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = Helper::with_remote(R);
+    comps(&h, 4);
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp2/index.ts", "export const v2: number = 20;\n");
+    h.write("comp4/index.ts", "export const v4: number = 40;\n");
+    h.bit("snap --skip-build -m some-changed");
+    h.bit("export");
+    ripple_merge_parity(&h, &lb, "some", &[], true);
+    ripple_merge_parity(&h, &lb, "some-pattern", &["--pattern", "remote-scope/comp4"], true);
+}
+
+/// zlib (RFC 1950) around stored deflate blocks (what bitx inflates when it reads an object).
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(65535).collect() };
+    for (i, c) in chunks.iter().enumerate() {
+        out.push(u8::from(i + 1 == chunks.len()));
+        let len = c.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(c);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for x in data {
+        a = (a + u32::from(*x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// The remote lane `dev` with `names` moved from its components to its updateDependents (as Ripple's "snap updates"
+/// leaves the dependents it cascaded onto a lane).
+fn hide_on_remote_lane(h: &Helper, names: &[&str]) {
+    let remote = h.root.join(R);
+    let idx: Value = serde_json::from_str(&fs::read_to_string(remote.join("index.json")).unwrap()).unwrap();
+    let hash = idx["lanes"].as_array().unwrap().iter().find(|l| l["id"]["name"] == "dev").unwrap()["hash"].as_str().unwrap().to_string();
+    let (_, raw) = bitx(h, &remote, &["cat-object", &hash, "--scope", &remote.display().to_string(), "--raw"]);
+    let mut lane: Value = serde_json::from_str(&raw[raw.find('{').unwrap()..]).unwrap();
+    let mut uds: Vec<Value> = lane["updateDependents"].as_array().cloned().unwrap_or_default();
+    let mut keep = Vec::new();
+    for c in lane["components"].as_array().cloned().unwrap_or_default() {
+        if names.contains(&c["id"]["name"].as_str().unwrap()) {
+            uds.push(json!(format!("{}/{}@{}", c["id"]["scope"].as_str().unwrap(), c["id"]["name"].as_str().unwrap(), c["head"].as_str().unwrap())));
+        } else {
+            keep.push(c);
+        }
+    }
+    lane["components"] = Value::Array(keep);
+    lane["updateDependents"] = Value::Array(uds);
+    let body = serde_json::to_string(&lane).unwrap();
+    let mut plain = format!("Lane {hash} {}\0", body.encode_utf16().count()).into_bytes();
+    plain.extend_from_slice(body.as_bytes());
+    fs::write(remote.join("objects").join(&hash[..2]).join(&hash[2..]), zlib_stored(&plain)).unwrap();
+}
+
+#[test]
+fn ripple_merge_lane_with_update_dependents_matches_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = Helper::with_remote(R);
+    two_comps(&h);
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp2/index.ts", "export const two: number = 20;\n");
+    // comp1 (a dependent of comp2) is auto-snapped along, then made a hidden updateDependent
+    h.bit("snap --skip-build -m on-lane");
+    h.bit("export");
+    hide_on_remote_lane(&h, &["comp1"]);
+    let (o, _) = ripple_merge_parity(&h, &lb, "uds", &[], true);
+    assert_eq!(o["mergedNow"].as_array().unwrap().len(), 2, "the updateDependent is merged too: {o}");
+}
+
+#[test]
+fn ripple_merge_deps_only_behind_is_refused_as_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = Helper::with_remote(R);
+    two_comps(&h);
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "import { two } from '@remote-scope/comp2';\nexport const one: number = two + 100;\n");
+    h.bit("snap comp1 --skip-build -m on-lane");
+    h.bit("export");
+    h.bit("switch main -x");
+    // comp2 changes on main: comp1 is auto-tagged there, a dependency-version-only change
+    h.write("comp2/index.ts", "export const two: number = 22;\n");
+    h.bit("tag --skip-build -m on-main");
+    h.bit("export");
+    let (o, _) = ripple_merge_parity(&h, &lb, "deps-only", &[], true);
+    assert_eq!(o["code"], 1, "{o}");
+    assert!(o["error"].as_str().unwrap().contains("not up-to-date"), "{o}");
+}
+
+#[test]
+fn ripple_merge_again_from_a_new_scope_matches_legacy() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = lane_to_main_fixture();
+    let ids = remote_lane_ids(&h);
+    let lane = format!("{R}/dev");
+    let (ro, rt) = (remote_copy(&h, "rerun-remote-bitx"), remote_copy(&h, "rerun-remote-legacy"));
+    // a merge pushed, then again from a new scope (Bit Cloud retrying a merge, each in a new capsule): everything
+    // merged previously, nothing exported
+    let (o1, t1) = (bare_on(&h, "rerun-bitx-1", &ro), bare_on(&h, "rerun-legacy-1", &rt));
+    let o = merge_bitx(&h, &o1, &[&lane, "--push"]);
+    let t = merge_legacy(&h, &lb, &t1, &lane, "main", &["--push"]);
+    assert_eq!(sorted_remote_ids(&o), sorted_remote_ids(&t), "the merge");
+    let (o2, t2) = (bare_on(&h, "rerun-bitx-2", &ro), bare_on(&h, "rerun-legacy-2", &rt));
+    let o = merge_bitx(&h, &o2, &[&lane, "--push"]);
+    let t = merge_legacy(&h, &lb, &t2, &lane, "main", &["--push"]);
+    assert_eq!(sorted_remote_ids(&o), sorted_remote_ids(&t), "merged again from a new scope");
+    assert_eq!(o["mergedPreviously"].as_array().unwrap().len(), 2, "{o}");
+    assert_scopes_same(&h, &ro, &rt, &ids, "the remote after merging again", true);
+}
+
+/// A merge stopped after it changed the bare scope but before its export, then run again in that scope with --push:
+/// the components are "merged previously" there. Legacy exports nothing and reports success (the remote never gets
+/// the merge); bitx exports the versions the earlier run left local. Everything else as legacy.
+#[test]
+fn ripple_merge_rerun_in_the_scope_of_an_unexported_merge_exports_it() {
+    let Some(lb) = legacy_bit() else { return };
+    let h = lane_to_main_fixture();
+    let lane = format!("{R}/dev");
+    let (ro, rt) = (remote_copy(&h, "stopped-remote-bitx"), remote_copy(&h, "stopped-remote-legacy"));
+    let (ours, theirs) = (bare_on(&h, "stopped-bitx", &ro), bare_on(&h, "stopped-legacy", &rt));
+    assert_eq!(merge_bitx(&h, &ours, &[&lane]), merge_legacy(&h, &lb, &theirs, &lane, "main", &[]));
+    let o = merge_bitx(&h, &ours, &[&lane, "--push"]);
+    let t = merge_legacy(&h, &lb, &theirs, &lane, "main", &["--push"]);
+    let without_export = |v: &Value| {
+        let mut v = v.clone();
+        v.as_object_mut().unwrap().remove("exportResult");
+        v.as_object_mut().unwrap().remove("exportedIds");
+        v
+    };
+    assert_eq!(without_export(&o), without_export(&t), "the merge status");
+    assert_eq!(o["mergedPreviously"].as_array().unwrap().len(), 2, "{o}");
+    assert_eq!(t["exportedIds"], json!([]), "legacy exports nothing: {t}");
+    assert_eq!(strs_of(&o["exportedIds"]), [format!("{R}/comp1"), format!("{R}/comp2")], "{o}");
+    let head_on = |dir: &Path, id: &str| comp_and_head(&h, dir, id).and_then(|(c, _)| c["head"].as_str().map(String::from));
+    let lane_heads = json_of(&h, &h.root.join(R), &["cat-lane", &lane, "--scope", &h.root.join(R).display().to_string()]);
+    for c in lane_heads["components"].as_array().unwrap() {
+        let id = format!("{R}/{}", c["id"]["name"].as_str().unwrap());
+        assert_eq!(head_on(&ro, &id).as_deref(), c["head"].as_str(), "{id} merged on bitx's remote");
+        assert_ne!(head_on(&rt, &id).as_deref(), c["head"].as_str(), "{id} not on legacy's remote");
+    }
+    // exported: run again there, nothing left to export
+    let o = merge_bitx(&h, &ours, &[&lane, "--push"]);
+    assert_eq!(o["exportedIds"], json!([]), "{o}");
+}
+
+fn strs_of(v: &Value) -> Vec<String> {
+    let mut s: Vec<String> = v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+    s.sort();
+    s
+}

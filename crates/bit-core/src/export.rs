@@ -254,15 +254,23 @@ fn wait_for_remote_heads(remote: &crate::remote::Remote, scope: &str, lane: Opti
 /// dependency's version, or the export sends it. Else nothing is exported (a scope server checks this itself).
 fn throw_for_missing_in_scope_dir(dir: &Path, repo: &Repository, scope: &str, comps: &[&Plan], sent: &BTreeSet<String>) -> Result<()> {
     let target = Repository::open(dir).ok();
+    let ours_by_id: HashMap<&ComponentId, &ModelComponent> = comps.iter().map(|c| (&c.id, &c.model)).collect();
+    // each dependency's Component in the scope loaded once, and each (dependency, version) checked once: the heads of
+    // a deep graph share most of their flattened dependencies (200 chained components: ~20,000 pairs, 200 distinct)
+    let mut theirs_of: HashMap<ComponentId, Option<ModelComponent>> = HashMap::new();
+    let mut checked: HashSet<(ComponentId, String)> = HashSet::new();
     for p in comps.iter().filter(|p| p.versions.contains(&p.head)) {
         let Some(v) = crate::models::Version::load(repo, &p.head)? else { continue };
         for (dep, ver) in crate::merge_lane_scope::flattened_deps(repo, &v)? {
             if dep.scope != scope {
                 continue;
             }
-            let theirs = target.as_ref().and_then(|t| ModelComponent::load(t, &dep).ok().flatten());
-            let ours = comps.iter().find(|c| c.id == dep).map(|c| &c.model);
             let ver = ver.unwrap_or_default();
+            if !checked.insert((dep.clone(), ver.clone())) {
+                continue;
+            }
+            let theirs = theirs_of.entry(dep.clone()).or_insert_with(|| target.as_ref().and_then(|t| ModelComponent::load(t, &dep).ok().flatten()));
+            let ours = ours_by_id.get(&dep).copied();
             let hash = theirs.as_ref().and_then(|m| m.resolve(&ver)).or_else(|| ours.and_then(|m| m.resolve(&ver)));
             let there = (theirs.is_some() || ours.is_some()) && hash.is_some_and(|h| sent.contains(&h) || target.as_ref().is_some_and(|t| t.has(&h)));
             if !there {
@@ -1616,6 +1624,9 @@ fn persist_to_scope(dir: &Path, local: &Repository, comps: &[&Plan], objects: &[
     let mut merged: Vec<(String, Value)> = Vec::new();
     // components whose remote head this export doesn't build on: all of them named at once (legacy MergeConflictOnRemote)
     let mut conflicts: Vec<String> = Vec::new();
+    // the parents of the Versions being sent, read once for all the components (not once per component: a 200-component
+    // merge's export parsed 40,000 Versions)
+    let incoming_parents: std::cell::OnceCell<HashMap<&str, Vec<String>>> = std::cell::OnceCell::new();
     for o in objects.iter().filter(|o| o.kind == ObjectType::Component) {
         let ours = RawObject::decompress(&o.compressed)?.json_value()?;
         let Some(theirs) = remote.load(&o.hash)? else {
@@ -1651,11 +1662,13 @@ fn persist_to_scope(dir: &Path, local: &Repository, comps: &[&Plan], objects: &[
             let builds_on = |target: &str| -> Result<bool> {
                 let local_graph = VersionGraph::load(local, &plan.id)?;
                 let remote_graph = VersionGraph::load(&remote, &plan.id)?;
-                let incoming: HashMap<&str, Vec<String>> = objects
-                    .iter()
-                    .filter(|o| o.kind == ObjectType::Version)
-                    .filter_map(|o| Some((o.hash.as_str(), crate::models::Version { hash: o.hash.clone(), value: RawObject::decompress(&o.compressed).ok()?.json_value().ok()? }.parents())))
-                    .collect();
+                let incoming = incoming_parents.get_or_init(|| {
+                    objects
+                        .iter()
+                        .filter(|o| o.kind == ObjectType::Version)
+                        .filter_map(|o| Some((o.hash.as_str(), crate::models::Version { hash: o.hash.clone(), value: RawObject::decompress(&o.compressed).ok()?.json_value().ok()? }.parents())))
+                        .collect()
+                });
                 let mut seen = std::collections::HashSet::new();
                 let mut stack = vec![ours_head.to_string()];
                 while let Some(h) = stack.pop() {

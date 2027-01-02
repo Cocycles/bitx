@@ -693,7 +693,16 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
     // 11. --push (not with conflicts left)
     if opts.push && result.conflicts.is_empty() && result.merge_snap_error.is_none() {
         // (the components snapped along go too: the lane references their new snaps)
-        let only: BTreeSet<ComponentId> = result.merged_now.iter().chain(&result.auto_snapped_ids).map(|s| ComponentId::parse_scoped(s).0).collect();
+        let mut only: BTreeSet<ComponentId> = result.merged_now.iter().chain(&result.auto_snapped_ids).map(|s| ComponentId::parse_scoped(s).0).collect();
+        // merged by an earlier run in this scope that didn't export (stopped during the push): "merged previously" now,
+        // their versions still local only - exported too (legacy exported nothing and reported success; a new scope,
+        // as Bit Cloud's capsule has, has nothing local)
+        for s in &result.merged_previously {
+            let id = ComponentId::parse_scoped(s).0;
+            if ModelComponent::load(&repo, &id)?.is_some_and(|m| crate::heads::has_local_versions(&m)) {
+                only.insert(id);
+            }
+        }
         result.export = Some(push(scope_dir, remote, to_id.as_ref(), only)?);
     }
     Ok(result)

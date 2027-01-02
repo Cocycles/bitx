@@ -5,8 +5,9 @@
 //   node legacy_from_scope.js update-dependencies <bare-scope> '<json>' [--tag] [--lane <id>]
 //   node legacy_from_scope.js tag <bare-scope> '<json>' [<release type>]
 //   node legacy_from_scope.js merge-lane <bare-scope> <from-lane> <to-lane> [--pattern <p>] [--no-squash] [--include-deps]
-//     [--title <t>]: `_merge-lane`'s mergeFromScope (merge-lanes.main.runtime.ts before #9658) on MergeLanesMain.mergeLane,
-//     without the push; prints its `--json` data (or `{ code: 1, error }`)
+//     [--title <t>] [--push]: `_merge-lane`'s mergeFromScope (merge-lanes.main.runtime.ts before #9658) on MergeLanesMain.mergeLane,
+//     `--push` its pushToScopes; prints its `--json` data (or `{ code: 1, error }`). LEGACY_TIMING=1: the load and the
+//     command's times on stderr (`LEGACY-TIME load=<ms> run=<ms>`)
 const path = require('path');
 const BIT = path.join(process.env.BITX_LEGACY_BIT, 'node_modules/@teambit');
 const req = (m) => require(path.join(BIT, m));
@@ -145,16 +146,39 @@ async function mergeLaneFromScope(harmony, fromLane, toLane, flags) {
     });
     scope.legacyScope.setCurrentLaneId(toLaneId);
     const { mergeResults, conflicts, mergedSuccessfullyIds } = await mergeLanes.mergeLane(fromLaneId, toLaneId, options);
-    const { mergeSnapResults, failedComponents } = mergeResults;
+    const { mergeSnapResults, failedComponents, mergeSnapError } = mergeResults;
+    // --push: mergeFromScope's pushToScopes (exportOrigin lane-merge), not with conflicts or a failed merge snap
+    let exportResult;
+    if (flags.includes('--push') && !conflicts.length && !mergeSnapError) {
+      const { ComponentIdList } = req('component-id');
+      const shouldSquash = toLaneId.isDefault() && !options.noSquash;
+      const laneToExport = toLaneId.isDefault() ? undefined : await lanes.loadLane(toLaneId);
+      exportResult = await harmony.get('teambit.scope/export').pushToScopes({
+        scope: scope.legacyScope,
+        ids: ComponentIdList.fromArray(mergedSuccessfullyIds.map((id) => id.changeVersion(undefined))),
+        laneObject: laneToExport,
+        allVersions: false,
+        exportHeadsOnly: shouldSquash || fromLaneId.isDefault(),
+        filterOutExistingVersions: fromLaneId.isDefault(),
+        throwForMissingArtifacts: !fromLaneId.isDefault(),
+        exportOrigin: 'lane-merge',
+      });
+    }
+    const exportedIds = exportResult?.exported.map((id) => id.toString()) || [];
     return {
       mergedNow: mergedSuccessfullyIds.map((id) => id.toString()),
       mergedPreviously: (failedComponents || []).filter((c) => c.unchangedMessage === compIsAlreadyMergedMsg).map((c) => c.id.toString()),
-      exportResult: { exported: [] },
+      exportResult: {
+        ...exportResult,
+        exported: exportedIds,
+        updatedLocally: exportResult?.updatedLocally.map((id) => id.toString()),
+        newIdsOnRemote: exportResult?.newIdsOnRemote.map((id) => id.toString()),
+      },
       unmerged: (failedComponents || []).map((c) => ({ id: c.id.toString(), reason: c.unchangedMessage })),
       conflicts: conflicts.map(({ id, ...rest }) => ({ id: id.toString(), ...rest })),
       snappedIds: (mergeSnapResults?.snappedComponents || []).map((c) => c.id.toString()),
       autoSnappedIds: (mergeSnapResults?.autoSnappedResults || []).map((c) => c.component.id.toString()),
-      exportedIds: [],
+      exportedIds,
     };
   } catch (err) {
     return { code: 1, error: err.message };
@@ -164,11 +188,14 @@ async function mergeLaneFromScope(harmony, fromLane, toLane, flags) {
 (async () => {
   const [mode, scopeDir, data, ...rest] = process.argv.slice(2);
   process.chdir(scopeDir);
+  const t0 = Date.now();
   const harmony = await req('bit').loadBit(scopeDir);
+  const t1 = Date.now();
   let out;
   if (mode === 'tag') out = await tagFromScope(harmony, data, rest[0]);
   else if (mode === 'merge-lane') out = await mergeLaneFromScope(harmony, data, rest[0], rest.slice(1));
   else out = await updateDependencies(harmony, data, rest);
+  if (process.env.LEGACY_TIMING) console.error(`LEGACY-TIME load=${t1 - t0} run=${Date.now() - t1}`);
   console.log('LEGACY-RESULT ' + JSON.stringify(out));
   process.exit(0);
 })().catch((e) => {
